@@ -46,6 +46,7 @@ import (
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/utils/testutil"
+	"github.com/tikv/pd/client/resource_group/controller/metrics"
 )
 
 func TestMain(m *testing.M) {
@@ -985,7 +986,7 @@ func TestTryGetControllerCancellationDuringSnapshotReload(t *testing.T) {
 				controller, provider := newResourceGroupTestController(t, constants.NullKeyspaceID, WithDegradedRUSettings(group.RUSettings))
 				cachedGroup := proto.Clone(group).(*rmpb.ResourceGroup)
 				cachedGroup.Name = "cached"
-				cached, err := newGroupCostController(cachedGroup, controller.GetConfig(), controller.lowTokenNotifyChan, controller.tokenBucketUpdateChan)
+				cached, err := newGroupCostController(cachedGroup, controller.clientUniqueID, controller.GetConfig(), controller.lowTokenNotifyChan, controller.tokenBucketUpdateChan)
 				re.NoError(err)
 				controller.groupsController.Store("cached", cached)
 				var fetchErr error
@@ -1156,6 +1157,71 @@ func TestCleanUpResourceGroupJudgesWholeInterval(t *testing.T) {
 	re.True(exists("bursty"))
 	cleanUpAfterIdleSecond()
 	re.False(exists("bursty"))
+}
+
+func TestCleanupResourceGroupMetrics(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	mockProvider := newMockResourceGroupProvider()
+	controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
+	re.NoError(err)
+
+	testResourceGroup := &rmpb.ResourceGroup{
+		Name: "cleanup-group",
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{FillRate: 1000},
+			},
+		},
+	}
+	mockProvider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, "cleanup-group"), mock.Anything).Return(resourceGroupMetaResponse(t, testResourceGroup, 10), nil)
+
+	gc, err := controller.tryGetResourceGroupController(ctx, "cleanup-group", false)
+	re.NoError(err)
+	re.NotNil(gc)
+
+	metrics.ResourceGroupStatusGauge.WithLabelValues("cleanup-group", "cleanup-group").Set(1)
+	metrics.TokenConsumedHistogram.WithLabelValues("cleanup-group").Observe(1)
+	metrics.TokenConsumedByTypeCounter.WithLabelValues("cleanup-group", "rru", chargeDirection).Add(1)
+	metrics.TokenConsumedByTypeCounter.WithLabelValues("cleanup-group", "rru", refundDirection).Add(1)
+	metrics.TokenConsumedByTypeCounter.WithLabelValues("cleanup-group", "wru", chargeDirection).Add(1)
+	metrics.TokenConsumedByTypeCounter.WithLabelValues("cleanup-group", "wru", refundDirection).Add(1)
+	metrics.TokenBalanceGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.FillRateGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.BurstLimitGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.AvgRUPerSecGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.DemandRUPerSecGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.ActualGrantTokensCounter.WithLabelValues("cleanup-group").Add(1)
+	metrics.ThrottledGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.ReadByteCost.WithLabelValues("cleanup-group").Add(1)
+	metrics.WriteByteCost.WithLabelValues("cleanup-group", chargeDirection).Add(1)
+	metrics.WriteByteCost.WithLabelValues("cleanup-group", refundDirection).Add(1)
+	metrics.KVCPUCost.WithLabelValues("cleanup-group").Add(1)
+	metrics.SQLCPUCost.WithLabelValues("cleanup-group").Add(1)
+
+	gc.inactive = true
+	controller.cleanUpResourceGroup()
+
+	re.False(metrics.ResourceGroupStatusGauge.DeleteLabelValues("cleanup-group", "cleanup-group"))
+	re.False(metrics.TokenConsumedHistogram.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues("cleanup-group", "rru", chargeDirection))
+	re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues("cleanup-group", "rru", refundDirection))
+	re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues("cleanup-group", "wru", chargeDirection))
+	re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues("cleanup-group", "wru", refundDirection))
+	re.False(metrics.TokenBalanceGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.FillRateGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.BurstLimitGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.AvgRUPerSecGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.DemandRUPerSecGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.ActualGrantTokensCounter.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.ThrottledGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.ReadByteCost.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.WriteByteCost.DeleteLabelValues("cleanup-group", chargeDirection))
+	re.False(metrics.WriteByteCost.DeleteLabelValues("cleanup-group", refundDirection))
+	re.False(metrics.KVCPUCost.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.SQLCPUCost.DeleteLabelValues("cleanup-group"))
 }
 
 func TestGetResourceGroup(t *testing.T) {
@@ -1474,7 +1540,7 @@ func TestGetResourceGroupRuntimeState(t *testing.T) {
 					},
 				},
 			}
-			gc, err := newGroupCostController(group, DefaultRUConfig(), make(chan notifyMsg), make(chan *groupCostController))
+			gc, err := newGroupCostController(group, 0, DefaultRUConfig(), make(chan notifyMsg), make(chan *groupCostController))
 			re.NoError(err)
 
 			controller := &ResourceGroupsController{}
