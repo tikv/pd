@@ -982,7 +982,7 @@ func TestDefaultStateAfterSettingsWatch(t *testing.T) {
 			re.Equal(77.0, got.RUSettings.RU.Tokens)
 			re.Equal(17.0, got.RUStats.RRU)
 			live := m.getKeyspaceResourceGroupManager(100).getServingGroup(keyspaceIDValue(100), "100")
-			re.Equal(7.0, live.RequestRU(now, 7, 1000, 1, nil, nil).GetGrantedTokens().GetTokens())
+			re.Equal(7.0, live.RequestRU(now, 7, 1000, 1, "", nil, nil, nil).GetGrantedTokens().GetTokens())
 			live.UpdateRUConsumption(&rmpb.Consumption{RRU: 5})
 			// Neither a later settings revision nor a state replay can undo the grant.
 			settings.Priority = 9
@@ -1163,8 +1163,6 @@ func TestCleanUpMetrics(t *testing.T) {
 			}
 		})
 	}
-	m.metrics.getGaugeMetrics(keyspaceID, gaugeName, reusedGroup).availableRUCounter.Set(3)
-	m.metrics.getMaxPerSecTracker(keyspaceID, trackerName, reusedGroup).rruMaxMetrics.Set(4)
 	for _, ruType := range []string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel} {
 		name, updated := counterName, time.Now()
 		switch ruType {
@@ -1180,6 +1178,9 @@ func TestCleanUpMetrics(t *testing.T) {
 			Consumption:  &rmpb.Consumption{RRU: 1, ReadCrossAzTrafficBytes: 2},
 		}, &ControllerConfig{}, updated)
 	}
+	// Populate gauge and tracker after consumption so their cached labels differ from counter labels.
+	m.metrics.getGaugeMetrics(keyspaceID, gaugeName, reusedGroup).availableRUCounter.Set(3)
+	m.metrics.getMaxPerSecTracker(keyspaceID, trackerName, reusedGroup).rruMaxMetrics.Set(4)
 	hasSeries := func(name string) bool {
 		families, err := prometheus.DefaultGatherer.Gather()
 		re.NoError(err)
@@ -1213,6 +1214,64 @@ func TestCleanUpMetrics(t *testing.T) {
 	for _, name := range []string{counterName, nextName, gaugeName, trackerName} {
 		re.False(hasSeries(name), "stale series under %s must be removed before its cached labels are discarded", name)
 	}
+}
+
+func TestFlushResourceGroupMetricsDrainsLiveSlotEvents(t *testing.T) {
+	re := require.New(t)
+	const (
+		keyspaceID   = uint32(10867)
+		keyspaceName = "slot_metrics_keyspace"
+		groupName    = "slot_metrics_group"
+	)
+
+	m := prepareManager()
+	m.updateKeyspaceNameLookup(keyspaceID, keyspaceName)
+	t.Cleanup(func() {
+		m.metrics.cleanupAllMetrics(consumptionRecordKey{
+			keyspaceID: keyspaceID,
+			groupName:  groupName,
+			ruType:     defaultTypeLabel,
+		}, keyspaceName)
+	})
+
+	krgm := newKeyspaceResourceGroupManager(keyspaceID, m.storage)
+	rg := &ResourceGroup{
+		Name: groupName,
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: NewRequestUnitSettings(groupName, &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{
+				FillRate:   100,
+				BurstLimit: 200,
+			},
+		}),
+	}
+	slot := newTokenSlot(1, time.Now())
+	rg.RUSettings.RU.tokenSlots[1] = slot
+	rg.RUSettings.RU.setSlotTokenCapacity(slot, -12.5)
+	rg.RUSettings.RU.slotsCreated = 2
+	rg.RUSettings.RU.slotsDeleted = 1
+	rg.RUSettings.RU.slotsExpired = 3
+	krgm.groups[groupName] = rg
+
+	gm := m.metrics.getGaugeMetrics(keyspaceID, keyspaceName, groupName)
+	m.flushResourceGroupMetrics(context.Background(), krgm)
+
+	re.Equal(1.0, promtestutil.ToFloat64(gm.activeSlotCountGauge))
+	re.Equal(12.5, promtestutil.ToFloat64(gm.tokenLoanGauge))
+	re.Equal(2.0, promtestutil.ToFloat64(gm.slotCreatedCounter))
+	re.Equal(1.0, promtestutil.ToFloat64(gm.slotDeletedCounter))
+	re.Equal(3.0, promtestutil.ToFloat64(gm.slotExpiredCounter))
+
+	created, deleted, expired := rg.DrainSlotEvents()
+	re.Zero(created)
+	re.Zero(deleted)
+	re.Zero(expired)
+
+	m.flushResourceGroupMetrics(context.Background(), krgm)
+
+	re.Equal(2.0, promtestutil.ToFloat64(gm.slotCreatedCounter))
+	re.Equal(1.0, promtestutil.ToFloat64(gm.slotDeletedCounter))
+	re.Equal(3.0, promtestutil.ToFloat64(gm.slotExpiredCounter))
 }
 
 func TestKeyspaceServiceLimit(t *testing.T) {
@@ -1296,6 +1355,8 @@ func TestKeyspaceNameLookup(t *testing.T) {
 	name, err = m.getKeyspaceNameByID(ctx, 1)
 	re.Error(err)
 	re.Empty(name)
+	re.Equal("keyspace-1", m.getKeyspaceNameForMetrics(ctx, 1))
+	re.Equal("keyspace-1", m.getCachedKeyspaceNameForMetrics(1))
 	// Get the keyspace ID by name first, then get the keyspace name by ID.
 	prepareKeyspaceName(ctx, re, m, &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 1}}, "test_keyspace")
 	idValue, err = m.GetKeyspaceIDByName(ctx, "test_keyspace")
@@ -1305,6 +1366,8 @@ func TestKeyspaceNameLookup(t *testing.T) {
 	name, err = m.getKeyspaceNameByID(ctx, 1)
 	re.NoError(err)
 	re.Equal("test_keyspace", name)
+	re.Equal("test_keyspace", m.getCachedKeyspaceNameForMetrics(1))
+	re.Empty(m.getCachedKeyspaceNameForMetrics(constant.NullKeyspaceID))
 	// Get the keyspace name by ID first, then get the keyspace ID by name.
 	prepareKeyspaceName(ctx, re, m, &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 2}}, "test_keyspace_2")
 	name, err = m.getKeyspaceNameByID(ctx, 2)
@@ -1561,6 +1624,8 @@ func TestManagerInitResetsPreviousMetrics(t *testing.T) {
 	re.Empty(m.metrics.consumptionRecordMap)
 	re.Empty(m.metrics.counterMetricsMap)
 	re.Empty(m.metrics.maxPerSecTrackerMap)
+	re.Empty(m.metrics.requestMetricsMap)
+	re.Empty(m.metrics.serviceLimitMetricsMap)
 	re.NotContains(m.metrics.serviceLimitNameSet, keyspaceName)
 	re.Zero(promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)))
 	re.Zero(promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)))
@@ -1619,6 +1684,20 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 		},
 	}))
 	re.NoError(m.SetKeyspaceServiceLimit(keyspaceID, 100))
+	rg, err := m.GetMutableResourceGroup(keyspaceID, groupName)
+	re.NoError(err)
+	re.NotNil(rg)
+	now := time.Now()
+	rm := m.metrics.getRequestMetrics(keyspaceID, keyspaceName, groupName, now)
+	re.NotNil(rg.RequestRU(now, 1000, 1000, 1, keyspaceName, nil, nil, rm))
+	rm.observe(requestMetricsObservation{
+		grantedTokens:   10,
+		trickleTimeMs:   100,
+		serviceLimited:  true,
+		groupLimited:    true,
+		serviceTrickled: true,
+		groupTrickled:   true,
+	})
 	re.NoError(m.dispatchConsumption(1, groupName, &rmpb.TokenBucketRequest{
 		KeyspaceId:                  keyspaceIDValue,
 		ResourceGroupName:           groupName,
@@ -1630,7 +1709,9 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 	testutil.Eventually(re, func() bool {
 		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)) == 1 &&
 			promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)) == 100 &&
-			promtestutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(groupName, ruPerSecLabel, keyspaceName)) > 0
+			promtestutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(groupName, ruPerSecLabel, keyspaceName)) > 0 &&
+			promtestutil.ToFloat64(activeSlotCountGauge.WithLabelValues(groupName, keyspaceName)) == 1 &&
+			promtestutil.ToFloat64(slotEventsCounter.WithLabelValues(groupName, keyspaceName, slotCreatedEventLabel)) == 1
 	})
 
 	cancel()
@@ -1640,11 +1721,15 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 	re.Empty(m.metrics.counterMetricsMap)
 	re.Empty(m.metrics.gaugeMetricsMap)
 	re.Empty(m.metrics.maxPerSecTrackerMap)
+	re.Empty(m.metrics.requestMetricsMap)
+	re.Empty(m.metrics.serviceLimitMetricsMap)
 	re.Empty(m.metrics.serviceLimitNameSet)
 
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(readRequestUnitCost, writeRequestUnitCost, availableRUCounter,
-		resourceGroupConfigGauge, serviceLimit, readRequestUnitMaxPerSecCost, writeRequestUnitMaxPerSecCost)
+		resourceGroupConfigGauge, serviceLimit, readRequestUnitMaxPerSecCost, writeRequestUnitMaxPerSecCost,
+		grantedTokensHistogram, activeSlotCountGauge, slotEventsCounter, tokenLoanGauge,
+		trickleDurationHistogram, requestCauseCounter)
 	families, err := registry.Gather()
 	re.NoError(err)
 	for _, family := range families {

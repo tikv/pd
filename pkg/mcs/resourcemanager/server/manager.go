@@ -764,6 +764,30 @@ func (m *Manager) getKeyspaceNameByID(ctx context.Context, id uint32) (string, e
 	return loadedName, nil
 }
 
+func (m *Manager) getKeyspaceNameForMetrics(ctx context.Context, id uint32) string {
+	name, err := m.getKeyspaceNameByID(ctx, id)
+	if err == nil {
+		return name
+	}
+	if id == constant.NullKeyspaceID {
+		return ""
+	}
+	return fmt.Sprintf("keyspace-%d", id)
+}
+
+func (m *Manager) getCachedKeyspaceNameForMetrics(id uint32) string {
+	if id == constant.NullKeyspaceID {
+		return ""
+	}
+	m.RLock()
+	name, ok := m.keyspaceNameLookup[id]
+	m.RUnlock()
+	if ok {
+		return name
+	}
+	return fmt.Sprintf("keyspace-%d", id)
+}
+
 func (m *Manager) updateKeyspaceNameLookup(id uint32, name string) {
 	m.Lock()
 	defer m.Unlock()
@@ -858,10 +882,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 				continue
 			}
 			keyspaceID := consumptionInfo.keyspaceID
-			keyspaceName, err := m.getKeyspaceNameByID(ctx, keyspaceID)
-			if err != nil {
-				continue
-			}
+			keyspaceName := m.getKeyspaceNameForMetrics(ctx, keyspaceID)
 			consumptionInfo.keyspaceName = keyspaceName
 			if m.ruCollector != nil {
 				m.ruCollector.Collect(consumptionInfo)
@@ -883,24 +904,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 				// Conciliate the fill rates.
 				krgm.conciliateFillRates()
 				// Record the metrics.
-				keyspaceName, err := m.getKeyspaceNameByID(ctx, krgm.keyspaceID)
-				if err != nil {
-					continue
-				}
-				m.metrics.setServiceLimitMetric(keyspaceName, krgm.getServiceLimiter().getServiceLimit())
-
-				groups, _ := krgm.getResourceGroupList(true, true)
-				for _, group := range groups {
-					groupName := group.Name
-					// Record the sum of RRU and WRU every second.
-					m.metrics.getMaxPerSecTracker(krgm.keyspaceID, keyspaceName, groupName).flushMetrics()
-					metrics := m.metrics.getGaugeMetrics(krgm.keyspaceID, keyspaceName, groupName)
-					metrics.setGroup(group, keyspaceName)
-					// Record the tracked RU per second.
-					if grt := krgm.getGroupRUTracker(groupName); grt != nil {
-						metrics.setSampledRUPerSec(grt.getRUPerSec())
-					}
-				}
+				m.flushResourceGroupMetrics(ctx, krgm)
 			}
 			newPushMetricsConfig := getPushMetricsConfig(m.GetControllerConfig())
 			if pushMetricsConfig != newPushMetricsConfig {
@@ -943,27 +947,9 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 
 func (m *Manager) cleanUpMetrics(ctx context.Context) {
 	// Clean up the metrics that have not been updated for a long time.
-	groupRecordCount := make(map[trackerKey]int, len(m.metrics.consumptionRecordMap))
-	for r := range m.metrics.consumptionRecordMap {
-		groupRecordCount[trackerKey{r.keyspaceID, r.groupName}]++
-	}
-	var groupRefs map[groupMetricsKey]int
-	for r, lastTime := range m.metrics.consumptionRecordMap {
-		if time.Since(lastTime) <= metricsCleanupTimeout {
-			continue
-		}
-		keyspaceName, err := m.getKeyspaceNameByID(ctx, r.keyspaceID)
-		if err != nil {
-			continue
-		}
-		if groupRefs == nil {
-			// Count registered labels before discarding any cache entries.
-			groupRefs = m.metrics.groupMetricsReferences()
-		}
-		groupKey := trackerKey{r.keyspaceID, r.groupName}
-		groupRecordCount[groupKey]--
-		m.metrics.cleanupStaleRecord(r, groupRecordCount[groupKey] == 0, groupRefs)
-		if m.ruCollector != nil {
+	for _, r := range m.metrics.getStaleConsumptionRecords(time.Now()) {
+		keyspaceName := m.getKeyspaceNameForMetrics(ctx, r.key.keyspaceID)
+		if m.metrics.cleanupStaleMetrics(r, keyspaceName) && m.ruCollector != nil {
 			m.ruCollector.remove(keyspaceName)
 		}
 	}
@@ -983,6 +969,23 @@ func (m *Manager) cleanUpMetrics(ctx context.Context) {
 					zap.Uint64s("stale-client-unique-ids", staleClientUniqueIDs),
 				)
 			}
+		}
+	}
+}
+
+func (m *Manager) flushResourceGroupMetrics(ctx context.Context, krgm *keyspaceResourceGroupManager) {
+	keyspaceName := m.getKeyspaceNameForMetrics(ctx, krgm.keyspaceID)
+	m.metrics.setOrRemoveServiceLimitMetrics(krgm.keyspaceID, keyspaceName, krgm.getServiceLimiter().getServiceLimit())
+
+	for _, group := range krgm.getMutableResourceGroupList() {
+		groupName := group.Name
+		// Record the sum of RRU and WRU every second.
+		m.metrics.getMaxPerSecTracker(krgm.keyspaceID, keyspaceName, groupName).flushMetrics()
+		metrics := m.metrics.getGaugeMetrics(krgm.keyspaceID, keyspaceName, groupName)
+		metrics.setGroup(group, keyspaceName)
+		// Record the tracked RU per second.
+		if grt := krgm.getGroupRUTracker(groupName); grt != nil {
+			metrics.setSampledRUPerSec(grt.getRUPerSec())
 		}
 	}
 }
