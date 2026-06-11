@@ -189,7 +189,7 @@ func TestAddResourceGroup(t *testing.T) {
 }
 
 func grantTestRU(group *ResourceGroup, amount float64) float64 {
-	return group.RequestRU(time.Now(), amount, 1000, 1, nil, nil).GetGrantedTokens().GetTokens()
+	return group.RequestRU(time.Now(), amount, 1000, 1, "", nil, nil, nil).GetGrantedTokens().GetTokens()
 }
 
 func TestAddPublication(t *testing.T) {
@@ -365,7 +365,7 @@ func TestModifyInitializedFillRate(t *testing.T) {
 		krgm := newKeyspaceResourceGroupManager(100, store)
 		key := keypath.KeyspaceResourceGroupSettingPath(100, "g")
 		re.NoError(krgm.addResourceGroup(&rmpb.ResourceGroup{Name: "g", Mode: rmpb.GroupMode_RUMode}))
-		re.Nil(krgm.getMutableResourceGroup("g").RequestRU(time.Now(), 10, 1000, 1, nil, nil))
+		re.Nil(krgm.getMutableResourceGroup("g").RequestRU(time.Now(), 10, 1000, 1, "", nil, nil, nil))
 		re.NoError(krgm.modifyResourceGroup(newTestResourceGroup("g", 5, 0, 200)))
 		if bootstrap { // Embedded PD bootstraps without settings revisions.
 			krgm = newKeyspaceResourceGroupManager(100, store)
@@ -514,7 +514,7 @@ func TestModifyResourceGroupRevisionConflict(t *testing.T) {
 		krgm := newKeyspaceResourceGroupManager(100, store)
 		re.NoError(krgm.addResourceGroup(newTestResourceGroup(name, 5, 0, 0)))
 		live := krgm.getMutableResourceGroup(name)
-		live.RequestRU(time.Now(), 0, 1000, 1, nil, nil)
+		live.RequestRU(time.Now(), 0, 1000, 1, "", nil, nil, nil)
 		re.Equal(float64(defaultRefillRate), live.getFillRate())
 		// Even a same-value write of zero invalidates the first snapshot.
 		store.beforeCommit = func() error {
@@ -1517,8 +1517,8 @@ func TestConciliateFractionalDemand(t *testing.T) {
 				at := now.Add(time.Duration(10+5*round) * time.Second)
 				for clientID := uint64(1); clientID <= clients; clientID++ {
 					requested := 0.5 / float64(clients)
-					result := cold.RequestRU(at, requested, 5000, clientID,
-						krgm.getGroupRUTracker("cold"), krgm.getServiceLimiter())
+					result := cold.RequestRU(at, requested, 5000, clientID, "",
+						krgm.getGroupRUTracker("cold"), krgm.getServiceLimiter(), nil)
 					re.NotNil(result)
 					re.InDelta(requested, result.GrantedTokens.Tokens, 1e-12, "round %d", round)
 				}
