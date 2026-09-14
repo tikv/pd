@@ -108,6 +108,7 @@ type Manager struct {
 	nextPatrolStartID uint32
 	// cached keyspace meta info for each keyspace ID.
 	// TODO: Remove this two maps after the cache fully takes effect and is verified to be stable.
+<<<<<<< HEAD
 	keyspaceNameLookup   sync.Map // store as ID(uint32) -> name(string)
 	keyspaceStateLookup  sync.Map // store as ID(uint32) -> state(keyspacepb.KeyspaceState)
 	cache                *Cache
@@ -125,6 +126,11 @@ func (manager *Manager) invalidateGCBarrierMetrics(id uint32) {
 	if invalidate := manager.gcBarrierInvalidator.Load(); invalidate != nil && *invalidate != nil {
 		(*invalidate)(id)
 	}
+=======
+	keyspaceNameLookup  sync.Map // store as ID(uint32) -> name(string)
+	keyspaceStateLookup sync.Map // store as ID(uint32) -> state(keyspacepb.KeyspaceState)
+	cache               *Cache
+>>>>>>> 5854f3d186 (keyspace, scheduling: watch keyspace meta for suspect range updates (#10506))
 }
 
 // CreateKeyspaceRequest represents necessary arguments to create a keyspace.

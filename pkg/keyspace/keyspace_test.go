@@ -1075,6 +1075,7 @@ func (suite *keyspaceTestSuite) TestChecker() {
 	re.Empty(arr)
 }
 
+<<<<<<< HEAD
 func (suite *keyspaceTestSuite) TestGCBarrierRemovalInvalidationAfterCommit() {
 	re := suite.Require()
 	m := suite.manager
@@ -1103,6 +1104,8 @@ func (suite *keyspaceTestSuite) TestGCBarrierRemovalInvalidationAfterCommit() {
 	re.Equal(1, calls)
 }
 
+=======
+>>>>>>> 5854f3d186 (keyspace, scheduling: watch keyspace meta for suspect range updates (#10506))
 // TestRemoveKeyspaceCleansCache verifies that RemoveKeyspace deletes the
 // keyspace's entry from the in-memory cache, not just from the legacy
 // keyspaceNameLookup/keyspaceStateLookup maps, so a fully removed keyspace
