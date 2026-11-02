@@ -24,11 +24,13 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
@@ -256,6 +258,52 @@ func TestLoadRegionsExceedRangeLimit(t *testing.T) {
 		re.Equal(regions[region.GetId()], region)
 	}
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/storage/kv/withRangeLimit"))
+}
+
+type rangeLimitKV struct {
+	kv.Base
+	maxLimit int
+	limits   []int
+}
+
+func (k *rangeLimitKV) LoadRange(key, endKey string, limit int) (keys, values []string, err error) {
+	k.limits = append(k.limits, limit)
+	if limit > k.maxLimit {
+		return nil, nil, errors.Errorf("limit %d exceeds max range limit %d", limit, k.maxLimit)
+	}
+	return k.Base.LoadRange(key, endKey, limit)
+}
+
+func TestLoadRulesExceedRangeLimit(t *testing.T) {
+	re := require.New(t)
+	rangeKV := &rangeLimitKV{Base: kv.NewMemoryKV(), maxLimit: 500}
+	storage := endpoint.NewStorageEndpoint(rangeKV, nil)
+
+	// Halving from 10000 first fits under 500 at 312, and 312*4 >= 1000, so the rules load in 4 pages of 312.
+	n := 1000
+	re.NoError(storage.RunInTxn(context.Background(), func(txn kv.Txn) error {
+		for i := range n {
+			if err := storage.SaveRule(txn, fmt.Sprintf("%04d", i), i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	var keys []string
+	re.NoError(storage.LoadRules(func(k, _ string) {
+		keys = append(keys, k)
+	}))
+	re.Len(keys, n)
+	for i, k := range keys {
+		re.Equal(fmt.Sprintf("%04d", i), k)
+	}
+	re.Equal([]int{10000, 5000, 2500, 1250, 625, 312, 312, 312, 312}, rangeKV.limits)
+
+	// Every limit down to MinKVRangeLimit (100) exceeds 50 and fails, so LoadRules returns the error.
+	rangeKV.maxLimit = 50
+	rangeKV.limits = nil
+	re.Error(storage.LoadRules(func(string, string) {}))
+	re.Equal([]int{10000, 5000, 2500, 1250, 625, 312, 156, 100}, rangeKV.limits)
 }
 
 func TestTrySwitchRegionStorage(t *testing.T) {
