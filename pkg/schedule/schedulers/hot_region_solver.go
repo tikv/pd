@@ -240,6 +240,10 @@ func (bs *balanceSolver) solve() []*operator.Operator {
 							!allowRevertRegion(revertRegion, srcStoreID) {
 							continue
 						}
+						if !affinityFilter.Select(revertRegion).IsOK() {
+							hotSchedulerIgnoredAffinity.Inc()
+							continue
+						}
 						bs.cur.revertPeerStat = revertPeerStat
 						bs.cur.revertRegion = revertRegion
 						bs.calcProgressiveRank()
