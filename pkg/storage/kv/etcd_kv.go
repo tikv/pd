@@ -207,17 +207,16 @@ func (t *SlowLogTxn) Commit() (*clientv3.TxnResponse, error) {
 	return resp, errors.WithStack(err)
 }
 
-// etcdTxn is used to record user's action during RunInTxn,
-// It stores modification in operations to apply as a single transaction during commit.
-// All load/loadRange result will be stored in conditions.
-// Transaction commit will be successful only if all conditions are met,
-// including the revision checks for keys read during the transaction.
+// etcdTxn buffers operations and records revision comparisons for reads.
+// A single unconditional point read can complete at the read's own revision.
 type etcdTxn struct {
-	kv         *etcdKVBase
-	ctx        context.Context
-	conditions []clientv3.Cmp
-	operations []clientv3.Op
-	loaded     map[string]txnRead
+	kv                    *etcdKVBase
+	ctx                   context.Context
+	conditions            []clientv3.Cmp
+	operations            []clientv3.Op
+	loaded                map[string]txnRead
+	linearizeKey          string
+	hasExternalConditions bool
 }
 
 type txnRead struct {
@@ -238,9 +237,10 @@ func (kv *etcdKVBase) RunInTxnWithConditions(
 	f func(txn Txn) error,
 ) error {
 	txn := &etcdTxn{
-		kv:         kv,
-		ctx:        ctx,
-		conditions: slices.Clone(conditions),
+		kv:                    kv,
+		ctx:                   ctx,
+		conditions:            slices.Clone(conditions),
+		hasExternalConditions: len(conditions) > 0,
 	}
 	err := f(txn)
 	if err != nil {
@@ -265,8 +265,8 @@ func (txn *etcdTxn) Remove(key string) error {
 	return nil
 }
 
-// Load reads a key from etcd and checks its ModRevision at commit time.
-// If the key is missing, it checks that the key is still absent at commit time.
+// Load reads a key from etcd. It records a comparison for the key's
+// ModRevision or, for a missing key, its continued absence.
 func (txn *etcdTxn) Load(key string) (string, error) {
 	value, _, err := txn.LoadWithRevision(key)
 	return value, err
@@ -307,8 +307,8 @@ func (txn *etcdTxn) Prefetch(keys []string) error {
 	return nil
 }
 
-// LoadWithRevision returns the value and its mod revision and compares that revision
-// at commit time, keeping large values out of the transaction request.
+// LoadWithRevision returns the value and records a comparison based on its mod
+// revision, keeping large values out of the transaction request.
 func (txn *etcdTxn) LoadWithRevision(key string) (string, int64, error) {
 	if read, ok := txn.loaded[key]; ok {
 		return read.value, read.modRevision, nil
@@ -334,6 +334,9 @@ func (txn *etcdTxn) recordRead(key string, values []*mvccpb.KeyValue) (string, i
 	default:
 		return "", 0, errs.ErrEtcdKVGetResponse.GenWithStackByArgs(values)
 	}
+	if txn.linearizeKey == "" {
+		txn.linearizeKey = key
+	}
 	if txn.loaded == nil {
 		txn.loaded = make(map[string]txnRead)
 	}
@@ -358,19 +361,36 @@ func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, val
 		condition := clientv3.Compare(clientv3.ModRevision(key), "=", item.ModRevision)
 		txn.conditions = append(txn.conditions, condition)
 	}
+	if txn.linearizeKey == "" && len(keys) > 0 {
+		txn.linearizeKey = keys[0]
+	}
 	return keys, values, nil
 }
 
 // commit applies the operations in etcd if all transaction conditions hold.
 func (txn *etcdTxn) commit() error {
+	if len(txn.operations) == 0 && !txn.hasExternalConditions && len(txn.conditions) == 1 && len(txn.loaded) == 1 {
+		// The single point read already observed a linearizable revision.
+		return nil
+	}
 	failpoint.InjectCall("beforeTxnCommit", txn.operations)
 	failpoint.Inject("slowTxn", func() {
 		time.Sleep(10 * time.Second)
 	})
-	// Using slowLogTxn to commit transaction.
+	ops := txn.operations
+	if len(txn.conditions) > 0 && len(ops) == 0 {
+		key := txn.linearizeKey
+		if key == "" {
+			// A caller can supply comparisons without reading through the transaction.
+			key = string(txn.conditions[0].KeyBytes())
+		}
+		// A non-serializable Get makes etcd linearize the transaction before
+		// evaluating comparisons, even when it takes the empty Else branch.
+		ops = append(ops, clientv3.OpGet(key, clientv3.WithCountOnly()))
+	}
 	slowLogTxn := NewSlowLogTxnWithContext(txn.ctx, txn.kv.client)
 	slowLogTxn.If(txn.conditions...)
-	slowLogTxn.Then(txn.operations...)
+	slowLogTxn.Then(ops...)
 	resp, err := slowLogTxn.Commit()
 	if err != nil {
 		return err
