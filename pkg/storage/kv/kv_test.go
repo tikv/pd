@@ -47,6 +47,7 @@ func TestEtcd(t *testing.T) {
 	testRange(re, kv)
 	testSaveMultiple(re, kv, 20)
 	testLoadConflict(re, kv)
+	testRevisionLoadConflict(re, kv)
 	testRawTxn(re, kv)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -181,6 +182,30 @@ func testLoadConflict(re *require.Assertions, kv Base) {
 	}
 	// When other writer exists, loader must error.
 	re.Error(kv.RunInTxn(context.Background(), conflictLoader))
+}
+
+func testRevisionLoadConflict(re *require.Assertions, kv *etcdKVBase) {
+	const (
+		key       = "revision-load-key"
+		resultKey = "revision-load-result"
+	)
+	re.NoError(kv.Save(key, "value"))
+	err := kv.RunInTxn(context.Background(), func(txn Txn) error {
+		value, revision, err := txn.(RevisionTxn).LoadWithRevision(key)
+		if err != nil {
+			return err
+		}
+		re.Equal("value", value)
+		re.Positive(revision)
+		// Rewriting the same value changes only the revision. A revision-based
+		// comparison must still reject the stale transaction.
+		re.NoError(kv.Save(key, value))
+		return txn.Save(resultKey, "must-not-commit")
+	})
+	re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+	value, err := kv.Load(resultKey)
+	re.NoError(err)
+	re.Empty(value)
 }
 
 // nolint:unparam
