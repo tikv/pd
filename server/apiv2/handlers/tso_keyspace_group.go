@@ -90,8 +90,16 @@ func CreateKeyspaceGroups(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
-	err = manager.CreateKeyspaceGroups(createParams.KeyspaceGroups)
+	err = manager.CreateKeyspaceGroupsWithLeadership(c.Request.Context(), createParams.KeyspaceGroups, svr.GetMember().GetLeadership())
 	if err != nil {
+		if errs.ErrKeyspaceGroupInMerging.Equal(err) {
+			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+			return
+		}
+		if goerrors.Is(err, errs.ErrEtcdTxnConflict) {
+			c.AbortWithStatusJSON(http.StatusConflict, err.Error())
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -340,10 +348,18 @@ func SplitKeyspaceGroupByID(c *gin.Context) {
 	}
 
 	// Split keyspace group.
-	err = groupManager.SplitKeyspaceGroupByID(
-		id, splitParams.NewID,
-		splitParams.Keyspaces, splitParams.StartKeyspaceID, splitParams.EndKeyspaceID)
+	err = groupManager.SplitKeyspaceGroupByIDWithLeadership(
+		c.Request.Context(), id, splitParams.NewID, splitParams.Keyspaces, svr.GetMember().GetLeadership(),
+		splitParams.StartKeyspaceID, splitParams.EndKeyspaceID)
 	if err != nil {
+		if errs.ErrKeyspaceGroupInMerging.Equal(err) {
+			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+			return
+		}
+		if goerrors.Is(err, errs.ErrEtcdTxnConflict) {
+			c.AbortWithStatusJSON(http.StatusConflict, err.Error())
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
 	}
