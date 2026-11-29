@@ -117,6 +117,8 @@ type state struct {
 	// Once a group receives its first TSO request and pass the certain check, it will be added to this map.
 	// Being merged will cause the group to be removed from this map eventually if the merge is successful.
 	requestedGroups map[uint32]struct{}
+	// mergeCheckerCancelMap holds the cancel function for each active merge checker.
+	mergeCheckerCancelMap map[uint32]context.CancelFunc
 
 	// modRevision is the modification revision of keyspace space.
 	// It is used to indicate that server must return the newer keyspace infos avoid to tso fallback the older keyspace.
@@ -128,6 +130,7 @@ func (s *state) initialize() {
 	s.splittingGroups = make(map[uint32]time.Time)
 	s.deletedGroups = make(map[uint32]struct{})
 	s.requestedGroups = make(map[uint32]struct{})
+	s.mergeCheckerCancelMap = make(map[uint32]context.CancelFunc)
 }
 
 func (s *state) deInitialize() {
@@ -135,6 +138,7 @@ func (s *state) deInitialize() {
 
 	s.Lock()
 	defer s.Unlock()
+	clear(s.mergeCheckerCancelMap)
 
 	wg := sync.WaitGroup{}
 	for _, allocator := range s.allocators {
@@ -158,6 +162,9 @@ func (s *state) deInitialize() {
 func (s *state) getKeyspaceGroupMeta(
 	groupID uint32,
 ) (*Allocator, *endpoint.KeyspaceGroup) {
+	if checkKeySpaceGroupID(groupID) != nil {
+		return nil, nil
+	}
 	s.RLock()
 	defer s.RUnlock()
 	return s.allocators[groupID], s.kgs[groupID]
@@ -252,6 +259,9 @@ func (s *state) checkGroupSplit(
 		return nil, nil, nil // it isn't in the split state
 	}
 	sourceGroupID := splitTargetGroup.SplitSource()
+	if checkKeySpaceGroupID(sourceGroupID) != nil {
+		return nil, nil, errs.ErrKeyspaceGroupNotInitialized.FastGenByArgs(sourceGroupID)
+	}
 	splitSourceAllocator, splitSourceGroup := s.allocators[sourceGroupID], s.kgs[sourceGroupID]
 	if splitSourceAllocator == nil || splitSourceGroup == nil {
 		log.Error("the split source keyspace group is not initialized",
@@ -425,10 +435,10 @@ type KeyspaceGroupManager struct {
 	groupUpdateRetryList map[uint32]*endpoint.KeyspaceGroup
 	groupWatcher         *etcdutil.LoopWatcher
 
-	// mergeCheckerCancelMap is the cancel function map for the merge checker of each keyspace group.
-	mergeCheckerCancelMap sync.Map // GroupID -> context.CancelFunc
 	// finishSplitMu serializes split finish requests without blocking state readers.
 	finishSplitMu sync.Mutex
+	// finishMergeMu serializes merge finish requests without blocking state readers.
+	finishMergeMu sync.Mutex
 
 	primaryPriorityCheckInterval time.Duration
 
@@ -590,7 +600,9 @@ func (kgm *KeyspaceGroupManager) InitializeGroupWatchLoop() error {
 				failpoint.Return(nil)
 			}
 		})
-		maxLoadedModRevision = max(maxLoadedModRevision, uint64(kv.ModRevision))
+		group.ModRevision = uint64(kv.ModRevision)
+		maxLoadedModRevision = max(maxLoadedModRevision, group.ModRevision)
+		delete(kgm.groupUpdateRetryList, group.ID)
 		kgm.updateKeyspaceGroup(group)
 		if group.ID == constant.DefaultKeyspaceGroupID {
 			defaultKGConfigured = true
@@ -602,6 +614,7 @@ func (kgm *KeyspaceGroupManager) InitializeGroupWatchLoop() error {
 		if err != nil {
 			return err
 		}
+		delete(kgm.groupUpdateRetryList, groupID)
 		kgm.deleteKeyspaceGroup(groupID)
 		return nil
 	}
@@ -790,23 +803,6 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 	}
 
 	oldAM, oldGroup := kgm.getKeyspaceGroupMeta(group.ID)
-	// If this host owns a replica of the keyspace group which is the merge target,
-	// it should run the merging checker when the merge state first time changes.
-	if !oldGroup.IsMergeTarget() && group.IsMergeTarget() {
-		ctx, cancel := context.WithCancel(kgm.ctx)
-		kgm.mergeCheckerCancelMap.Store(group.ID, cancel)
-		kgm.wg.Add(1)
-		go kgm.mergingChecker(ctx, group.ID, group.MergeState.MergeList)
-		kgm.metrics.mergeTargetGauge.Inc()
-		kgm.metrics.mergeSourceGauge.Add(float64(len(group.MergeState.MergeList)))
-	}
-	// If the merge state has been finished, cancel its merging checker.
-	if oldGroup.IsMergeTarget() && !group.IsMergeTarget() {
-		if cancel, loaded := kgm.mergeCheckerCancelMap.LoadAndDelete(group.ID); loaded && cancel != nil {
-			cancel.(context.CancelFunc)()
-		}
-		kgm.metrics.mergeTargetGauge.Dec()
-	}
 
 	failpoint.Inject("delayBeforeCheckingElectionMember", func() {
 		if oldAM == nil && (group.IsSplitTarget() || group.IsSplitSource()) {
@@ -875,12 +871,40 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 	}
 	kgm.kgs[group.ID] = group
 	kgm.allocators[group.ID] = allocator
+	kgm.updateMergingCheckerLocked(nil, group)
 	// If the group is the split target, add it to the splitting group map.
 	if group.IsSplitTarget() {
 		kgm.splittingGroups[group.ID] = time.Now()
 		kgm.metrics.splitTargetGauge.Inc()
 	}
 	kgm.Unlock()
+}
+
+func (kgm *KeyspaceGroupManager) updateMergingCheckerLocked(oldGroup, group *endpoint.KeyspaceGroup) {
+	if oldGroup.IsMergeTarget() && group.IsMergeTarget() &&
+		oldGroup.ModRevision == group.ModRevision && slices.Equal(oldGroup.MergeState.MergeList, group.MergeState.MergeList) {
+		return
+	}
+	kgm.stopMergingCheckerLocked(oldGroup)
+	if group.IsMergeTarget() {
+		ctx, cancel := context.WithCancel(kgm.ctx)
+		kgm.mergeCheckerCancelMap[group.ID] = cancel
+		kgm.metrics.mergeTargetGauge.Inc()
+		kgm.metrics.mergeSourceGauge.Add(float64(len(group.MergeState.MergeList)))
+		kgm.wg.Add(1)
+		go kgm.mergingChecker(ctx, group.ID, group.ModRevision, group.MergeState.MergeList)
+	}
+}
+
+func (kgm *KeyspaceGroupManager) stopMergingCheckerLocked(group *endpoint.KeyspaceGroup) {
+	if group.IsMergeTarget() {
+		if cancel, ok := kgm.mergeCheckerCancelMap[group.ID]; ok {
+			delete(kgm.mergeCheckerCancelMap, group.ID)
+			cancel()
+			kgm.metrics.mergeTargetGauge.Dec()
+			kgm.metrics.mergeSourceGauge.Sub(float64(len(group.MergeState.MergeList)))
+		}
+	}
 }
 
 // validateSplit checks whether the meta info of split keyspace group
@@ -1010,7 +1034,12 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroupMembership(
 			kgm.metrics.splitSourceGauge.Inc()
 		}
 	}
+	// A concurrent FinishMerge may have cleared the previous round locally.
+	previousGroup := kgm.kgs[groupID]
 	kgm.kgs[groupID] = newGroup
+	if kgm.allocators[groupID] != nil {
+		kgm.updateMergingCheckerLocked(previousGroup, newGroup)
+	}
 }
 
 func (kgm *KeyspaceGroupManager) checkReserveKeyspace(newGroup *endpoint.KeyspaceGroup, newKeyspaces []uint32, reserveKeyspace uint32) {
@@ -1035,6 +1064,10 @@ func (kgm *KeyspaceGroupManager) checkReserveKeyspace(newGroup *endpoint.Keyspac
 
 // deleteKeyspaceGroup deletes the given keyspace group.
 func (kgm *KeyspaceGroupManager) deleteKeyspaceGroup(groupID uint32) {
+	if err := checkKeySpaceGroupID(groupID); err != nil {
+		log.Warn("keyspace group ID is invalid, ignore it", zap.Error(err))
+		return
+	}
 	log.Info("delete keyspace group", zap.Uint32("keyspace-group-id", groupID))
 
 	if groupID == constant.DefaultKeyspaceGroupID {
@@ -1050,6 +1083,7 @@ func (kgm *KeyspaceGroupManager) deleteKeyspaceGroup(groupID uint32) {
 
 	kg := kgm.kgs[groupID]
 	if kg != nil {
+		kgm.stopMergingCheckerLocked(kg)
 		for _, kid := range kg.Keyspaces {
 			// A merge target can already own this keyspace when the source deletion arrives.
 			if owner, ok := kgm.keyspaceLookupTable[kid]; ok && owner == groupID {
@@ -1096,6 +1130,7 @@ func (kgm *KeyspaceGroupManager) exitElectionMembership(group *endpoint.Keyspace
 	}
 
 	oldGroup := kgm.kgs[group.ID]
+	kgm.stopMergingCheckerLocked(oldGroup)
 	kgm.updateKeyspaceGroupMembership(oldGroup, group, false)
 }
 
@@ -1460,46 +1495,54 @@ func (kgm *KeyspaceGroupManager) finishSplitKeyspaceGroup(id uint32) error {
 	return nil
 }
 
-func (kgm *KeyspaceGroupManager) finishMergeKeyspaceGroup(id uint32) error {
+func (kgm *KeyspaceGroupManager) finishMergeKeyspaceGroup(id uint32, expectedModRevision uint64) (bool, error) {
 	start := time.Now()
-	kgm.Lock()
-	defer kgm.Unlock()
-	// Check if the keyspace group is in the merging state.
+	kgm.finishMergeMu.Lock()
+	defer kgm.finishMergeMu.Unlock()
+
+	kgm.RLock()
 	mergeTarget := kgm.kgs[id]
-	if !mergeTarget.IsMergeTarget() {
-		return nil
+	if !mergeTarget.IsMergeTarget() || kgm.httpClient == nil ||
+		(expectedModRevision > 0 && mergeTarget.ModRevision != expectedModRevision) {
+		kgm.RUnlock()
+		return false, nil
 	}
-	// Check if the HTTP client is initialized.
-	if kgm.httpClient == nil {
-		return nil
+	modRev := mergeTarget.ModRevision
+	kgm.RUnlock()
+
+	uri := fmt.Sprintf("/%d/merge", id)
+	if modRev > 0 {
+		uri = fmt.Sprintf("/%d/merge?mod_revision=%d", id, modRev)
 	}
 	startRequest := time.Now()
-	resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI(fmt.Sprintf("/%d/merge", id))
+	resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI(uri)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		log.Warn("failed to finish merging keyspace group",
 			zap.Uint32("keyspace-group-id", id),
 			zap.Int("status-code", resp.StatusCode))
-		return errs.ErrSendRequest.FastGenByArgs()
+		return false, errs.ErrSendRequest.FastGenByArgs()
 	}
 	kgm.metrics.finishMergeSendDuration.Observe(time.Since(startRequest).Seconds())
-	// Pre-update the merge target keyspace group's merge state in memory.
-	// Note: to avoid data race with state read APIs, we always replace the group in memory as a whole.
-	// For now, we only have scenarios to update split state/merge state, and the other fields are always
-	// loaded from etcd without any modification, so we can simply copy the group and replace the state.
-	newTargetGroup := *mergeTarget
-	newTargetGroup.MergeState = nil
-	kgm.kgs[id] = &newTargetGroup
+	kgm.Lock()
+	// PD confirmed this round. Only update local state if the watch hasn't replaced it.
+	if currentGroup := kgm.kgs[id]; currentGroup == mergeTarget {
+		newTargetGroup := *currentGroup
+		newTargetGroup.MergeState = nil
+		kgm.kgs[id] = &newTargetGroup
+		kgm.stopMergingCheckerLocked(currentGroup)
+	}
+	kgm.Unlock()
 	kgm.metrics.finishMergeDuration.Observe(time.Since(start).Seconds())
-	return nil
+	return true, nil
 }
 
 // mergingChecker is used to check if the keyspace group is in merge state, and if so, it will
 // make sure the newly merged TSO keep consistent with the original ones.
-func (kgm *KeyspaceGroupManager) mergingChecker(ctx context.Context, mergeTargetID uint32, mergeList []uint32) {
+func (kgm *KeyspaceGroupManager) mergingChecker(ctx context.Context, mergeTargetID uint32, expectedModRevision uint64, mergeList []uint32) {
 	startTime := time.Now()
 	log.Info("start to merge the keyspace group",
 		zap.String("member", kgm.tsoServiceID.ServiceAddr),
@@ -1572,7 +1615,6 @@ mergeLoop:
 		if len(mergeMap) > 0 {
 			continue
 		}
-		kgm.metrics.mergeSourceGauge.Add(-float64(len(mergeList)))
 		log.Info("all the keyspace group primaries in the merge list are gone, "+
 			"start to calculate the newly merged TSO",
 			zap.String("member", kgm.tsoServiceID.ServiceAddr),
@@ -1619,7 +1661,7 @@ mergeLoop:
 			}
 		}
 		// Finish the merge.
-		err = kgm.finishMergeKeyspaceGroup(mergeTargetID)
+		finished, err := kgm.finishMergeKeyspaceGroup(mergeTargetID, expectedModRevision)
 		if err != nil {
 			log.Error("failed to finish the merge",
 				zap.String("member", kgm.tsoServiceID.ServiceAddr),
@@ -1628,8 +1670,8 @@ mergeLoop:
 				zap.Error(err))
 			continue
 		}
-		for _, groupID := range mergeList {
-			DeleteKeyspaceListLengthMetric(groupID)
+		if !finished {
+			return
 		}
 		kgm.metrics.mergeDuration.Observe(time.Since(startTime).Seconds())
 		log.Info("finished merging keyspace group",
