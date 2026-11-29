@@ -427,7 +427,6 @@ func MergeKeyspaceGroups(c *gin.Context) {
 			return
 		}
 	}
-
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	groupManager := svr.GetKeyspaceGroupManager()
 	if groupManager == nil {
@@ -439,6 +438,13 @@ func MergeKeyspaceGroups(c *gin.Context) {
 		err = groupManager.MergeAllIntoDefaultKeyspaceGroup()
 	} else {
 		err = groupManager.MergeKeyspaceGroups(id, mergeParams.MergeList)
+	}
+	if goerrors.Is(err, errs.ErrKeyspaceGroupNotEnoughReplicas) ||
+		goerrors.Is(err, errs.ErrInvalidKeyspaceGroupMergeList) ||
+		goerrors.Is(err, errs.ErrExceedMaxEtcdTxnOps) ||
+		goerrors.Is(err, errs.ErrKeyspaceGroupInMerging) {
+		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+		return
 	}
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
@@ -454,6 +460,14 @@ func FinishMergeKeyspaceByID(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
 		return
 	}
+	var expectedModRevision uint64
+	if rawRev := c.Query("mod_revision"); rawRev != "" {
+		expectedModRevision, err = strconv.ParseUint(rawRev, 10, 64)
+		if err != nil || expectedModRevision == 0 {
+			c.AbortWithStatusJSON(http.StatusBadRequest, "invalid mod_revision")
+			return
+		}
+	}
 
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	manager := svr.GetKeyspaceGroupManager()
@@ -461,7 +475,11 @@ func FinishMergeKeyspaceByID(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
-	err = manager.FinishMergeKeyspaceByID(id)
+	err = manager.FinishMergeKeyspaceByIDWithRevision(id, expectedModRevision)
+	if goerrors.Is(err, errs.ErrKeyspaceGroupModRevisionStale) || goerrors.Is(err, errs.ErrKeyspaceGroupNotInMerging) {
+		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
@@ -622,7 +640,7 @@ func SetPriorityForKeyspaceGroup(c *gin.Context) {
 }
 
 func validateKeyspaceGroupID(c *gin.Context) (uint32, error) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
 	if err != nil {
 		return 0, err
 	}
@@ -646,7 +664,7 @@ func parseNodeAddress(c *gin.Context) (string, error) {
 }
 
 func isValid(id uint32) bool {
-	return id >= constant.DefaultKeyspaceGroupID && id <= mcs.MaxKeyspaceGroupCountInUse
+	return id >= constant.DefaultKeyspaceGroupID && id < mcs.MaxKeyspaceGroupCountInUse
 }
 
 // RemoveKeyspacesFromGroupParams defines the params for removing keyspaces from a keyspace group.
