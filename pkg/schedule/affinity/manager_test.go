@@ -191,8 +191,8 @@ func (p stubGroupStateProvider) GetAffinityGroupState(id string) *GroupState {
 
 func TestCollectGroupStatesWithCustomProvider(t *testing.T) {
 	re := require.New(t)
-	first := &GroupState{ID: "first"}
-	second := &GroupState{ID: "second"}
+	first := &GroupState{Group: Group{ID: "first"}}
+	second := &GroupState{Group: Group{ID: "second"}}
 	provider := stubGroupStateProvider{"first": first, "second": second}
 	all := map[string]*GroupState{"first": first, "second": second}
 
