@@ -1448,6 +1448,10 @@ func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupI
 }
 
 func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, groupID uint64, keyspaceID uint32) error {
+	isBootstrap := isProtectedKeyspaceID(keyspaceID)
+	if isBootstrap && groupID != uint64(constant.DefaultKeyspaceGroupID) {
+		return newModifyProtectedKeyspaceError()
+	}
 	var kg *endpoint.KeyspaceGroup
 	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
 		var err error
@@ -1458,6 +1462,11 @@ func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, 
 		if kg == nil || endpoint.StringUserKind(kg.UserKind) != userKind {
 			return errs.ErrKeyspaceGroupNotExists.FastGenByArgs(uint32(groupID))
 		}
+		hasKeyspace := slices.Contains(kg.Keyspaces, keyspaceID)
+		// Bootstrap can retry during a split or merge if its membership is already persisted.
+		if isBootstrap && hasKeyspace {
+			return nil
+		}
 		if kg.IsSplitting() {
 			return errs.ErrKeyspaceGroupInSplit.FastGenByArgs(uint32(groupID))
 		}
@@ -1465,7 +1474,7 @@ func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, 
 			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(groupID))
 		}
 
-		if slices.Contains(kg.Keyspaces, keyspaceID) {
+		if hasKeyspace {
 			return nil
 		}
 		kg.Keyspaces = append(kg.Keyspaces, keyspaceID)
