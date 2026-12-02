@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -284,7 +285,7 @@ func (m *Manager) CommitBalanceTargets(ctx context.Context, snapshot *BalanceSna
 		if err := ctx.Err(); err != nil {
 			return written, err
 		}
-		result, err := m.writeBalanceTargets(ctx, chunk)
+		result, err := m.writeBalanceTargets(ctx, snapshot, chunk)
 		written = append(written, result.WrittenGroupIDs...)
 		if err != nil {
 			if ctx.Err() == nil && !errors.Is(err, ErrTargetWriterNotReady) {
@@ -300,40 +301,34 @@ func (m *Manager) CommitBalanceTargets(ctx context.Context, snapshot *BalanceSna
 	return written, nil
 }
 
-// Track deletions during the HTTP request so a response cannot install a
-// confirmation for a group the watcher has already seen deleted.
-func (m *Manager) writeBalanceTargets(ctx context.Context, targets []GroupTarget) (GroupTargetsResponse, error) {
-	deletedAt := make([]int64, len(targets))
-	m.targetWriteMutex.Lock()
-	if m.balancingTargets == nil {
-		m.balancingTargets = make(map[string][]*int64)
+func (m *Manager) writeBalanceTargets(ctx context.Context, snapshot *BalanceSnapshot, targets []GroupTarget) (GroupTargetsResponse, error) {
+	batch := make([]*targetProposal, 0, len(targets))
+	current := make([]GroupTarget, 0, len(targets))
+	m.metaMutex.Lock()
+	m.Lock()
+	now := time.Now()
+	for _, target := range targets {
+		state := snapshot.Group(target.Expected.ID)
+		obs := observedTarget{target: target, groupInfoPtr: state.groupInfoPtr, affinityVer: state.affinityVer}
+		group := m.groups[target.Expected.ID]
+		if !obs.matches(group) || group.lastSentPolicyMismatch ||
+			(group.awaitingTarget != nil && (group.awaitingTarget.state != targetRetryable || now.Before(group.targetSendAfter))) {
+			continue
+		}
+		batch = append(batch, startTargetProposal(obs))
+		current = append(current, target)
 	}
-	for i, target := range targets {
-		id := target.Expected.ID
-		m.balancingTargets[id] = append(m.balancingTargets[id], &deletedAt[i])
+	m.Unlock()
+	m.metaMutex.Unlock()
+	if len(batch) == 0 {
+		return GroupTargetsResponse{}, nil
 	}
-	m.targetWriteMutex.Unlock()
 
-	result, err := m.targetWriter.WriteGroupTargets(ctx, targets)
+	result, err := m.targetWriter.WriteGroupTargets(ctx, current)
 	m.metaMutex.Lock()
 	defer m.metaMutex.Unlock()
-	m.targetWriteMutex.Lock()
-	defer m.targetWriteMutex.Unlock()
 	m.Lock()
 	defer m.Unlock()
-	for i, target := range targets {
-		id := target.Expected.ID
-		inFlight := m.balancingTargets[id]
-		index := slices.Index(inFlight, &deletedAt[i])
-		inFlight = slices.Delete(inFlight, index, index+1)
-		if len(inFlight) == 0 {
-			delete(m.balancingTargets, id)
-		} else {
-			m.balancingTargets[id] = inFlight
-		}
-		if revision := result.WrittenRevisions[id]; revision > 0 {
-			m.protectConfirmedTarget(&target, revision, deletedAt[i])
-		}
-	}
+	m.finishTargetProposals(batch, result, err, time.Now())
 	return result, err
 }
