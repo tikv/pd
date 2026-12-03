@@ -176,7 +176,7 @@ type serviceClient struct {
 	url       string
 	conn      *grpc.ClientConn
 	isLeader  bool
-	leaderURL string
+	leaderURL atomic.Pointer[string]
 
 	networkFailure atomic.Bool
 }
@@ -184,17 +184,25 @@ type serviceClient struct {
 // NOTE: In the current implementation, the URL passed in is bound to have a scheme,
 // because it is processed in `newServiceDiscovery`, and the url returned by etcd member owns the scheme.
 // When testing, the URL is also bound to have a scheme.
-func newPDServiceClient(url, leaderURL string, conn *grpc.ClientConn, isLeader bool) ServiceClient {
+func newPDServiceClient(url, leaderURL string, conn *grpc.ClientConn, isLeader bool) *serviceClient {
 	cli := &serviceClient{
-		url:       url,
-		conn:      conn,
-		isLeader:  isLeader,
-		leaderURL: leaderURL,
+		url:      url,
+		conn:     conn,
+		isLeader: isLeader,
 	}
+	cli.leaderURL.Store(&leaderURL)
 	if conn == nil {
 		cli.networkFailure.Store(true)
 	}
 	return cli
+}
+
+func (c *serviceClient) setLeaderURL(url string) bool {
+	if *c.leaderURL.Load() == url {
+		return false
+	}
+	c.leaderURL.Store(&url)
+	return true
 }
 
 // GetURL implements ServiceClient.
@@ -211,7 +219,7 @@ func (c *serviceClient) BuildGRPCTargetContext(ctx context.Context, toLeader boo
 		return ctx
 	}
 	if toLeader {
-		return grpcutil.BuildForwardContext(ctx, c.leaderURL)
+		return grpcutil.BuildForwardContext(ctx, *c.leaderURL.Load())
 	}
 	return grpcutil.BuildFollowerHandleContext(ctx)
 }
@@ -288,8 +296,7 @@ type serviceAPIClient struct {
 	ServiceClient
 	fn errFn
 
-	unavailable      atomic.Bool
-	unavailableUntil atomic.Value
+	unavailableUntil atomic.Pointer[time.Time] // nil when available.
 }
 
 func newPDServiceAPIClient(client ServiceClient, f errFn) ServiceClient {
@@ -301,17 +308,17 @@ func newPDServiceAPIClient(client ServiceClient, f errFn) ServiceClient {
 
 // Available implements ServiceClient.
 func (c *serviceAPIClient) Available() bool {
-	return c.ServiceClient.Available() && !c.unavailable.Load()
+	return c.ServiceClient.Available() && c.unavailableUntil.Load() == nil
 }
 
 // markAsAvailable is used to try to mark the client as available if unavailable status is expired.
 func (c *serviceAPIClient) markAsAvailable() {
-	if !c.unavailable.Load() {
+	until := c.unavailableUntil.Load()
+	if until == nil {
 		return
 	}
-	until := c.unavailableUntil.Load().(time.Time)
-	if time.Now().After(until) {
-		c.unavailable.Store(false)
+	if time.Now().After(*until) {
+		c.unavailableUntil.CompareAndSwap(until, nil)
 	}
 }
 
@@ -323,11 +330,13 @@ func (c *serviceAPIClient) NeedRetry(pdErr *pdpb.Error, err error) bool {
 	if err == nil && pdErr == nil {
 		return false
 	}
-	if c.fn(pdErr) && c.unavailable.CompareAndSwap(false, true) {
-		c.unavailableUntil.Store(time.Now().Add(time.Second * 10))
+	if c.fn(pdErr) && c.unavailableUntil.Load() == nil {
+		cooldown := 10 * time.Second
 		failpoint.Inject("fastCheckAvailable", func() {
-			c.unavailableUntil.Store(time.Now().Add(time.Millisecond * 100))
+			cooldown = 100 * time.Millisecond
 		})
+		deadline := time.Now().Add(cooldown)
+		c.unavailableUntil.CompareAndSwap(nil, &deadline)
 	}
 	return true
 }
@@ -1048,14 +1057,16 @@ func (c *serviceDiscovery) updateFollowers(members []*pdpb.Member, leaderID uint
 				// FIXME: How to safely compare sortedUrls(also for leader)? For now, only allows one client url.
 				url := tlsutil.PickMatchedURL(member.GetClientUrls(), c.tlsCfg)
 				if client, ok := c.followers.Load(url); ok {
-					if client.(*serviceClient).GetClientConn() == nil {
+					existing := client.(*serviceClient)
+					if existing.GetClientConn() != nil {
+						changed = existing.setLeaderURL(leaderURL) || changed
+					} else {
 						conn, err := c.GetOrCreateGRPCConn(url)
 						if err != nil || conn == nil {
 							log.Warn("[pd] failed to connect follower", zap.String("follower", url), errs.ZapError(err))
 							continue
 						}
-						follower := newPDServiceClient(url, leaderURL, conn, false)
-						c.followers.Store(url, follower)
+						c.followers.Store(url, newPDServiceClient(url, leaderURL, conn, false))
 						changed = true
 					}
 					delete(followers, url)
