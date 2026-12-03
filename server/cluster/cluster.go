@@ -557,6 +557,11 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	go c.startGCTuner()
 	go c.startProgressGC()
 	go c.runStorageSizeCollector(s.GetMeteringWriter(), c.regionLabeler, s.GetKeyspaceManager())
+	// Register at most once per process. A later campaign must reuse this
+	// collector: RegisterCollector overwrites by category, and a new empty
+	// collector would drop bytes that have not been flushed plus the accepted
+	// report set. Leadership loss does not unregister it.
+	ensureColumnarSyncCollector(s.GetMeteringWriter(), keyspaceNamerFrom(s.GetKeyspaceManager()))
 
 	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesLeader()
 
