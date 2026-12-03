@@ -38,9 +38,56 @@ type observedTarget struct {
 	localOnly    bool // recover the stored target without sending a write
 }
 
-type inFlightTarget struct {
+type targetProposalState uint8
+
+const (
+	targetSending targetProposalState = iota
+	targetAwaitingWatch
+	targetRetryable
+)
+
+type targetProposal struct {
 	observedTarget
-	deleteRevision int64
+	state targetProposalState
+	retry bool
+}
+
+// startTargetProposal marks the current target before the request leaves the manager.
+// Caller holds the Manager write lock.
+func startTargetProposal(obs observedTarget) *targetProposal {
+	proposal := &targetProposal{observedTarget: obs, retry: obs.groupInfoPtr.awaitingTarget != nil}
+	obs.groupInfoPtr.awaitingTarget = proposal
+	return proposal
+}
+
+// finishTargetProposals changes only the proposal state for the same live group
+// and revision. A watch event can supersede the proposal before the reply arrives.
+// Caller holds metaMutex and the Manager write lock.
+func (m *Manager) finishTargetProposals(batch []*targetProposal, result GroupTargetsResponse, err error, now time.Time) {
+	rejected := errors.Is(err, ErrTargetWriterNotReady) || errors.Is(err, ErrTargetWriteRejected)
+	for _, proposal := range batch {
+		id := proposal.target.Expected.ID
+		group := m.groups[id]
+		if group != proposal.groupInfoPtr || group.awaitingTarget != proposal {
+			continue
+		}
+		group.lastSentTarget = &proposal.observedTarget
+		group.lastSentPolicyMismatch = slices.Contains(result.PolicyMismatchGroupIDs, id)
+		if !group.lastSentPolicyMismatch {
+			group.targetSendAfter = now.Add(time.Second)
+		}
+		switch {
+		case group.modRevision > 0 && result.WrittenRevisions[id] == group.modRevision:
+			// PD confirmed an idempotent request, so there is no new watch event.
+			group.awaitingTarget = nil
+		case slices.Contains(result.WrittenGroupIDs, id), slices.Contains(result.StaleGroupIDs, id):
+			proposal.state = targetAwaitingWatch
+		case err == nil, group.lastSentPolicyMismatch, rejected && !proposal.retry:
+			group.awaitingTarget = nil
+		default:
+			proposal.state = targetRetryable
+		}
+	}
 }
 
 // matches checks the observation against the current group under Manager.RWMutex.
@@ -61,23 +108,32 @@ func (obs *observedTarget) sameCandidate(other observedTarget) bool {
 // recoverLocalObservedTarget gives earlier candidates a chance to win before
 // restoring the stored target. Caller holds metaMutex.
 func (m *Manager) recoverLocalObservedTarget(obs *observedTarget) {
-	m.targetWriteMutex.Lock()
-	defer m.targetWriteMutex.Unlock()
-
 	id := obs.target.Expected.ID
 	queued := m.pendingTargets[id]
-	sending, inFlight := m.sendingTargets[id]
 	m.RLock()
 	group := m.groups[id]
-	if !obs.matches(group) || group.lastSentWritten {
+	if !obs.matches(group) {
 		m.RUnlock()
 		return
 	}
 	if len(queued) > 0 && (!queued[0].matches(group) || group.lastSentPolicyMismatch) {
 		queued = nil
 	}
-	active := len(queued) > 0 || (inFlight && sending.matches(group))
+	proposal := group.awaitingTarget
+	active := len(queued) > 0 || (proposal != nil && proposal.state == targetSending)
+	if proposal != nil && proposal.state == targetRetryable {
+		// Recheck a lost reply even if patrol only observes the old placement.
+		retry := proposal.observedTarget
+		retry.affinityVer = obs.affinityVer
+		m.RUnlock()
+		m.sendObservedTarget(retry)
+		return
+	}
+	blocked := proposal != nil && proposal.state == targetAwaitingWatch
 	m.RUnlock()
+	if blocked {
+		return
+	}
 	if active {
 		if !slices.ContainsFunc(queued, obs.sameCandidate) {
 			// Reserve room for this observation even if the HTTP queue is full.
@@ -93,17 +149,20 @@ func (m *Manager) recoverLocalObservedTarget(obs *observedTarget) {
 // Caller holds metaMutex.
 func (m *Manager) sendObservedTarget(obs observedTarget) {
 	id := obs.target.Expected.ID
-	m.targetWriteMutex.Lock()
-	defer m.targetWriteMutex.Unlock()
 	queued := m.pendingTargets[id]
 	m.RLock()
 	group := m.groups[id]
-	current := obs.matches(group) && !group.lastSentWritten
+	current := obs.matches(group) && !group.lastSentPolicyMismatch
+	if current && group.awaitingTarget != nil {
+		proposal := group.awaitingTarget
+		current = proposal.state != targetAwaitingWatch &&
+			(proposal.state != targetSending || !obs.sameCandidate(proposal.observedTarget))
+	}
 	// A group's queued candidates all share the same instance, version, and revision.
 	staleQueue := len(queued) > 0 && !queued[0].matches(group)
 	m.RUnlock()
 	now := time.Now()
-	if !current || m.ctx.Err() != nil || now.Before(m.targetWriteRetryAt) || group.lastSentPolicyMismatch {
+	if !current || m.ctx.Err() != nil || now.Before(m.targetWriteRetryAt) {
 		return
 	}
 
@@ -111,9 +170,6 @@ func (m *Manager) sendObservedTarget(obs observedTarget) {
 		// Keep the ID's position while replacing the obsolete queue.
 		m.pendingTargets[id] = nil
 		queued = nil
-	}
-	if sending, ok := m.sendingTargets[id]; ok && obs.sameCandidate(sending.observedTarget) {
-		return
 	}
 	if lastSent := group.lastSentTarget; now.Before(group.targetSendAfter) && lastSent != nil && obs.sameCandidate(*lastSent) {
 		return
@@ -125,7 +181,7 @@ func (m *Manager) sendObservedTarget(obs observedTarget) {
 }
 
 // enqueueObservedTarget appends to the current queue and wakes the sender.
-// Caller holds targetWriteMutex.
+// Caller holds metaMutex.
 func (m *Manager) enqueueObservedTarget(queued []observedTarget, obs observedTarget) {
 	id := obs.target.Expected.ID
 	if _, indexed := m.pendingTargets[id]; !indexed {
@@ -147,9 +203,9 @@ func (m *Manager) enqueueObservedTarget(queued []observedTarget, obs observedTar
 // popObservedTargets considers candidates in observation order, recovering
 // stored targets locally as soon as they reach the front of their queue. It
 // takes at most one HTTP candidate per group and returns the next cooldown deadline.
-// Caller holds metaMutex and targetWriteMutex.
-func (m *Manager) popObservedTargets(now time.Time) ([]observedTarget, time.Time) {
-	batch := make([]observedTarget, 0, min(maxTargetBatchSize, len(m.pendingTargetIDs)))
+// Caller holds metaMutex.
+func (m *Manager) popObservedTargets(now time.Time) ([]*targetProposal, time.Time) {
+	batch := make([]*targetProposal, 0, min(maxTargetBatchSize, len(m.pendingTargetIDs)))
 	var retryAt time.Time
 	m.Lock()
 	defer m.Unlock()
@@ -162,13 +218,14 @@ func (m *Manager) popObservedTargets(now time.Time) ([]observedTarget, time.Time
 		for len(queued) > 0 {
 			obs := queued[0]
 			switch {
-			case !obs.matches(group) || group.lastSentWritten || group.lastSentPolicyMismatch:
+			case !obs.matches(group) || group.lastSentPolicyMismatch ||
+				(group.awaitingTarget != nil && group.awaitingTarget.state != targetRetryable):
 				queued = nil
 			case obs.localOnly:
 				m.applyLocalObservedTargetLocked(&obs)
 				queued = slices.Delete(queued, 0, 1)
 				continue
-			case m.checkHasUnavailableStoreLocked(obs.target.LeaderStoreID, obs.target.VoterStoreIDs) != nil:
+			case group.awaitingTarget == nil && m.checkHasUnavailableStoreLocked(obs.target.LeaderStoreID, obs.target.VoterStoreIDs) != nil:
 				queued = slices.Delete(queued, 0, 1)
 				continue
 			case now.Before(group.targetSendAfter):
@@ -176,7 +233,7 @@ func (m *Manager) popObservedTargets(now time.Time) ([]observedTarget, time.Time
 					retryAt = group.targetSendAfter
 				}
 			default:
-				batch = append(batch, obs)
+				batch = append(batch, startTargetProposal(obs))
 				queued = slices.Delete(queued, 0, 1)
 			}
 			break
@@ -198,14 +255,12 @@ func (m *Manager) drainObservedTargets() {
 	defer logutil.LogPanic()
 	for {
 		m.metaMutex.Lock()
-		m.targetWriteMutex.Lock()
 		m.targetDrainWake = nil
 		now := time.Now()
 		if m.ctx.Err() != nil || now.Before(m.targetWriteRetryAt) {
 			clear(m.pendingTargets)
 			m.pendingTargetIDs = nil
 			m.targetDrainRunning = false
-			m.targetWriteMutex.Unlock()
 			m.metaMutex.Unlock()
 			return
 		}
@@ -213,13 +268,11 @@ func (m *Manager) drainObservedTargets() {
 		if len(batch) == 0 {
 			if retryAt.IsZero() {
 				m.targetDrainRunning = false
-				m.targetWriteMutex.Unlock()
 				m.metaMutex.Unlock()
 				return
 			}
 			wake := make(chan struct{})
 			m.targetDrainWake = wake
-			m.targetWriteMutex.Unlock()
 			m.metaMutex.Unlock()
 			timer := time.NewTimer(time.Until(retryAt))
 			select {
@@ -230,85 +283,41 @@ func (m *Manager) drainObservedTargets() {
 			timer.Stop()
 			continue
 		}
-		if m.sendingTargets == nil {
-			m.sendingTargets = make(map[string]inFlightTarget, maxTargetBatchSize)
-		}
 		targets := make([]GroupTarget, len(batch))
-		for i, obs := range batch {
-			targets[i] = obs.target
-			m.sendingTargets[obs.target.Expected.ID] = inFlightTarget{observedTarget: obs}
+		for i, proposal := range batch {
+			targets[i] = proposal.target
 		}
-		m.targetWriteMutex.Unlock()
 		m.metaMutex.Unlock()
 
 		response, err := m.targetWriter.WriteGroupTargets(m.ctx, targets)
 		notReady := errors.Is(err, ErrTargetWriterNotReady)
 
 		m.metaMutex.Lock()
-		m.targetWriteMutex.Lock()
 		finish := time.Now()
-		if err == nil || len(response.WrittenGroupIDs) != 0 || len(response.PolicyMismatchGroupIDs) != 0 {
-			// PD can skip individual targets in a successful response. Keep any
-			// remaining candidates queued for after the cooldown.
-			m.Lock()
-			written := make(map[string]struct{}, len(response.WrittenGroupIDs))
-			for _, id := range response.WrittenGroupIDs {
-				written[id] = struct{}{}
-			}
-			for _, obs := range batch {
-				id := obs.target.Expected.ID
-				sending, ok := m.sendingTargets[id]
-				if !ok {
-					continue // a local update superseded the in-flight request
-				}
-				_, confirmed := written[id]
-				revision := response.WrittenRevisions[id]
-				group := m.groups[id]
-				if confirmed && revision > 0 {
-					if !m.protectConfirmedTarget(&obs.target, revision, sending.deleteRevision) {
-						continue
-					}
-				} else if group != obs.groupInfoPtr || group.modRevision != obs.target.ExpectedModRevision || group.confirmedRevision > 0 {
-					continue
-				}
-				group.lastSentTarget = &obs
-				group.lastSentWritten = confirmed
-				group.lastSentPolicyMismatch = slices.Contains(response.PolicyMismatchGroupIDs, id)
-				if !group.lastSentPolicyMismatch {
-					group.targetSendAfter = finish.Add(time.Second)
-				}
-			}
-			m.Unlock()
-			if err == nil {
-				clear(m.sendingTargets)
-				var firstSkippedID string
-				skipped := 0
-				if len(written) < len(targets) {
-					for _, obs := range batch {
-						id := obs.target.Expected.ID
-						if _, ok := written[id]; ok || slices.Contains(response.PolicyMismatchGroupIDs, id) {
-							continue
-						}
-						skipped++
-						if firstSkippedID == "" {
-							firstSkippedID = id
-						}
+		m.Lock()
+		m.finishTargetProposals(batch, response, err, finish)
+		m.Unlock()
+		if err == nil {
+			m.metaMutex.Unlock()
+			skipped := 0
+			var sample string
+			for _, target := range targets {
+				id := target.Expected.ID
+				if !slices.Contains(response.WrittenGroupIDs, id) && !slices.Contains(response.PolicyMismatchGroupIDs, id) {
+					skipped++
+					if sample == "" {
+						sample = id
 					}
 				}
-				m.targetWriteMutex.Unlock()
-				m.metaMutex.Unlock()
-				if m.ctx.Err() == nil && firstSkippedID != "" {
-					targetWriteFailureCounter.Add(float64(skipped))
-					log.Warn("skipped affinity group target writes",
-						zap.Int("skipped-count", skipped),
-						zap.Int("group-count", len(targets)),
-						zap.String("sample-group-id", firstSkippedID))
-				}
-				continue
 			}
+			if skipped > 0 && m.ctx.Err() == nil {
+				targetWriteFailureCounter.Add(float64(skipped))
+				log.Warn("skipped affinity group target writes",
+					zap.Int("skipped-count", skipped), zap.Int("group-count", len(targets)), zap.String("sample-group-id", sample))
+			}
+			continue
 		}
 
-		clear(m.sendingTargets)
 		m.targetWriteRetryAt = finish.Add(time.Second)
 		if notReady {
 			// No request was sent, so no earlier candidate can have replaced the stored target.
@@ -324,7 +333,6 @@ func (m *Manager) drainObservedTargets() {
 		m.pendingTargetIDs = nil
 		m.targetDrainRunning = false
 
-		m.targetWriteMutex.Unlock()
 		m.metaMutex.Unlock()
 		if !notReady && m.ctx.Err() == nil {
 			if unconfirmed := len(targets) - len(response.WrittenGroupIDs) - len(response.PolicyMismatchGroupIDs); unconfirmed > 0 {
@@ -338,18 +346,18 @@ func (m *Manager) drainObservedTargets() {
 
 // applyLocalObservedTarget restores availability when a healthy observation
 // matches the stored target. It does not change the target or write to PD.
-// Caller holds metaMutex and targetWriteMutex.
+// Caller holds metaMutex.
 func (m *Manager) applyLocalObservedTarget(obs *observedTarget) {
 	m.Lock()
 	defer m.Unlock()
 	m.applyLocalObservedTargetLocked(obs)
 }
 
-// applyLocalObservedTargetLocked requires all three Manager locks.
+// applyLocalObservedTargetLocked requires metaMutex and the Manager write lock.
 func (m *Manager) applyLocalObservedTargetLocked(obs *observedTarget) {
 	target := &obs.target
 	groupInfo := m.groups[target.Expected.ID]
-	if !obs.matches(groupInfo) || groupInfo.lastSentWritten {
+	if !obs.matches(groupInfo) || groupInfo.awaitingTarget != nil {
 		return
 	}
 	if !sameStoredGroup(&groupInfo.Group, &target.Expected) || !sameStoredGroup(&groupInfo.Group, target.result()) {
@@ -364,31 +372,4 @@ func (m *Manager) applyLocalObservedTargetLocked(obs *observedTarget) {
 	}
 	groupInfo.SetAvailability(groupAvailable)
 	m.resetCountLocked(groupInfo)
-}
-
-// protectConfirmedTarget fences stale watch events and pauses scheduling while
-// the group's peers differ from the confirmed target. The caller holds all
-// three Manager locks.
-func (m *Manager) protectConfirmedTarget(target *GroupTarget, revision, deletedAt int64) bool {
-	id := target.Expected.ID
-	group := m.groups[id]
-	if group == nil {
-		if revision > max(deletedAt, m.deletedTargetConfirmations[id]) {
-			if m.deletedTargetConfirmations == nil {
-				m.deletedTargetConfirmations = make(map[string]int64)
-			}
-			m.deletedTargetConfirmations[id] = revision
-		}
-		return false
-	}
-	if revision <= max(group.modRevision, group.confirmedRevision) {
-		return false
-	}
-	group.confirmedRevision = revision
-	group.lastSentWritten = true
-	if !sameStoredGroup(&group.Group, target.result()) {
-		group.awaitingTarget = true
-		m.resetCountLocked(group)
-	}
-	return true
 }

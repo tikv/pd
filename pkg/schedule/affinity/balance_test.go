@@ -413,7 +413,7 @@ func TestBalanceTargetWriterFailureMetrics(t *testing.T) {
 	}
 }
 
-func TestSkippedFirstWinWritePreservesBalanceConfirmation(t *testing.T) {
+func TestBalanceWaitsForFirstWinProposal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const id = balanceTestGroupID
 		test := newTargetTest(t, id)
@@ -440,18 +440,18 @@ func TestSkippedFirstWinWritePreservesBalanceConfirmation(t *testing.T) {
 		test.Len(test.calls, 1)
 		written, err := test.CommitBalanceTargets(t.Context(), test.balanceSnapshot(), []*Group{target})
 		test.NoError(err)
-		test.Equal([]string{id}, written)
-		test.Equal(int64(11), test.groups[id].confirmedRevision)
-		confirmed := test.GetAffinityGroupState(id)
-		test.Equal(int64(10), confirmed.modRevision)
-		test.False(confirmed.AffinitySchedulingAllowed)
+		test.Empty(written)
+		test.Len(test.calls, 1)
+		test.False(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
 
 		releaseSkipped <- struct{}{}
 		synctest.Wait()
-		test.Equal(confirmed, test.GetAffinityGroupState(id))
-		test.Equal(int64(11), test.groups[id].confirmedRevision)
-		test.True(test.groups[id].awaitingTarget)
-		test.True(test.groups[id].lastSentWritten)
+		written, err = test.CommitBalanceTargets(t.Context(), test.balanceSnapshot(), []*Group{target})
+		test.NoError(err)
+		test.Equal([]string{id}, written)
+		confirmed := test.GetAffinityGroupState(id)
+		test.Equal(int64(10), confirmed.modRevision)
+		test.False(confirmed.AffinitySchedulingAllowed)
 		test.SyncGroupFromEtcdWithRevision(target, 11)
 		test.Equal(*target, test.GetAffinityGroupState(id).Group)
 		test.True(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
