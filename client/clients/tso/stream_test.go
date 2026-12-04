@@ -26,6 +26,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
@@ -36,6 +40,116 @@ import (
 )
 
 const mockStreamURL = "mock:///"
+
+type buildingTestStream struct {
+	grpc.ClientStream
+	ctx context.Context
+}
+
+func (s *buildingTestStream) RecvMsg(any) error {
+	<-s.ctx.Done()
+	return s.ctx.Err()
+}
+
+func TestTSOStreamBuild(t *testing.T) {
+	const timeout = time.Second
+	waitForContext := func(ctx context.Context, _ context.CancelFunc) error {
+		<-ctx.Done()
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	cases := []struct {
+		name          string
+		build         func(context.Context, context.CancelFunc) error
+		parentTimeout time.Duration
+		wantCode      codes.Code
+	}{
+		{
+			name:     "success",
+			build:    func(context.Context, context.CancelFunc) error { return nil },
+			wantCode: codes.OK,
+		},
+		{
+			name: "rpc-error",
+			build: func(context.Context, context.CancelFunc) error {
+				return status.Error(codes.Unavailable, "connection unavailable")
+			},
+			wantCode: codes.Unavailable,
+		},
+		{
+			name:     "timeout",
+			build:    waitForContext,
+			wantCode: codes.DeadlineExceeded,
+		},
+		{
+			name: "success-at-timeout",
+			build: func(ctx context.Context, _ context.CancelFunc) error {
+				<-ctx.Done()
+				return nil
+			},
+			wantCode: codes.DeadlineExceeded,
+		},
+		{
+			name: "cancel",
+			build: func(ctx context.Context, cancel context.CancelFunc) error {
+				cancel()
+				return status.FromContextError(ctx.Err()).Err()
+			},
+			wantCode: codes.Canceled,
+		},
+		{
+			name:          "parent-deadline",
+			build:         waitForContext,
+			parentTimeout: timeout / 2,
+			wantCode:      codes.DeadlineExceeded,
+		},
+	}
+	for _, factory := range []struct {
+		name string
+		tsoStreamBuilderFactory
+	}{
+		{"pd", &PDStreamBuilderFactory{}},
+		{"mcs", &MSStreamBuilderFactory{}},
+	} {
+		for _, tc := range cases {
+			t.Run(factory.name+"/"+tc.name, func(t *testing.T) {
+				var cancel context.CancelFunc
+				conn, err := grpc.NewClient(mockStreamURL, grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithStreamInterceptor(func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn,
+						_ string, _ grpc.Streamer, _ ...grpc.CallOption,
+					) (grpc.ClientStream, error) {
+						if err := tc.build(ctx, cancel); err != nil {
+							return nil, err
+						}
+						return &buildingTestStream{ctx: ctx}, nil
+					}))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, conn.Close()) })
+				synctest.Test(t, func(t *testing.T) {
+					ctx := t.Context()
+					if tc.parentTimeout > 0 {
+						var cancelParent context.CancelFunc
+						ctx, cancelParent = context.WithTimeout(ctx, tc.parentTimeout)
+						defer cancelParent()
+					}
+					ctx, cancel = context.WithCancel(ctx)
+					defer cancel()
+					stream, err := factory.makeBuilder(conn).build(ctx, cancel, timeout)
+					if tc.wantCode == codes.OK {
+						require.NoError(t, err)
+						require.NotNil(t, stream)
+						time.Sleep(2 * timeout)
+						require.NoError(t, ctx.Err(), "the build deadline must not cancel a serving stream")
+						cancel()
+						stream.WaitForClosed()
+						return
+					}
+					require.Equal(t, tc.wantCode, status.Code(err))
+					require.Nil(t, stream, "failed or expired builds must not publish a stream")
+				})
+			})
+		}
+	}
+}
 
 type requestMsg struct {
 	clusterID       uint64
