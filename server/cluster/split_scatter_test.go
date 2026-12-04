@@ -19,26 +19,149 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/eraftpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/kvproto/pkg/raft_serverpb"
 
+	"github.com/tikv/pd/pkg/cache"
 	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
+	coreconstant "github.com/tikv/pd/pkg/core/constant"
+	mcsserver "github.com/tikv/pd/pkg/mcs/scheduling/server"
+	mcsconfig "github.com/tikv/pd/pkg/mcs/scheduling/server/config"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/mock/mockid"
+	sc "github.com/tikv/pd/pkg/schedule/config"
+	sche "github.com/tikv/pd/pkg/schedule/core"
+	"github.com/tikv/pd/pkg/schedule/handler"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/labeler"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/scatter"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/unsaferecovery"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
+
+type adminOperatorTestServer struct{ *RaftCluster }
+
+func (s adminOperatorTestServer) GetCluster() sche.SchedulerCluster { return s.RaftCluster }
+
+func TestAdminOperatorProgressDuringCacheRecollection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		cluster, _ := newSplitScatterTestCluster(t)
+		co := cluster.GetCoordinator()
+		region := cluster.GetRegion(100)
+		other := newSplitScatterRegion(101, []byte("m"), nil, 0)
+		re.NoError(cluster.putRegion(other))
+		automatic := operator.NewTestOperator(other.GetID(), other.GetRegionEpoch(), operator.OpLeader,
+			operator.TransferLeader{FromStore: 1, ToStore: 2})
+		re.True(co.GetOperatorController().AddOperator(automatic))
+		streams := co.GetHeartbeatStreams()
+		re.NotNil(streams.PopMsg())
+		cluster.ResetRegionCache()
+		re.NoError(cluster.HandleRegionHeartbeat(region))
+		cluster.UpdateAllStoreStatus()
+		re.False(co.ShouldRun())
+		h := handler.NewHandler(adminOperatorTestServer{cluster})
+		status, _, err := h.HandleOperatorCreation(map[string]any{"name": "transfer-peer",
+			"region_id": float64(region.GetID()), "from_store_id": float64(2), "to_store_id": float64(4)})
+		re.NoError(err)
+		re.Equal(200, status)
+		op := co.GetOperatorController().GetOperator(region.GetID())
+		re.NotNil(op)
+		add, ok := op.Step(0).(operator.AddLearner)
+		re.True(ok)
+		re.NotNil(streams.PopMsg())
+		time.Sleep(6 * time.Second)
+		co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
+		re.NotNil(streams.PopMsg(), "manual notifier retries must pass a paused automatic operator")
+		re.Same(automatic, co.GetOperatorController().GetOperator(other.GetID()),
+			"an unrecollected automatic Region must not cancel its operator")
+		re.Nil(streams.PopMsg())
+		updated := region.Clone(core.WithAddPeer(&metapb.Peer{Id: add.PeerID, StoreId: add.ToStore,
+			Role: metapb.PeerRole_Learner}), core.WithIncConfVer(), core.SetSource(core.Heartbeat))
+		re.NoError(cluster.HandleRegionHeartbeat(updated))
+		message, ok := streams.PopMsg().(*pdpb.RegionHeartbeatResponse)
+		re.True(ok)
+		re.NotNil(message.GetChangePeer(), "the admitted manual operation must advance immediately")
+		re.Equal(add.PeerID, message.GetChangePeer().GetPeer().GetId())
+		re.Equal(metapb.PeerRole_Voter, message.GetChangePeer().GetPeer().GetRole())
+		re.False(co.GetPrepareChecker().IsPrepared())
+	})
+}
+
+func TestBulkSplitProgressDuringCacheRecollection(t *testing.T) {
+	for _, prepared := range []bool{true, false} {
+		t.Run(fmt.Sprintf("prepared_%t", prepared), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				cluster, _ := newSplitScatterTestCluster(t)
+				co := cluster.GetCoordinator()
+				region := cluster.GetRegion(100)
+				if !prepared {
+					cluster.ResetRegionCache()
+					re.NoError(cluster.HandleRegionHeartbeat(region))
+					cluster.UpdateAllStoreStatus()
+					re.False(co.ShouldRun())
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				type splitResult struct {
+					response *handler.SplitRegionsResponse
+					err      error
+				}
+				results := make(chan splitResult, 1)
+				defer func() {
+					cancel()
+					<-done
+				}()
+				go func() {
+					defer close(done)
+					h := handler.NewHandler(adminOperatorTestServer{cluster})
+					response, err := h.SplitRegions(ctx, []string{"67"}, 0)
+					results <- splitResult{response, err}
+				}()
+				synctest.Wait()
+				op := co.GetOperatorController().GetOperator(region.GetID())
+				re.NotNil(op, "the bulk split API must admit a recollected target Region")
+				re.Equal(coreconstant.Medium, op.GetPriorityLevel(), "bulk splitting must retain its original priority")
+				re.NotZero(op.Kind() & operator.OpSplit)
+				streams := co.GetHeartbeatStreams()
+				message, ok := streams.PopMsg().(*pdpb.RegionHeartbeatResponse)
+				re.True(ok)
+				re.Equal(pdpb.CheckPolicy_USEKEY, message.GetSplitRegion().GetPolicy())
+				re.Equal([][]byte{[]byte("g")}, message.GetSplitRegion().GetKeys())
+				time.Sleep(6 * time.Second)
+				co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
+				re.NotNil(streams.PopMsg(), "a lost bulk split command must be retried")
+				co.GetOperatorController().Dispatch(region, operator.DispatchFromHeartBeat, co.RecordOpStepWithTTL)
+				re.NotNil(streams.PopMsg(), "a heartbeat must also retry the manual split")
+				re.NoError(cluster.HandleRegionHeartbeat(region.Clone(core.WithEndKey([]byte("g")), core.WithIncVersion())))
+				re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(102, []byte("g"), []byte("m"), 0)))
+				result := <-results
+				re.NoError(result.err)
+				re.Equal(100, result.response.ProcessedPercentage)
+				re.Contains(result.response.NewRegionsID, uint64(102))
+				re.Equal(prepared, co.GetPrepareChecker().IsPrepared())
+			})
+		})
+	}
+}
 
 type rejectedSplitIDAllocator struct {
 	*mockid.IDAllocator
@@ -108,6 +231,411 @@ const (
 	splitScatterNoCPUUsage       uint64 = 0
 	splitScatterReportedCPUUsage uint64 = 1
 )
+
+func TestResetPreparedAndResetRegionCacheForwardsToScheduling(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	cluster.SetServiceIndependent(constant.SchedulingServiceName)
+
+	forwarded := 0
+	cluster.SetResetSchedulingCacheFunc(func(context.Context) error {
+		forwarded++
+		return nil
+	})
+	re.NoError(cluster.ResetPreparedAndResetRegionCache(context.Background()))
+
+	re.Equal(1, forwarded)
+	re.False(cluster.GetCoordinator().GetPrepareChecker().IsPrepared())
+	re.Zero(cluster.GetTotalRegionCount())
+	re.False(cluster.IsSchedulingHalted())
+}
+
+func TestSchedulingCacheResetRetryPreservesRecollectedRegions(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	region := cluster.GetRegion(100)
+	cluster.SetServiceIndependent(constant.SchedulingServiceName)
+	fail := true
+	cluster.SetResetSchedulingCacheFunc(func(context.Context) error {
+		if fail {
+			return errors.New("scheduling service unavailable")
+		}
+		return nil
+	})
+	re.Error(cluster.ResetPreparedAndResetRegionCache(t.Context()))
+	re.True(cluster.IsSchedulingCacheResetPending())
+	re.False(cluster.IsSchedulingHalted())
+	re.NoError(cluster.HandleRegionHeartbeat(region))
+	_, err := cluster.HandleAskSplit(&pdpb.AskSplitRequest{Region: region.GetMeta()})
+	re.NoError(err, "pending remote invalidation must not reject split ID allocation")
+	_, err = cluster.HandleAskBatchSplit(&pdpb.AskBatchSplitRequest{
+		Region: region.GetMeta(), SplitCount: 1, Reason: pdpb.SplitReason_SIZE,
+	})
+	re.NoError(err)
+	re.Error(cluster.resetSchedulingCache(t.Context()))
+	re.NotNil(cluster.GetRegion(region.GetID()))
+	re.True(cluster.IsSchedulingCacheResetPending())
+	fail = false
+	re.NoError(cluster.resetSchedulingCache(t.Context()))
+	re.NotNil(cluster.GetRegion(region.GetID()))
+	re.False(cluster.IsSchedulingCacheResetPending())
+}
+
+func TestSchedulingCacheResetRetainsNewerRequest(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	cluster.SetServiceIndependent(constant.SchedulingServiceName)
+	forwarded := 0
+	cluster.SetResetSchedulingCacheFunc(func(context.Context) error {
+		forwarded++
+		if forwarded == 1 {
+			// A new local invalidation arrives while the first remote reset is in flight.
+			cluster.ResetRegionCache()
+		}
+		return nil
+	})
+	re.NoError(cluster.ResetPreparedAndResetRegionCache(t.Context()))
+	re.True(cluster.IsSchedulingCacheResetPending())
+	re.NoError(cluster.resetSchedulingCache(t.Context()))
+	re.False(cluster.IsSchedulingCacheResetPending())
+	re.Equal(2, forwarded)
+	re.NoError(cluster.resetSchedulingCache(t.Context()))
+	re.Equal(2, forwarded, "a completed reset must not clear the remote cache again")
+	cluster.ResetRegionCache()
+	cluster.UnsetServiceIndependent(constant.SchedulingServiceName)
+	re.NoError(cluster.resetSchedulingCache(t.Context()))
+	re.False(cluster.IsSchedulingCacheResetPending())
+	re.Equal(2, forwarded)
+	cluster.SetServiceIndependent(constant.SchedulingServiceName)
+	re.True(cluster.IsSchedulingCacheResetPending(), "switching back must retain the pending remote invalidation")
+	re.NoError(cluster.resetSchedulingCache(t.Context()))
+	re.False(cluster.IsSchedulingCacheResetPending())
+	re.Equal(3, forwarded)
+}
+
+func TestUnsafeRecoveryResetsIndependentSchedulingCache(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	region := cluster.GetRegion(100)
+	unaffected := newSplitScatterRegionWithStores(101, []byte("m"), nil, 0, 1)
+	re.NoError(cluster.putRegion(unaffected))
+	cluster.SetServiceIndependent(constant.SchedulingServiceName)
+	config, err := mcsserver.GenerateConfig(&mcsconfig.Config{
+		Name: "test-scheduling", ListenAddr: "http://127.0.0.1:0",
+		AdvertiseListenAddr: "http://127.0.0.1:0", BackendEndpoints: "http://127.0.0.1:2379",
+	})
+	re.NoError(err)
+	basic := core.NewBasicCluster()
+	for _, store := range cluster.GetStores() {
+		basic.PutStore(store)
+	}
+	basic.PutRegion(region)
+	basic.PutRegion(unaffected)
+	streams := hbstream.NewTestHeartbeatStreams(t.Context(), basic, false)
+	t.Cleanup(streams.Close)
+	persist := mcsconfig.NewPersistConfig(config, cache.NewStringTTL(t.Context(), sc.DefaultGCInterval, sc.DefaultTTL))
+	remote, err := mcsserver.NewCluster(t.Context(), persist, storage.NewStorageWithMemoryBackend(),
+		basic, streams, make(chan struct{}), http.DefaultClient, "")
+	re.NoError(err)
+	remote.SetPrepared()
+	split, err := operator.CreateSplitRegionOperator("test-split", unaffected, operator.OpSplit, pdpb.CheckPolicy_SCAN, nil)
+	re.NoError(err)
+	cluster.SetResetSchedulingCacheFunc(func(context.Context) error {
+		// Remote I/O must run after recovery has released its lock.
+		re.Equal(unsaferecovery.Finished, cluster.GetUnsafeRecoveryController().GetStage())
+		remote.ResetPreparedAndResetRegionCache()
+		return nil
+	})
+	for _, id := range []uint64{2, 3, 4} {
+		re.NoError(cluster.setStore(cluster.GetStore(id).Clone(core.SetLastHeartbeatTS(time.Now().Add(-time.Hour)))))
+	}
+	recovery := cluster.GetUnsafeRecoveryController()
+	re.NoError(recovery.RemoveFailedStores(map[uint64]struct{}{2: {}, 3: {}, 4: {}}, 60, false))
+	beat := func(report *pdpb.StoreReport) *pdpb.RecoveryPlan {
+		resp := &pdpb.StoreHeartbeatResponse{}
+		recovery.HandleStoreHeartbeat(&pdpb.StoreHeartbeatRequest{
+			Stats: &pdpb.StoreStats{StoreId: 1}, StoreReport: report,
+		}, resp)
+		return resp.GetRecoveryPlan()
+	}
+	plan := beat(nil)
+	re.NotNil(plan)
+	report := &pdpb.StoreReport{Step: plan.GetStep()}
+	for _, current := range []*core.RegionInfo{region, unaffected} {
+		report.PeerReports = append(report.PeerReports, &pdpb.PeerReport{
+			RaftState: &raft_serverpb.RaftLocalState{
+				LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10},
+			},
+			RegionState: &raft_serverpb.RegionLocalState{Region: current.Clone().GetMeta()},
+		})
+	}
+	plan = beat(report)
+	re.NotNil(plan)
+	re.NotNil(plan.GetForceLeader())
+	report.Step = plan.GetStep()
+	report.PeerReports[0].IsForceLeader = true
+	plan = beat(report)
+	re.NotNil(plan)
+	re.Len(plan.GetDemotes(), 1)
+	for _, failed := range plan.GetDemotes()[0].GetFailedVoters() {
+		for _, peer := range report.PeerReports[0].GetRegionState().GetRegion().GetPeers() {
+			if peer.GetId() == failed.GetId() {
+				peer.Role = metapb.PeerRole_Learner
+			}
+		}
+	}
+	report.PeerReports[0].RegionState.Region.RegionEpoch.ConfVer++
+	report.PeerReports[0].IsForceLeader = false
+	report.Step = plan.GetStep()
+	beat(report)
+	re.Equal(unsaferecovery.Finished, recovery.GetStage())
+	re.False(cluster.IsPrepared())
+	re.Zero(cluster.GetTotalRegionCount())
+	re.False(cluster.IsSchedulingHalted())
+	re.True(cluster.IsSchedulingCacheResetPending(), "remote responses must stay halted until invalidation is acknowledged")
+	re.True(remote.IsPrepared())
+	re.NoError(cluster.resetSchedulingCache(t.Context()))
+	re.False(cluster.IsSchedulingCacheResetPending())
+	re.False(remote.IsPrepared())
+	re.Zero(remote.GetTotalRegionCount())
+	re.False(remote.GetCoordinator().GetOperatorController().AddOperator(split))
+	re.Nil(streams.PopMsg())
+}
+
+func TestSchedulingCacheResetDoesNotDelayTSOChecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		cluster, _ := newSplitScatterTestCluster(t)
+		cluster.member = member.NewMember(nil, nil, 1)
+		cluster.isKeyspaceGroupEnabled = true
+		cluster.running = true
+		cluster.SetServiceIndependent(constant.SchedulingServiceName)
+		started := make(chan struct{})
+		cluster.SetResetSchedulingCacheFunc(func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		cluster.ResetRegionCache()
+		var tsoChecks atomic.Int64
+		re.NoError(failpoint.EnableCall("github.com/tikv/pd/server/cluster/afterTSOServiceCheck", func(uint64) {
+			tsoChecks.Add(1)
+		}))
+		t.Cleanup(func() {
+			re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/afterTSOServiceCheck"))
+		})
+		cluster.wg.Add(2)
+		go cluster.runSchedulingCacheResetJob()
+		go cluster.runServiceCheckJob()
+		t.Cleanup(func() {
+			cluster.cancel()
+			cluster.wg.Wait()
+		})
+		<-started
+		before := tsoChecks.Load()
+		synctest.Sleep(5 * tsoServiceCheckInterval)
+		synctest.Wait()
+		re.Greater(tsoChecks.Load(), before, "TSO checks must continue during the blocked remote reset")
+		re.True(cluster.IsSchedulingCacheResetPending())
+	})
+}
+
+func TestResetRegionCacheResetsPrepared(t *testing.T) {
+	t.Run("before coordinator initialization", func(t *testing.T) {
+		sc := &schedulingController{BasicCluster: core.NewBasicCluster()}
+		sc.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil))
+		sc.ResetRegionCache()
+		require.Zero(t, sc.GetTotalRegionCount())
+	})
+	t.Run("prepared coordinator", func(t *testing.T) {
+		cluster, _ := newSplitScatterTestCluster(t)
+		checker := cluster.GetCoordinator().GetPrepareChecker()
+		require.True(t, checker.IsPrepared())
+		require.Positive(t, cluster.GetTotalRegionCount())
+		cluster.ResetRegionCache()
+		require.False(t, checker.IsPrepared())
+		require.Zero(t, cluster.GetTotalRegionCount())
+	})
+	t.Run("while lifecycle lock is held", func(t *testing.T) {
+		cluster, _ := newSplitScatterTestCluster(t)
+		checker := cluster.GetCoordinator().GetPrepareChecker()
+		resetDone := make(chan struct{})
+		t.Cleanup(func() { <-resetDone })
+		// Shutdown holds mu while waiting for scheduling loops to exit.
+		// Recovery cache cleanup must finish without waiting for that lock.
+		cluster.mu.Lock()
+		defer cluster.mu.Unlock()
+		go func() {
+			cluster.ResetRegionCache()
+			close(resetDone)
+		}()
+		select {
+		case <-resetDone:
+			require.False(t, checker.IsPrepared())
+			require.Zero(t, cluster.GetTotalRegionCount())
+		case <-time.After(5 * time.Second):
+			t.Fatal("cache reset blocked on the scheduling lifecycle lock")
+		}
+	})
+}
+
+func TestResetPreparedWaitsForAllRegionRanges(t *testing.T) {
+	for _, reported := range []uint32{0, 1, 3} {
+		for _, missing := range []int{0, 1, 2} {
+			t.Run(fmt.Sprintf("reported_%d_missing_%d", reported, missing), func(t *testing.T) {
+				re := require.New(t)
+				cluster, _ := newSplitScatterTestCluster(t)
+				cluster.RemoveRegion(cluster.GetRegion(100))
+				regions := []*core.RegionInfo{
+					newSplitScatterRegion(100, nil, []byte("g"), 0),
+					newSplitScatterRegion(101, []byte("g"), []byte("n"), 0),
+					newSplitScatterRegion(102, []byte("n"), nil, 0),
+				}
+				for _, region := range regions {
+					re.NoError(cluster.HandleRegionHeartbeat(region))
+				}
+				for _, storeID := range []uint64{1, 2, 3} {
+					re.NoError(cluster.setStore(cluster.GetStore(storeID).Clone(
+						core.SetStoreStats(&pdpb.StoreStats{RegionCount: reported}),
+					)))
+				}
+				checker := cluster.GetCoordinator().GetPrepareChecker()
+				checker.ResetPrepared()
+				cluster.UpdateAllStoreStatus()
+				re.Equal(len(regions), cluster.GetTotalRegionCount())
+				re.True(cluster.GetCoordinator().ShouldRun())
+
+				for range 2 {
+					cluster.ResetRegionCache()
+					cluster.UpdateAllStoreStatus()
+					re.False(cluster.GetCoordinator().ShouldRun(), "an empty cache must remain unprepared")
+					for i, region := range regions {
+						if i != missing {
+							re.NoError(cluster.HandleRegionHeartbeat(region))
+						}
+					}
+					cluster.UpdateAllStoreStatus()
+					re.False(cluster.GetCoordinator().ShouldRun(), "a missing key range must keep scheduling paused")
+					re.False(checker.RunIfPrepared(func() { t.Error("scheduling ran with a range hole") }))
+				}
+				re.NoError(cluster.HandleRegionHeartbeat(regions[missing]))
+				cluster.UpdateAllStoreStatus()
+				re.True(cluster.GetCoordinator().ShouldRun())
+			})
+		}
+	}
+}
+
+func TestResetPreparedAllowsMergedRegionRanges(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(101, []byte("m"), nil, 0)))
+	for _, storeID := range []uint64{1, 2, 3} {
+		re.NoError(cluster.setStore(cluster.GetStore(storeID).Clone(core.SetStoreStats(&pdpb.StoreStats{RegionCount: 1}))))
+	}
+	checker := cluster.GetCoordinator().GetPrepareChecker()
+	checker.ResetPrepared()
+	cluster.UpdateAllStoreStatus()
+	re.True(cluster.GetCoordinator().ShouldRun())
+	re.Equal(2, cluster.GetTotalRegionCount())
+	cluster.ResetRegionCache()
+	re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(102, nil, nil, 0)))
+	cluster.UpdateAllStoreStatus()
+	re.True(cluster.GetCoordinator().ShouldRun(), "a complete merged range must not wait for the old Region count")
+}
+
+func TestResetPreparedWaitsForRemovingStoreRegions(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	cluster.opt.SetMaxReplicas(1)
+	cluster.RemoveRegion(cluster.GetRegion(100))
+	first := newSplitScatterRegionWithStores(100, nil, []byte("m"), 0, 1)
+	second := newSplitScatterRegionWithStores(101, []byte("m"), nil, 0, 1)
+	re.NoError(cluster.putRegion(first))
+	re.NoError(cluster.putRegion(second))
+	re.NoError(cluster.setStore(cluster.GetStore(1).Clone(core.SetStoreStats(&pdpb.StoreStats{RegionCount: 2}))))
+	cluster.UpdateAllStoreStatus()
+	re.NoError(cluster.RemoveStore(1, false))
+	re.True(cluster.GetStore(1).IsRemoving())
+	re.NoError(cluster.ResetPreparedAndResetRegionCache(t.Context()))
+
+	re.NoError(cluster.HandleRegionHeartbeat(first))
+	cluster.UpdateAllStoreStatus()
+	re.False(cluster.GetCoordinator().ShouldRun())
+	re.Nil(cluster.GetRegion(second.GetID()))
+	re.NoError(cluster.HandleRegionHeartbeat(second))
+	cluster.UpdateAllStoreStatus()
+	re.True(cluster.GetCoordinator().ShouldRun())
+}
+
+func TestResetPreparedPausesExistingOperatorHeartbeatDispatch(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	region := cluster.GetRegion(100)
+	coordinator := cluster.GetCoordinator()
+	streams := coordinator.GetHeartbeatStreams()
+	op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader,
+		operator.TransferLeader{FromStore: 1, ToStore: 2})
+	re.True(cluster.GetOperatorController().AddOperator(op))
+	re.NotNil(streams.PopMsg())
+	re.NoError(cluster.ResetPreparedAndResetRegionCache(t.Context()))
+
+	re.NoError(cluster.HandleRegionHeartbeat(region))
+	re.False(coordinator.GetPrepareChecker().IsPrepared())
+	re.Nil(streams.PopMsg())
+	re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
+
+	cluster.SetPrepared()
+	re.NoError(cluster.HandleRegionHeartbeat(region))
+	re.NotNil(streams.PopMsg())
+}
+
+func TestResetPreparedRevalidatesRetainedOperators(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("metadata_changed_%t", changed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				cluster, _ := newSplitScatterTestCluster(t)
+				region := newSplitScatterRegion(100, nil, nil, 0)
+				re.NoError(cluster.HandleRegionHeartbeat(region))
+				coordinator := cluster.GetCoordinator()
+				streams := coordinator.GetHeartbeatStreams()
+				op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpReplica,
+					operator.RemovePeer{FromStore: 2, PeerID: region.GetStorePeer(2).GetId()})
+				re.True(cluster.GetOperatorController().AddOperator(op))
+				re.NotNil(streams.PopMsg())
+
+				cluster.ResetRegionCache()
+				synctest.Sleep(6 * time.Second)
+				coordinator.GetOperatorController().PushOperators(coordinator.RecordOpStepWithTTL)
+				re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
+				re.Nil(streams.PopMsg())
+
+				if changed {
+					region = region.Clone(core.WithIncConfVer(),
+						core.WithRole(region.GetStorePeer(3).GetId(), metapb.PeerRole_Learner),
+						core.SetSource(core.Heartbeat))
+				}
+				re.NoError(cluster.HandleRegionHeartbeat(region))
+				re.Nil(streams.PopMsg())
+				cluster.UpdateAllStoreStatus()
+				re.True(coordinator.ShouldRun())
+				coordinator.GetOperatorController().PushOperators(coordinator.RecordOpStepWithTTL)
+				if changed {
+					re.Nil(streams.PopMsg(), "an unrelated confver change must cancel the retained command")
+					re.Nil(cluster.GetOperatorController().GetOperator(region.GetID()))
+					re.Equal(operator.CANCELED, op.Status())
+					return
+				}
+				message, ok := streams.PopMsg().(*pdpb.RegionHeartbeatResponse)
+				re.True(ok)
+				re.NotNil(message.GetChangePeer())
+				re.Equal(region.GetStorePeer(2), message.GetChangePeer().GetPeer())
+				re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
+			})
+		})
+	}
+}
 
 func TestHandleAskBatchSplitSchedulesSplitScatterInPatrol(t *testing.T) {
 	re := require.New(t)
@@ -243,6 +771,7 @@ func newSplitScatterTestCluster(t *testing.T) (*RaftCluster, context.CancelFunc)
 	re.NoError(err)
 	hbStreams := hbstream.NewTestHeartbeatStreams(ctx, cluster.BasicCluster, false)
 	cluster.initCoordinator(ctx, cluster, hbStreams)
+	cluster.GetCoordinator().GetPrepareChecker().SetPrepared()
 	t.Cleanup(func() {
 		hbStreams.Close()
 	})

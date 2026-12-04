@@ -678,6 +678,7 @@ func TestOfflineStoreDuringEvictLeaderRemoval(t *testing.T) {
 		opt.SetMaxReplicas(1)
 		cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
 		cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+		cluster.coordinator.GetPrepareChecker().SetPrepared()
 		controller := cluster.GetCoordinator().GetSchedulersController()
 		t.Cleanup(func() {
 			controller.Wait()
@@ -3681,6 +3682,7 @@ func TestBasic(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
+	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 
 	re.NoError(tc.addLeaderRegion(1, 1))
@@ -3895,6 +3897,7 @@ func TestCheckRegion(t *testing.T) {
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	hbStreams, opt := co.GetHeartbeatStreams(), tc.opt
 	defer cleanup()
+	co.GetPrepareChecker().SetPrepared()
 
 	re.NoError(tc.addRegionStore(4, 4))
 	re.NoError(tc.addRegionStore(3, 3))
@@ -3916,6 +3919,7 @@ func TestCheckRegion(t *testing.T) {
 
 	tc = newTestCluster(ctx, re, opt)
 	co = schedule.NewCoordinator(ctx, tc.RaftCluster, hbStreams)
+	co.GetPrepareChecker().SetPrepared()
 
 	re.NoError(tc.addRegionStore(4, 4))
 	re.NoError(tc.addRegionStore(3, 3))
@@ -3937,6 +3941,7 @@ func TestCheckRegionWithScheduleDeny(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
+	co.GetPrepareChecker().SetPrepared()
 
 	re.NoError(tc.addRegionStore(4, 4))
 	re.NoError(tc.addRegionStore(3, 3))
@@ -3981,6 +3986,7 @@ func TestCheckerIsBusy(t *testing.T) {
 		cfg.MergeScheduleLimit = 10
 	}, nil, nil, re)
 	defer cleanup()
+	co.GetPrepareChecker().SetPrepared()
 
 	re.NoError(tc.addRegionStore(1, 0))
 	num := 1 + typeutil.MaxUint64(tc.opt.GetReplicaScheduleLimit(), tc.opt.GetMergeScheduleLimit())
@@ -4011,6 +4017,7 @@ func TestMergeRegionCancelOneOperator(t *testing.T) {
 	re := require.New(t)
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
+	co.GetPrepareChecker().SetPrepared()
 
 	source := core.NewRegionInfo(
 		&metapb.Region{
@@ -4118,6 +4125,7 @@ func TestCheckCache(t *testing.T) {
 			cfg.ReplicaScheduleLimit = 0
 		}, nil, nil, re)
 		defer cleanup()
+		co.GetPrepareChecker().SetPrepared()
 		oc := co.GetOperatorController()
 		checker := co.GetCheckerController()
 
@@ -5051,6 +5059,7 @@ func TestPatrolRegionConcurrency(t *testing.T) {
 		cfg.MergeScheduleLimit = uint64(mergeScheduleLimit)
 	}, nil, nil, re)
 	defer cleanup()
+	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 	checker := co.GetCheckerController()
 
@@ -5113,6 +5122,8 @@ func TestScanLimit(t *testing.T) {
 func checkScanLimit(re *require.Assertions, regionCount int, expectScanLimit ...int) {
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
+	// set prepared to avoid prepare checker block the patrol
+	co.GetPrepareChecker().SetPrepared()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol", `return`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/checker/regionCount", fmt.Sprintf("return(\"%d\")", regionCount)))
 	defer func() {
@@ -5777,6 +5788,7 @@ func TestOperatorCount(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
+	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 	re.Equal(uint64(0), oc.OperatorCount(operator.OpLeader))
 	re.Equal(uint64(0), oc.OperatorCount(operator.OpRegion))
@@ -5813,6 +5825,7 @@ func TestStoreOverloaded(t *testing.T) {
 
 		tc, co, cleanup := prepare(nil, nil, nil, re)
 		defer cleanup()
+		co.GetPrepareChecker().SetPrepared()
 		oc := co.GetOperatorController()
 		lb, err := schedulers.CreateScheduler(types.BalanceRegionScheduler, oc, tc.storage, schedulers.ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
 		re.NoError(err)
@@ -5871,6 +5884,7 @@ func TestStoreOverloadedWithReplace(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
+	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 	lb, err := schedulers.CreateScheduler(types.BalanceRegionScheduler, oc, tc.storage, schedulers.ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
 	re.NoError(err)
@@ -5908,6 +5922,7 @@ func TestDownStoreLimit(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
+	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 	rc := co.GetCheckerController().GetRuleChecker()
 
@@ -5973,6 +5988,7 @@ func TestController(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
+	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 
 	re.NoError(tc.addLeaderRegion(1, 1))
@@ -6092,6 +6108,7 @@ func TestCheckStoresWithPartialRegionCollection(t *testing.T) {
 				collected         int
 				reported          uint32
 				unassigned        int
+				removingStore     bool
 				schedulerPrepared bool
 				recheck           bool
 				integratedState   metapb.NodeState
@@ -6100,6 +6117,7 @@ func TestCheckStoresWithPartialRegionCollection(t *testing.T) {
 				{name: "89 percent", collected: 89},
 				{name: "90 percent", collected: 90, integratedState: metapb.NodeState_Serving, independentState: metapb.NodeState_Serving},
 				{name: "99 percent", collected: 99, integratedState: metapb.NodeState_Serving, independentState: metapb.NodeState_Serving},
+				{name: "removing store below 90 percent", collected: 80, removingStore: true, integratedState: metapb.NodeState_Serving, independentState: metapb.NodeState_Serving},
 				{name: "all collected", collected: 100, integratedState: metapb.NodeState_Serving, independentState: metapb.NodeState_Serving},
 				{name: "reported count incomplete", collected: 90, reported: 101, independentState: metapb.NodeState_Serving},
 				{name: "global count incomplete", collected: 90, unassigned: 12, independentState: metapb.NodeState_Serving},
@@ -6131,8 +6149,14 @@ func TestCheckStoresWithPartialRegionCollection(t *testing.T) {
 						if meta.GetId() == 1 && tc.reported != 0 {
 							reported = tc.reported
 						}
+						if meta.GetId() == 1 && tc.removingStore {
+							meta.NodeState = metapb.NodeState_Removing
+						}
 						if meta.GetId() == 2 {
 							meta.NodeState = metapb.NodeState_Preparing
+							if tc.removingStore {
+								reported = 200
+							}
 						}
 						cluster.PutStore(core.NewStoreInfo(meta,
 							core.SetLastHeartbeatTS(now), core.SetRegionSize(1000),
@@ -6143,6 +6167,10 @@ func TestCheckStoresWithPartialRegionCollection(t *testing.T) {
 						peer := &metapb.Peer{Id: uint64(i + 1), StoreId: storeID}
 						meta := newTestRegionMeta(uint64(i + 1))
 						meta.Peers = []*metapb.Peer{peer}
+						if tc.removingStore && storeID == 1 {
+							// The preparing store already holds peers for the removing store's Regions.
+							meta.Peers = append(meta.Peers, &metapb.Peer{Id: uint64(i + 201), StoreId: 2})
+						}
 						source := core.Storage
 						if storeID == 2 || i < tc.collected {
 							source = core.Heartbeat

@@ -237,9 +237,80 @@ func (suite *operatorControllerTestSuite) TestFastFailWithUnhealthyStore() {
 	steps := []OpStep{TransferLeader{ToStore: 2}}
 	op := NewTestOperator(1, region.GetRegionEpoch(), OpLeader, steps...)
 	oc.SetOperator(op)
-	re.False(oc.checkStaleOperator(op, steps[0], region))
+	re.False(oc.checkStaleOperator(op, steps[0], region, true))
 	tc.SetStoreDown(2)
-	re.True(oc.checkStaleOperator(op, steps[0], region))
+	re.True(oc.checkStaleOperator(op, steps[0], region, true))
+}
+
+func (suite *operatorControllerTestSuite) TestDispatchWithStaleRegionSnapshot() {
+	for _, scenario := range []string{"add learner", "transfer leader", "new operator"} {
+		suite.Run(scenario, func() {
+			re := suite.Require()
+			cluster := mockcluster.NewCluster(suite.ctx, mockconfig.NewTestOptions())
+			cluster.AddLeaderStore(1, 1)
+			cluster.AddRegionStore(2, 0)
+			cluster.AddRegionStore(3, 0)
+			region := cluster.AddLeaderRegion(1, 1).Clone(
+				core.SetRegionConfVer(5), core.SetRegionVersion(5),
+			)
+			region = core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+				Region: region.GetMeta(), Leader: region.GetLeader(), Term: 1,
+			}, 0)
+			steps := []OpStep{
+				AddLearner{ToStore: 2, PeerID: 42},
+				PromoteLearner{ToStore: 2, PeerID: 42},
+				TransferLeader{FromStore: 1, ToStore: 2},
+			}
+			updated := region.Clone(
+				core.WithAddPeer(&metapb.Peer{Id: 42, StoreId: 2, Role: metapb.PeerRole_Learner}),
+				core.WithIncConfVer(),
+			)
+			if scenario == "transfer leader" {
+				region = region.Clone(core.WithAddPeer(&metapb.Peer{Id: 42, StoreId: 2}))
+				updated = core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+					Region: region.GetMeta(), Leader: region.GetStorePeer(2), Term: 2,
+				}, 0)
+				steps = []OpStep{
+					TransferLeader{FromStore: 1, ToStore: 2},
+					RemovePeer{FromStore: 1, PeerID: region.GetStorePeer(1).GetId()},
+				}
+			}
+			cluster.PutRegion(region)
+			stream := hbstream.NewTestHeartbeatStreams(suite.ctx, cluster, false)
+			defer stream.Close()
+			controller := NewController(suite.ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), stream)
+			op := NewTestOperator(region.GetID(), region.GetRegionEpoch(), OpRegion, steps...)
+			re.True(controller.AddOperator(op))
+
+			item, ok := controller.opNotifierQueue.pop(true)
+			re.True(ok)
+			item.time = time.Now().Add(-time.Second)
+			controller.opNotifierQueue.push(item)
+			snapshot, next, _ := controller.pollNeedDispatchRegion(true)
+			re.True(next)
+			re.Same(region, snapshot)
+
+			// A heartbeat advances progress after the notifier has read its snapshot.
+			cluster.PutRegion(updated)
+			controller.Dispatch(updated, DispatchFromHeartBeat, nil)
+			re.Equal(STARTED, op.Status())
+			if scenario == "new operator" {
+				re.True(controller.RemoveOperator(op))
+				op = NewTestOperator(updated.GetID(), updated.GetRegionEpoch(), OpRegion,
+					AddLearner{ToStore: 3, PeerID: 43})
+				re.True(controller.AddOperator(op))
+			}
+			messages := stream.MsgLength()
+			controller.Dispatch(snapshot, DispatchFromNotifierQueue, nil)
+			re.Same(op, controller.GetOperator(region.GetID()), "an obsolete snapshot must not cancel the current operator")
+			re.Equal(STARTED, op.Status())
+			re.Equal(messages, stream.MsgLength(), "an obsolete snapshot must not send a command")
+
+			controller.Dispatch(updated, DispatchFromNotifierQueue, nil)
+			re.Same(op, controller.GetOperator(region.GetID()))
+			re.Equal(messages+1, stream.MsgLength(), "current metadata must still allow dispatch")
+		})
+	}
 }
 
 func (suite *operatorControllerTestSuite) TestTransferLeaderPendingRecovery() {
@@ -523,6 +594,47 @@ func (suite *operatorControllerTestSuite) TestDispatchOperatorOnPublish() {
 	re.Zero(oc.OperatorCount(OpLeader))
 }
 
+func (suite *operatorControllerTestSuite) TestPollDispatchRegionDuringPreparation() {
+	re := suite.Require()
+	cluster := mockcluster.NewCluster(suite.ctx, mockconfig.NewTestOptions())
+	cluster.AddLeaderStore(1, 3)
+	cluster.AddRegionStore(2, 3)
+	stream := hbstream.NewTestHeartbeatStreams(suite.ctx, cluster, false)
+	defer stream.Close()
+	controller := NewController(suite.ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), stream)
+	for id := uint64(1); id <= 3; id++ {
+		region := cluster.AddLeaderRegion(id, 1, 2)
+		kind := OpLeader
+		if id == 2 {
+			kind |= OpAdmin
+		}
+		op := NewTestOperator(id, region.GetRegionEpoch(), kind, TransferLeader{FromStore: 1, ToStore: 2})
+		re.True(op.Start())
+		controller.SetOperator(op)
+		controller.opNotifierQueue.push(&operatorWithTime{op: op, time: time.Now().Add(-time.Duration(4-id) * time.Second)})
+	}
+
+	// The next eligible notification is manual even when automatic work is older.
+	region, next, paused := controller.pollNeedDispatchRegion(false)
+	re.True(next)
+	re.Nil(paused)
+	re.Equal(uint64(2), region.GetID())
+	region, next, paused = controller.pollNeedDispatchRegion(false)
+	re.Nil(region)
+	re.False(next)
+	re.Nil(paused)
+	re.Equal(3, controller.opNotifierQueue.len())
+
+	// Resuming preserves the original due order and all automatic notifications.
+	for _, id := range []uint64{1, 3} {
+		region, next, paused = controller.pollNeedDispatchRegion(true)
+		re.True(next)
+		re.Nil(paused)
+		re.Equal(id, region.GetID())
+	}
+	re.Equal(3, controller.opNotifierQueue.len())
+}
+
 func (suite *operatorControllerTestSuite) TestPollDispatchRegion() {
 	synctest.Test(suite.T(), func(t *testing.T) {
 		re := require.New(t)
@@ -540,7 +652,7 @@ func (suite *operatorControllerTestSuite) TestPollDispatchRegion() {
 			AddPeer{ToStore: 2, PeerID: 4},
 		}
 		op1 := NewTestOperator(1, &metapb.RegionEpoch{}, OpRegion, TransferLeader{ToStore: 2})
-		op2 := NewTestOperator(2, &metapb.RegionEpoch{}, OpRegion, steps...)
+		op2 := NewTestOperator(2, &metapb.RegionEpoch{}, OpAdmin|OpRegion, steps...)
 		op3 := NewTestOperator(3, &metapb.RegionEpoch{}, OpRegion, steps...)
 		op4 := NewTestOperator(4, &metapb.RegionEpoch{}, OpRegion, TransferLeader{ToStore: 2})
 		region1 := tc.GetRegion(1)
@@ -562,13 +674,13 @@ func (suite *operatorControllerTestSuite) TestPollDispatchRegion() {
 			oc.opNotifierQueue.push(&operatorWithTime{op: op2, time: time.Now().Add(500 * time.Millisecond)})
 		}
 		// first poll got nil
-		r, next := oc.pollNeedDispatchRegion()
+		r, next, _ := oc.pollNeedDispatchRegion(true)
 		re.Nil(r)
 		re.False(next)
 
 		// after wait 100 millisecond, the region1 need to dispatch, but not region2.
 		synctest.Sleep(100 * time.Millisecond)
-		r, next = oc.pollNeedDispatchRegion()
+		r, next, _ = oc.pollNeedDispatchRegion(true)
 		re.NotNil(r)
 		re.True(next)
 		re.Equal(region1.GetID(), r.GetID())
@@ -576,24 +688,24 @@ func (suite *operatorControllerTestSuite) TestPollDispatchRegion() {
 		// find op3 with nil region, remove it
 		re.NotNil(oc.GetOperator(3))
 
-		r, next = oc.pollNeedDispatchRegion()
+		r, next, _ = oc.pollNeedDispatchRegion(true)
 		re.Nil(r)
 		re.True(next)
 		re.Nil(oc.GetOperator(3))
 
 		// find op4 finished
-		r, next = oc.pollNeedDispatchRegion()
+		r, next, _ = oc.pollNeedDispatchRegion(true)
 		re.NotNil(r)
 		re.True(next)
 		re.Equal(region4.GetID(), r.GetID())
 
 		// after waiting 500 milliseconds, the region2 need to dispatch
 		synctest.Sleep(400 * time.Millisecond)
-		r, next = oc.pollNeedDispatchRegion()
+		r, next, _ = oc.pollNeedDispatchRegion(true)
 		re.NotNil(r)
 		re.True(next)
 		re.Equal(region2.GetID(), r.GetID())
-		r, next = oc.pollNeedDispatchRegion()
+		r, next, _ = oc.pollNeedDispatchRegion(true)
 		re.Nil(r)
 		re.False(next)
 	})
@@ -625,19 +737,19 @@ func (suite *operatorControllerTestSuite) TestPollDispatchRegionForMergeRegion()
 	controller.opNotifierQueue.heap[0].time = time.Now()
 
 	// first poll gets source region op.
-	r, next := controller.pollNeedDispatchRegion()
+	r, next, _ := controller.pollNeedDispatchRegion(true)
 	re.True(next)
 	re.Equal(r, source)
 
 	// second poll gets target region op.
 	controller.opNotifierQueue.heap[0].time = time.Now()
-	r, next = controller.pollNeedDispatchRegion()
+	r, next, _ = controller.pollNeedDispatchRegion(true)
 	re.True(next)
 	re.Equal(r, target)
 
 	// third poll removes the two merge-region ops.
 	source.GetMeta().RegionEpoch = &metapb.RegionEpoch{ConfVer: 0, Version: 1}
-	r, next = controller.pollNeedDispatchRegion()
+	r, next, _ = controller.pollNeedDispatchRegion(true)
 	re.True(next)
 	re.Nil(r)
 	re.Equal(1, controller.opNotifierQueue.len())
@@ -648,7 +760,7 @@ func (suite *operatorControllerTestSuite) TestPollDispatchRegionForMergeRegion()
 
 	// fourth poll removes target region op from opNotifierQueue
 	controller.opNotifierQueue.heap[0].time = time.Now()
-	r, next = controller.pollNeedDispatchRegion()
+	r, next, _ = controller.pollNeedDispatchRegion(true)
 	re.True(next)
 	re.Nil(r)
 	re.Equal(0, controller.opNotifierQueue.len())
@@ -664,11 +776,11 @@ func (suite *operatorControllerTestSuite) TestPollDispatchRegionForMergeRegion()
 	// first poll gets source region from opNotifierQueue
 	target.GetMeta().RegionEpoch = &metapb.RegionEpoch{ConfVer: 0, Version: 1}
 	controller.opNotifierQueue.heap[0].time = time.Now()
-	r, next = controller.pollNeedDispatchRegion()
+	r, next, _ = controller.pollNeedDispatchRegion(true)
 	re.True(next)
 	re.Equal(r, source)
 
-	r, next = controller.pollNeedDispatchRegion()
+	r, next, _ = controller.pollNeedDispatchRegion(true)
 	re.True(next)
 	re.Nil(r)
 	re.Equal(1, controller.opNotifierQueue.len())
@@ -678,7 +790,7 @@ func (suite *operatorControllerTestSuite) TestPollDispatchRegionForMergeRegion()
 	re.NotNil(controller.records.Get(102))
 
 	controller.opNotifierQueue.heap[0].time = time.Now()
-	r, next = controller.pollNeedDispatchRegion()
+	r, next, _ = controller.pollNeedDispatchRegion(true)
 	re.True(next)
 	re.Nil(r)
 	re.Equal(0, controller.opNotifierQueue.len())
@@ -1093,6 +1205,7 @@ func (suite *operatorControllerTestSuite) TestDispatchUnfinishedStep() {
 
 		re.False(steps[0].IsFinish(region2))
 		controller.Dispatch(region2, DispatchFromHeartBeat, nil)
+		controller.Dispatch(region2, DispatchFromNotifierQueue, nil)
 
 		// In this case, the conf version has been changed, but the
 		// peer added is in pending state, the operator should not be
@@ -1112,8 +1225,9 @@ func (suite *operatorControllerTestSuite) TestDispatchUnfinishedStep() {
 		)
 		re.True(steps[0].IsFinish(region3))
 		controller.Dispatch(region3, DispatchFromHeartBeat, nil)
+		controller.Dispatch(region3, DispatchFromNotifierQueue, nil)
 		re.Equal(uint64(1), op.ConfVerChanged(region3))
-		re.Equal(2, stream.MsgLength())
+		re.Equal(3, stream.MsgLength())
 
 		region4 := region3.Clone(
 			core.WithRole(3, metapb.PeerRole_Voter),
@@ -1121,8 +1235,9 @@ func (suite *operatorControllerTestSuite) TestDispatchUnfinishedStep() {
 		)
 		re.True(steps[1].IsFinish(region4))
 		controller.Dispatch(region4, DispatchFromHeartBeat, nil)
+		controller.Dispatch(region4, DispatchFromNotifierQueue, nil)
 		re.Equal(uint64(2), op.ConfVerChanged(region4))
-		re.Equal(3, stream.MsgLength())
+		re.Equal(5, stream.MsgLength())
 
 		// Transfer leader
 		region5 := region4.Clone(
@@ -1131,7 +1246,7 @@ func (suite *operatorControllerTestSuite) TestDispatchUnfinishedStep() {
 		re.True(steps[2].IsFinish(region5))
 		controller.Dispatch(region5, DispatchFromHeartBeat, nil)
 		re.Equal(uint64(2), op.ConfVerChanged(region5))
-		re.Equal(4, stream.MsgLength())
+		re.Equal(6, stream.MsgLength())
 
 		// Remove peer
 		region6 := region5.Clone(
@@ -1143,9 +1258,9 @@ func (suite *operatorControllerTestSuite) TestDispatchUnfinishedStep() {
 		re.Equal(uint64(3), op.ConfVerChanged(region6))
 
 		// The Operator has finished, so no message should be sent
-		re.Equal(4, stream.MsgLength())
+		re.Equal(6, stream.MsgLength())
 		re.Nil(controller.GetOperator(1))
-		e := stream.Drain(4)
+		e := stream.Drain(6)
 		re.NoError(e)
 	}
 }

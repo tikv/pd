@@ -34,6 +34,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/plan"
+	"github.com/tikv/pd/pkg/schedule/preparecheck"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/logutil"
@@ -60,10 +61,18 @@ type Controller struct {
 	// which will only be initialized and used in the microservice env now.
 	schedulerHandlers map[string]http.Handler
 	opController      *operator.Controller
+	prepareChecker    *preparecheck.Checker
 }
 
-// NewController creates a scheduler controller.
+// NewController creates a scheduler controller that is ready to run independently.
 func NewController(ctx context.Context, cluster sche.SchedulerCluster, storage endpoint.ConfigStorage, opController *operator.Controller) *Controller {
+	prepareChecker := preparecheck.NewChecker(cluster.GetPrepareRegionCount)
+	prepareChecker.SetPrepared()
+	return NewControllerWithPrepareChecker(ctx, cluster, storage, opController, prepareChecker)
+}
+
+// NewControllerWithPrepareChecker creates a scheduler controller using the cluster's shared readiness checker.
+func NewControllerWithPrepareChecker(ctx context.Context, cluster sche.SchedulerCluster, storage endpoint.ConfigStorage, opController *operator.Controller, prepareChecker *preparecheck.Checker) *Controller {
 	return &Controller{
 		ctx:               ctx,
 		cluster:           cluster,
@@ -71,6 +80,7 @@ func NewController(ctx context.Context, cluster sche.SchedulerCluster, storage e
 		schedulers:        make(map[string]*ScheduleController),
 		schedulerHandlers: make(map[string]http.Handler),
 		opController:      opController,
+		prepareChecker:    prepareChecker,
 	}
 }
 
@@ -533,16 +543,20 @@ func (c *Controller) runScheduler(s *ScheduleController) {
 			if s.Ctx().Err() != nil {
 				return
 			}
+			// Recovery clears the cache while holding its lock. Check the halt
+			// before taking the readiness lock to preserve that lock order.
 			diagnosable := s.IsDiagnosticAllowed()
 			if !s.AllowSchedule(diagnosable) {
 				continue
 			}
-			if op := s.Schedule(diagnosable); len(op) > 0 {
-				added := c.opController.AddWaitingOperator(op...)
-				log.Debug("add operator", zap.Int("added", added), zap.Int("total", len(op)), zap.String("scheduler", s.GetName()))
-			}
-			// Note: we reset the ticker here to support updating configuration dynamically.
-			ticker.Reset(s.GetInterval())
+			c.prepareChecker.RunIfPrepared(func() {
+				if op := s.Schedule(diagnosable); len(op) > 0 {
+					added := c.opController.AddWaitingOperator(op...)
+					log.Debug("add operator", zap.Int("added", added), zap.Int("total", len(op)), zap.String("scheduler", s.GetName()))
+				}
+				// Reset the ticker to support updating configuration dynamically.
+				ticker.Reset(s.GetInterval())
+			})
 		case <-s.Ctx().Done():
 			log.Info("scheduler has been stopped",
 				zap.String("scheduler-name", s.GetName()),

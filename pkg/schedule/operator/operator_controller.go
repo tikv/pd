@@ -34,6 +34,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
+	"github.com/tikv/pd/pkg/schedule/preparecheck"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -82,11 +83,12 @@ func (c *opCounter) getCountByKind(kind OpKind) uint64 {
 
 // Controller is used to limit the speed of scheduling.
 type Controller struct {
-	operators sync.Map
-	ctx       context.Context
-	config    config.SharedConfigProvider
-	cluster   *core.BasicCluster
-	hbStreams *hbstream.HeartbeatStreams
+	operators      sync.Map
+	ctx            context.Context
+	config         config.SharedConfigProvider
+	cluster        *core.BasicCluster
+	hbStreams      *hbstream.HeartbeatStreams
+	prepareChecker *preparecheck.Checker
 
 	// fast path, TTLUint64 is safe for concurrent.
 	fastOperators *cache.TTLUint64
@@ -125,6 +127,39 @@ func NewController(ctx context.Context, cluster *core.BasicCluster, config confi
 	}
 }
 
+// SetPrepareChecker binds automatic operator admission, dispatch, and execution time
+// to the coordinator's readiness. Must be called before the controller starts running.
+func (oc *Controller) SetPrepareChecker(checker *preparecheck.Checker) {
+	oc.prepareChecker = checker
+}
+
+func (oc *Controller) runWithPreparation(fn func(prepared bool)) {
+	if oc.prepareChecker == nil {
+		fn(true)
+		return
+	}
+	oc.prepareChecker.RunWithPreparedState(fn)
+}
+
+// Admin operations use the target Region's metadata and remain available while
+// automatic scheduling waits for the complete cluster view.
+func canRunOperator(prepared bool, op *Operator) bool {
+	return prepared || op.SchedulerKind() == OpAdmin
+}
+
+func (oc *Controller) checkPreparation(prepared bool, ops ...*Operator) bool {
+	for _, op := range ops {
+		if !canRunOperator(prepared, op) {
+			for _, rejected := range ops {
+				_ = rejected.Cancel(NotPrepared)
+				oc.buryOperator(rejected)
+			}
+			return false
+		}
+	}
+	return true
+}
+
 // SetSuccessCallbacks sets callbacks for operator success.
 // Must be called before the controller starts running.
 func (oc *Controller) SetSuccessCallbacks(callbacks ...func(op *Operator)) {
@@ -149,8 +184,14 @@ func (oc *Controller) GetHBStreams() *hbstream.HeartbeatStreams {
 
 // Dispatch is used to dispatch the operator of a region.
 func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpStepWithTTL func(regionID uint64)) {
+	oc.runWithPreparation(func(prepared bool) {
+		oc.dispatchOperator(region, source, recordOpStepWithTTL, prepared)
+	})
+}
+
+func (oc *Controller) dispatchOperator(region *core.RegionInfo, source string, recordOpStepWithTTL func(regionID uint64), prepared bool) {
 	// Check existed
-	if op := oc.GetOperator(region.GetID()); op != nil {
+	if op := oc.GetOperator(region.GetID()); op != nil && canRunOperator(prepared, op) {
 		failpoint.Inject("concurrentRemoveOperator", func() {
 			time.Sleep(500 * time.Millisecond)
 		})
@@ -166,7 +207,7 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 		switch op.Status() {
 		case STARTED:
 			operatorCounter.WithLabelValues(op.Desc(), "check").Inc()
-			if source == DispatchFromHeartBeat && oc.checkStaleOperator(op, step, region) {
+			if oc.checkStaleOperator(op, step, region, prepared) {
 				return
 			}
 			oc.SendScheduleCommand(region, step, source)
@@ -181,7 +222,7 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 			}
 			if oc.RemoveOperator(op) {
 				operatorCounter.WithLabelValues(op.Desc(), "promote-success").Inc()
-				oc.PromoteWaitingOperator()
+				oc.promoteWaitingOperators(prepared)
 			}
 			if time.Since(op.GetStartTime()) < FastOperatorFinishTime {
 				log.Debug("op finish duration less than 10s", zap.Uint64("region-id", op.RegionID()))
@@ -190,7 +231,7 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 		case TIMEOUT:
 			if oc.RemoveOperator(op, Timeout) {
 				operatorCounter.WithLabelValues(op.Desc(), "promote-timeout").Inc()
-				oc.PromoteWaitingOperator()
+				oc.promoteWaitingOperators(prepared)
 			}
 		default:
 			if oc.removeOperatorWithoutBury(op) {
@@ -206,13 +247,13 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 				_ = op.Cancel(NotInRunningState)
 				oc.buryOperator(op)
 				operatorCounter.WithLabelValues(op.Desc(), "promote-unexpected").Inc()
-				oc.PromoteWaitingOperator()
+				oc.promoteWaitingOperators(prepared)
 			}
 		}
 	}
 }
 
-func (oc *Controller) checkStaleOperator(op *Operator, step OpStep, region *core.RegionInfo) bool {
+func (oc *Controller) checkStaleOperator(op *Operator, step OpStep, region *core.RegionInfo, prepared bool) bool {
 	// needStoreHealthCheck is the operator's opt-in permission to also reject
 	// a target that has gone Unhealthy, on top of the unconditional Down
 	// check. Only TransferLeader is ever asked for it: it creates no peer
@@ -227,21 +268,29 @@ func (oc *Controller) checkStaleOperator(op *Operator, step OpStep, region *core
 	_, isTransferLeader := step.(TransferLeader)
 	needStoreHealthCheck := op.NeedStoreHealthCheck() && isTransferLeader
 	err := step.CheckInProgress(oc.cluster, oc.config, region, needStoreHealthCheck)
+	origin := op.RegionEpoch()
+	latest := region.GetRegionEpoch()
+	changes := latest.GetConfVer() - origin.GetConfVer()
+	if err == nil && changes <= op.ConfVerChanged(region) {
+		return false
+	}
+	// A concurrent heartbeat may have advanced the operator beyond this
+	// snapshot. Check freshness after validation, before canceling it.
+	if current := oc.cluster.GetRegion(region.GetID()); current != nil {
+		epoch := current.GetRegionEpoch()
+		if latest.GetConfVer() < epoch.GetConfVer() || latest.GetVersion() < epoch.GetVersion() ||
+			(region.GetTerm() > 0 && region.GetTerm() < current.GetTerm()) {
+			return true
+		}
+	}
 	if err != nil {
 		log.Info("operator is stale", zap.Uint64("region-id", op.RegionID()), errs.ZapError(err))
 		if oc.RemoveOperator(op, StaleStatus) {
 			operatorCounter.WithLabelValues(op.Desc(), "promote-stale").Inc()
-			oc.PromoteWaitingOperator()
+			oc.promoteWaitingOperators(prepared)
 			return true
 		}
 	}
-	// When the "source" is heartbeat, the region may have a newer
-	// confver than the region that the operator holds. In this case,
-	// the operator is stale, and will not be executed even we would
-	// have sent it to TiKV servers. Here, we just cancel it.
-	origin := op.RegionEpoch()
-	latest := region.GetRegionEpoch()
-	changes := latest.GetConfVer() - origin.GetConfVer()
 	if changes > op.ConfVerChanged(region) {
 		log.Info("operator is stale",
 			zap.Uint64("region-id", op.RegionID()),
@@ -252,7 +301,7 @@ func (oc *Controller) checkStaleOperator(op *Operator, step OpStep, region *core
 			EpochNotMatch,
 		) {
 			operatorCounter.WithLabelValues(op.Desc(), "promote-stale").Inc()
-			oc.PromoteWaitingOperator()
+			oc.promoteWaitingOperators(prepared)
 			return true
 		}
 	}
@@ -272,17 +321,21 @@ func getNextPushOperatorTime(step OpStep, now time.Time) time.Time {
 // pollNeedDispatchRegion returns the region need to dispatch,
 // "next" is true to indicate that it may exist in next attempt,
 // and false is the end for the poll.
-func (oc *Controller) pollNeedDispatchRegion() (r *core.RegionInfo, next bool) {
-	if oc.opNotifierQueue.len() == 0 {
-		return nil, false
+func (oc *Controller) pollNeedDispatchRegion(prepared bool) (r *core.RegionInfo, next bool, paused *operatorWithTime) {
+	item, ok := oc.opNotifierQueue.pop(prepared)
+	if !ok {
+		return nil, false, nil
 	}
-	item, _ := oc.opNotifierQueue.pop()
 	regionID := item.op.RegionID()
 	opi, ok := oc.operators.Load(regionID)
 	if !ok || opi.(*Operator) == nil {
-		return nil, true
+		return nil, true, nil
 	}
 	op := opi.(*Operator)
+	if !canRunOperator(prepared, op) || (!prepared && oc.cluster.GetRegion(regionID) == nil) {
+		// Keep missing Regions until recollection can establish their existence.
+		return nil, true, item
+	}
 	// Check the operator lightly. It cant't dispatch the op for some scenario.
 	var reason CancelReasonType
 	r, reason = oc.checkOperatorLightly(op)
@@ -295,41 +348,60 @@ func (oc *Controller) pollNeedDispatchRegion() (r *core.RegionInfo, next bool) {
 			operatorCounter.WithLabelValues(op.Desc(), "disappear").Inc()
 		}
 		oc.buryOperator(op)
-		return nil, true
+		return nil, true, nil
 	}
 	step := op.Check(r)
 	if step == nil {
-		return r, true
+		return r, true, nil
 	}
 	now := time.Now()
 	if now.Before(item.time) {
 		oc.opNotifierQueue.push(item)
-		return nil, false
+		return nil, false, nil
 	}
 
 	// pushes with new notify time.
 	item.time = getNextPushOperatorTime(step, now)
 	oc.opNotifierQueue.push(item)
-	return r, true
+	return r, true, nil
 }
 
 // PushOperators periodically pushes the unfinished operator to the executor(TiKV).
 func (oc *Controller) PushOperators(recordOpStepWithTTL func(regionID uint64)) {
-	for {
-		r, next := oc.pollNeedDispatchRegion()
-		if !next {
-			break
+	oc.runWithPreparation(func(prepared bool) {
+		var paused []*operatorWithTime
+		defer func() {
+			for _, item := range paused {
+				oc.opNotifierQueue.push(item)
+			}
+		}()
+		for {
+			r, next, item := oc.pollNeedDispatchRegion(prepared)
+			if item != nil {
+				paused = append(paused, item)
+			}
+			if !next {
+				return
+			}
+			if r != nil {
+				oc.dispatchOperator(r, DispatchFromNotifierQueue, recordOpStepWithTTL, prepared)
+			}
 		}
-		if r == nil {
-			continue
-		}
-
-		oc.Dispatch(r, DispatchFromNotifierQueue, recordOpStepWithTTL)
-	}
+	})
 }
 
 // AddWaitingOperator adds operators to waiting operators.
 func (oc *Controller) AddWaitingOperator(ops ...*Operator) int {
+	added := 0
+	oc.runWithPreparation(func(prepared bool) {
+		if oc.checkPreparation(prepared, ops...) {
+			added = oc.queueWaitingOperators(prepared, ops...)
+		}
+	})
+	return added
+}
+
+func (oc *Controller) queueWaitingOperators(prepared bool, ops ...*Operator) int {
 	added := 0
 	needPromoted := 0
 
@@ -380,13 +452,23 @@ func (oc *Controller) AddWaitingOperator(ops ...*Operator) int {
 	}
 	operatorCounter.WithLabelValues(ops[0].Desc(), "promote-add").Add(float64(needPromoted))
 	for range needPromoted {
-		oc.PromoteWaitingOperator()
+		oc.promoteWaitingOperators(prepared)
 	}
 	return added
 }
 
 // AddOperator adds operators to the running operators.
 func (oc *Controller) AddOperator(ops ...*Operator) bool {
+	added := false
+	oc.runWithPreparation(func(prepared bool) {
+		if oc.checkPreparation(prepared, ops...) {
+			added = oc.admitOperators(ops...)
+		}
+	})
+	return added
+}
+
+func (oc *Controller) admitOperators(ops ...*Operator) bool {
 	// note: checkAddOperator uses false param for `isPromoting`.
 	// This is used to keep check logic before fixing issue #4946,
 	// but maybe user want to add operator when waiting queue is busy
@@ -415,6 +497,21 @@ func (oc *Controller) AddOperator(ops ...*Operator) bool {
 
 // PromoteWaitingOperator promotes operators from waiting operators.
 func (oc *Controller) PromoteWaitingOperator() {
+	oc.runWithPreparation(oc.promoteWaitingOperators)
+}
+
+func (oc *Controller) promoteWaitingOperators(prepared bool) {
+	var paused [][]*Operator
+	defer func() {
+		for _, ops := range paused {
+			if len(ops) == 2 {
+				oc.wop.PutMergeOperators(ops)
+			} else {
+				oc.wop.PutOperator(ops[0])
+			}
+		}
+	}()
+
 	var ops []*Operator
 	for {
 		// GetOperator returns one operator or two merge operators
@@ -422,6 +519,10 @@ func (oc *Controller) PromoteWaitingOperator() {
 		ops = oc.wop.GetOperator()
 		if ops == nil {
 			return
+		}
+		if !canRunOperator(prepared, ops[0]) {
+			paused = append(paused, ops)
+			continue
 		}
 		operatorCounter.WithLabelValues(ops[0].Desc(), "get").Inc()
 		if oc.ExceedStoreLimit(ops...) {
@@ -544,6 +645,9 @@ func isHigherPriorityOperator(new, old *Operator) bool {
 }
 
 func (oc *Controller) addOperatorInner(op *Operator) bool {
+	if oc.prepareChecker != nil && op.SchedulerKind() != OpAdmin {
+		op.status.setClock(oc.prepareChecker.ActiveTime)
+	}
 	regionID := op.RegionID()
 
 	old, loaded := oc.operators.LoadOrStore(regionID, op)
