@@ -148,6 +148,19 @@ type RevisionTxn interface {
 	LoadWithRevision(key string) (string, int64, error)
 }
 
+// TxnCommit reports the revision of a confirmed write. On error,
+// MayHaveCommitted means that the commit RPC was attempted and its result is unknown.
+type TxnCommit struct {
+	Revision         int64
+	MayHaveCommitted bool
+	DeletedKeys      map[string]struct{} // point deletes that removed an existing key
+}
+
+// RevisionTxnRunner runs a conditional transaction and reports its commit result.
+type RevisionTxnRunner interface {
+	RunInTxnWithConditionsAndRevision(context.Context, []clientv3.Cmp, func(Txn) error) (TxnCommit, error)
+}
+
 // LoadWithRevision loads a value and its modification revision when supported by txn.
 // Transactions without revision support return revision zero.
 func LoadWithRevision(txn Txn, key string) (string, int64, error) {
