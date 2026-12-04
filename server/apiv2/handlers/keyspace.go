@@ -16,6 +16,7 @@ package handlers
 
 import (
 	"encoding/json"
+	goerrors "errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -62,6 +63,7 @@ type CreateKeyspaceParams struct {
 //	@Produce	json
 //	@Success	200	{object}	KeyspaceMeta
 //	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	409	{string}	string	"The keyspace already exists."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/keyspaces [post]
 func CreateKeyspace(c *gin.Context) {
@@ -84,6 +86,10 @@ func CreateKeyspace(c *gin.Context) {
 	}
 	meta, err := manager.CreateKeyspace(req)
 	if err != nil {
+		if goerrors.Is(err, errs.ErrKeyspaceExists) {
+			c.AbortWithStatusJSON(http.StatusConflict, err.Error())
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -105,6 +111,7 @@ type CreateKeyspaceByIDParams struct {
 //	@Produce	json
 //	@Success	200	{object}	KeyspaceMeta
 //	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	409	{string}	string	"The keyspace already exists."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/keyspaces [post]
 func CreateKeyspaceByID(c *gin.Context) {
@@ -128,6 +135,10 @@ func CreateKeyspaceByID(c *gin.Context) {
 	}
 	meta, err := manager.CreateKeyspaceByID(req)
 	if err != nil {
+		if goerrors.Is(err, errs.ErrKeyspaceExists) {
+			c.AbortWithStatusJSON(http.StatusConflict, err.Error())
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
 	}

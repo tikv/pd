@@ -227,6 +227,46 @@ func checkUpdateRequest(re *require.Assertions, request *handlers.UpdateConfigPa
 	re.Equal(expected, newConfig)
 }
 
+// TestCreateKeyspaceDuplicateName verifies that creating a keyspace with a duplicate name returns 409 Conflict.
+func (suite *keyspaceTestSuite) TestCreateKeyspaceDuplicateName() {
+	re := suite.Require()
+	createRequest := &handlers.CreateKeyspaceParams{Name: "ks_dup_name"}
+	MustCreateKeyspace(re, suite.server, createRequest)
+
+	// Creating a keyspace with the same name again should return 409 Conflict.
+	data, err := json.Marshal(createRequest)
+	re.NoError(err)
+	resp, err := tests.TestDialClient.Post(
+		suite.server.GetAddr()+keyspacesPrefix,
+		"application/json",
+		bytes.NewBuffer(data),
+	)
+	re.NoError(err)
+	defer resp.Body.Close()
+	re.Equal(http.StatusConflict, resp.StatusCode)
+}
+
+// TestCreateKeyspaceByIDDuplicateID verifies that creating a keyspace with a duplicate explicit ID returns 409 Conflict.
+func (suite *keyspaceTestSuite) TestCreateKeyspaceByIDDuplicateID() {
+	re := suite.Require()
+	id := uint32(100)
+	createRequest := &handlers.CreateKeyspaceByIDParams{ID: &id, Name: "ks_dup_id"}
+	MustCreateKeyspaceByID(re, suite.server, createRequest)
+
+	// Creating a keyspace with the same ID again should return 409 Conflict.
+	duplicateRequest := &handlers.CreateKeyspaceByIDParams{ID: &id, Name: "ks_other_name"}
+	data, err := json.Marshal(duplicateRequest)
+	re.NoError(err)
+	resp, err := tests.TestDialClient.Post(
+		suite.server.GetAddr()+keyspacesPrefix+"/id",
+		"application/json",
+		bytes.NewBuffer(data),
+	)
+	re.NoError(err)
+	defer resp.Body.Close()
+	re.Equal(http.StatusConflict, resp.StatusCode)
+}
+
 // TestKeyspaceErrorMessage verifies that BindJSON errors return clear error messages.
 func (suite *keyspaceTestSuite) TestKeyspaceErrorMessage() {
 	re := suite.Require()
