@@ -24,6 +24,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"go.uber.org/zap"
 
@@ -60,6 +61,9 @@ type RuleManager struct {
 	initialized bool
 	ruleConfig  *ruleConfig
 	ruleList    ruleList
+	// revision increases after every committed rule or rule group change, so
+	// that a consumer can tell whether rules changed without reading them.
+	revision atomic.Uint64
 
 	// used for rule validation
 	keyType          string
@@ -539,7 +543,15 @@ func (m *RuleManager) TryCommitPatchLocked(patch *RuleConfigPatch) error {
 	// update in-memory state
 	patch.commit()
 	m.ruleList = ruleList
+	if patch.hasChanges() {
+		m.revision.Add(1)
+	}
 	return nil
+}
+
+// GetRevision returns the revision of the committed rules and rule groups.
+func (m *RuleManager) GetRevision() uint64 {
+	return m.revision.Load()
 }
 
 func (m *RuleManager) savePatch(p *ruleConfig) error {
