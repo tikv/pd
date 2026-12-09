@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -35,9 +34,13 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/mcs/scheduling/server/rule"
+	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/affinity"
+	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/schedule/labeler"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -217,16 +220,15 @@ func TestWatcherLoadExistingData(t *testing.T) {
 	re.True(affinityManager.GetAffinityGroupState(testGroup.ID).AffinitySchedulingAllowed)
 	_, err = client.Put(ctx, keypath.RegionLabelKeyPath(labelRule.ID), "invalid JSON")
 	re.NoError(err)
-	_, err = NewWatcher(ctx, client, affinityManager)
+	_, _, err = setupAffinityManager(ctx, client)
 	re.Error(err)
-	// A failed label load must end the batch so later changes can reconcile.
-	data, err := json.Marshal(makeTestLabelRule(testGroup.ID, "61", "64", "62", "63"))
+	// A later valid snapshot must still reconcile range conflicts.
+	re.NoError(putLabelRule(ctx, client, makeTestLabelRule(testGroup.ID, "61", "64", "62", "63")))
+	reloaded, closeReloaded, err := setupAffinityManager(ctx, client)
 	re.NoError(err)
-	rule, err := labeler.NewLabelRuleFromJSON(data)
-	re.NoError(err)
-	re.NoError(affinityManager.SyncKeyRangesFromEtcd(rule))
-	affinityManager.ReconcileRangeConflicts()
-	re.False(affinityManager.GetAffinityGroupState(testGroup.ID).AffinitySchedulingAllowed)
+	defer closeReloaded.Close()
+	reloaded.RestoreAffinityGroup(testGroup.ID)
+	re.False(reloaded.GetAffinityGroupState(testGroup.ID).AffinitySchedulingAllowed)
 }
 
 func TestAffinityLabelWatcherEvictsExpiredRule(t *testing.T) {
@@ -279,8 +281,7 @@ func TestAffinityLabelWatcherEvictsExpiredRule(t *testing.T) {
 
 func TestAffinityLabelWatcherReloadsAfterCompaction(t *testing.T) {
 	re := require.New(t)
-	ctx, client, clean := prepare(t)
-	defer clean()
+	ctx, client, disconnect, compacted := prepareCompactingWatch(t)
 
 	keepGroup := makeTestGroup("compaction-keep", 1, []uint64{1})
 	deleteGroup := makeTestGroup("compaction-delete", 2, []uint64{2})
@@ -295,19 +296,10 @@ func TestAffinityLabelWatcherReloadsAfterCompaction(t *testing.T) {
 
 	manager, watcher, err := setupAffinityManager(ctx, client)
 	re.NoError(err)
-	failpointEnabled := false
-	defer func() {
-		if failpointEnabled {
-			_ = failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock")
-		}
-		watcher.Close()
-	}()
-
+	defer watcher.Close()
 	re.Equal(1, manager.GetAffinityGroupState(keepGroup.ID).RangeCount)
 	re.Equal(1, manager.GetAffinityGroupState(deleteGroup.ID).RangeCount)
-
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock", "return(true)"))
-	failpointEnabled = true
+	close(disconnect)
 
 	updatedKeepRule := makeTestLabelRule(keepGroup.ID,
 		"7480000000000000ff0000000000000000f8", "7480000000000000ff1000000000000000f8",
@@ -321,15 +313,13 @@ func TestAffinityLabelWatcherReloadsAfterCompaction(t *testing.T) {
 	_, err = client.Compact(ctx, deleteResp.Header.Revision)
 	re.NoError(err)
 
+	close(compacted)
 	testutil.Eventually(re, func() bool {
-		watcher.labelWatcher.ForceLoad()
 		keepState := manager.GetAffinityGroupState(keepGroup.ID)
 		deleteState := manager.GetAffinityGroupState(deleteGroup.ID)
 		return keepState != nil && keepState.RangeCount == 2 &&
 			deleteState != nil && deleteState.RangeCount == 0
 	})
-	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock"))
-	failpointEnabled = false
 
 	re.NoError(putGroup(ctx, client, makeTestGroup("compaction-buffered", 3, []uint64{3})))
 	testutil.Eventually(re, func() bool {
@@ -338,10 +328,9 @@ func TestAffinityLabelWatcherReloadsAfterCompaction(t *testing.T) {
 	})
 }
 
-func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
-	re := require.New(t)
-	disconnect, compacted := make(chan struct{}), make(chan struct{})
-	ctx, client, newManager := setupWatcherTargetTest(t, func(cfg *clientv3.Config) {
+func prepareCompactingWatch(t *testing.T) (ctx context.Context, client *clientv3.Client, disconnect, compacted chan struct{}) {
+	disconnect, compacted = make(chan struct{}), make(chan struct{})
+	ctx, client, _ = prepare(t, func(cfg *clientv3.Config) {
 		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainStreamInterceptor(
 			func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, stream grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 				cs, err := stream(ctx, desc, cc, method, opts...)
@@ -350,17 +339,23 @@ func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
 				}
 				select {
 				case <-compacted:
-					return cs, nil
 				default:
-					return &compactionWatchStream{ClientStream: cs, disconnect: disconnect, compacted: compacted}, nil
+					cs = &compactionWatchStream{ClientStream: cs, disconnect: disconnect, compacted: compacted}
 				}
+				return cs, nil
 			},
 		))
 	})
+	return ctx, client, disconnect, compacted
+}
+
+func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
+	re := require.New(t)
+	ctx, client, disconnect, compacted := prepareCompactingWatch(t)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	keepGroup := makeTestGroup("group-compaction-keep", 1, []uint64{1})
+	keepGroup := makeTestGroup("_tidb_pt_42_p1", 1, []uint64{1, 3})
 	deleteGroup := makeTestGroup("group-compaction-delete", 2, []uint64{2})
 	pendingGroup := makeTestGroup("group-compaction-pending", 2, []uint64{2, 3})
 	pendingKey := keypath.AffinityGroupPath(pendingGroup.ID)
@@ -368,6 +363,7 @@ func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
 	re.NoError(putGroup(ctx, client, deleteGroup))
 	re.NoError(putGroup(ctx, client, pendingGroup))
 
+	_, newManager := watcherTargetManagers(t, ctx)
 	manager := newManager(kv.NewMemoryKV())
 	watcher, err := NewWatcher(ctx, client, manager)
 	re.NoError(err)
@@ -381,16 +377,17 @@ func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
 	})
 	manager.ExpireAffinityGroup(pendingGroup.ID)
 	started := make(chan []affinity.GroupTarget, 1)
-	confirmed := make(chan int64, 1)
+	confirmed, replied := make(chan struct{}), make(chan struct{})
 	manager.SetTargetWriter(targetWriterFunc(func(ctx context.Context, targets []affinity.GroupTarget) (affinity.GroupTargetsResponse, error) {
+		reply := affinity.GroupTargetsResponse{WrittenGroupIDs: []string{targets[0].Expected.ID}}
+		if targets[0].Expected.ID == keepGroup.ID {
+			return reply, nil
+		}
 		started <- targets
 		select {
-		case revision := <-confirmed:
-			id := targets[0].Expected.ID
-			return affinity.GroupTargetsResponse{
-				WrittenGroupIDs:  []string{id},
-				WrittenRevisions: map[string]int64{id: revision},
-			}, nil
+		case <-confirmed:
+			defer close(replied)
+			return reply, nil
 		case <-ctx.Done():
 			return affinity.GroupTargetsResponse{}, ctx.Err()
 		}
@@ -407,41 +404,44 @@ func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
 		t.Fatal("timed out waiting for the affinity target write")
 	}
 
-	// The live delete removes the group from the watcher's tracked keys while
-	// the target write is still in flight.
+	// Deliver a live deletion while the proposal is in flight.
 	_, err = client.Delete(ctx, pendingKey)
 	re.NoError(err)
 	testutil.Eventually(re, func() bool { return !manager.IsGroupExist(pendingGroup.ID) })
-	re.Equal([]string{pendingGroup.ID}, manager.GroupIDsAwaitingTargetRevision())
 
 	close(disconnect)
 	// The target is persisted and deleted again while the watcher is behind.
 	pendingGroup.LeaderStoreID = 3
 	re.NoError(putGroup(ctx, client, pendingGroup))
-	targetRevision := mustGetGroupKV(ctx, re, client, pendingGroup.ID).ModRevision
 	_, err = client.Delete(ctx, pendingKey)
 	re.NoError(err)
 	keepGroup.LeaderStoreID = 3
+	snapshot := manager.GetBalanceSnapshot("_tidb_pt_42", manager.GetBalanceCounts())
+	written, err := manager.CommitBalanceTargets(ctx, snapshot, []*affinity.Group{keepGroup})
+	re.NoError(err)
+	re.Equal([]string{keepGroup.ID}, written)
+	state := manager.GetAffinityGroupState(keepGroup.ID)
+	re.Equal(uint64(1), state.LeaderStoreID)
+	re.False(state.AffinitySchedulingAllowed)
 	re.NoError(putGroup(ctx, client, keepGroup))
 	deleteResp, err := client.Delete(ctx, keypath.AffinityGroupPath(deleteGroup.ID))
 	re.NoError(err)
 	_, err = client.Compact(ctx, deleteResp.Header.Revision)
 	re.NoError(err)
 	close(compacted)
-
 	testutil.Eventually(re, func() bool {
 		keepState := manager.GetAffinityGroupState(keepGroup.ID)
 		return keepState != nil && keepState.LeaderStoreID == keepGroup.LeaderStoreID &&
-			!manager.IsGroupExist(deleteGroup.ID)
+			keepState.AffinitySchedulingAllowed && !manager.IsGroupExist(deleteGroup.ID)
 	})
 
-	// The snapshot must record the missing group's deletion at a revision
-	// newer than the delayed confirmation, even though the live watch
-	// already removed its key.
-	confirmed <- targetRevision
-	testutil.Eventually(re, func() bool {
-		return len(manager.GroupIDsAwaitingTargetRevision()) == 0
-	})
+	close(confirmed)
+	select {
+	case <-replied:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the write reply")
+	}
+
 	re.False(manager.IsGroupExist(pendingGroup.ID))
 }
 
@@ -469,9 +469,8 @@ func (s *compactionWatchStream) RecvMsg(msg any) error {
 	}
 }
 
-func setupWatcherTargetTest(t *testing.T, opts ...etcdutil.CreateEtcdClientOpt) (context.Context, *clientv3.Client, func(kv.Base) *affinity.Manager) {
+func watcherTargetManagers(t *testing.T, ctx context.Context) (*core.StoresInfo, func(kv.Base) *affinity.Manager) {
 	re := require.New(t)
-	ctx, client, _ := prepare(t, opts...)
 	const checkInterval = "github.com/tikv/pd/pkg/schedule/affinity/changeAvailabilityCheckInterval"
 	re.NoError(failpoint.Enable(checkInterval, "return(true)"))
 	t.Cleanup(func() { re.NoError(failpoint.Disable(checkInterval)) })
@@ -488,7 +487,7 @@ func setupWatcherTargetTest(t *testing.T, opts ...etcdutil.CreateEtcdClientOpt) 
 		re.NoError(err)
 		return manager
 	}
-	return ctx, client, newManager
+	return stores, newManager
 }
 
 func mustGetGroupKV(ctx context.Context, re *require.Assertions, client *clientv3.Client, id string) *mvccpb.KeyValue {
@@ -498,23 +497,24 @@ func mustGetGroupKV(ctx context.Context, re *require.Assertions, client *clientv
 	return resp.Kvs[0]
 }
 
-func TestAffinityWatcherSkipsEventsBeforePDConfirmation(t *testing.T) {
+func TestAffinityWatcherAppliesDeleteAndRecreateDespiteStaleTarget(t *testing.T) {
 	re := require.New(t)
-	ctx, client, newManager := setupWatcherTargetTest(t)
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, client, _ := prepare(t)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	group := makeTestGroup("confirmed", 1, []uint64{1, 2, 3})
 	key := keypath.AffinityGroupPath(group.ID)
 	re.NoError(putGroup(ctx, client, group))
 	first := mustGetGroupKV(ctx, re, client, group.ID)
+	stores, newManager := watcherTargetManagers(t, ctx)
 	mcs := newManager(kv.NewMemoryKV())
 	watcher := &Watcher{affinityManager: mcs}
 	re.NoError(watcher.applyGroupPut(first))
 	testutil.Eventually(re, func() bool { return mcs.GetAffinityGroupState(group.ID).AffinitySchedulingAllowed })
 	mcs.ExpireAffinityGroup(group.ID)
 
-	// Consume the actual etcd watch events after delivering PD's confirmation.
+	// Hold the etcd watch events until PD rejects the stale proposal.
 	events := client.Watch(ctx, key, clientv3.WithRev(first.ModRevision+1))
 	group.LeaderStoreID = 3
 	re.NoError(putGroup(ctx, client, group))
@@ -534,12 +534,17 @@ func TestAffinityWatcherSkipsEventsBeforePDConfirmation(t *testing.T) {
 	peers := []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}, {Id: 3, StoreId: 3}}
 	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[1])
 	mcs.ObserveAvailableRegion(region, mcs.GetAffinityGroupState(group.ID))
-	testutil.Eventually(re, func() bool {
-		return slices.Equal(mcs.GroupIDsAwaitingTargetRevision(), []string{group.ID})
-	})
-	confirmed := <-response
-	re.Equal([]string{group.ID}, confirmed.WrittenGroupIDs)
-	re.Equal(stored.ModRevision, confirmed.WrittenRevisions[group.ID])
+	select {
+	case rejected := <-response:
+		re.Empty(rejected.WrittenGroupIDs)
+		re.Empty(rejected.WrittenRevisions)
+		re.Equal([]string{group.ID}, rejected.StaleGroupIDs)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for PD to reject the stale target")
+	}
+	state := mcs.GetAffinityGroupState(group.ID)
+	re.Equal(uint64(1), state.LeaderStoreID)
+	re.False(state.AffinitySchedulingAllowed)
 
 	for applied := 0; applied < 3; {
 		select {
@@ -552,13 +557,20 @@ func TestAffinityWatcherSkipsEventsBeforePDConfirmation(t *testing.T) {
 					re.NoError(watcher.applyGroupPut(event.Kv))
 				}
 				state := mcs.GetAffinityGroupState(group.ID)
-				re.NotNil(state)
-				if event.Kv.ModRevision < stored.ModRevision {
-					re.Equal(uint64(1), state.LeaderStoreID)
-					re.False(state.AffinitySchedulingAllowed)
-				} else {
+				switch applied {
+				case 0:
+					re.Equal(uint64(3), state.LeaderStoreID)
+				case 1:
+					re.Nil(state)
+				case 2:
 					re.Equal(*group, state.Group)
-					re.True(state.AffinitySchedulingAllowed)
+					// The recreated group can wait for a second availability tick.
+					for _, store := range stores.GetStores() {
+						stores.PutStore(store, core.SetLastHeartbeatTS(time.Now()))
+					}
+					testutil.Eventually(re, func() bool {
+						return mcs.GetAffinityGroupState(group.ID).AffinitySchedulingAllowed
+					})
 				}
 				applied++
 			}
@@ -566,7 +578,7 @@ func TestAffinityWatcherSkipsEventsBeforePDConfirmation(t *testing.T) {
 			t.Fatal("timed out waiting for the affinity watch events")
 		}
 	}
-	re.Equal(stored, mustGetGroupKV(ctx, re, client, group.ID), "confirming an already stored target must not rewrite it")
+	re.Equal(stored, mustGetGroupKV(ctx, re, client, group.ID), "a stale target must not rewrite the recreated group")
 }
 
 // TestConcurrentLabelRuleUpdates tests multiple label rule updates happening concurrently.
@@ -706,33 +718,29 @@ func prepare(t testing.TB, opts ...etcdutil.CreateEtcdClientOpt) (context.Contex
 	return ctx, client, cleanup
 }
 
-// setupAffinityManager creates and initializes an affinity manager and watcher.
-func setupAffinityManager(ctx context.Context, client *clientv3.Client) (*affinity.Manager, *Watcher, error) {
-	mgr, watcher, _, err := setupAffinityManagerWithComponents(ctx, client)
-	return mgr, watcher, err
-}
+type affinityWatchFixture func()
 
-// setupAffinityManagerWithComponents creates and initializes an affinity manager and watcher, returning internal components.
-func setupAffinityManagerWithComponents(ctx context.Context, client *clientv3.Client) (*affinity.Manager, *Watcher, *labeler.RegionLabeler, error) {
-	basicCluster := core.NewBasicCluster()
-	storage := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
-	labelerManager, err := labeler.NewRegionLabeler(ctx, storage, time.Hour)
-	if err != nil {
-		return nil, nil, nil, err
-	}
+func (closeWatchers affinityWatchFixture) Close() { closeWatchers() }
 
+func setupAffinityManager(ctx context.Context, client *clientv3.Client) (*affinity.Manager, affinityWatchFixture, error) {
 	conf := mockconfig.NewTestOptions()
-	affinityManager, err := affinity.NewManager(ctx, storage, basicCluster, conf, labelerManager)
+	cluster := mockcluster.NewCluster(ctx, conf)
+	manager := cluster.GetAffinityManager()
+	opController := operator.NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), nil)
+	controller := checker.NewController(ctx, cluster, cluster.GetCheckerConfig(), opController)
+	labels, err := rule.NewWatcher(ctx, client, cluster.GetStorage(), controller, cluster.GetRuleManager(), cluster.GetRegionLabeler(), manager)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-
-	watcher, err := NewWatcher(ctx, client, affinityManager)
+	groups, err := NewWatcher(ctx, client, manager)
 	if err != nil {
-		return nil, nil, nil, err
+		labels.Close()
+		return nil, nil, err
 	}
-
-	return affinityManager, watcher, labelerManager, nil
+	return manager, sync.OnceFunc(func() {
+		groups.Close()
+		labels.Close()
+	}), nil
 }
 
 // putGroup writes an affinity group to etcd.
