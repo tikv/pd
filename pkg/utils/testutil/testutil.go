@@ -116,14 +116,6 @@ func MustNewGRPCClient(ctx context.Context, re *require.Assertions, addr string)
 	return client, conn
 }
 
-// MustNewGrpcClient creates a PD gRPC client with a background context.
-// Use MustNewGRPCClient to pass a context.
-//
-//revive:disable-next-line:confusing-naming // Preserve the legacy exported spelling for source compatibility.
-func MustNewGrpcClient(re *require.Assertions, addr string) (pdpb.PDClient, *grpc.ClientConn) {
-	return MustNewGRPCClient(context.Background(), re, addr)
-}
-
 // CleanServer is used to clean data directory.
 func CleanServer(dataDir string) {
 	// Clean data directory
