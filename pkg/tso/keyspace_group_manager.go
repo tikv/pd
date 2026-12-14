@@ -1241,12 +1241,29 @@ func checkKeySpaceGroupID(id uint32) error {
 
 // GetMinTS returns the minimum timestamp across all keyspace groups served by this TSO server/pod.
 func (kgm *KeyspaceGroupManager) GetMinTS() (_ pdpb.Timestamp, kgAskedCount, kgTotalCount uint32, err error) {
-	kgm.RLock()
-	defer kgm.RUnlock()
+	for {
+		kgm.RLock()
+		allocators, groups := kgm.allocators, kgm.kgs
+		kgm.RUnlock()
 
+		// Catching up a split target may persist its timestamp window. Keep that
+		// I/O outside the state lock so unrelated groups can continue serving.
+		minTS, asked, total, err := getMinTS(allocators[:], groups[:])
+		kgm.RLock()
+		unchanged := kgm.allocators == allocators && kgm.kgs == groups
+		kgm.RUnlock()
+		if unchanged {
+			return minTS, asked, total, err
+		}
+		// A split may have finished or group membership changed while sampling.
+		// Recollect the minimum and counts from the current state.
+	}
+}
+
+func getMinTS(allocators []*Allocator, groups []*endpoint.KeyspaceGroup) (_ pdpb.Timestamp, kgAskedCount, kgTotalCount uint32, err error) {
 	var minTS *pdpb.Timestamp
-	for i, allocator := range kgm.allocators {
-		if kgm.kgs[i] != nil {
+	for i, allocator := range allocators {
+		if groups[i] != nil {
 			kgTotalCount++
 		}
 		// It's possible that the keyspace group has been unassigned from its previous TSO node,
@@ -1268,12 +1285,12 @@ func (kgm *KeyspaceGroupManager) GetMinTS() (_ pdpb.Timestamp, kgAskedCount, kgT
 		if err != nil {
 			return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
 		}
-		if group := kgm.kgs[i]; group != nil && group.IsSplitTarget() {
+		if group := groups[i]; group != nil && group.IsSplitTarget() {
 			// The source can advance after checkTSOSplit synchronizes the target.
 			// Include the target after catching it up so finishing the split cannot
 			// introduce a timeline behind a previously returned minimum.
 			sourceID := group.SplitSource()
-			source := kgm.allocators[sourceID]
+			source := allocators[sourceID]
 			if source == nil {
 				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, errs.ErrKeyspaceGroupNotInitialized.FastGenByArgs(sourceID)
 			}
