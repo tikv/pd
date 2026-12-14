@@ -22,6 +22,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
+
+	"github.com/tikv/pd/tools/pd-ctl/pdctl/command"
 )
 
 func TestGCBarrierErrorOutput(t *testing.T) {
@@ -40,6 +42,37 @@ func TestGCBarrierErrorOutput(t *testing.T) {
 			require.Empty(t, stdout.String())
 			require.NotEmpty(t, stderr.String())
 		})
+	}
+}
+
+func TestCommandErrorOutput(t *testing.T) {
+	for _, annotated := range []bool{false, true} {
+		root := &cobra.Command{Use: "pd-ctl", SilenceErrors: true, SilenceUsage: true}
+		group := &cobra.Command{Use: "group"}
+		if annotated {
+			group.Annotations = map[string]string{command.ErrorsToStderrAnnotation: "true"}
+		}
+		parent := &cobra.Command{Use: "parent"}
+		parent.AddCommand(&cobra.Command{
+			Use: "leaf",
+			RunE: func(*cobra.Command, []string) error {
+				return io.ErrUnexpectedEOF
+			},
+		})
+		group.AddCommand(parent)
+		root.AddCommand(group)
+		var stdout, stderr bytes.Buffer
+		root.SetOut(&stdout)
+		root.SetErr(&stderr)
+		root.SetArgs([]string{"group", "parent", "leaf"})
+		require.False(t, executeCommand(root))
+		if annotated {
+			require.Empty(t, stdout.String())
+			require.Contains(t, stderr.String(), io.ErrUnexpectedEOF.Error())
+		} else {
+			require.Contains(t, stdout.String(), io.ErrUnexpectedEOF.Error())
+			require.Empty(t, stderr.String())
+		}
 	}
 }
 

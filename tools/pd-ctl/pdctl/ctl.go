@@ -117,12 +117,14 @@ func executeCommand(root *cobra.Command) bool {
 	if err == nil {
 		return true
 	}
-	// Keep stdout reserved for gc-barrier JSON while preserving the output of older commands.
-	if cmd.Name() == "gc-barrier" || cmd.HasParent() && cmd.Parent().Name() == "gc-barrier" {
-		root.PrintErrln(err)
-	} else {
-		root.Println(err)
+	for c := cmd; c != nil; c = c.Parent() {
+		if c.Annotations[command.ErrorsToStderrAnnotation] == "true" {
+			root.PrintErrln(err)
+			return false
+		}
 	}
+	// Preserve the output of commands that historically printed errors to stdout.
+	root.Println(err)
 	return false
 }
 

@@ -87,6 +87,7 @@ func buildGCBarrierCommand(factory pdClientFactory) *cobra.Command {
 			"  pd-ctl gc-barrier delete backup --global",
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
+		Annotations:  map[string]string{ErrorsToStderrAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return cmd.Help()
 		},
