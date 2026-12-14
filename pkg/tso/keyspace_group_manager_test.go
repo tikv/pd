@@ -1508,20 +1508,29 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteKeyspaceGroupClearsListLen
 }
 
 func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoints() {
-	statusHandler := func(first, second int) func(*require.Assertions, *http.Request) (*http.Response, error) {
-		return func(re *require.Assertions, req *http.Request) (*http.Response, error) {
-			requestPath := keyspaceGroupsAPIPrefix + "/1/split"
-			var status int
-			switch req.URL.String() {
-			case "http://127.0.0.1:2379" + requestPath:
-				status = first
-			case "http://127.0.0.1:2382" + requestPath:
-				status = second
-			default:
-				re.FailNow("unexpected request url", req.URL.String())
-				return nil, nil
+	statusResponse := func(re *require.Assertions, req *http.Request, first, second int) (*http.Response, error) {
+		requestPath := keyspaceGroupsAPIPrefix + "/1/split"
+		var status int
+		switch req.URL.String() {
+		case "http://127.0.0.1:2379" + requestPath:
+			status = first
+		case "http://127.0.0.1:2382" + requestPath:
+			status = second
+		default:
+			re.FailNow("unexpected request url", req.URL.String())
+			return nil, nil
+		}
+		return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+	}
+	checkDeleteResponse := func(status int) func(*require.Assertions, *KeyspaceGroupManager) {
+		return func(re *require.Assertions, kgm *KeyspaceGroupManager) {
+			resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI("/1/split")
+			re.NoError(err)
+			re.NotNil(resp)
+			re.NoError(resp.Body.Close())
+			if status != 0 {
+				re.Equal(status, resp.StatusCode)
 			}
-			return &http.Response{StatusCode: status, Body: http.NoBody}, nil
 		}
 	}
 	testCases := []struct {
@@ -1557,12 +1566,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoint
 					return nil, nil
 				}
 			},
-			run: func(re *require.Assertions, kgm *KeyspaceGroupManager) {
-				resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI("/1/split")
-				re.NoError(err)
-				re.NotNil(resp)
-				defer func() { re.NoError(resp.Body.Close()) }()
-			},
+			run: checkDeleteResponse(0),
 			wantURLs: []string{
 				"http://127.0.0.1:2379" + keyspaceGroupsAPIPrefix + "/1/split",
 				"http://127.0.0.1:2382" + keyspaceGroupsAPIPrefix + "/1/split",
@@ -1578,14 +1582,10 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoint
 					},
 				}
 			},
-			handler: statusHandler(http.StatusInternalServerError, http.StatusOK),
-			run: func(re *require.Assertions, kgm *KeyspaceGroupManager) {
-				resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI("/1/split")
-				re.NoError(err)
-				re.NotNil(resp)
-				defer func() { re.NoError(resp.Body.Close()) }()
-				re.Equal(http.StatusOK, resp.StatusCode)
+			handler: func(re *require.Assertions, req *http.Request) (*http.Response, error) {
+				return statusResponse(re, req, http.StatusInternalServerError, http.StatusOK)
 			},
+			run: checkDeleteResponse(http.StatusOK),
 			wantURLs: []string{
 				"http://127.0.0.1:2379" + keyspaceGroupsAPIPrefix + "/1/split",
 				"http://127.0.0.1:2382" + keyspaceGroupsAPIPrefix + "/1/split",
@@ -1601,14 +1601,10 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoint
 					},
 				}
 			},
-			handler: statusHandler(http.StatusBadGateway, http.StatusServiceUnavailable),
-			run: func(re *require.Assertions, kgm *KeyspaceGroupManager) {
-				resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI("/1/split")
-				re.NoError(err)
-				re.NotNil(resp)
-				defer func() { re.NoError(resp.Body.Close()) }()
-				re.Equal(http.StatusServiceUnavailable, resp.StatusCode)
+			handler: func(re *require.Assertions, req *http.Request) (*http.Response, error) {
+				return statusResponse(re, req, http.StatusBadGateway, http.StatusServiceUnavailable)
 			},
+			run: checkDeleteResponse(http.StatusServiceUnavailable),
 			wantURLs: []string{
 				"http://127.0.0.1:2379" + keyspaceGroupsAPIPrefix + "/1/split",
 				"http://127.0.0.1:2382" + keyspaceGroupsAPIPrefix + "/1/split",
