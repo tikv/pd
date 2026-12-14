@@ -1229,6 +1229,23 @@ func TestAffinityMergeCheckBothDirections(t *testing.T) {
 	re.NotNil(groupState)
 	ops := checker.mergeCheck(region2, groupState)
 	re.NotNil(ops) // Should merge with one of the adjacent regions
+
+	// Skip the smaller IA neighbor and merge with the compatible neighbor.
+	region3 = region3.Clone(core.SetApproximateSize(5), core.SetApproximateIAKvSize(1))
+	tc.PutRegion(region3)
+	ops = checker.mergeCheck(region2, groupState)
+	re.Len(ops, 2)
+	re.Equal(region1.GetID(), ops[1].RegionID())
+
+	region1 = region1.Clone(core.SetApproximateIAKvSize(1))
+	tc.PutRegion(region1)
+	re.Empty(checker.mergeCheck(region2, groupState))
+
+	region2 = region2.Clone(core.SetApproximateIAKvSize(1))
+	tc.PutRegion(region2)
+	ops = checker.mergeCheck(region2, groupState)
+	re.Len(ops, 2)
+	re.Equal(region3.GetID(), ops[1].RegionID())
 }
 
 // TestAffinityMergeCheckTargetTooBig tests that merging regions whose combined size exceeds the max limit is disallowed.

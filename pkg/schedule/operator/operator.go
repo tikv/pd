@@ -70,8 +70,6 @@ var (
 	RelatedMergeRegion CancelReasonType = "related merge region"
 	// StartFailed is the cancel reason when the operator fails to start.
 	StartFailed CancelReasonType = "start failed"
-	// MergeInCooldown is the cancel reason after a recent merge timeout.
-	MergeInCooldown CancelReasonType = "merge in cooldown"
 	// Unknown is the cancel reason when the operator is cancelled by an unknown reason.
 	Unknown CancelReasonType = "unknown"
 )

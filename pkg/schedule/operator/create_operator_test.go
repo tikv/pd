@@ -1381,6 +1381,41 @@ func TestCreateLeaveJointStateOperatorWithoutFitRules(t *testing.T) {
 	re.Equal(uint64(3), step1.DemoteVoters[0].ToStore)
 }
 
+func (suite *createOperatorTestSuite) TestCreateMergeRegionIAData() {
+	re := suite.Require()
+	peer := &metapb.Peer{Id: 1, StoreId: 1}
+	for _, tc := range []struct {
+		sourceIA uint64
+		targetIA uint64
+		allowed  bool
+	}{
+		{0, 0, true},
+		{0, 1, false},
+		{1, 0, false},
+		{1, 1, true},
+		{1, 1024 * 1024, true},
+	} {
+		source := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+			Region: &metapb.Region{Id: 1, Peers: []*metapb.Peer{peer}}, Leader: peer,
+			ApproximateIaKvSize: tc.sourceIA,
+		}, 1)
+		target := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+			Region: &metapb.Region{Id: 2, Peers: []*metapb.Peer{peer}}, Leader: peer,
+			ApproximateIaKvSize: tc.targetIA,
+		}, 1)
+		for _, kind := range []OpKind{OpMerge, OpAffinity, OpAdmin} {
+			ops, err := CreateMergeRegionOperator("merge-region", suite.cluster, source, target, kind)
+			if tc.allowed {
+				re.NoError(err)
+				re.Len(ops, 2)
+			} else {
+				re.ErrorContains(err, "with and without IA data")
+				re.Empty(ops)
+			}
+		}
+	}
+}
+
 func (suite *createOperatorTestSuite) TestCreateNonWitnessPeerOperator() {
 	re := suite.Require()
 	type testCase struct {
@@ -1439,21 +1474,6 @@ func (suite *createOperatorTestSuite) TestCreateNonWitnessPeerOperator() {
 				re.Equal(step.StoreID, expectedSteps[i].(BecomeNonWitness).StoreID)
 				re.Equal(step.PeerID, expectedSteps[i].(BecomeNonWitness).PeerID)
 			}
-		}
-	}
-}
-
-func (suite *createOperatorTestSuite) TestCreateMergeRegionIgnoresIAStatistics() {
-	re := suite.Require()
-	peer := &metapb.Peer{Id: 1, StoreId: 1}
-	for _, sourceIA := range []int64{0, 1} {
-		source := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: []*metapb.Peer{peer}}, peer,
-			core.SetApproximateIAKvSize(sourceIA))
-		target := source.Clone(core.WithNewRegionID(2), core.SetApproximateIAKvSize(1-sourceIA))
-		for _, kind := range []OpKind{OpMerge, OpAffinity, OpAdmin} {
-			ops, err := CreateMergeRegionOperator("merge-region", suite.cluster, source, target, kind)
-			re.NoError(err)
-			re.Len(ops, 2)
 		}
 	}
 }

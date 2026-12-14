@@ -16,7 +16,6 @@ package schedulers
 
 import (
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -65,7 +64,7 @@ func checkRandomMergeSchedule(re *require.Assertions, enablePlacementRules bool)
 	re.False(mb.IsScheduleAllowed(tc))
 }
 
-func TestRandomMergeTimeoutCooldown(t *testing.T) {
+func TestRandomMergeIAData(t *testing.T) {
 	re := require.New(t)
 	cancel, _, tc, oc := prepareSchedulersTest(true)
 	defer cancel()
@@ -80,14 +79,8 @@ func TestRandomMergeTimeoutCooldown(t *testing.T) {
 	scheduler.(*randomMergeScheduler).conf.Ranges = []keyutil.KeyRange{{StartKey: []byte("a"), EndKey: []byte("b")}}
 	tc.PutRegion(tc.GetRegion(1).Clone(core.SetApproximateIAKvSize(1)))
 	ops, _ := scheduler.Schedule(tc, false)
-	// IA statistics do not change merge eligibility.
-	re.Len(ops, 2)
-	re.Equal(2, oc.AddWaitingOperator(ops...))
-	ops[0].SetStatusReachTime(operator.STARTED, time.Now().Add(-time.Minute-time.Second))
-	oc.Dispatch(tc.GetRegion(1), operator.DispatchFromNotifierQueue, func(uint64) {})
-	re.True(oc.IsMergeInCooldown(1))
-	re.True(oc.IsMergeInCooldown(2))
-	ops, _ = scheduler.Schedule(tc, false)
 	re.Empty(ops)
-	re.True(scheduler.IsScheduleAllowed(tc))
+	tc.PutRegion(tc.GetRegion(2).Clone(core.SetApproximateIAKvSize(1)))
+	ops, _ = scheduler.Schedule(tc, false)
+	re.Len(ops, 2)
 }
