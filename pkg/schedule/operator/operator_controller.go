@@ -16,6 +16,7 @@ package operator
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -208,7 +209,7 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 		default:
 			if oc.removeOperatorWithoutBury(op) {
 				// CREATED, EXPIRED must not appear.
-				// CANCELED, REPLACED must remove before transition.
+				// A stale reader can observe a terminal status during retirement.
 				log.Error("dispatching operator with unexpected status",
 					zap.Uint64("region-id", op.RegionID()),
 					zap.String("status", OpStatusToString(op.Status())),
@@ -300,8 +301,9 @@ func (oc *Controller) pollNeedDispatchRegion() (r *core.RegionInfo, next bool) {
 	var reason CancelReasonType
 	r, reason = oc.checkOperatorLightly(op)
 	if len(reason) != 0 {
-		_ = oc.removeOperatorWithoutBury(op)
-		if op.Cancel(reason) {
+		removed := oc.removeOperatorWithoutBury(op)
+		_ = op.Cancel(reason)
+		if removed && op.Status() == CANCELED {
 			log.Warn("remove operator because region disappeared",
 				zap.Uint64("region-id", op.RegionID()),
 				zap.Stringer("operator", op))
@@ -566,7 +568,6 @@ func (oc *Controller) publishOperators(ops []*Operator) (replaced, removed []*Op
 	// Capture old merge partners before publishing replacements. Looking them
 	// up afterward could remove an operator from the newly published pair.
 	for _, oldOp := range replaced {
-		oc.recordMergeTimeout(oldOp)
 		if !oldOp.HasRelatedMergeRegion() {
 			continue
 		}
@@ -576,8 +577,30 @@ func (oc *Controller) publishOperators(ops []*Operator) (replaced, removed []*Op
 			slices.Contains(removed, related) {
 			continue
 		}
-		oc.recordMergeTimeout(related)
 		removed = append(removed, related)
+	}
+	retiring := append(slices.Clone(replaced), removed...)
+	slices.SortFunc(retiring, func(a, b *Operator) int { return cmp.Compare(a.RegionID(), b.RegionID()) })
+	retiring = slices.Compact(retiring)
+	relatedIDs := make([]uint64, len(retiring))
+	for i, op := range retiring {
+		relatedIDs[i] = op.GetRelatedMergeRegion()
+	}
+	if len(retiring) > 0 {
+		failpoint.InjectCall("beforeRetireOperators")
+	}
+	// Freeze status transitions until admission and retirement are decided.
+	// Read related IDs first: Cancel takes additionalInfos before the status lock.
+	for _, op := range retiring {
+		op.status.rw.Lock()
+	}
+	defer func() {
+		for _, op := range slices.Backward(retiring) {
+			op.status.rw.Unlock()
+		}
+	}()
+	for i, op := range retiring {
+		oc.recordMergeTimeout(op.RegionID(), relatedIDs[i], op.status.current)
 	}
 	// Preliminary admission may have passed before a concurrent timeout.
 	// Validate the whole pair before publishing either half.
@@ -587,7 +610,14 @@ func (oc *Controller) publishOperators(ops []*Operator) (replaced, removed []*Op
 			return nil, nil, MergeInCooldown
 		}
 	}
+	for _, op := range replaced {
+		if !op.status.toLocked(REPLACED) {
+			// An operator published but not started yet can only be canceled.
+			_ = op.status.toLocked(CANCELED)
+		}
+	}
 	for _, op := range removed {
+		_ = op.status.toLocked(CANCELED)
 		oc.operators.Delete(op.RegionID())
 	}
 	for _, op := range ops {
@@ -597,12 +627,11 @@ func (oc *Controller) publishOperators(ops []*Operator) (replaced, removed []*Op
 	return replaced, removed, ""
 }
 
-// recordMergeTimeout is called with operatorsMu held before a timed-out merge
-// leaves the operator map, including when a higher-priority operator replaces it.
-func (oc *Controller) recordMergeTimeout(op *Operator) {
-	if op.Status() == TIMEOUT && op.HasRelatedMergeRegion() {
-		oc.mergeCooldown.Put(op.RegionID(), nil)
-		oc.mergeCooldown.Put(op.GetRelatedMergeRegion(), nil)
+// recordMergeTimeout is called with operatorsMu held and a final or locked status.
+func (oc *Controller) recordMergeTimeout(regionID, relatedID uint64, status OpStatus) {
+	if status == TIMEOUT && relatedID != 0 {
+		oc.mergeCooldown.Put(regionID, nil)
+		oc.mergeCooldown.Put(relatedID, nil)
 	}
 }
 
@@ -624,7 +653,9 @@ func (oc *Controller) addOperatorInner(ops ...*Operator) bool {
 	for _, oldOp := range replaced {
 		oc.counts.dec(oldOp.SchedulerKind())
 		oc.ack(oldOp)
-		_ = oldOp.Replace()
+		if oldOp.Status() == CANCELED && !oldOp.HasStarted() {
+			_ = oldOp.Cancel(Unknown)
+		}
 		oc.buryOperator(oldOp)
 	}
 	for _, oldOp := range removed {
@@ -729,7 +760,8 @@ func (oc *Controller) RemoveOperators(reasons ...CancelReasonType) {
 		cancelReason = reasons[0]
 	}
 	for _, op := range removed {
-		if op.Cancel(cancelReason) {
+		_ = op.Cancel(cancelReason)
+		if op.Status() == CANCELED {
 			log.Info("operator removed",
 				zap.Uint64("region-id", op.RegionID()),
 				zap.Duration("takes", op.RunningTime()),
@@ -759,7 +791,8 @@ func (oc *Controller) RemoveOperator(op *Operator, reasons ...CancelReasonType) 
 		cancelReason = reasons[0]
 	}
 	if removed {
-		if op.Cancel(cancelReason) {
+		_ = op.Cancel(cancelReason)
+		if op.Status() == CANCELED {
 			log.Info("operator removed",
 				zap.Uint64("region-id", op.RegionID()),
 				zap.Duration("takes", op.RunningTime()),
@@ -773,9 +806,13 @@ func (oc *Controller) RemoveOperator(op *Operator, reasons ...CancelReasonType) 
 func (oc *Controller) removeOperatorWithoutBury(op *Operator) bool {
 	regionID := op.RegionID()
 	oc.operatorsMu.Lock()
-	removed := oc.operators.CompareAndDelete(regionID, op)
+	current, exists := oc.operators.Load(regionID)
+	removed := exists && current == op
 	if removed {
-		oc.recordMergeTimeout(op)
+		failpoint.InjectCall("beforeRetireOperator", op)
+		_ = op.Cancel()
+		oc.recordMergeTimeout(regionID, op.GetRelatedMergeRegion(), op.Status())
+		oc.operators.Delete(regionID)
 	}
 	oc.operatorsMu.Unlock()
 

@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
@@ -1625,6 +1626,95 @@ func TestMergePairReplacement(t *testing.T) {
 			re.Empty(oc.GetOperators())
 			re.Zero(oc.OperatorCount(OpAdmin))
 		})
+	}
+}
+
+func TestMergeTimeoutDuringRetirement(t *testing.T) {
+	for _, action := range []string{"replace", "remove", "remove all", "merge admission"} {
+		for _, timeoutWins := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/timeout-wins=%t", action, timeoutWins), func(t *testing.T) {
+				re := require.New(t)
+				cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+				cluster.AddRegionStore(1, 2)
+				cluster.AddRegionStore(2, 2)
+				streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
+				defer streams.Close()
+				oc := NewController(t.Context(), cluster.GetBasicCluster(), cluster.GetSharedConfig(), streams)
+				peers := []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}}
+				source := core.NewRegionInfo(&metapb.Region{Id: 1, StartKey: []byte("a"), EndKey: []byte("b"),
+					RegionEpoch: &metapb.RegionEpoch{}, Peers: peers}, peers[0])
+				target := source.Clone(core.WithNewRegionID(2), core.WithStartKey([]byte("b")), core.WithEndKey([]byte("c")))
+				cluster.PutRegion(source)
+				cluster.PutRegion(target)
+				merge, err := CreateMergeRegionOperator("old-merge", cluster, source, target, OpMerge)
+				re.NoError(err)
+				re.True(oc.AddOperator(merge...))
+
+				observedStarted, timedOut := false, false
+				checkTimeout := func() {
+					observedStarted = merge[0].Status() == STARTED
+					merge[0].SetStatusReachTime(STARTED, time.Now().Add(-time.Minute-time.Second))
+					if timeoutWins {
+						// A timeout reader may already hold this operator pointer,
+						// even after removal has deleted its map entry.
+						timedOut = merge[0].CheckTimeout()
+					}
+				}
+				fp := "github.com/tikv/pd/pkg/schedule/operator/beforeRetireOperators"
+				if action == "remove" || action == "remove all" {
+					fp = "github.com/tikv/pd/pkg/schedule/operator/beforeRetireOperator"
+					re.NoError(failpoint.EnableCall(fp, func(op *Operator) {
+						if op == merge[0] {
+							checkTimeout()
+						}
+					}))
+				} else {
+					re.NoError(failpoint.EnableCall(fp, checkTimeout))
+				}
+				defer func() { re.NoError(failpoint.Disable(fp)) }()
+
+				switch action {
+				case "replace":
+					urgent := NewTestOperator(source.GetID(), source.GetRegionEpoch(), OpAdmin,
+						TransferLeader{FromStore: 1, ToStore: 2})
+					re.True(oc.AddOperator(urgent))
+					re.Same(urgent, oc.GetOperator(source.GetID()))
+					re.Nil(oc.GetOperator(target.GetID()))
+					re.Zero(oc.OperatorCount(OpMerge))
+				case "remove":
+					re.True(oc.RemoveOperator(merge[0], AdminStop))
+					re.Empty(oc.GetOperators())
+					re.Zero(oc.OperatorCount(OpMerge))
+				case "remove all":
+					oc.RemoveOperators(AdminStop)
+					re.Empty(oc.GetOperators())
+					re.Zero(oc.OperatorCount(OpMerge))
+				case "merge admission":
+					next, err := CreateMergeRegionOperator("replacement-merge", cluster, source, target, OpMerge)
+					re.NoError(err)
+					for _, op := range next {
+						op.SetPriorityLevel(constant.High)
+					}
+					re.Equal(!timeoutWins, oc.AddOperator(next...))
+					if timeoutWins {
+						// Rejection must not retire or unpublish the old pair.
+						re.Same(merge[0], oc.GetOperator(source.GetID()))
+						re.Same(merge[1], oc.GetOperator(target.GetID()))
+						re.Equal(STARTED, merge[1].Status())
+					}
+					re.Equal(uint64(2), oc.OperatorCount(OpMerge))
+				}
+				re.True(observedStarted, "the timeout must race with retirement of a running operator")
+				re.Equal(timeoutWins, timedOut)
+				re.Equal(timeoutWins, oc.IsMergeInCooldown(source.GetID()))
+				re.Equal(timeoutWins, oc.IsMergeInCooldown(target.GetID()))
+				if timeoutWins {
+					re.Equal(TIMEOUT, merge[0].Status())
+				} else {
+					re.False(merge[0].CheckTimeout(), "retirement must prevent a later timeout")
+				}
+			})
+		}
 	}
 }
 
