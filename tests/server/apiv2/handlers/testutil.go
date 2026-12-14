@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/stretchr/testify/require"
 
@@ -28,6 +29,7 @@ import (
 
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/apiv2/handlers"
 	"github.com/tikv/pd/tests"
@@ -81,38 +83,46 @@ func sendUpdateStateRequest(re *require.Assertions, server *tests.TestServer, na
 
 // MustCreateKeyspace creates a keyspace with HTTP API.
 func MustCreateKeyspace(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceParams) *keyspacepb.KeyspaceMeta {
-	data, err := json.Marshal(request)
-	re.NoError(err)
-	httpReq, err := http.NewRequest(http.MethodPost, server.GetAddr()+keyspacesPrefix, bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer resp.Body.Close()
-	re.Equal(http.StatusOK, resp.StatusCode)
-	data, err = io.ReadAll(resp.Body)
-	re.NoError(err)
-	meta := &handlers.KeyspaceMeta{}
-	re.NoError(json.Unmarshal(data, meta))
-	checkCreateRequest(re, request, meta.KeyspaceMeta)
-	return meta.KeyspaceMeta
+	meta := mustPostKeyspace(re, server, &handlers.CreateKeyspaceByIDParams{Name: request.Name, Config: request.Config})
+	checkCreateRequest(re, request, meta)
+	return meta
 }
 
 // MustCreateKeyspaceByID creates a keyspace with HTTP API.
 func MustCreateKeyspaceByID(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceByIDParams) *keyspacepb.KeyspaceMeta {
-	data, err := json.Marshal(request)
+	meta := mustPostKeyspace(re, server, request)
+	checkCreateByIDRequest(re, request, meta)
+	return meta
+}
+
+func mustPostKeyspace(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceByIDParams) *keyspacepb.KeyspaceMeta {
+	data, code, err := PostKeyspace(context.Background(), server, request)
 	re.NoError(err)
-	httpReq, err := http.NewRequest(http.MethodPost, server.GetAddr()+keyspacesPrefix+"/id", bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer resp.Body.Close()
-	re.Equal(http.StatusOK, resp.StatusCode)
-	data, err = io.ReadAll(resp.Body)
-	re.NoError(err)
-	meta := &handlers.KeyspaceMeta{}
-	re.NoError(json.Unmarshal(data, meta))
-	checkCreateByIDRequest(re, request, meta.KeyspaceMeta)
+	re.Equal(http.StatusOK, code, string(data))
+	var meta handlers.KeyspaceMeta
+	re.NoError(json.Unmarshal(data, &meta))
 	return meta.KeyspaceMeta
+}
+
+// PostKeyspace sends a create request to the endpoint selected by the optional ID.
+func PostKeyspace(ctx context.Context, server *tests.TestServer, request *handlers.CreateKeyspaceByIDParams) ([]byte, int, error) {
+	url := server.GetAddr() + keyspacesPrefix
+	var params any = &handlers.CreateKeyspaceParams{Name: request.Name, Config: request.Config}
+	if request.ID != nil {
+		url += "/id"
+		params = request
+	}
+	data, err := json.Marshal(params)
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := apiutil.PostJSONWithContext(ctx, tests.TestDialClient, url, data)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	data, err = io.ReadAll(resp.Body)
+	return data, resp.StatusCode, err
 }
 
 // checkCreateRequest verifies a keyspace meta matches a create request.
@@ -322,9 +332,22 @@ func MustFinishSplitKeyspaceGroup(re *require.Assertions, server *tests.TestServ
 		if err != nil {
 			return false
 		}
-		if resp.StatusCode == http.StatusServiceUnavailable ||
-			resp.StatusCode == http.StatusInternalServerError {
+		if resp.StatusCode == http.StatusServiceUnavailable {
 			return false
+		}
+		if resp.StatusCode == http.StatusInternalServerError {
+			if !strings.Contains(string(data), "ErrKeyspaceGroupNotInSplit") {
+				return false
+			}
+			// A TSO server can finish the split after this test observes that the
+			// target group is ready but before this request reaches PD. Treat that
+			// race as success only after verifying the intended final state.
+			manager := server.GetServer().GetKeyspaceGroupManager()
+			if manager == nil {
+				return false
+			}
+			group, err := manager.GetKeyspaceGroupByID(id)
+			return err == nil && group != nil && !group.IsSplitting()
 		}
 		re.Equal(http.StatusOK, resp.StatusCode, string(data))
 		return true

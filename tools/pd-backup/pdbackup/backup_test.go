@@ -51,7 +51,7 @@ var (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 type backupTestSuite struct {
@@ -69,6 +69,7 @@ func TestBackupTestSuite(t *testing.T) {
 	defer clean()
 
 	server, serverConfig := setupServer()
+	defer server.Close()
 	testSuite := &backupTestSuite{
 		etcd:         servers[0],
 		etcdClient:   etcdClient,
@@ -168,9 +169,11 @@ func (s *backupTestSuite) TestGetBackupInfo() {
 	}
 	re.Equal(expected, actual)
 
-	tmpFile, err := os.CreateTemp("", "pd_tests")
+	tmpFile, err := os.CreateTemp(s.T().TempDir(), "pd_tests")
 	re.NoError(err)
-	defer os.RemoveAll(tmpFile.Name())
+	s.T().Cleanup(func() {
+		re.NoError(tmpFile.Close())
+	})
 
 	re.NoError(OutputToFile(actual, tmpFile))
 	_, err = tmpFile.Seek(0, 0)
