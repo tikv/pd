@@ -16,6 +16,7 @@ package keyspace
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"google.golang.org/grpc"
@@ -54,8 +55,9 @@ func (suite *keyspaceTestSuite) TestWatchKeyspacesCancellation() {
 		if mode == "client" {
 			attempts = 3
 		}
-		for range attempts {
+		for attempt := range attempts {
 			ctx, cancel := context.WithCancel(suite.T().Context())
+			defer cancel()
 			stream := &keyspaceWatchStream{ctx: ctx, snapshot: make(chan struct{}, 1)}
 			result := make(chan error, 1)
 			if mode == "initial load" {
@@ -68,6 +70,18 @@ func (suite *keyspaceTestSuite) TestWatchKeyspacesCancellation() {
 				case <-time.After(5 * time.Second):
 					cancel()
 					re.FailNow("initial keyspace snapshot was not sent", mode)
+				}
+				// The snapshot is sent before initial loading finishes. An update
+				// proves the watch loop is running before cancellation.
+				_, err := suite.manager.CreateKeyspace(&keyspacepkg.CreateKeyspaceRequest{
+					Name: fmt.Sprintf("watch_%s_%d", mode, attempt),
+				})
+				re.NoError(err)
+				select {
+				case <-stream.snapshot:
+				case <-time.After(5 * time.Second):
+					cancel()
+					re.FailNow("keyspace watch did not observe an update", mode)
 				}
 			}
 			if mode == "server" {
