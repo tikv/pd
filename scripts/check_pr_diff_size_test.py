@@ -203,7 +203,19 @@ class PRDiffSizeGitTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.repo = Path(tmp.name)
+        root = Path(tmp.name)
+        self.repo = root / "repo"
+        home = root / "home"
+        xdg_config = root / "xdg"
+        for directory in (self.repo, home, xdg_config):
+            directory.mkdir()
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.env.update(
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            HOME=str(home),
+            XDG_CONFIG_HOME=str(xdg_config),
+        )
         self.git("init", "--quiet")
         self.git("symbolic-ref", "HEAD", "refs/heads/master")
         self.git("config", "user.name", "Diff Size Test")
@@ -212,10 +224,12 @@ class PRDiffSizeGitTest(unittest.TestCase):
         self.git("config", "core.quotePath", "true")
         self.git("config", "diff.renames", "true")
 
-    def git(self, *args, check=True):
+    def git(self, *args, check=True, input_bytes=None):
         return subprocess.run(
             ["git", *args],
             cwd=str(self.repo),
+            env=self.env,
+            input=input_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=check,
@@ -224,28 +238,34 @@ class PRDiffSizeGitTest(unittest.TestCase):
     def test_growing_oversized_renamed_test_file(self):
         old_path = self.repo / "dir/sub/file_test.go"
         old_path.parent.mkdir(parents=True)
-        old_path.write_bytes(b"original test line\n" * 1600)
+        original = b"original test line\n" * 1600
+        old_path.write_bytes(original)
         self.git("add", ".")
         self.git("commit", "--quiet", "-m", "Add original test")
 
+        extended = original + b"new test line\n" * 149 + b"last test line"
+        blob = self.git("hash-object", "-w", "--stdin", input_bytes=extended).stdout.strip()
+        # Force ASCII stdout even on Python versions that default to UTF-8 in the C locale.
+        env = dict(self.env, LC_ALL="C", PYTHONIOENCODING="ascii")
         for destination in (b"dir/caf\xc3\xa9 suite_test.go", b"dir/raw\xff suite_test.go"):
             with self.subTest(destination=destination):
-                self.git("checkout", "--quiet", "--detach", "master")
-                new_path = self.repo / os.fsdecode(destination)
-                old_path.rename(new_path)
-                with new_path.open("ab") as test_file:
-                    test_file.write(b"new test line\n" * 149 + b"last test line")
-                self.git("add", "-A")
-                self.git("commit", "--quiet", "-m", "Move and extend test")
+                # Some filesystems cannot represent the raw destination bytes.
+                self.git("read-tree", "--empty")
+                entry = b"100644 " + blob + b"\t" + destination + b"\0"
+                self.git("update-index", "-z", "--index-info", input_bytes=entry)
+                tree = self.git("write-tree").stdout.strip()
+                commit = self.git("commit-tree", tree, "-p", "master", "-m", "Move and extend test").stdout.strip()
+                self.git("update-ref", "--no-deref", "HEAD", commit)
 
                 result = subprocess.run(
                     [str(SCRIPT)],
                     cwd=str(self.repo),
+                    env=env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-                report = result.stdout.decode("utf-8")
                 self.assertEqual(result.returncode, 0, result.stderr)
+                report = result.stdout.decode("utf-8")
                 self.assertIn("WARNING: Growing oversized test files.", report)
                 display_path = destination.decode("utf-8", errors="backslashreplace")
                 self.assertIn(f"- {display_path!r} (+150/-0, 1750 lines)", report)
@@ -259,6 +279,7 @@ class PRDiffSizeGitTest(unittest.TestCase):
         result = subprocess.run(
             [str(SCRIPT), "--base", "nonexistent-ref"],
             cwd=str(self.repo),
+            env=self.env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )

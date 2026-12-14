@@ -162,7 +162,12 @@ def main(argv=None) -> int:
         report = analyze(parse_numstat(diff.stdout), line_counter)
     except ValueError as error:
         parser.error(str(error))
-    print(report)
+    stdout_buffer = getattr(sys.stdout, "buffer", None)
+    if stdout_buffer is None:
+        print(report)
+    else:
+        stdout_buffer.write((report + "\n").encode("utf-8"))
+        stdout_buffer.flush()
     return 0
 
 
