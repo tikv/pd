@@ -147,53 +147,22 @@ func (c *innerClient) disableRouterClient() {
 }
 
 func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
-	if newMode != pdpb.ServiceMode_PD_SVC_MODE && newMode != pdpb.ServiceMode_API_SVC_MODE {
-		log.Warn("[pd] intend to switch to unknown service mode, just return")
+	c.Lock()
+	defer c.Unlock()
+	if newMode == c.serviceMode {
 		return
 	}
-	c.Lock()
-	if c.serviceMode != newMode {
-		c.serviceMode = newMode
-		if c.tsoSvcDiscovery == nil && c.hasMatchingTSOClientLocked(newMode) {
-			c.tsoClient.ResetStreams()
-		}
-		log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
-	}
+	c.resetTSOClientLocked(newMode)
 	c.resetResourceManagerDiscoveryLocked(newMode)
-	matches := c.hasMatchingTSOClientLocked(newMode)
-	c.Unlock()
-	if matches {
-		return
-	}
-
-	// Discovery can retry for several minutes. Keep the current TSO client until it succeeds.
-	newTSOCli, newTSOSvcDiscovery := c.newTSOClient(newMode)
-	if newTSOCli == nil {
-		return
-	}
-	c.Lock()
-	if c.ctx.Err() == nil && c.serviceMode == newMode && !c.hasMatchingTSOClientLocked(newMode) {
-		c.replaceTSOClientLocked(newTSOCli, newTSOSvcDiscovery)
-		c.Unlock()
-		return
-	}
-	c.Unlock()
-
-	newTSOCli.Close()
-	if newTSOSvcDiscovery != nil {
-		newTSOSvcDiscovery.Close()
-	}
+	c.serviceMode = newMode
+	log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 }
 
-func (c *innerClient) hasMatchingTSOClientLocked(mode pdpb.ServiceMode) bool {
-	wantDirectTSO := mode == pdpb.ServiceMode_API_SVC_MODE && !c.option.UseTSOServerProxy
-	return c.tsoClient != nil && (c.tsoSvcDiscovery != nil) == wantDirectTSO
-}
-
-func (c *innerClient) newTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceDiscovery) {
+// Reset a new TSO client.
+func (c *innerClient) resetTSOClientLocked(mode pdpb.ServiceMode) {
 	// `UseTSOServerProxy` is intended to force using PD as the TSO provider,
 	// but should not block other components (e.g. RM) from switching service mode.
-	if c.option.UseTSOServerProxy && mode == pdpb.ServiceMode_API_SVC_MODE {
+	if c.option.UseTSOServerProxy {
 		mode = pdpb.ServiceMode_PD_SVC_MODE
 	}
 	// Re-create a new TSO client.
@@ -218,19 +187,14 @@ func (c *innerClient) newTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceD
 			log.Error("[pd] failed to initialize tso service discovery",
 				zap.Strings("svr-urls", c.svrUrls),
 				zap.Error(err))
-			newTSOCli.Close()
-			newTSOSvcDiscovery.Close()
-			return nil, nil
+			return
 		}
 		log.Info("[pd] tso provider changed to tso server")
+	case pdpb.ServiceMode_UNKNOWN_SVC_MODE:
+		log.Warn("[pd] intend to switch to unknown service mode, just return")
+		return
 	}
-	if newTSOCli != nil {
-		newTSOCli.Setup()
-	}
-	return newTSOCli, newTSOSvcDiscovery
-}
-
-func (c *innerClient) replaceTSOClientLocked(newTSOCli *tso.Cli, newTSOSvcDiscovery sd.ServiceDiscovery) {
+	newTSOCli.Setup()
 	// Replace the old TSO client.
 	oldTSOClient := c.tsoClient
 	c.tsoClient = newTSOCli
@@ -255,13 +219,13 @@ func (c *innerClient) resetResourceManagerDiscoveryLocked(mode pdpb.ServiceMode)
 		}
 		c.resourceManagerDiscovery.Store(nil)
 	case pdpb.ServiceMode_API_SVC_MODE:
-		if c.resourceManagerDiscovery.Load() != nil {
-			return
-		}
 		rmDiscovery := sd.NewResourceManagerDiscovery(
 			c.ctx, c.serviceDiscovery.GetClusterID(), c, c.tlsCfg, c.option, c.scheduleUpdateTokenConnection)
 		c.resourceManagerDiscovery.Store(rmDiscovery)
 		rmDiscovery.Init()
+	case pdpb.ServiceMode_UNKNOWN_SVC_MODE:
+		log.Warn("[pd] intend to switch to unknown service mode, just return")
+		return
 	}
 }
 
@@ -291,7 +255,7 @@ func (c *innerClient) scheduleUpdateTokenConnection(string) error {
 // reconnect is scheduled. When a standalone resource-manager connection is
 // in use the token target is unchanged, so neither is done. It reads the
 // lock-free RM discovery pointer so it is safe to run while the caller
-// holds the service-mode write lock (ResetTSOClient -> TSO Setup ->
+// holds the service-mode write lock (setServiceMode -> TSO Setup ->
 // CheckMemberChanged -> switchLeader).
 func (c *innerClient) onPDLeaderChanged(string) error {
 	rmDiscovery := c.resourceManagerDiscovery.Load()
@@ -316,13 +280,26 @@ func (c *innerClient) cancelTokenConnection() {
 	c.tokenConnectionMu.Unlock()
 }
 
-func (c *innerClient) getTSOClient() (*tso.Cli, bool) {
+type tsoProvider int
+
+const (
+	tsoProviderPD tsoProvider = iota
+	tsoProviderTSOServer
+)
+
+func (c *innerClient) getTSOProvider() tsoProvider {
 	c.RLock()
 	defer c.RUnlock()
-	if !c.hasMatchingTSOClientLocked(c.serviceMode) {
-		return nil, c.tsoClient != nil
+	if c.tsoSvcDiscovery != nil {
+		return tsoProviderTSOServer
 	}
-	return c.tsoClient, false
+	return tsoProviderPD
+}
+
+func (c *innerClient) getTSOClient() *tso.Cli {
+	c.RLock()
+	defer c.RUnlock()
+	return c.tsoClient
 }
 
 func (c *innerClient) close() {
@@ -454,18 +431,10 @@ func (c *innerClient) dispatchTSORequestWithRetry(ctx context.Context) tso.TSFut
 		if i > 0 {
 			time.Sleep(dispatchRetryDelay)
 		}
-		if closeErr := c.ctx.Err(); closeErr != nil {
-			err = closeErr
-			break
-		}
 		// Get the tsoClient each time, as it may be initialized or switched during the process.
-		tsoClient, modeMismatch := c.getTSOClient()
-		if modeMismatch {
-			err = errs.ErrClientGetTSO.Wrap(errTSOClientModeMismatch).FastGenByArgs(errTSOClientModeMismatch)
-			break
-		}
+		tsoClient := c.getTSOClient()
 		if tsoClient == nil {
-			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil or does not match the service mode")
+			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil")
 			continue
 		}
 		req, retryable, err = dispatchTSOAttempt(ctx, tsoClient, req)
@@ -498,17 +467,15 @@ func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func(
 	if err := c.ctx.Err(); err != nil {
 		return 0, 0, false, errors.WithStack(err)
 	}
-	// Mode switches discover and set up TSO clients outside the write lock.
-	// Retry if the lock is busy, for example during replacement or ResetTSOClient.
+	// Mode switching holds the write lock during discovery and setup. Do not wait for it here.
 	if !c.TryRLock() {
-		return 0, 0, true, nil
-	}
-	if !c.hasMatchingTSOClientLocked(c.serviceMode) {
-		c.RUnlock()
 		return 0, 0, true, nil
 	}
 	cli := c.tsoClient
 	c.RUnlock()
+	if cli == nil {
+		return 0, 0, true, nil
+	}
 	failpoint.InjectCall("beforeRedispatchTSORequest", ctx)
 	onDispatch()
 	req, dispatchRetryable, dispatchErr := dispatchTSOAttempt(ctx, cli, nil)
