@@ -456,11 +456,15 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 	defer client.Close()
 	utils.WaitForTSOServiceAvailable(ctx, re, client)
 
-	checkRecovery := func(changePrimary func()) {
+	checkRecovery := func(changePrimary func(), observeAfterDeadline bool) {
 		// Stop between calls instead of canceling an in-flight GetTS, whose request
 		// may be put back to the pool while the dispatcher still holds it.
 		var stopped atomic.Bool
-		successes := make(chan time.Time, 1)
+		var recovery struct {
+			sync.Mutex
+			readyAt, succeededAt time.Time
+		}
+		successes := make(chan struct{}, 1)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -468,16 +472,23 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 				if _, _, err := client.GetTS(ctx); err != nil {
 					continue
 				}
+				succeededAt := time.Now()
+				recovery.Lock()
+				if !recovery.readyAt.IsZero() && !succeededAt.Before(recovery.readyAt) && recovery.succeededAt.IsZero() {
+					recovery.succeededAt = succeededAt
+				}
+				recovery.Unlock()
 				select {
-				case successes <- time.Now():
+				case successes <- struct{}{}:
 				default:
 				}
 			}
 		}()
-		defer func() {
+		stop := func() {
 			stopped.Store(true)
 			<-done
-		}()
+		}
+		defer stop()
 		select {
 		case <-successes:
 		case <-time.After(10 * time.Second):
@@ -496,32 +507,48 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 		// the client recovery budget only once the new primary can serve requests.
 		// Keep issuing GetTS throughout the change so recovery still starts while
 		// no primary is available, exercising the leader-change retry notification.
+		recovery.Lock()
 		readyAt := time.Now()
+		recovery.readyAt = readyAt
+		recovery.Unlock()
 		timer := time.NewTimer(400 * time.Millisecond)
 		defer timer.Stop()
+		if observeAfterDeadline {
+			// Exercise delayed observation while keeping the worker's 400ms bound.
+			<-timer.C
+			timer.Reset(0)
+		}
 		for {
+			timedOut := false
 			select {
-			case succeededAt := <-successes:
-				if succeededAt.Before(readyAt) {
-					continue
-				}
+			case <-successes:
+			case <-timer.C:
+				// Join a request that may have finished before the observer resumed.
+				stop()
+				timedOut = true
+			}
+			recovery.Lock()
+			succeededAt := recovery.succeededAt
+			recovery.Unlock()
+			if !succeededAt.IsZero() {
 				re.Less(succeededAt.Sub(readyAt), 400*time.Millisecond)
 				return
-			case <-timer.C:
+			}
+			if timedOut {
 				re.FailNow("GetTS does not recover within 400ms after the new primary is serving")
 			}
 		}
 	}
-	for range 3 {
+	for i := range 3 {
 		checkRecovery(func() {
 			re.NoError(tc.ResignPrimary(keyspaceID, constant.DefaultKeyspaceGroupID))
-		})
+		}, i == 0)
 	}
 	// Shut down the primary as a rolling upgrade does, leaving the last server as the primary.
 	for range 2 {
 		checkRecovery(func() {
 			tc.DestroyServer(tc.GetPrimaryServer(keyspaceID, constant.DefaultKeyspaceGroupID).GetAddr())
-		})
+		}, false)
 	}
 }
 
