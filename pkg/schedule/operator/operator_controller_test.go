@@ -1528,6 +1528,106 @@ func TestMergeTimeoutAfterAdmission(t *testing.T) {
 	}
 }
 
+func TestMergePairAdmission(t *testing.T) {
+	for _, waiting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("waiting=%t", waiting), func(t *testing.T) {
+			re := require.New(t)
+			cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+			cluster.AddRegionStore(1, 3)
+			streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
+			defer streams.Close()
+			oc := NewController(t.Context(), cluster.GetBasicCluster(), cluster.GetSharedConfig(), streams)
+			peer := &metapb.Peer{Id: 1, StoreId: 1}
+			left := core.NewRegionInfo(&metapb.Region{Id: 1, StartKey: []byte("a"), EndKey: []byte("b"),
+				RegionEpoch: &metapb.RegionEpoch{}, Peers: []*metapb.Peer{peer}}, peer)
+			middle := left.Clone(core.WithNewRegionID(2), core.WithStartKey([]byte("b")), core.WithEndKey([]byte("c")))
+			right := left.Clone(core.WithNewRegionID(3), core.WithStartKey([]byte("c")), core.WithEndKey([]byte("d")))
+			for _, region := range []*core.RegionInfo{left, middle, right} {
+				cluster.PutRegion(region)
+			}
+			old, err := CreateMergeRegionOperator("old-merge", cluster, left, middle, OpMerge)
+			re.NoError(err)
+			retry, err := CreateMergeRegionOperator("delayed-merge", cluster, right, middle, OpMerge)
+			re.NoError(err)
+
+			installed := false
+			before := "github.com/tikv/pd/pkg/schedule/operator/beforePublishOperators"
+			re.NoError(failpoint.EnableCall(before, func() {
+				if !installed {
+					installed = true
+					// Install a conflicting pair after preliminary admission.
+					re.True(oc.AddOperator(old...))
+					old[0].SetStatusReachTime(STARTED, time.Now().Add(-time.Minute-time.Second))
+				}
+			}))
+			defer func() { re.NoError(failpoint.Disable(before)) }()
+			after := "github.com/tikv/pd/pkg/schedule/operator/afterPublishOperator"
+			re.NoError(failpoint.EnableCall(after, func() {
+				if oc.GetOperator(right.GetID()) == retry[0] {
+					// Per-operator publication used to leave the active half
+					// installed when this timeout rejected the passive half.
+					oc.Dispatch(left, DispatchFromNotifierQueue, func(uint64) {})
+				}
+			}))
+			defer func() { re.NoError(failpoint.Disable(after)) }()
+			if waiting {
+				re.Equal(2, oc.AddWaitingOperator(retry...))
+			} else {
+				re.False(oc.AddOperator(retry...))
+			}
+			re.True(installed)
+			re.Nil(oc.GetOperator(right.GetID()))
+			for _, op := range retry {
+				re.Equal(CANCELED, op.Status())
+			}
+			re.Same(old[0], oc.GetOperator(left.GetID()))
+			re.Same(old[1], oc.GetOperator(middle.GetID()))
+			re.Equal(uint64(2), oc.OperatorCount(OpMerge))
+			re.Equal(1, streams.MsgLength(), "a rejected pair must not dispatch a merge command")
+		})
+	}
+}
+
+func TestMergePairReplacement(t *testing.T) {
+	for _, sameSource := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same-source=%t", sameSource), func(t *testing.T) {
+			re := require.New(t)
+			cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+			cluster.AddRegionStore(1, 3)
+			streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
+			defer streams.Close()
+			oc := NewController(t.Context(), cluster.GetBasicCluster(), cluster.GetSharedConfig(), streams)
+			peer := &metapb.Peer{Id: 1, StoreId: 1}
+			left := core.NewRegionInfo(&metapb.Region{Id: 1, StartKey: []byte("a"), EndKey: []byte("b"),
+				RegionEpoch: &metapb.RegionEpoch{}, Peers: []*metapb.Peer{peer}}, peer)
+			middle := left.Clone(core.WithNewRegionID(2), core.WithStartKey([]byte("b")), core.WithEndKey([]byte("c")))
+			right := left.Clone(core.WithNewRegionID(3), core.WithStartKey([]byte("c")), core.WithEndKey([]byte("d")))
+			for _, region := range []*core.RegionInfo{left, middle, right} {
+				cluster.PutRegion(region)
+			}
+			old, err := CreateMergeRegionOperator("old-merge", cluster, left, middle, OpMerge)
+			re.NoError(err)
+			re.True(oc.AddOperator(old...))
+			source := right
+			if sameSource {
+				source = left
+			}
+			replacement, err := CreateMergeRegionOperator("admin-merge", cluster, source, middle, OpAdmin)
+			re.NoError(err)
+			re.True(oc.AddOperator(replacement...))
+			for _, op := range replacement {
+				re.Same(op, oc.GetOperator(op.RegionID()))
+				re.Equal(STARTED, op.Status())
+			}
+			re.Zero(oc.OperatorCount(OpMerge))
+			re.Equal(uint64(2), oc.OperatorCount(OpAdmin))
+			re.True(oc.RemoveOperator(replacement[0]))
+			re.Empty(oc.GetOperators())
+			re.Zero(oc.OperatorCount(OpAdmin))
+		})
+	}
+}
+
 func TestMergeTimeoutReplacementCooldown(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()

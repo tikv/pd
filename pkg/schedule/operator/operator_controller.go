@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -417,12 +418,7 @@ func (oc *Controller) AddOperator(ops ...*Operator) bool {
 		}
 		return false
 	}
-	for _, op := range ops {
-		if !oc.addOperatorInner(op) {
-			return false
-		}
-	}
-	return true
+	return oc.addOperatorInner(ops...)
 }
 
 // PromoteWaitingOperator promotes operators from waiting operators.
@@ -459,11 +455,7 @@ func (oc *Controller) PromoteWaitingOperator() {
 		break
 	}
 
-	for _, op := range ops {
-		if !oc.addOperatorInner(op) {
-			break
-		}
-	}
+	oc.addOperatorInner(ops...)
 }
 
 // checkAddOperator checks if the operator can be added.
@@ -558,26 +550,51 @@ func isHigherPriorityOperator(new, old *Operator) bool {
 	return new.GetPriorityLevel() > old.GetPriorityLevel()
 }
 
-func (oc *Controller) publishOperator(op *Operator) (*Operator, CancelReasonType) {
+func (oc *Controller) publishOperators(ops []*Operator) (replaced, removed []*Operator, reason CancelReasonType) {
 	oc.operatorsMu.Lock()
 	defer oc.operatorsMu.Unlock()
 
-	var oldOp *Operator
-	if old, ok := oc.operators.Load(op.RegionID()); ok {
-		oldOp = old.(*Operator)
-		if !isHigherPriorityOperator(op, oldOp) {
-			return oldOp, AlreadyExist
+	for _, op := range ops {
+		if old, ok := oc.operators.Load(op.RegionID()); ok {
+			oldOp := old.(*Operator)
+			if !isHigherPriorityOperator(op, oldOp) {
+				return nil, nil, AlreadyExist
+			}
+			replaced = append(replaced, oldOp)
 		}
+	}
+	// Capture old merge partners before publishing replacements. Looking them
+	// up afterward could remove an operator from the newly published pair.
+	for _, oldOp := range replaced {
 		oc.recordMergeTimeout(oldOp)
+		if !oldOp.HasRelatedMergeRegion() {
+			continue
+		}
+		related := oc.GetOperator(oldOp.GetRelatedMergeRegion())
+		if related == nil || related.GetRelatedMergeRegion() != oldOp.RegionID() ||
+			slices.ContainsFunc(ops, func(op *Operator) bool { return op.RegionID() == related.RegionID() }) ||
+			slices.Contains(removed, related) {
+			continue
+		}
+		oc.recordMergeTimeout(related)
+		removed = append(removed, related)
 	}
 	// Preliminary admission may have passed before a concurrent timeout.
-	// Recheck both regions while publication and timeout removal are serialized.
-	if op.SchedulerKind() != OpAdmin && op.HasRelatedMergeRegion() &&
-		(oc.IsMergeInCooldown(op.RegionID()) || oc.IsMergeInCooldown(op.GetRelatedMergeRegion())) {
-		return oldOp, MergeInCooldown
+	// Validate the whole pair before publishing either half.
+	for _, op := range ops {
+		if op.SchedulerKind() != OpAdmin && op.HasRelatedMergeRegion() &&
+			(oc.IsMergeInCooldown(op.RegionID()) || oc.IsMergeInCooldown(op.GetRelatedMergeRegion())) {
+			return nil, nil, MergeInCooldown
+		}
 	}
-	oc.operators.Store(op.RegionID(), op)
-	return oldOp, ""
+	for _, op := range removed {
+		oc.operators.Delete(op.RegionID())
+	}
+	for _, op := range ops {
+		oc.operators.Store(op.RegionID(), op)
+		oc.counts.inc(op.SchedulerKind())
+	}
+	return replaced, removed, ""
 }
 
 // recordMergeTimeout is called with operatorsMu held before a timed-out merge
@@ -589,34 +606,46 @@ func (oc *Controller) recordMergeTimeout(op *Operator) {
 	}
 }
 
-func (oc *Controller) addOperatorInner(op *Operator) bool {
-	regionID := op.RegionID()
-
-	oldOp, reason := oc.publishOperator(op)
+func (oc *Controller) addOperatorInner(ops ...*Operator) bool {
+	failpoint.InjectCall("beforePublishOperators")
+	replaced, removed, reason := oc.publishOperators(ops)
 	if reason != "" {
-		log.Debug("cancel add operator",
-			zap.Uint64("region-id", regionID),
-			zap.String("reason", string(reason)),
-			zap.Reflect("old", oldOp),
-			zap.Reflect("new", op))
-		_ = op.Cancel(reason)
-		oc.buryOperator(op)
-		operatorCounter.WithLabelValues(op.Desc(), "redundant").Inc()
+		for _, op := range ops {
+			log.Debug("cancel add operator",
+				zap.Uint64("region-id", op.RegionID()),
+				zap.String("reason", string(reason)),
+				zap.Reflect("new", op))
+			_ = op.Cancel(reason)
+			oc.buryOperator(op)
+			operatorCounter.WithLabelValues(op.Desc(), "redundant").Inc()
+		}
 		return false
 	}
-	if oldOp != nil {
+	for _, oldOp := range replaced {
 		oc.counts.dec(oldOp.SchedulerKind())
 		oc.ack(oldOp)
-		if oldOp.HasRelatedMergeRegion() {
-			oc.removeRelatedMergeOperator(oldOp)
-		}
 		_ = oldOp.Replace()
 		oc.buryOperator(oldOp)
 	}
+	for _, oldOp := range removed {
+		oc.counts.dec(oldOp.SchedulerKind())
+		operatorCounter.WithLabelValues(oldOp.Desc(), "remove").Inc()
+		oc.ack(oldOp)
+		_ = oldOp.Cancel(RelatedMergeRegion)
+		oc.buryOperator(oldOp)
+	}
+	for _, op := range ops {
+		if !oc.startOperator(op) {
+			return false
+		}
+	}
+	return true
+}
 
+func (oc *Controller) startOperator(op *Operator) bool {
+	regionID := op.RegionID()
 	failpoint.InjectCall("afterPublishOperator")
 
-	oc.counts.inc(op.SchedulerKind())
 	// Now start the operator after successfully adding it to the map
 	if !op.Start() {
 		_ = oc.removeOperatorWithoutBury(op)
