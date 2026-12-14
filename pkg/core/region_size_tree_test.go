@@ -30,11 +30,7 @@ func TestRegionSizeTreeMetrics(t *testing.T) {
 	regions := NewRegionsInfo()
 	tree := newRegionSizeTree(context.Background(), regions)
 	regions.sizeTree.Store(tree)
-	t.Cleanup(func() {
-		regions.sizeTree.Store(nil)
-		tree.cancel()
-		resetRegionSizeTreeMetrics()
-	})
+	t.Cleanup(regions.StopRegionSizeTree)
 
 	tree.notify(1, 2)
 	tree.pendingMu.Lock()
@@ -52,6 +48,10 @@ func TestRegionSizeTreeMetrics(t *testing.T) {
 	regions.CollectRegionSizeTreeMetrics()
 	require.Zero(t, testutil.ToFloat64(regionSizeTreePendingGauge))
 	require.Zero(t, testutil.ToFloat64(regionSizeTreeOldestPendingDurationGauge))
+
+	regions.StopRegionSizeTree()
+	regions.CollectRegionSizeTreeMetrics()
+	require.Zero(t, testutil.ToFloat64(regionSizeTreeReadyGauge))
 }
 
 func TestRegionSizeTreeIsNotReadyAfterContextCanceled(t *testing.T) {
@@ -80,7 +80,9 @@ func TestRegionSizeTreeRebuildsAndScansInBatches(t *testing.T) {
 	regionCount := ScanRegionLimit + 2
 	for i := range regionCount {
 		endKey := fmt.Sprintf("%04d", i+1)
-		if i == regionCount-1 {
+		if i == 0 {
+			endKey = "0000m"
+		} else if i == regionCount-1 {
 			endKey = ""
 		}
 		regions.PutRegion(newRegionSizeTreeTestRegion(
@@ -100,19 +102,20 @@ func TestRegionSizeTreeRebuildsAndScansInBatches(t *testing.T) {
 		[]byte("0000"), []byte("9999"),
 	))
 
-	// Placement-rule split keys produce single-ended ranges. Verify both forms
-	// across the scan limit through the public size-tree query path.
 	for _, keyRange := range []struct {
 		name     string
 		startKey []byte
 		endKey   []byte
+		want     int64
 	}{
-		{name: "prefix", endKey: []byte("1001")},
-		{name: "suffix", startKey: []byte("0001")},
+		{name: "prefix", endKey: []byte("1001"), want: ScanRegionLimit + 1},
+		{name: "suffix", startKey: []byte("0001"), want: ScanRegionLimit + 1},
+		{name: "start inside region", startKey: []byte("0000a"), endKey: []byte("0002"), want: 2},
+		{name: "start in gap", startKey: []byte("0000z"), endKey: []byte("0002"), want: 1},
 	} {
 		t.Run(keyRange.name, func(t *testing.T) {
 			rootSize := regions.GetRegionSizeByRange(keyRange.startKey, keyRange.endKey)
-			require.Equal(t, int64(ScanRegionLimit+1), rootSize)
+			require.Equal(t, keyRange.want, rootSize)
 			require.Equal(t, rootSize, getRegionSizeFromReadyTree(
 				t, regions, keyRange.startKey, keyRange.endKey,
 			))
@@ -120,6 +123,15 @@ func TestRegionSizeTreeRebuildsAndScansInBatches(t *testing.T) {
 	}
 	regions.StopRegionSizeTree()
 	require.Nil(t, regions.sizeTree.Load())
+
+	t.Run("empty tree", func(t *testing.T) {
+		empty := NewRegionsInfo()
+		startRegionSizeTreeForTest(t, empty)
+		startKey, endKey := []byte("0000"), []byte("0002")
+		rootSize := empty.GetRegionSizeByRange(startKey, endKey)
+		require.Zero(t, rootSize)
+		require.Equal(t, rootSize, getRegionSizeFromReadyTree(t, empty, startKey, endKey))
+	})
 }
 
 func TestRegionSizeTreeResetInvalidatesLockedQuery(t *testing.T) {

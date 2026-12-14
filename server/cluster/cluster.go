@@ -556,7 +556,6 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	c.checkSchedulingService()
 	checkSchedulingDuration := time.Since(checkSchedulingStart)
 	log.Info("check scheduling service completed", zap.Duration("cost", checkSchedulingDuration))
-	c.StartRegionSizeTree(c.ctx)
 	backgroundJobsStart := time.Now()
 	c.wg.Add(11)
 	go c.runServiceCheckJob()
@@ -2256,6 +2255,7 @@ func (c *RaftCluster) getPreparingRegionSize(startKey, endKey []byte) regionSize
 			available: true,
 		}
 	}
+	c.StartRegionSizeTree(c.ctx)
 	if size, ready := c.GetRegionSizeByRangeFromSizeTree(startKey, endKey); ready {
 		return regionSizeCacheValue{size: size, available: true}
 	}
@@ -2268,19 +2268,24 @@ func (c *RaftCluster) checkStores() {
 	var (
 		offlineStores []*metapb.Store
 		upStoreCount  int
+		keepSizeTree  bool
 		stores        = c.GetStores()
 	)
 	regionSizes := newRegionSizeCacheWithResult(c.getPreparingRegionSize)
 
 	for _, store := range stores {
 		storeID := store.GetID()
-		isInUp, isInOffline := c.checkStore(storeID, regionSizes)
+		isInUp, isInOffline, needPreparingThreshold := c.checkStore(storeID, regionSizes)
+		keepSizeTree = keepSizeTree || needPreparingThreshold
 		if isInUp {
 			upStoreCount++
 		}
 		if isInOffline {
 			offlineStores = append(offlineStores, store.GetMeta())
 		}
+	}
+	if !keepSizeTree || !c.opt.IsPlacementRulesEnabled() || len(c.ruleManager.GetSplitKeys(nil, nil)) == 0 {
+		c.StopRegionSizeTree()
 	}
 
 	// When placement rules feature is enabled. It is hard to determine required replica count precisely.
@@ -2294,14 +2299,14 @@ func (c *RaftCluster) checkStores() {
 func (c *RaftCluster) checkStore(
 	storeID uint64,
 	regionSizes regionSizeCache,
-) (isInUp, isInOffline bool) {
+) (isInUp, isInOffline, needPreparingThreshold bool) {
 	c.storeStateLock.Lock(uint32(storeID))
 	defer c.storeStateLock.Unlock(uint32(storeID))
 
 	store := c.GetStore(storeID)
 	if store == nil {
 		log.Warn("store not found when checking, may be deleted", zap.Uint64("store-id", storeID))
-		return false, false
+		return false, false, false
 	}
 
 	var (
@@ -2311,17 +2316,21 @@ func (c *RaftCluster) checkStore(
 	)
 	switch store.GetNodeState() {
 	case metapb.NodeState_Preparing:
-		readyToServe := store.GetUptime() >= c.opt.GetMaxStorePreparingTime() ||
+		skipThreshold := store.GetUptime() >= c.opt.GetMaxStorePreparingTime() ||
 			c.GetTotalRegionCount() < core.InitClusterRegionThreshold
-		if !readyToServe && (c.areStoresPrepared() || (c.IsServiceIndependent(constant.SchedulingServiceName) && c.isStorePrepared())) {
-			kr := keyutil.NewKeyRange("", "")
-			stores := c.GetStores()
-			threshold, thresholdAvailable = c.getThreshold(stores, store, &kr, regionSizes)
-			if thresholdAvailable {
-				log.Debug("store preparing threshold", zap.Uint64("store-id", storeID),
-					zap.Float64("threshold", threshold),
-					zap.Float64("region-size", regionSize))
-				readyToServe = regionSize >= threshold
+		readyToServe := skipThreshold
+		if !skipThreshold {
+			needPreparingThreshold = true
+			if c.areStoresPrepared() || (c.IsServiceIndependent(constant.SchedulingServiceName) && c.isStorePrepared()) {
+				kr := keyutil.NewKeyRange("", "")
+				stores := c.GetStores()
+				threshold, thresholdAvailable = c.getThreshold(stores, store, &kr, regionSizes)
+				if thresholdAvailable {
+					log.Debug("store preparing threshold", zap.Uint64("store-id", storeID),
+						zap.Float64("threshold", threshold),
+						zap.Float64("region-size", regionSize))
+					readyToServe = regionSize >= threshold
+				}
 			}
 		}
 		if readyToServe {
@@ -2330,6 +2339,8 @@ func (c *RaftCluster) checkStore(
 					zap.Stringer("store", store.GetMeta()),
 					zap.Int("region-count", c.GetTotalRegionCount()),
 					errs.ZapError(err))
+			} else {
+				needPreparingThreshold = false
 			}
 		}
 	case metapb.NodeState_Serving:
@@ -2372,7 +2383,7 @@ func (c *RaftCluster) checkStore(
 	// `checkStore` only may change store state from preparing to serving.
 	// So we don't need to get store again.
 	isInUp = store.IsUp() && !store.IsLowSpace(c.opt.GetLowSpaceRatio())
-	return isInUp, isInOffline
+	return isInUp, isInOffline, needPreparingThreshold
 }
 
 func (c *RaftCluster) getThreshold(

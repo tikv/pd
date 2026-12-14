@@ -34,6 +34,7 @@ import (
 	"github.com/docker/go-units"
 	"github.com/prometheus/client_golang/prometheus"
 	prometheus_testutil "github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2976,6 +2977,7 @@ func TestPreparingRegionSizeUsesRegionSizeTree(t *testing.T) {
 	re.NoError(err)
 	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
 	cluster.SetServiceIndependent(mcsconstant.SchedulingServiceName)
+	t.Cleanup(cluster.StopRegionSizeTree)
 	peer := &metapb.Peer{Id: 1, StoreId: 1}
 	region := core.NewRegionInfo(&metapb.Region{
 		Id:       1,
@@ -2987,11 +2989,12 @@ func TestPreparingRegionSizeUsesRegionSizeTree(t *testing.T) {
 	result := cluster.getPreparingRegionSize(nil, nil)
 	re.Equal(int64(10), result.size)
 	re.True(result.available)
+	startKey, endKey := []byte("a"), []byte("z")
+	_, ready := cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
+	re.False(ready)
 
-	cluster.StartRegionSizeTree(ctx)
-	t.Cleanup(cluster.StopRegionSizeTree)
 	re.Eventually(func() bool {
-		result := cluster.getPreparingRegionSize([]byte("a"), []byte("z"))
+		result := cluster.getPreparingRegionSize(startKey, endKey)
 		return result.size == 10 && result.available
 	}, 5*time.Second, 10*time.Millisecond)
 
@@ -3002,12 +3005,16 @@ func TestPreparingRegionSizeUsesRegionSizeTree(t *testing.T) {
 	re.Equal(int64(40), result.size)
 	re.True(result.available)
 	re.Eventually(func() bool {
-		result := cluster.getPreparingRegionSize([]byte("a"), []byte("z"))
+		result := cluster.getPreparingRegionSize(startKey, endKey)
 		return result.size == 40 && result.available
 	}, 5*time.Second, 10*time.Millisecond)
+
+	cluster.checkStores()
+	_, ready = cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
+	re.False(ready)
 }
 
-func TestCheckStoreDefersPreparingWhenRegionSizeTreeIsUnavailable(t *testing.T) {
+func TestCheckStoresDefersPreparingWhenRegionSizeTreeIsUnavailable(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
 
@@ -3015,15 +3022,17 @@ func TestCheckStoreDefersPreparingWhenRegionSizeTreeIsUnavailable(t *testing.T) 
 	re.NoError(err)
 	opt.SetPlacementRuleEnabled(true)
 	opt.SetMaxReplicas(1)
-	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
-	re.NoError(cluster.ruleManager.SetRule(&placement.Rule{
+	storeStorage := storage.NewStorageWithMemoryBackend()
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storeStorage)
+	boundedRule := &placement.Rule{
 		GroupID:     placement.DefaultGroupID,
 		ID:          "bounded",
 		StartKeyHex: "00",
 		EndKeyHex:   "ff",
 		Role:        placement.Voter,
 		Count:       1,
-	}))
+	}
+	re.NoError(cluster.ruleManager.SetRule(boundedRule))
 	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
 	cluster.SetPrepared()
 	cluster.progressManager = progress.NewManager(cluster.GetCoordinator().GetCheckerController(),
@@ -3031,6 +3040,7 @@ func TestCheckStoreDefersPreparingWhenRegionSizeTreeIsUnavailable(t *testing.T) 
 
 	now := time.Now()
 	stores := newTestStores(2, "8.5.0")
+	preparingStoreID := stores[0].GetID()
 	for i, store := range stores {
 		if i == 0 {
 			store = store.Clone(
@@ -3065,8 +3075,89 @@ func TestCheckStoreDefersPreparingWhenRegionSizeTreeIsUnavailable(t *testing.T) 
 	// The unavailable bounded index neither falls back to a root range scan nor
 	// treats the unknown threshold as zero.
 	cluster.checkStores()
-	re.Equal(metapb.NodeState_Preparing, cluster.GetStore(stores[0].GetID()).GetNodeState())
-	re.Nil(cluster.progressManager.GetProgressByStoreID(stores[0].GetID()))
+	re.True(cluster.GetStore(preparingStoreID).IsPreparing())
+	re.Nil(cluster.progressManager.GetProgressByStoreID(preparingStoreID))
+	cluster.StopRegionSizeTree()
+
+	startKey, endKey := []byte{0}, []byte{0xff}
+	startSizeTree := func() {
+		t.Helper()
+		cluster.checkStores()
+		re.Eventually(func() bool {
+			_, ready := cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
+			return ready
+		}, 5*time.Second, 10*time.Millisecond)
+		re.True(cluster.GetStore(preparingStoreID).IsPreparing())
+		cluster.CollectRegionSizeTreeMetrics()
+	}
+	gatherMetric := func(name string) *dto.Metric {
+		t.Helper()
+		families, err := prometheus.DefaultGatherer.Gather()
+		re.NoError(err)
+		for _, family := range families {
+			if family.GetName() == name {
+				return family.GetMetric()[0]
+			}
+		}
+		t.Fatalf("missing metric %s", name)
+		return nil
+	}
+	checkSizeTreeStopsAndStaysIdle := func() {
+		t.Helper()
+		cluster.checkStores()
+		_, ready := cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
+		re.False(ready)
+		re.Zero(gatherMetric("pd_core_region_size_tree_ready").GetGauge().GetValue())
+		re.True(cluster.GetStore(preparingStoreID).IsPreparing())
+
+		const rebuildHistogram = "pd_core_region_size_tree_rebuild_duration_seconds"
+		before := gatherMetric(rebuildHistogram).GetHistogram().GetSampleCount()
+		cluster.checkStores()
+		cluster.StopRegionSizeTree()
+		re.Equal(before, gatherMetric(rebuildHistogram).GetHistogram().GetSampleCount())
+		re.True(cluster.GetStore(preparingStoreID).IsPreparing())
+	}
+
+	startSizeTree()
+	re.NoError(cluster.ruleManager.DeleteRule(boundedRule.GroupID, boundedRule.ID))
+	checkSizeTreeStopsAndStaysIdle()
+
+	re.NoError(cluster.ruleManager.SetRule(boundedRule))
+	startSizeTree()
+	failingStorage := &failingSaveStoreMetaStorage{Storage: storeStorage}
+	cluster.storage = failingStorage
+	preparingStore := cluster.GetStore(preparingStoreID)
+	re.Less(preparingStore.GetUptime(), opt.GetMaxStorePreparingTime())
+	cluster.PutStore(preparingStore.Clone(core.SetRegionSize(cluster.GetRegionSizeByRange(nil, nil))))
+	for range 2 {
+		before := failingStorage.saveAttempts
+		cluster.checkStores()
+		re.Greater(failingStorage.saveAttempts, before)
+		re.True(cluster.GetStore(preparingStoreID).IsPreparing())
+		_, ready := cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
+		re.True(ready)
+	}
+
+	failingStorage.saveAttempts = 0
+	cfg := opt.GetScheduleConfig().Clone()
+	cfg.MaxStorePreparingTime.Duration = 0
+	opt.SetScheduleConfig(cfg)
+	checkSizeTreeStopsAndStaysIdle()
+	re.Positive(failingStorage.saveAttempts)
+
+	cluster.storage = storeStorage
+	cluster.checkStores()
+	re.True(cluster.GetStore(preparingStoreID).IsServing())
+}
+
+type failingSaveStoreMetaStorage struct {
+	storage.Storage
+	saveAttempts int
+}
+
+func (s *failingSaveStoreMetaStorage) SaveStoreMeta(*metapb.Store) error {
+	s.saveAttempts++
+	return errors.New("save store meta failed")
 }
 
 func TestClusterMetricsCollectRegionSizeTreeInIndependentSchedulingMode(t *testing.T) {
@@ -6502,7 +6593,7 @@ func TestCheckStoresUpCountWithLowSpace(t *testing.T) {
 	upStoreCount := 0
 	regionSizes := newRegionSizeCache(cluster.GetRegionSizeByRange)
 	for _, s := range cluster.GetStores() {
-		isUp, _ := cluster.checkStore(s.GetID(), regionSizes)
+		isUp, _, _ := cluster.checkStore(s.GetID(), regionSizes)
 		if isUp {
 			upStoreCount++
 		}
@@ -6523,7 +6614,7 @@ func TestCheckStoresUpCountWithLowSpace(t *testing.T) {
 	}
 	regionSizes = newRegionSizeCache(cluster.GetRegionSizeByRange)
 	for _, s := range cluster.GetStores() {
-		isUp, _ := cluster.checkStore(s.GetID(), regionSizes)
+		isUp, _, _ := cluster.checkStore(s.GetID(), regionSizes)
 		if isUp {
 			upStoreCount++
 		}

@@ -1180,6 +1180,9 @@ func NewRegionsInfo() *RegionsInfo {
 
 // StartRegionSizeTree starts the eventually consistent range-size index.
 func (r *RegionsInfo) StartRegionSizeTree(ctx context.Context) {
+	if r.sizeTree.Load() != nil {
+		return
+	}
 	r.sizeTreeMu.Lock()
 	defer r.sizeTreeMu.Unlock()
 	if r.sizeTree.Load() != nil {
@@ -1192,11 +1195,15 @@ func (r *RegionsInfo) StartRegionSizeTree(ctx context.Context) {
 
 // StopRegionSizeTree stops the range-size index and waits for its worker.
 func (r *RegionsInfo) StopRegionSizeTree() {
+	if r.sizeTree.Load() == nil {
+		return
+	}
 	r.sizeTreeMu.Lock()
 	defer r.sizeTreeMu.Unlock()
-	if sizeTree := r.sizeTree.Swap(nil); sizeTree != nil {
+	if sizeTree := r.sizeTree.Load(); sizeTree != nil {
 		sizeTree.stop()
 		resetRegionSizeTreeMetrics()
+		r.sizeTree.Store(nil)
 	}
 }
 
@@ -2461,6 +2468,12 @@ const defaultPollInterval = 15 * time.Second
 
 // CollectRegionSizeTreeMetrics collects the Region size tree metrics.
 func (r *RegionsInfo) CollectRegionSizeTreeMetrics() {
+	if r.sizeTree.Load() == nil {
+		return
+	}
+	// Serialize metrics publication with the reset in StopRegionSizeTree.
+	r.sizeTreeMu.Lock()
+	defer r.sizeTreeMu.Unlock()
 	if sizeTree := r.sizeTree.Load(); sizeTree != nil {
 		sizeTree.collectMetrics()
 	}

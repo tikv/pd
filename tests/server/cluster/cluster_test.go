@@ -29,6 +29,7 @@ import (
 	"github.com/coreos/go-semver/semver"
 	"github.com/docker/go-units"
 	"github.com/gogo/protobuf/proto"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -667,12 +668,28 @@ func TestRaftClusterRestart(t *testing.T) {
 	re.NotNil(rc)
 	rc.Stop()
 
+	rebuildCount := func() uint64 {
+		families, err := prometheus.DefaultGatherer.Gather()
+		re.NoError(err)
+		for _, family := range families {
+			if family.GetName() == "pd_core_region_size_tree_rebuild_duration_seconds" {
+				return family.GetMetric()[0].GetHistogram().GetSampleCount()
+			}
+		}
+		t.Fatal("Region size tree rebuild histogram is missing")
+		return 0
+	}
+	before := rebuildCount()
 	err = rc.Start(leaderServer.GetServer(), false)
 	re.NoError(err)
 
 	rc = leaderServer.GetRaftCluster()
 	re.NotNil(rc)
+	_, ready := rc.GetRegionSizeByRangeFromSizeTree(nil, []byte("z"))
+	re.False(ready)
+	// Stop waits for any size tree worker to record its rebuild attempt.
 	rc.Stop()
+	re.Equal(before, rebuildCount())
 }
 
 // Make sure PD will not deadlock if it start and stop again and again.
