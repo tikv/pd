@@ -1380,6 +1380,56 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSDuringSplitFinish() {
 	}
 }
 
+func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSReusesSourceSample() {
+	for _, sourceID := range []uint32{0, 2} {
+		suite.Run(fmt.Sprintf("source-%d", sourceID), func() {
+			re := suite.Require()
+			const targetID = uint32(1)
+			mgr := suite.newUniqueKeyspaceGroupManager(0)
+			defer mgr.Close()
+			members := []endpoint.KeyspaceGroupMember{
+				{Address: mgr.tsoServiceID.ServiceAddr},
+				{Address: mgr.tsoServiceID.ServiceAddr},
+			}
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+				ID: sourceID, Members: members, Keyspaces: []uint32{10},
+				SplitState: &endpoint.SplitState{SplitSource: sourceID},
+			})
+			source, err := mgr.GetAllocator(sourceID)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return source.isServing() && source.IsInitialize() })
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+				ID: targetID, Members: members, Keyspaces: []uint32{100},
+				SplitState: &endpoint.SplitState{SplitSource: sourceID},
+			})
+			target, err := mgr.GetAllocator(targetID)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return target.isServing() && target.IsInitialize() })
+			sourceTS := pdpb.Timestamp{Physical: time.Now().Add(time.Hour).UnixMilli()}
+			re.NoError(source.SetTSO(tsoutil.GenerateTS(&sourceTS), false, true))
+			targetTS := pdpb.Timestamp{Physical: sourceTS.Physical + time.Second.Milliseconds()}
+			re.NoError(target.SetTSO(tsoutil.GenerateTS(&targetTS), false, true))
+
+			var samples atomic.Int32
+			fp := "github.com/tikv/pd/pkg/tso/afterGetMinTSSample"
+			re.NoError(failpoint.EnableCall(fp, func() {
+				if samples.Add(1) == 2 {
+					// Both timelines have been sampled successfully. Losing the
+					// source primary must not invalidate those samples.
+					source.GetMember().Resign()
+				}
+			}))
+			defer func() { re.NoError(failpoint.Disable(fp)) }()
+			minimum, asked, total, err := mgr.GetMinTS()
+			re.NoError(err)
+			re.Equal(int32(2), samples.Load())
+			re.Equal(uint32(2), asked)
+			re.Equal(asked, total)
+			re.Equal(sourceTS.Physical, minimum.Physical)
+		})
+	}
+}
+
 type blockedTSOStorage struct {
 	endpoint.TSOStorage
 	entered chan struct{}

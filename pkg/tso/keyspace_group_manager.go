@@ -1262,6 +1262,15 @@ func (kgm *KeyspaceGroupManager) GetMinTS() (_ pdpb.Timestamp, kgAskedCount, kgT
 
 func getMinTS(allocators []*Allocator, groups []*endpoint.KeyspaceGroup) (_ pdpb.Timestamp, kgAskedCount, kgTotalCount uint32, err error) {
 	var minTS *pdpb.Timestamp
+	var sourceSamples map[int]pdpb.Timestamp
+	for _, group := range groups {
+		if group != nil && group.IsSplitTarget() {
+			if sourceSamples == nil {
+				sourceSamples = make(map[int]pdpb.Timestamp)
+			}
+			sourceSamples[int(group.SplitSource())] = pdpb.Timestamp{}
+		}
+	}
 	for i, allocator := range allocators {
 		if groups[i] != nil {
 			kgTotalCount++
@@ -1271,19 +1280,28 @@ func getMinTS(allocators []*Allocator, groups []*endpoint.KeyspaceGroup) (_ pdpb
 		if allocator == nil {
 			continue
 		}
-		// If any keyspace group hasn't elected primary, we can't know its current timestamp of
-		// the group, so as to the min ts across all keyspace groups. Return error in this case.
-		if !allocator.isPrimaryElected() {
-			return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, errs.ErrGetMinTS.FastGenByArgs(fmt.Sprintf("keyspace group %d's primary is not elected", i))
-		}
-		// Skip the keyspace groups that are not served by this TSO Server/Pod.
-		if !allocator.isServing() {
-			continue
+		// A split target may already have sampled this source. Reuse that
+		// successful sample even if the source has since stopped serving.
+		ts, isSource := sourceSamples[i]
+		if ts.Physical == 0 {
+			if !allocator.isPrimaryElected() {
+				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, errs.ErrGetMinTS.FastGenByArgs(fmt.Sprintf("keyspace group %d's primary is not elected", i))
+			}
+			// Skip the keyspace groups that are not served by this TSO Server/Pod.
+			if !allocator.isServing() {
+				continue
+			}
 		}
 		kgAskedCount++
-		ts, err := allocator.GenerateTSO(context.Background(), 1)
-		if err != nil {
-			return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+		if ts.Physical == 0 {
+			ts, err = allocator.GenerateTSO(context.Background(), 1)
+			if err != nil {
+				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+			}
+			failpoint.InjectCall("afterGetMinTSSample")
+			if isSource {
+				sourceSamples[i] = ts
+			}
 		}
 		if group := groups[i]; group != nil && group.IsSplitTarget() {
 			// The source can advance after checkTSOSplit synchronizes the target.
@@ -1294,9 +1312,14 @@ func getMinTS(allocators []*Allocator, groups []*endpoint.KeyspaceGroup) (_ pdpb
 			if source == nil {
 				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, errs.ErrKeyspaceGroupNotInitialized.FastGenByArgs(sourceID)
 			}
-			sourceTS, err := source.GenerateTSO(context.Background(), 1)
-			if err != nil {
-				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+			sourceTS := sourceSamples[int(sourceID)]
+			if sourceTS.Physical == 0 {
+				sourceTS, err = source.GenerateTSO(context.Background(), 1)
+				if err != nil {
+					return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+				}
+				failpoint.InjectCall("afterGetMinTSSample")
+				sourceSamples[int(sourceID)] = sourceTS
 			}
 			if tsoutil.CompareTimestamp(&sourceTS, &ts) > 0 {
 				if err := allocator.SetTSO(tsoutil.GenerateTS(&sourceTS), true, true); err != nil {
