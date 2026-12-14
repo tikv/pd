@@ -41,6 +41,46 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
+func TestCleanHotCacheWaitsForPendingUpdates(t *testing.T) {
+	for _, kind := range []utils.RWType{utils.Read, utils.Write} {
+		t.Run(kind.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				cache := NewHotCache(ctx, core.NewBasicCluster())
+				peerCache, enqueue := cache.readCache, cache.CheckReadAsync
+				if kind == utils.Write {
+					peerCache, enqueue = cache.writeCache, cache.CheckWriteAsync
+				}
+				started, resume := make(chan struct{}), make(chan struct{})
+				re.True(enqueue(func(c *HotPeerCache) {
+					close(started)
+					<-resume
+					c.putItem(&HotPeerStat{StoreID: 1, RegionID: 1, Loads: make([]float64, utils.DimLen)})
+				}))
+				<-started
+				cleaned := make(chan struct{})
+				go func() {
+					cache.CleanCache()
+					close(cleaned)
+				}()
+				synctest.Wait()
+				select {
+				case <-cleaned:
+					t.Error("cache cleanup returned before a pending update completed")
+				default:
+				}
+				close(resume)
+				<-cleaned
+				synctest.Wait()
+				re.Empty(peerCache.storesOfRegion)
+				re.Empty(cache.GetHotPeerStats(kind, 0))
+			})
+		})
+	}
+}
+
 func TestHotCacheReleasesConsumedTasks(t *testing.T) {
 	for _, kind := range []utils.RWType{utils.Read, utils.Write} {
 		t.Run(kind.String(), func(t *testing.T) {
