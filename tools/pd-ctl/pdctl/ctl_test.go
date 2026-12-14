@@ -15,6 +15,7 @@
 package pdctl
 
 import (
+	"bytes"
 	"io"
 	"strings"
 	"testing"
@@ -22,6 +23,25 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGCBarrierErrorOutput(t *testing.T) {
+	for _, args := range [][]string{
+		{"gc-barrier", "show", "backup"},
+		{"gc-barrier", "set", "backup", "--global", "--ts", "0"},
+		{"gc-barrier", "delete", "backup", "--unified", "--unknown"},
+	} {
+		t.Run(args[1], func(t *testing.T) {
+			root := GetRootCmd()
+			var stdout, stderr bytes.Buffer
+			root.SetOut(&stdout)
+			root.SetErr(&stderr)
+			root.SetArgs(args)
+			require.False(t, executeCommand(root))
+			require.Empty(t, stdout.String())
+			require.NotEmpty(t, stderr.String())
+		})
+	}
+}
 
 func newCommand(usage, short string) *cobra.Command {
 	cmd := &cobra.Command{
