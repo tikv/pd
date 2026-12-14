@@ -192,24 +192,8 @@ func (h *serviceMiddlewareHandler) SetRateLimitConfig(w http.ResponseWriter, r *
 	}
 	oldCfg := h.svr.GetRateLimitConfig().Clone()
 	cfg := oldCfg.LimiterConfig[serviceLabel]
-	// update concurrency limiter
-	concurrencyFloat, okc := input["concurrency"].(float64)
-	if okc {
-		cfg.ConcurrencyLimit = uint64(concurrencyFloat)
-	}
-	// update qps rate limiter
-	qps, okq := input["qps"].(float64)
-	if okq {
-		burst := 0
-		if int(qps) > 1 {
-			burst = int(qps)
-		} else if qps > 0 {
-			burst = 1
-		}
-		cfg.QPS = qps
-		cfg.QPSBurst = burst
-	}
-	if !okc && !okq {
+	changed := updateLimiterConfig(&cfg, input)
+	if !changed {
 		h.rd.Text(w, http.StatusOK, "Rate limiter is not changed.")
 	} else {
 		status := h.svr.UpdateServiceRateLimiter(serviceLabel, ratelimit.UpdateDimensionConfig(&cfg))
@@ -262,24 +246,8 @@ func (h *serviceMiddlewareHandler) SetGRPCRateLimitConfig(w http.ResponseWriter,
 
 	oldCfg := h.svr.GetGRPCRateLimitConfig().Clone()
 	cfg := oldCfg.LimiterConfig[serviceLabel]
-	// update concurrency limiter
-	concurrencyFloat, okc := input["concurrency"].(float64)
-	if okc {
-		cfg.ConcurrencyLimit = uint64(concurrencyFloat)
-	}
-	// update qps rate limiter
-	qps, okq := input["qps"].(float64)
-	if okq {
-		burst := 0
-		if int(qps) > 1 {
-			burst = int(qps)
-		} else if qps > 0 {
-			burst = 1
-		}
-		cfg.QPS = qps
-		cfg.QPSBurst = burst
-	}
-	if !okc && !okq {
+	changed := updateLimiterConfig(&cfg, input)
+	if !changed {
 		h.rd.Text(w, http.StatusOK, "gRPC limiter is not changed.")
 	} else {
 		status := h.svr.UpdateGRPCServiceRateLimiter(serviceLabel, ratelimit.UpdateDimensionConfig(&cfg))
@@ -302,4 +270,25 @@ func (h *serviceMiddlewareHandler) SetGRPCRateLimitConfig(w http.ResponseWriter,
 			h.rd.Text(w, http.StatusOK, "gRPC limiter is updated.")
 		}
 	}
+}
+
+func updateLimiterConfig(cfg *ratelimit.DimensionConfig, input map[string]any) bool {
+	// update concurrency limiter
+	concurrencyFloat, okc := input["concurrency"].(float64)
+	if okc {
+		cfg.ConcurrencyLimit = uint64(concurrencyFloat)
+	}
+	// update qps rate limiter
+	qps, okq := input["qps"].(float64)
+	if okq {
+		burst := 0
+		if int(qps) > 1 {
+			burst = int(qps)
+		} else if qps > 0 {
+			burst = 1
+		}
+		cfg.QPS = qps
+		cfg.QPSBurst = burst
+	}
+	return okc || okq
 }
