@@ -218,6 +218,10 @@ func TestIAStableLeaderChecksCurrentEligibility(t *testing.T) {
 	check(2*time.Minute - time.Nanosecond)
 	require.Equal(t, 1, stream.MsgLength())
 	check(2 * time.Minute)
+	require.Equal(t, 1, stream.MsgLength())
+	// The rest of this patrol and one full patrol find no other candidate.
+	c.iaLeader.patrol.Add(2)
+	check(2 * time.Minute)
 	require.Equal(t, 2, stream.MsgLength())
 }
 
@@ -384,5 +388,52 @@ func TestIAFullQueueDropsAttempt(t *testing.T) {
 		c.tryAddOperators(r)
 		require.Empty(t, c.opController.GetOperators())
 		require.Zero(t, stream.MsgLength())
+	})
+}
+
+func TestIAReturnServesAllRegionsBeforeRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc, c, hb, stream := newIAReturnTest(t)
+		tc.SetStoreLimit(2, storelimit.TransferLeaderIn, storelimit.Unlimited)
+		const cycle = 10240 * time.Millisecond
+		cfg := tc.GetScheduleConfig().Clone()
+		cfg.PatrolRegionInterval.Duration = cycle
+		cfg.PatrolRegionWorkerCount = 1
+		tc.SetScheduleConfig(cfg)
+		c = NewController(t.Context(), tc, tc.GetCheckerConfig(), c.opController)
+		seed := tc.GetRegion(hb.Region.Id)
+		ids := []uint64{20, 21, 23, 24, 26, 33, 36, 39}
+		for i, id := range ids {
+			r := seed.Clone(core.WithNewRegionID(id), core.WithStartKey([]byte{byte(i)}), core.WithEndKey([]byte{byte(i + 1)}))
+			require.Equal(t, uint64(2), r.PreferredIALeaderStore())
+			tc.PutRegion(r)
+			observeIA(c, r)
+		}
+		tc.PutRegion(seed.Clone(core.WithStartKey([]byte{byte(len(ids))}), core.WithEndKey(nil), core.WithLeader(seed.GetStorePeer(2))))
+		go c.PatrolRegions()
+		synctest.Wait()
+		// Leave all leaders unchanged. By the last Region's first attempt
+		// the first Region has already observed another stable minute.
+		patrol := func() {
+			for store := uint64(1); store <= 3; store++ {
+				tc.SetStoreUp(store)
+			}
+			time.Sleep(cycle / 2)
+			c.opController.PushOperators(nil)
+			time.Sleep(cycle / 2)
+			synctest.Wait()
+		}
+		for _, id := range ids {
+			patrol()
+			require.Equal(t, 1, stream.MsgLength())
+			require.Equal(t, id, stream.PopMsg().GetRegionId())
+		}
+		// No new work appears. Retries must resume without a leader change.
+		patrol()
+		patrol()
+		require.Zero(t, stream.MsgLength())
+		patrol()
+		require.Equal(t, 1, stream.MsgLength())
+		require.Equal(t, ids[0], stream.PopMsg().GetRegionId())
 	})
 }

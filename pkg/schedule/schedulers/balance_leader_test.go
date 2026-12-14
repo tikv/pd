@@ -810,3 +810,51 @@ func (suite *balanceLeaderSchedulerTestSuite) TestStickyIALeaderIsPreservedByBal
 	tc.PutRegion(core.RegionFromHeartbeat(hb, 0))
 	suite.NotEmpty(suite.schedule())
 }
+
+func TestBalanceLeaderRechecksIAAfterElection(t *testing.T) {
+	for _, source := range []string{operator.DispatchFromCreate, operator.DispatchFromHeartBeat, operator.DispatchFromNotifierQueue} {
+		t.Run(source, func(t *testing.T) {
+			cancel, _, tc, oc := prepareSchedulersTest(false)
+			defer cancel()
+			cfg := tc.GetScheduleConfig().Clone()
+			cfg.EnableIAStickyLeader = true
+			tc.SetScheduleConfig(cfg)
+			tc.AddLeaderStore(1, 100)
+			tc.AddLeaderStore(2, 8)
+			tc.AddLeaderStore(3, 1)
+			peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}
+			hb := &pdpb.RegionHeartbeatRequest{
+				Region: &metapb.Region{Id: 10, RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1}, Peers: peers},
+				Term:   8, Leader: peers[0], ApproximateIaKvSize: 1, ApproximateSize: 10 * units.MiB,
+			}
+			r := core.RegionFromHeartbeat(hb, 0)
+			require.Equal(t, uint64(2), r.PreferredIALeaderStore())
+			tc.PutRegion(r)
+			s, err := CreateScheduler(types.BalanceLeaderScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceLeaderScheduler, []string{"", ""}))
+			require.NoError(t, err)
+			ops, _ := s.Schedule(tc, false)
+			require.Len(t, ops, 1)
+			stream := oc.GetHBStreams()
+			if source != operator.DispatchFromCreate {
+				oc.AddWaitingOperator(ops...)
+				require.Equal(t, 1, stream.MsgLength())
+				cmd := stream.PopMsg().(*pdpb.RegionHeartbeatResponse).GetTransferLeader()
+				require.Equal(t, uint64(3), cmd.GetPeer().GetStoreId())
+			}
+
+			// The preferred voter wins a new term without changing the epoch.
+			hb.Term++
+			hb.Leader = peers[1]
+			r = core.RegionFromHeartbeat(hb, 0)
+			tc.PutRegion(r)
+			if source == operator.DispatchFromCreate {
+				oc.AddWaitingOperator(ops...)
+			} else {
+				oc.Dispatch(r, source, nil)
+			}
+			require.Zero(t, stream.MsgLength())
+			require.Nil(t, oc.GetOperator(r.GetID()))
+			require.Zero(t, oc.OperatorCount(operator.OpLeader))
+		})
+	}
+}
