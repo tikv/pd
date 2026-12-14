@@ -197,7 +197,11 @@ class NativeJSONCapture:
     def fail(self, message):
         if self.error is None:
             self.error = message
-            print("WARNING: incomplete native Go JSON: " + message, file=sys.stderr, flush=True)
+            try:
+                # Avoid buffered stderr: a failed final flush can replace the test exit code.
+                os.write(2, ("WARNING: incomplete native Go JSON: " + message + "\n").encode("utf-8", "backslashreplace"))
+            except OSError:
+                pass
 
     def status(self):
         if not self.directory:
