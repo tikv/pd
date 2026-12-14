@@ -19,12 +19,12 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/pingcap/metering_sdk/common"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/metering_sdk/common"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/metering"
@@ -234,6 +234,7 @@ func TestColumnarSyncNameFailurePutsBytesBack(t *testing.T) {
 
 	records := collector.Aggregate()
 	re.Equal(uint64(30), recordBytes(t, records, "ks_nine"))
+	re.Zero(collector.pendingBytes(9))
 	re.Equal(uint64(100), collector.pendingBytes(7))
 
 	entered := make(chan struct{})
