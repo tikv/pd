@@ -544,16 +544,8 @@ func (s *balanceLeaderScheduler) transferLeaderIn(solver *solver, collector *pla
 // no new operator need to be created, otherwise create an operator that transfers
 // the leader from the source store to the target store for the region.
 func (s *balanceLeaderScheduler) createOperator(solver *solver, collector *plan.Collector) *operator.Operator {
-	// The administrative scatter-range scheduler also uses this solver.
-	if solver.GetSchedulerConfig().IsIAStickyLeaderEnabled() && s.GetName() == types.BalanceLeaderScheduler.String() {
-		if !solver.Region.HasReportedIAStats() {
-			return nil
-		}
-		home := solver.Region.PreferredIALeaderStore()
-		// Leave returns to patrol so a normal balance cannot bypass its quiet period.
-		if home != 0 && (home == solver.sourceStoreID() || home == solver.targetStoreID()) {
-			return nil
-		}
+	if !s.OpController.AllowLeaderBalance(s.GetName(), solver.Region, solver.targetStoreID()) {
+		return nil
 	}
 
 	solver.Step++

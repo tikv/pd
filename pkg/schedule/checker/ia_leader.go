@@ -17,6 +17,7 @@ package checker
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tikv/pd/pkg/cache"
@@ -38,21 +39,29 @@ type iaElection struct {
 }
 
 type iaObservation struct {
-	election iaElection
-	since    time.Time
+	election   iaElection
+	since      time.Time
+	retryRound uint64
+}
+
+type iaReturnState struct {
+	lastReturn      time.Time
+	round           uint64
+	nextRoundPatrol uint64
 }
 
 type iaLeaderChecker struct {
+	patrol       atomic.Uint64
 	observations *cache.TTLUint64
 	admission    sync.Mutex
-	lastReturn   map[uint64]time.Time
+	byStore      map[uint64]iaReturnState
 	resumeAt     time.Time
 }
 
 func newIALeaderChecker(ctx context.Context) *iaLeaderChecker {
 	return &iaLeaderChecker{
 		observations: cache.NewIDTTL(ctx, time.Minute, time.Hour),
-		lastReturn:   make(map[uint64]time.Time),
+		byStore:      make(map[uint64]iaReturnState),
 	}
 }
 
@@ -65,20 +74,40 @@ func (s *iaLeaderChecker) tryReturn(c *Controller, r *core.RegionInfo, now time.
 		return
 	}
 	election := iaElection{r.GetTerm(), from, home, epoch.GetVersion(), epoch.GetConfVer()}
-	prev, ok := s.observations.Get(id)
-	if !ok || prev.(iaObservation).election != election {
-		s.observations.Put(id, iaObservation{election, now})
+	prev, _ := s.observations.Get(id)
+	obs, _ := prev.(iaObservation)
+	if obs.election != election {
+		obs = iaObservation{election: election}
+	}
+	if obs.since.IsZero() {
+		obs.since = now
+		s.observations.Put(id, obs)
 		return
 	}
 	// Serialize voluntary admissions across patrol workers. Busy workers
 	// skip this opportunity rather than waiting behind a hot-cache query.
-	if now.Sub(prev.(iaObservation).since) < iaLeaderQuietPeriod || !s.admission.TryLock() {
+	if now.Sub(obs.since) < iaLeaderQuietPeriod || !s.admission.TryLock() {
 		return
 	}
 	defer s.admission.Unlock()
-	if now.Before(s.resumeAt) || now.Sub(s.lastReturn[home]) < time.Second/32 ||
+	state := s.byStore[home]
+	if now.Before(s.resumeAt) || now.Sub(state.lastReturn) < time.Second/32 ||
 		!canAdmitIAReturn(c) || !filter.IsRegionHealthy(r) || core.IsInJointState(r.GetPeers()...) {
 		return
+	}
+	// Serve each Region once per destination round. When a retry could
+	// take a free slot, give unserved Regions one full patrol to use it
+	// first. A successful admission restarts that wait.
+	if obs.retryRound > state.round {
+		patrol := s.patrol.Load()
+		if state.nextRoundPatrol == 0 {
+			state.nextRoundPatrol = patrol + 2 // Finish this partial patrol, then a full one.
+			s.byStore[home] = state
+		}
+		if patrol < state.nextRoundPatrol {
+			return
+		}
+		state.round++
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, iaHotQueryTimeout)
 	defer cancel()
@@ -101,8 +130,8 @@ func (s *iaLeaderChecker) tryReturn(c *Controller, r *core.RegionInfo, now time.
 	op.SetPriorityLevel(constant.Low)
 	op.LimitTimeout(iaReturnTimeout)
 	if c.opController.AddOperator(op) {
-		s.observations.Remove(id)
-		s.lastReturn[home] = now
+		s.observations.Put(id, iaObservation{election: election, retryRound: state.round + 1})
+		s.byStore[home] = iaReturnState{lastReturn: now, round: state.round}
 		if c.conf.GetLeaderScheduleLimit() == 1 {
 			// With only one slot, leave a scheduling window after this attempt.
 			s.resumeAt = now.Add(2 * iaReturnTimeout)
