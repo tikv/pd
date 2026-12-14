@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
@@ -177,13 +178,92 @@ def merge_results(directory, root):
     (root / "covprofile").write_text("\n".join([mode or "mode: atomic", *coverage]) + "\n")
 
 
+class NativeJSONCapture:
+    """Optional per-module raw results, independent of the test command's status.
+
+    PD_NATIVE_JSON_DIR must be a fresh per-invocation directory. A started but
+    unfinished capture stays incomplete, including after a killed runner.
+    """
+
+    def __init__(self, module, limit=128 << 20):
+        self.directory = os.getenv("PD_NATIVE_JSON_DIR")
+        self.module = module
+        self.limit = limit
+        self.stream = None
+        self.size = 0
+        self.error = None
+        self.test_exit = None
+
+    def fail(self, message):
+        if self.error is None:
+            self.error = message
+            print("WARNING: incomplete native Go JSON: " + message, file=sys.stderr, flush=True)
+
+    def status(self):
+        if not self.directory:
+            return
+        status = {
+            "version": 1, "module": self.module,
+            "state": "complete" if self.test_exit is not None and self.test_exit >= 0 and not self.error else "incomplete",
+            "test_exit": self.test_exit, "bytes": self.size, "error": self.error,
+        }
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as output:
+                temporary = output.name
+                json.dump(status, output)
+                output.write("\n")
+            os.replace(temporary, Path(self.directory) / (self.module + ".status.json"))
+        except OSError as error:
+            self.fail("status write failed: " + str(error))
+        finally:
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    self.fail("status cleanup failed: " + str(error))
+
+    def __enter__(self):
+        if self.directory:
+            try:
+                Path(self.directory).mkdir(parents=True, exist_ok=True)
+                self.stream = open(Path(self.directory) / (self.module + ".jsonl"), "xb")
+            except OSError as error:
+                self.fail("capture open failed: " + str(error))
+            self.status()
+        return self
+
+    def write(self, line):
+        if self.stream is None or self.error:
+            return
+        raw = line.encode("utf-8")
+        try:
+            if self.size + len(raw) > self.limit:
+                raise OSError("per-module capture limit exceeded")
+            self.stream.write(raw)
+            self.size += len(raw)
+        except OSError as error:
+            self.fail("capture write failed: " + str(error))
+
+    def __exit__(self, *exception):
+        if self.stream is not None:
+            try:
+                self.stream.close()
+            except OSError as error:
+                self.fail("capture close failed: " + str(error))
+        self.status()
+
+
 def run_native_tests(command, directory, environment):
     timings = []
     cached = set()
     output = collections.defaultdict(list)
     command = [*command[:2], "-json", *command[2:]]
-    with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE, universal_newlines=True) as process:
+    with NativeJSONCapture(directory.name) as capture, subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE, universal_newlines=True) as process:
         for line in process.stdout:
+            capture.write(line)
             try:
                 event = json.loads(line)
             except ValueError:
@@ -206,6 +286,7 @@ def run_native_tests(command, directory, environment):
                 if event["Action"] == "pass":
                     timings.append((event.get("Elapsed", 0), package, test))
         returncode = process.wait()
+        capture.test_exit = returncode
     if returncode:
         for messages in output.values():
             print("".join(messages), end="", flush=True)
