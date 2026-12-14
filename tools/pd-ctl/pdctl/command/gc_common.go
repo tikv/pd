@@ -50,6 +50,24 @@ type gcBarrierOutput struct {
 	TTLSeconds  int64  `json:"ttl_seconds"`
 }
 
+type gcBarrierFields struct {
+	barrierID string
+	barrierTS uint64
+	ttl       time.Duration
+}
+
+func localGCBarrierFields(b *gc.GCBarrierInfo) gcBarrierFields {
+	return gcBarrierFields{barrierID: b.BarrierID, barrierTS: b.BarrierTS, ttl: b.TTL}
+}
+
+func globalGCBarrierFields(b *gc.GlobalGCBarrierInfo) gcBarrierFields {
+	return gcBarrierFields{barrierID: b.BarrierID, barrierTS: b.BarrierTS, ttl: b.TTL}
+}
+
+func (b gcBarrierFields) output() gcBarrierOutput {
+	return gcBarrierOutput{BarrierID: b.barrierID, BarrierTS: b.barrierTS, TTLSeconds: gcStateTTLSeconds(b.ttl)}
+}
+
 func newGCPDClient(cmd *cobra.Command, clientFactory pdClientFactory) (pd.Client, error) {
 	caPath, err := cmd.Flags().GetString("cacert")
 	if err != nil {
