@@ -157,8 +157,8 @@ func (suite *keyspaceTestSuite) TearDownTest() {
 
 func (suite *keyspaceTestSuite) TestShowKeyspace() {
 	re := suite.Require()
-	keyspaceName := constant.DefaultKeyspaceName
-	keyspaceID := uint32(0)
+	keyspaceName := keyspace.GetBootstrapKeyspaceName()
+	keyspaceID := keyspace.GetBootstrapKeyspaceID()
 	var k1, k2 api.KeyspaceMeta
 	// Show by name.
 	args := []string{"-u", suite.pdAddr, "keyspace", "show", "name", keyspaceName}
@@ -322,7 +322,7 @@ func (suite *keyspaceTestSuite) TestListKeyspace() {
 		}
 		suite.mustCreateKeyspace(param)
 	}
-	// List all keyspaces, there should be 11 of them (default + 10 created above).
+	// List all keyspaces, there should be 11 of them (bootstrap + 10 created above).
 	args := []string{"-u", suite.pdAddr, "keyspace", "list"}
 	output, err := tests.ExecuteCommand(ctl.GetRootCmd(), args...)
 	re.NoError(err)
@@ -330,8 +330,17 @@ func (suite *keyspaceTestSuite) TestListKeyspace() {
 	re.NoError(json.Unmarshal(output, &resp))
 	re.Len(resp.Keyspaces, 11)
 	re.Empty(resp.NextPageToken) // No next page token since we load them all.
-	re.Equal(constant.DefaultKeyspaceName, resp.Keyspaces[0].GetName())
-	for i, meta := range resp.Keyspaces[1:] {
+	// Keyspaces are ordered by ID; the NextGen system keyspace comes last.
+	bootstrapIndex := 0
+	createdKeyspaces := resp.Keyspaces[1:]
+	if kerneltype.IsNextGen() {
+		bootstrapIndex = len(resp.Keyspaces) - 1
+		createdKeyspaces = resp.Keyspaces[:bootstrapIndex]
+	}
+	re.Equal(keyspace.GetBootstrapKeyspaceName(), resp.Keyspaces[bootstrapIndex].GetName())
+	re.Equal(keyspace.GetBootstrapKeyspaceID(), resp.Keyspaces[bootstrapIndex].GetId())
+	for i, meta := range createdKeyspaces {
+		re.Equal(uint32(i+1), meta.GetId())
 		re.Equal(fmt.Sprintf("test_keyspace_%d", i), meta.GetName())
 		re.Equal(fmt.Sprintf("bar_%d", i), meta.Config["foo"])
 	}
@@ -357,8 +366,8 @@ func (suite *keyspaceTestSuite) TestKeyspaceGroupUninitialized() {
 	kgm := leaderServer.GetKeyspaceGroupManager()
 	leaderServer.SetKeyspaceGroupManager(nil)
 	defer leaderServer.SetKeyspaceGroupManager(kgm)
-	keyspaceName := constant.DefaultKeyspaceName
-	keyspaceID := uint32(0)
+	keyspaceName := keyspace.GetBootstrapKeyspaceName()
+	keyspaceID := keyspace.GetBootstrapKeyspaceID()
 	args := []string{"-u", suite.pdAddr, "keyspace", "show", "name", keyspaceName}
 	output, err := tests.ExecuteCommand(ctl.GetRootCmd(), args...)
 	re.NoError(err)
@@ -832,9 +841,9 @@ func (suite *keyspaceTestSuite) mustCreateKeyspace(param api.CreateKeyspaceParam
 
 func (suite *keyspaceTestSuite) TestShowKeyspaceRange() {
 	re := suite.Require()
-	// Use the default keyspace which always exists
-	keyspaceID := uint32(0)
-	keyspaceName := constant.DefaultKeyspaceName
+	// Use the bootstrap keyspace which always exists.
+	keyspaceID := keyspace.GetBootstrapKeyspaceID()
+	keyspaceName := keyspace.GetBootstrapKeyspaceName()
 
 	// Test range by ID with default (txn) mode
 	args := []string{"-u", suite.pdAddr, "keyspace", "range", "id", strconv.Itoa(int(keyspaceID))}
