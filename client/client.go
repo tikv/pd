@@ -158,11 +158,11 @@ var _ Client = (*client)(nil)
 // serviceModeKeeper is for service mode switching.
 // resourceManagerDiscovery is written under the mutex but may be read lock-free
 // from synchronous discovery callbacks that run while the write lock is held
-// (see ResetTSOClient -> TSO Setup -> CheckMemberChanged ->
+// (see innerClient.setServiceMode -> TSO Setup -> CheckMemberChanged ->
 // switchLeader -> onPDLeaderChanged), so it is stored as an atomic pointer.
 type serviceModeKeeper struct {
 	sync.RWMutex
-	serviceMode              pdpb.ServiceMode // Latest mode reported by PD.
+	serviceMode              pdpb.ServiceMode
 	tsoClient                *tso.Cli
 	tsoSvcDiscovery          sd.ServiceDiscovery
 	routerClient             *router.Cli
@@ -431,9 +431,7 @@ func (c *client) Close() {
 func (c *client) ResetTSOClient() {
 	c.inner.Lock()
 	defer c.inner.Unlock()
-	if tsoClient, discovery := c.inner.newTSOClient(c.inner.serviceMode); tsoClient != nil {
-		c.inner.replaceTSOClientLocked(tsoClient, discovery)
-	}
+	c.inner.resetTSOClientLocked(c.inner.serviceMode)
 }
 
 // GetClusterID returns the ClusterID.
@@ -485,9 +483,7 @@ func (c *client) UpdateOption(option opt.DynamicOption, value any) error {
 		if !ok {
 			return errors.New("[pd] invalid value type for EnableTSOFollowerProxy option, it should be bool")
 		}
-		c.inner.RLock()
-		defer c.inner.RUnlock()
-		if enable && c.inner.serviceMode == pdpb.ServiceMode_API_SVC_MODE && !c.inner.option.UseTSOServerProxy {
+		if c.inner.getTSOProvider() != tsoProviderPD && enable {
 			return errors.New("[pd] tso follower proxy is only supported when PD provides TSO")
 		}
 		c.inner.option.SetEnableTSOFollowerProxy(enable)
@@ -638,7 +634,7 @@ func getTSWithRetry(ctx context.Context, maxAttempts int, attempt func(error) (i
 func isRetryableGetTSError(err error) bool {
 	// A closed TSO stream, such as one evicted when the client switches to a new leader, does
 	// not mean that the TSO service fails, so retry on another stream.
-	return isRetryableAsyncTSOError(err) || errs.IsCalleeMismatch(err)
+	return isTSOLeaderOrStreamError(err) || errs.IsCalleeMismatch(err)
 }
 
 // GetLocalTS implements the TSOClient interface.
@@ -653,22 +649,20 @@ func (c *client) GetLocalTS(ctx context.Context, _ string) (physical int64, logi
 
 // GetMinTS implements the TSOClient interface.
 func (c *client) GetMinTS(ctx context.Context) (physical int64, logical int64, err error) {
-	c.inner.RLock()
-	mode := c.inner.serviceMode
-	useClassicTSO := mode == pdpb.ServiceMode_PD_SVC_MODE && c.inner.hasMatchingTSOClientLocked(mode)
-	c.inner.RUnlock()
-	if mode == pdpb.ServiceMode_UNKNOWN_SVC_MODE {
+	if c.inner.serviceMode == pdpb.ServiceMode_UNKNOWN_SVC_MODE {
 		return 0, 0, errs.ErrClientGetMinTSO.FastGenByArgs("unknown service mode")
 	}
 
-	// In classic mode, the PD TSO client serves the only timeline.
-	if useClassicTSO {
+	// Handle compatibility issue in case of PD doesn't support GetMinTS API.
+	if c.inner.getTSOProvider() == tsoProviderPD {
+		// If the service mode is switched to API during GetTS() call, which happens during migration,
+		// returning the default timeline should be fine.
 		return c.GetTS(ctx)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
-	// The PD leader resolves the minimum across groups in API mode.
+	// Call GetMinTS API to get the minimal TS from the API leader.
 	protoClient, ctx := c.getClientAndContext(ctx)
 	if protoClient == nil {
 		return 0, 0, errs.ErrClientGetProtoClient
