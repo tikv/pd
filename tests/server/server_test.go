@@ -170,35 +170,57 @@ func TestGRPCRateLimit(t *testing.T) {
 
 	// test rate limit
 	urlPrefix := fmt.Sprintf("%s/pd/api/v1/service-middleware/config/grpc-rate-limit", addr)
-	input := make(map[string]any)
-	input["label"] = "GetRegion"
-	input["qps"] = 1
-	jsonBody, err := json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is updated"))
-	re.NoError(err)
-	for i := range 2 {
-		resp, err := grpcPDClient.GetRegion(context.Background(), &pdpb.GetRegionRequest{
-			Header:    &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
-			RegionKey: []byte(""),
-		})
-		re.Empty(resp.GetHeader().GetError())
-		if i == 0 {
+	header := &pdpb.RequestHeader{ClusterId: clusterID}
+	for _, test := range []struct {
+		method string
+		call   func() error
+	}{
+		{"GetMembers", func() error {
+			_, err := grpcPDClient.GetMembers(ctx, &pdpb.GetMembersRequest{Header: header})
+			return err
+		}},
+		{"GetRegion", func() error {
+			_, err := grpcPDClient.GetRegion(ctx, &pdpb.GetRegionRequest{Header: header})
+			return err
+		}},
+		{"GetPrevRegion", func() error {
+			_, err := grpcPDClient.GetPrevRegion(ctx, &pdpb.GetRegionRequest{Header: header})
+			return err
+		}},
+		{"GetRegionByID", func() error {
+			_, err := grpcPDClient.GetRegionByID(ctx, &pdpb.GetRegionByIDRequest{Header: header})
+			return err
+		}},
+		{"ReportSplit", func() error {
+			_, err := grpcPDClient.ReportSplit(ctx, &pdpb.ReportSplitRequest{Header: header})
+			return err
+		}},
+		{"ReportBatchSplit", func() error {
+			_, err := grpcPDClient.ReportBatchSplit(ctx, &pdpb.ReportBatchSplitRequest{Header: header})
+			return err
+		}},
+	} {
+		t.Run(test.method, func(t *testing.T) {
+			re := require.New(t)
+			input := map[string]any{"label": test.method, "qps": 1}
+			jsonBody, err := json.Marshal(input)
 			re.NoError(err)
-		} else {
-			re.Error(err)
-			re.Contains(err.Error(), "rate limit exceeded")
-		}
+			err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, jsonBody,
+				testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is updated"))
+			re.NoError(err)
+			re.NoError(test.call())
+			re.ErrorContains(test.call(), "rate limit exceeded")
+
+			input["qps"] = 0
+			jsonBody, err = json.Marshal(input)
+			re.NoError(err)
+			err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, jsonBody,
+				testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is deleted"))
+			re.NoError(err)
+			re.NoError(test.call())
+		})
 	}
 
-	input["label"] = "GetRegion"
-	input["qps"] = 0
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is deleted"))
-	re.NoError(err)
 	for range 100 {
 		resp, err := grpcPDClient.GetRegion(context.Background(), &pdpb.GetRegionRequest{
 			Header:    &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
@@ -209,8 +231,8 @@ func TestGRPCRateLimit(t *testing.T) {
 	}
 
 	// test concurrency limit
-	input["concurrency"] = 1
-	jsonBody, err = json.Marshal(input)
+	input := map[string]any{"label": "GetRegion", "qps": 0, "concurrency": 1}
+	jsonBody, err := json.Marshal(input)
 	re.NoError(err)
 	var (
 		okCh  = make(chan struct{})

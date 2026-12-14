@@ -66,7 +66,7 @@ func (s *GrpcServer) UpdateGCSafePoint(ctx context.Context, request *pdpb.Update
 		}
 	}()
 
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("UpdateGCSafePoint")
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +124,7 @@ func (s *GrpcServer) GetGCSafePoint(ctx context.Context, request *pdpb.GetGCSafe
 		}
 	}()
 
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetGCSafePoint")
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +185,7 @@ func (s *GrpcServer) UpdateServiceGCSafePoint(ctx context.Context, request *pdpb
 		}
 	}()
 
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("UpdateServiceGCSafePoint")
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +239,7 @@ func (s *GrpcServer) GetGCSafePointV2(ctx context.Context, request *pdpb.GetGCSa
 		}
 	}()
 
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetGCSafePointV2")
 	if err != nil {
 		return nil, err
 	}
@@ -289,7 +289,7 @@ func (s *GrpcServer) UpdateGCSafePointV2(ctx context.Context, request *pdpb.Upda
 		}
 	}()
 
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("UpdateGCSafePointV2")
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +365,7 @@ func (s *GrpcServer) UpdateServiceSafePointV2(ctx context.Context, request *pdpb
 		}
 	}()
 
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("UpdateServiceSafePointV2")
 	if err != nil {
 		return nil, err
 	}
@@ -424,7 +424,7 @@ func (s *GrpcServer) GetAllGCSafePointV2(ctx context.Context, request *pdpb.GetA
 		}
 	}()
 
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetAllGCSafePointV2")
 	if err != nil {
 		return nil, err
 	}
@@ -690,7 +690,7 @@ func sendWatchGCStates(receiver gcStateChangeReceiver, stream pdpb.PD_WatchGCSta
 
 // AdvanceGCSafePoint tries to advance the GC safe point.
 func (s *GrpcServer) AdvanceGCSafePoint(ctx context.Context, request *pdpb.AdvanceGCSafePointRequest) (*pdpb.AdvanceGCSafePointResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("AdvanceGCSafePoint")
 	if err != nil {
 		return nil, err
 	}
@@ -729,7 +729,7 @@ func (s *GrpcServer) AdvanceGCSafePoint(ctx context.Context, request *pdpb.Advan
 
 // AdvanceTxnSafePoint tries to advance the transaction safe point.
 func (s *GrpcServer) AdvanceTxnSafePoint(ctx context.Context, request *pdpb.AdvanceTxnSafePointRequest) (*pdpb.AdvanceTxnSafePointResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("AdvanceTxnSafePoint")
 	if err != nil {
 		return nil, err
 	}
@@ -770,7 +770,7 @@ func (s *GrpcServer) AdvanceTxnSafePoint(ctx context.Context, request *pdpb.Adva
 
 // SetGCBarrier sets a GC barrier.
 func (s *GrpcServer) SetGCBarrier(ctx context.Context, request *pdpb.SetGCBarrierRequest) (*pdpb.SetGCBarrierResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("SetGCBarrier")
 	if err != nil {
 		return nil, err
 	}
@@ -814,7 +814,7 @@ func (s *GrpcServer) SetGCBarrier(ctx context.Context, request *pdpb.SetGCBarrie
 
 // DeleteGCBarrier deletes a GC barrier.
 func (s *GrpcServer) DeleteGCBarrier(ctx context.Context, request *pdpb.DeleteGCBarrierRequest) (*pdpb.DeleteGCBarrierResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("DeleteGCBarrier")
 	if err != nil {
 		return nil, err
 	}
@@ -852,7 +852,7 @@ func (s *GrpcServer) DeleteGCBarrier(ctx context.Context, request *pdpb.DeleteGC
 
 // GetGCState gets the GC state.
 func (s *GrpcServer) GetGCState(ctx context.Context, request *pdpb.GetGCStateRequest) (*pdpb.GetGCStateResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetGCState")
 	if err != nil {
 		return nil, err
 	}
@@ -919,7 +919,7 @@ func (s *GrpcServer) GetGCState(ctx context.Context, request *pdpb.GetGCStateReq
 
 // GetAllKeyspacesGCStates gets the GC states of all keyspaces.
 func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.GetAllKeyspacesGCStatesRequest) (*pdpb.GetAllKeyspacesGCStatesResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetAllKeyspacesGCStates")
 	if err != nil {
 		return nil, err
 	}
@@ -982,7 +982,7 @@ func (s *GrpcServer) WatchGCStates(request *pdpb.WatchGCStatesRequest, stream pd
 	if !kerneltype.IsNextGen() {
 		return status.Error(codes.Unimplemented, "watch gc states requires nextgen")
 	}
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("WatchGCStates")
 	if err != nil {
 		return err
 	}
@@ -1015,7 +1015,7 @@ func (s *GrpcServer) WatchGCStates(request *pdpb.WatchGCStatesRequest, stream pd
 
 // SetGlobalGCBarrier sets a global GC barrier.
 func (s *GrpcServer) SetGlobalGCBarrier(ctx context.Context, request *pdpb.SetGlobalGCBarrierRequest) (*pdpb.SetGlobalGCBarrierResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("SetGlobalGCBarrier")
 	if err != nil {
 		return nil, err
 	}
@@ -1063,7 +1063,7 @@ func (s *GrpcServer) SetGlobalGCBarrier(ctx context.Context, request *pdpb.SetGl
 
 // DeleteGlobalGCBarrier deletes a GC barrier.
 func (s *GrpcServer) DeleteGlobalGCBarrier(ctx context.Context, request *pdpb.DeleteGlobalGCBarrierRequest) (*pdpb.DeleteGlobalGCBarrierResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("DeleteGlobalGCBarrier")
 	if err != nil {
 		return nil, err
 	}
