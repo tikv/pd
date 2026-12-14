@@ -15,6 +15,8 @@ dev-basic: build check basic-test
 BUILD_FLAGS ?=
 BUILD_TAGS ?=
 TEST_TAGS ?=
+# Resolve auto toolchain once so go run does not switch to an older toolchain.
+GO_EFFECTIVE_TOOLCHAIN := $(shell GOTOOLCHAIN=auto go env GOVERSION)
 BUILD_CGO_ENABLED := 0
 BUILD_TOOL_CGO_ENABLED := 0
 BUILD_GOEXPERIMENT ?=
@@ -218,7 +220,7 @@ static: install-tools pre-build
 	@ golangci-lint run --verbose $(PACKAGE_DIRECTORIES) --allow-parallel-runners
 	@ for mod in $(SUBMODULES); do cd $$mod && $(MAKE) static && cd $(ROOT_PATH) > /dev/null; done
 	@ echo "modernize ..."
-	@ go run golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize@v0.52.0 -test ./...
+	@ GOTOOLCHAIN=$(GO_EFFECTIVE_TOOLCHAIN) go run golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize@v0.52.0 -test ./...
 	@ echo "leakcheck ..."
 	@ leakcheck -exclude-files="tests/server/join/join_test.go" $(PACKAGES)
 	@ echo "promtool ..."
