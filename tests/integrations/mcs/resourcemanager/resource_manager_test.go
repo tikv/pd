@@ -1282,6 +1282,10 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucket() {
 		resp, err := cli.AddResourceGroup(suite.ctx, group)
 		re.NoError(err)
 		re.Contains(resp, "Success!")
+		testutil.Eventually(re, func() bool {
+			actual, err := cli.GetResourceGroup(suite.ctx, group.Name)
+			return err == nil && actual != nil
+		})
 	}
 	reqs := &rmpb.TokenBucketsRequest{
 		Requests:              make([]*rmpb.TokenBucketRequest, 0),
@@ -2340,6 +2344,7 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucketsWithMultiKey
 		groupName := fmt.Sprintf("rg_multi_%d", keyspaceID)
 		// Create a specific client for this keyspace
 		client := suite.setupKeyspaceClient(re, keyspaceID)
+		defer client.Close()
 		clients[i] = client
 		// Create and save keyspace metadata
 		keyspaceMeta := &keyspacepb.KeyspaceMeta{
@@ -2359,6 +2364,11 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucketsWithMultiKey
 		}
 		_, err = clients[i].AddResourceGroup(ctx, groups[i])
 		re.NoError(err)
+		// Standalone RM observes metadata writes through its background watch.
+		testutil.Eventually(re, func() bool {
+			group, err := client.GetResourceGroup(ctx, groupName)
+			return err == nil && group != nil
+		})
 		// Prepare consumption data for later request
 		consumptions[i] = &rmpb.Consumption{
 			RRU: float64(100 * (i + 1)), // Use different values to distinguish
@@ -2419,7 +2429,10 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucketsWithMultiKey
 	for i := range numKeyspaces {
 		_, err = clients[i].DeleteResourceGroup(ctx, groups[i].Name)
 		re.NoError(err)
-		clients[i].Close()
+		testutil.Eventually(re, func() bool {
+			_, err := clients[i].GetResourceGroup(ctx, groups[i].Name)
+			return err != nil && strings.Contains(err.Error(), "resource group does not exist")
+		})
 	}
 }
 
