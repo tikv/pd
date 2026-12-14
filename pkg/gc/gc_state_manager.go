@@ -1195,9 +1195,9 @@ func (m *GCStateManager) GetAllKeyspacesGCStates(ctx context.Context, excludeGCB
 				evict = append(evict, keyspaceID)
 			}
 		}
-		if len(evict) > 0 {
-			// Let readers finish publishing before removing their cached safe points.
-			m.mu.Lock()
+		// An in-flight reader could refill an evicted entry with an older snapshot.
+		// If the lock is busy, leave eviction to a later scan so the next batch can start.
+		if len(evict) > 0 && m.mu.TryLock() {
 			for _, keyspaceID := range evict {
 				m.gcStateCache.remove(keyspaceID)
 			}

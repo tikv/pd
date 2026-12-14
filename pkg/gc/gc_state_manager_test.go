@@ -2766,7 +2766,7 @@ func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesExcludingGCBarriers
 	re.False(ok)
 }
 
-func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesEvictsAfterSnapshotPublication() {
+func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesDefersEvictionDuringSnapshotRead() {
 	re := s.Require()
 	ctx, cancel := context.WithTimeout(s.T().Context(), 10*time.Second)
 	defer cancel()
@@ -2802,38 +2802,33 @@ func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesEvictsAfterSnapshot
 	re.NoError(err)
 	re.Equal(uint64(200), state.TxnSafePoint)
 
-	var states map[uint32]GCState
-	var scanErr error
-	scanDone := make(chan struct{})
-	go func() {
-		defer close(scanDone)
-		states, scanErr = s.manager.GetAllKeyspacesGCStates(ctx, true)
-	}()
-	// Wait until eviction either queues for the write lock or removes the
-	// entry too early. In both cases the old snapshot publishes next.
-	re.Eventually(func() bool {
-		if _, cached := s.manager.gcStateCache.load(id); !cached {
-			return true
-		}
-		if !s.manager.mu.TryRLock() {
-			return true
-		}
-		s.manager.mu.RUnlock()
-		return false
-	}, 5*time.Second, time.Millisecond)
+	// Both this scan and the next batch must finish while the old reader is paused.
+	for range 2 {
+		states, err := s.manager.GetAllKeyspacesGCStates(ctx, true)
+		re.NoError(err)
+		re.NotContains(states, id)
+	}
+	cached, ok := s.manager.gcStateCache.load(id)
+	re.True(ok)
+	re.Equal(uint64(200), cached.TxnSafePoint)
+
 	release()
 	gcWarmupWait(s.T(), readDone)
-	gcWarmupWait(s.T(), scanDone)
 	re.NoError(readErr)
 	re.Equal(uint64(100), old.TxnSafePoint)
-	re.NoError(scanErr)
-	re.NotContains(states, id)
 	state, err = s.manager.GetGCState(ctx, id, true)
 	re.NoError(err)
 	re.Equal(uint64(200), state.TxnSafePoint)
 	persisted, err := s.provider.LoadTxnSafePoint(id)
 	re.NoError(err)
 	re.Equal(uint64(200), persisted)
+
+	// A later scan can reclaim the entry once the reader has finished.
+	states, err := s.manager.GetAllKeyspacesGCStates(ctx, true)
+	re.NoError(err)
+	re.NotContains(states, id)
+	_, ok = s.manager.gcStateCache.load(id)
+	re.False(ok)
 }
 
 func (s *gcStateManagerTestSuite) TestGetGCStateCacheMissConcurrent() {
