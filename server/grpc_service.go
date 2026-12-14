@@ -1511,10 +1511,39 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 }
 
 // GetRegion implements gRPC PDServer.
-func (s *GrpcServer) GetRegion(ctx context.Context, request *pdpb.GetRegionRequest) (resp *pdpb.GetRegionResponse, err error) {
+func (s *GrpcServer) GetRegion(ctx context.Context, req *pdpb.GetRegionRequest) (*pdpb.GetRegionResponse, error) {
 	failpoint.Inject("rateLimit", func() {
 		failpoint.Return(nil, errs.ErrGRPCRateLimitExceeded(errs.ErrRateLimitExceeded))
 	})
+	return s.handleRegionRequest(ctx, req, "GetRegion", func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(conn).GetRegion(ctx, req)
+	}, func(rc *cluster.RaftCluster, follower bool) (*pdpb.GetRegionResponse, error) {
+		req.NeedBuckets = !follower && rc.GetStoreConfig().IsEnableRegionBucket() && req.GetNeedBuckets()
+		return grpcutil.GetRegion(rc.GetBasicCluster(), req, follower)
+	})
+}
+
+// GetPrevRegion implements gRPC PDServer.
+func (s *GrpcServer) GetPrevRegion(ctx context.Context, req *pdpb.GetRegionRequest) (*pdpb.GetRegionResponse, error) {
+	return s.handleRegionRequest(ctx, req, "GetPrevRegion", func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(conn).GetPrevRegion(ctx, req)
+	}, func(rc *cluster.RaftCluster, follower bool) (*pdpb.GetRegionResponse, error) {
+		req.NeedBuckets = !follower && rc.GetStoreConfig().IsEnableRegionBucket() && req.GetNeedBuckets()
+		return grpcutil.GetPrevRegion(rc.GetBasicCluster(), req, follower)
+	})
+}
+
+// GetRegionByID implements gRPC PDServer.
+func (s *GrpcServer) GetRegionByID(ctx context.Context, req *pdpb.GetRegionByIDRequest) (*pdpb.GetRegionResponse, error) {
+	return s.handleRegionRequest(ctx, req, "GetRegionByID", func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(conn).GetRegionByID(ctx, req)
+	}, func(rc *cluster.RaftCluster, follower bool) (*pdpb.GetRegionResponse, error) {
+		req.NeedBuckets = !follower && rc.GetStoreConfig().IsEnableRegionBucket() && req.GetNeedBuckets()
+		return grpcutil.GetRegionByID(rc.GetBasicCluster(), req, follower)
+	})
+}
+
+func (s *GrpcServer) handleRegionRequest(ctx context.Context, req request, method string, forward forwardFn, local func(*cluster.RaftCluster, bool) (*pdpb.GetRegionResponse, error)) (resp *pdpb.GetRegionResponse, err error) {
 	done, err := s.rateLimitCheck()
 	if err != nil {
 		return nil, err
@@ -1522,84 +1551,23 @@ func (s *GrpcServer) GetRegion(ctx context.Context, request *pdpb.GetRegionReque
 	if done != nil {
 		defer done()
 	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).GetRegion(ctx, request)
-	}
-	followerHandle := new(bool)
-	if rsp, err := s.unaryFollowerMiddleware(ctx, request, fn, followerHandle); err != nil {
+	var follower bool
+	if rsp, err := s.unaryFollowerMiddleware(ctx, req, forward, &follower); err != nil {
 		return nil, err
 	} else if rsp != nil {
 		return rsp.(*pdpb.GetRegionResponse), nil
 	}
 	defer func() {
-		grpcutil.RequestCounter("GetRegion", request.Header, resp.Header.Error, regionRequestCounter)
+		grpcutil.RequestCounter(method, req.GetHeader(), resp.Header.Error, regionRequestCounter)
 	}()
-	failpoint.Inject("delayProcess", nil)
-	rc, header := s.getRaftCluster(*followerHandle)
+	if method == "GetRegion" {
+		failpoint.Inject("delayProcess", nil)
+	}
+	rc, header := s.getRaftCluster(follower)
 	if header != nil {
 		return &pdpb.GetRegionResponse{Header: header}, nil
 	}
-	request.NeedBuckets = !*followerHandle && rc.GetStoreConfig().IsEnableRegionBucket() && request.GetNeedBuckets()
-	return grpcutil.GetRegion(rc.GetBasicCluster(), request, *followerHandle)
-}
-
-// GetPrevRegion implements gRPC PDServer
-func (s *GrpcServer) GetPrevRegion(ctx context.Context, request *pdpb.GetRegionRequest) (resp *pdpb.GetRegionResponse, err error) {
-	done, err := s.rateLimitCheck()
-	if err != nil {
-		return nil, err
-	}
-	if done != nil {
-		defer done()
-	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).GetPrevRegion(ctx, request)
-	}
-	followerHandle := new(bool)
-	if rsp, err := s.unaryFollowerMiddleware(ctx, request, fn, followerHandle); err != nil {
-		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.GetRegionResponse), err
-	}
-
-	defer func() {
-		grpcutil.RequestCounter("GetPrevRegion", request.Header, resp.Header.Error, regionRequestCounter)
-	}()
-	rc, header := s.getRaftCluster(*followerHandle)
-	if header != nil {
-		return &pdpb.GetRegionResponse{Header: header}, nil
-	}
-	request.NeedBuckets = !*followerHandle && rc.GetStoreConfig().IsEnableRegionBucket() && request.GetNeedBuckets()
-	return grpcutil.GetPrevRegion(rc.GetBasicCluster(), request, *followerHandle)
-}
-
-// GetRegionByID implements gRPC PDServer.
-func (s *GrpcServer) GetRegionByID(ctx context.Context, request *pdpb.GetRegionByIDRequest) (resp *pdpb.GetRegionResponse, err error) {
-	done, err := s.rateLimitCheck()
-	if err != nil {
-		return nil, err
-	}
-	if done != nil {
-		defer done()
-	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).GetRegionByID(ctx, request)
-	}
-	followerHandle := new(bool)
-	if rsp, err := s.unaryFollowerMiddleware(ctx, request, fn, followerHandle); err != nil {
-		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.GetRegionResponse), err
-	}
-	defer func() {
-		grpcutil.RequestCounter("GetRegionByID", request.Header, resp.Header.Error, regionRequestCounter)
-	}()
-	rc, header := s.getRaftCluster(*followerHandle)
-	if header != nil {
-		return &pdpb.GetRegionResponse{Header: header}, nil
-	}
-	request.NeedBuckets = !*followerHandle && rc.GetStoreConfig().IsEnableRegionBucket() && request.GetNeedBuckets()
-	return grpcutil.GetRegionByID(rc.GetBasicCluster(), request, *followerHandle)
+	return local(rc, follower)
 }
 
 // QueryRegion provides a stream processing of the region query.
@@ -1843,41 +1811,30 @@ func (s *GrpcServer) AskBatchSplit(ctx context.Context, request *pdpb.AskBatchSp
 }
 
 // ReportSplit implements gRPC PDServer.
-func (s *GrpcServer) ReportSplit(ctx context.Context, request *pdpb.ReportSplitRequest) (*pdpb.ReportSplitResponse, error) {
-	done, err := s.rateLimitCheck()
-	if err != nil {
-		return nil, err
-	}
-	if done != nil {
-		defer done()
-	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).ReportSplit(ctx, request)
-	}
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
-		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.ReportSplitResponse), err
-	}
-
-	rc := s.GetRaftCluster()
-	if rc == nil {
-		return &pdpb.ReportSplitResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
-	}
-	_, err = rc.HandleReportSplit(request)
-	if err != nil {
-		return &pdpb.ReportSplitResponse{
-			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
-		}, nil
-	}
-
-	return &pdpb.ReportSplitResponse{
-		Header: grpcutil.WrapHeader(),
-	}, nil
+func (s *GrpcServer) ReportSplit(ctx context.Context, req *pdpb.ReportSplitRequest) (*pdpb.ReportSplitResponse, error) {
+	return handleSplitReport(s, ctx, req, func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(conn).ReportSplit(ctx, req)
+	}, func(rc *cluster.RaftCluster) error {
+		_, err := rc.HandleReportSplit(req)
+		return err
+	}, func(header *pdpb.ResponseHeader) *pdpb.ReportSplitResponse {
+		return &pdpb.ReportSplitResponse{Header: header}
+	})
 }
 
 // ReportBatchSplit implements gRPC PDServer.
-func (s *GrpcServer) ReportBatchSplit(ctx context.Context, request *pdpb.ReportBatchSplitRequest) (*pdpb.ReportBatchSplitResponse, error) {
+func (s *GrpcServer) ReportBatchSplit(ctx context.Context, req *pdpb.ReportBatchSplitRequest) (*pdpb.ReportBatchSplitResponse, error) {
+	return handleSplitReport(s, ctx, req, func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(conn).ReportBatchSplit(ctx, req)
+	}, func(rc *cluster.RaftCluster) error {
+		_, err := rc.HandleBatchReportSplit(req)
+		return err
+	}, func(header *pdpb.ResponseHeader) *pdpb.ReportBatchSplitResponse {
+		return &pdpb.ReportBatchSplitResponse{Header: header}
+	})
+}
+
+func handleSplitReport[T any](s *GrpcServer, ctx context.Context, req request, forward forwardFn, report func(*cluster.RaftCluster) error, response func(*pdpb.ResponseHeader) *T) (*T, error) {
 	done, err := s.rateLimitCheck()
 	if err != nil {
 		return nil, err
@@ -1885,30 +1842,19 @@ func (s *GrpcServer) ReportBatchSplit(ctx context.Context, request *pdpb.ReportB
 	if done != nil {
 		defer done()
 	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).ReportBatchSplit(ctx, request)
-	}
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	if rsp, err := s.unaryMiddleware(ctx, req, forward); err != nil {
 		return nil, err
 	} else if rsp != nil {
-		return rsp.(*pdpb.ReportBatchSplitResponse), err
+		return rsp.(*T), nil
 	}
-
 	rc := s.GetRaftCluster()
 	if rc == nil {
-		return &pdpb.ReportBatchSplitResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
+		return response(grpcutil.NotBootstrappedHeader()), nil
 	}
-	_, err = rc.HandleBatchReportSplit(request)
-	if err != nil {
-		return &pdpb.ReportBatchSplitResponse{
-			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN,
-				err.Error()),
-		}, nil
+	if err := report(rc); err != nil {
+		return response(grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error())), nil
 	}
-
-	return &pdpb.ReportBatchSplitResponse{
-		Header: grpcutil.WrapHeader(),
-	}, nil
+	return response(grpcutil.WrapHeader()), nil
 }
 
 // GetClusterConfig implements gRPC PDServer.

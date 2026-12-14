@@ -658,42 +658,7 @@ func (suite *scheduleTestSuite) checkAPI(cluster *tests.TestCluster) {
 			createdName: "grant-leader-scheduler",
 			args:        []arg{{"store_id", 1}},
 			extraTestFunc: func(name string) {
-				resp := make(map[string]any)
-				listURL := fmt.Sprintf("%s%s/%s/list", leaderAddr, server.SchedulerConfigHandlerPath, name)
-				expectedMap := make(map[string]any)
-				expectedMap["1"] = []any{map[string]any{"end-key": "", "start-key": ""}}
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-
-				// using /pd/v1/schedule-config/grant-leader-scheduler/config to add new store to grant-leader-scheduler
-				input := make(map[string]any)
-				input["name"] = "grant-leader-scheduler"
-				input["store_id"] = 2
-				updateURL := fmt.Sprintf("%s%s/%s/config", leaderAddr, server.SchedulerConfigHandlerPath, name)
-				body, err := json.Marshal(input)
-				re.NoError(err)
-				re.NoError(testutil.CheckPostJSON(tests.TestDialClient, updateURL, body, testutil.StatusOK(re)))
-				expectedMap["2"] = []any{map[string]any{"end-key": "", "start-key": ""}}
-				resp = make(map[string]any)
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-
-				// using /pd/v1/schedule-config/grant-leader-scheduler/config to delete exists store from grant-leader-scheduler
-				deleteURL := fmt.Sprintf("%s%s/%s/delete/%s", leaderAddr, server.SchedulerConfigHandlerPath, name, "2")
-				err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.StatusOK(re))
-				re.NoError(err)
-				delete(expectedMap, "2")
-				resp = make(map[string]any)
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-				err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.Status(re, http.StatusNotFound))
-				re.NoError(err)
+				testLeaderSchedulerStoreConfig(re, leaderAddr, name, 1, 2)
 			},
 		},
 		{
@@ -727,42 +692,7 @@ func (suite *scheduleTestSuite) checkAPI(cluster *tests.TestCluster) {
 			args:        []arg{{"store_id", 3}},
 			// Test the scheduler config handler.
 			extraTestFunc: func(name string) {
-				resp := make(map[string]any)
-				listURL := fmt.Sprintf("%s%s/%s/list", leaderAddr, server.SchedulerConfigHandlerPath, name)
-				expectedMap := make(map[string]any)
-				expectedMap["3"] = []any{map[string]any{"end-key": "", "start-key": ""}}
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-
-				// using /pd/v1/schedule-config/evict-leader-scheduler/config to add new store to evict-leader-scheduler
-				input := make(map[string]any)
-				input["name"] = "evict-leader-scheduler"
-				input["store_id"] = 4
-				updateURL := fmt.Sprintf("%s%s/%s/config", leaderAddr, server.SchedulerConfigHandlerPath, name)
-				body, err := json.Marshal(input)
-				re.NoError(err)
-				re.NoError(testutil.CheckPostJSON(tests.TestDialClient, updateURL, body, testutil.StatusOK(re)))
-				expectedMap["4"] = []any{map[string]any{"end-key": "", "start-key": ""}}
-				resp = make(map[string]any)
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-
-				// using /pd/v1/schedule-config/evict-leader-scheduler/config to delete exist store from evict-leader-scheduler
-				deleteURL := fmt.Sprintf("%s%s/%s/delete/%s", leaderAddr, server.SchedulerConfigHandlerPath, name, "4")
-				err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.StatusOK(re))
-				re.NoError(err)
-				delete(expectedMap, "4")
-				resp = make(map[string]any)
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-				err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.Status(re, http.StatusNotFound))
-				re.NoError(err)
+				testLeaderSchedulerStoreConfig(re, leaderAddr, name, 3, 4)
 			},
 		},
 		{
@@ -1180,4 +1110,39 @@ func (suite *scheduleTestSuite) checkBalanceRangeAPI(cluster *tests.TestCluster)
 	// delete scheduler
 	deleteURL := fmt.Sprintf("%s/schedulers/%s", urlPrefix, types.BalanceRangeScheduler.String())
 	re.NoError(testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.StatusOK(re)))
+}
+
+func testLeaderSchedulerStoreConfig(re *require.Assertions, leaderAddr, name string, initialStore, addedStore uint64) {
+	resp := make(map[string]any)
+	listURL := fmt.Sprintf("%s%s/%s/list", leaderAddr, server.SchedulerConfigHandlerPath, name)
+	expectedMap := make(map[string]any)
+	expectedMap[fmt.Sprint(initialStore)] = []any{map[string]any{"end-key": "", "start-key": ""}}
+	testutil.Eventually(re, func() bool {
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
+		return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
+	})
+	input := make(map[string]any)
+	input["name"] = name
+	input["store_id"] = addedStore
+	updateURL := fmt.Sprintf("%s%s/%s/config", leaderAddr, server.SchedulerConfigHandlerPath, name)
+	body, err := json.Marshal(input)
+	re.NoError(err)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, updateURL, body, testutil.StatusOK(re)))
+	expectedMap[fmt.Sprint(addedStore)] = []any{map[string]any{"end-key": "", "start-key": ""}}
+	resp = make(map[string]any)
+	testutil.Eventually(re, func() bool {
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
+		return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
+	})
+	deleteURL := fmt.Sprintf("%s%s/%s/delete/%s", leaderAddr, server.SchedulerConfigHandlerPath, name, fmt.Sprint(addedStore))
+	err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.StatusOK(re))
+	re.NoError(err)
+	delete(expectedMap, fmt.Sprint(addedStore))
+	resp = make(map[string]any)
+	testutil.Eventually(re, func() bool {
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
+		return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
+	})
+	err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.Status(re, http.StatusNotFound))
+	re.NoError(err)
 }

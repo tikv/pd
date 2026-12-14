@@ -330,36 +330,15 @@ func (suite *leaderServerTestSuite) TestRegisterServerHandler() {
 }
 
 func (suite *leaderServerTestSuite) TestSourceIpForHeaderForwarded() {
-	re := suite.Require()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	mockHandler := createMockHandler(suite.Assert(), "127.0.0.2")
-	cluster, err := tests.NewTestClusterWithHandlers(ctx, 1, []server.HandlerBuilder{mockHandler})
-	re.NoError(err)
-	defer cluster.Destroy()
-
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-
-	leader := cluster.WaitLeader()
-	re.NotEmpty(leader)
-	svr := cluster.GetLeaderServer()
-
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/pd/apis/mock/v1/hello", svr.GetAddr()), http.NoBody)
-	re.NoError(err)
-	req.Header.Add(apiutil.XForwardedForHeader, "127.0.0.2")
-	resp, err := http.DefaultClient.Do(req)
-	re.NoError(err)
-	re.Equal(http.StatusOK, resp.StatusCode)
-	defer resp.Body.Close()
-	bodyBytes, err := io.ReadAll(resp.Body)
-	re.NoError(err)
-	bodyString := string(bodyBytes)
-	re.Equal("Hello World\n", bodyString)
+	suite.testSourceIPHeader(apiutil.XForwardedForHeader)
 }
 
 func (suite *leaderServerTestSuite) TestSourceIpForHeaderXReal() {
+	suite.testSourceIPHeader(apiutil.XRealIPHeader)
+}
+
+func (suite *leaderServerTestSuite) testSourceIPHeader(header string) {
+	suite.T().Helper()
 	re := suite.Require()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -378,7 +357,7 @@ func (suite *leaderServerTestSuite) TestSourceIpForHeaderXReal() {
 
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/pd/apis/mock/v1/hello", svr.GetAddr()), http.NoBody)
 	re.NoError(err)
-	req.Header.Add(apiutil.XRealIPHeader, "127.0.0.2")
+	req.Header.Add(header, "127.0.0.2")
 	resp, err := http.DefaultClient.Do(req)
 	re.NoError(err)
 	re.Equal(http.StatusOK, resp.StatusCode)
