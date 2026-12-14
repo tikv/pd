@@ -750,17 +750,17 @@ func (c *client) GetRegionFromMember(ctx context.Context, key []byte, memberURLs
 
 // GetRegion implements the RPCClient interface.
 func (c *client) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*router.Region, error) {
-	return c.getRegion(ctx, "GetRegion", key, 0, opts...)
+	return c.requestRegion(ctx, "GetRegion", key, 0, opts...)
 }
 
 // GetPrevRegion implements the RPCClient interface.
 func (c *client) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*router.Region, error) {
-	return c.getRegion(ctx, "GetPrevRegion", key, 0, opts...)
+	return c.requestRegion(ctx, "GetPrevRegion", key, 0, opts...)
 }
 
 // GetRegionByID implements the RPCClient interface.
 func (c *client) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt.GetRegionOption) (*router.Region, error) {
-	return c.getRegion(ctx, "GetRegionByID", nil, regionID, opts...)
+	return c.requestRegion(ctx, "GetRegionByID", nil, regionID, opts...)
 }
 
 type regionRPCClient interface {
@@ -769,7 +769,7 @@ type regionRPCClient interface {
 	GetRegionByID(context.Context, *pdpb.GetRegionByIDRequest, ...grpc.CallOption) (*pdpb.GetRegionResponse, error)
 }
 
-func (c *client) getRegion(ctx context.Context, method string, key []byte, regionID uint64, opts ...opt.GetRegionOption) (*router.Region, error) {
+func (c *client) requestRegion(ctx context.Context, method string, key []byte, regionID uint64, opts ...opt.GetRegionOption) (*router.Region, error) {
 	duration, failedDuration := metrics.CmdDurationGetRegion, metrics.CmdFailedDurationGetRegion
 	switch method {
 	case "GetPrevRegion":
