@@ -16,8 +16,6 @@ package command
 
 import (
 	"context"
-	"encoding/json"
-	"math"
 	"sort"
 	"strconv"
 	"time"
@@ -30,8 +28,6 @@ import (
 
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/gc"
-	"github.com/tikv/pd/client/opt"
-	"github.com/tikv/pd/client/pkg/caller"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 )
 
@@ -50,19 +46,9 @@ type gcStateReader interface {
 
 type gcStateReaderFactory func(*cobra.Command) (gcStateReader, error)
 
-type pdClientFactory func(
-	ctx context.Context,
-	callerComponent caller.Component,
-	svrAddrs []string,
-	security pd.SecurityOption,
-	opts ...opt.ClientOption,
-) (pd.Client, error)
-
 const (
 	gcStateIncludeExpiredFlag        = "include-expired"
 	gcStateExcludeGlobalBarriersFlag = "exclude-global-barriers"
-	gcStateTimeoutFlag               = "timeout"
-	defaultGCStateTimeout            = 30 * time.Second
 )
 
 type pdGCStateReader struct {
@@ -111,43 +97,11 @@ func newPDGCStateReaderWithClientFactory(
 	cmd *cobra.Command,
 	clientFactory pdClientFactory,
 ) (gcStateReader, error) {
-	caPath, err := cmd.Flags().GetString("cacert")
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	certPath, err := cmd.Flags().GetString("cert")
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	keyPath, err := cmd.Flags().GetString("key")
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	timeout, err := getGCStateTimeout(cmd)
-	if err != nil {
-		return nil, err
-	}
-	client, err := clientFactory(
-		cmd.Context(),
-		caller.Component(PDControlCallerID),
-		getEndpoints(cmd),
-		pd.SecurityOption{
-			CAPath:   caPath,
-			CertPath: certPath,
-			KeyPath:  keyPath,
-		},
-		opt.WithCustomTimeoutOption(timeout),
-	)
+	client, err := newGCPDClient(cmd, clientFactory)
 	if err != nil {
 		return nil, err
 	}
 	return &pdGCStateReader{client: client}, nil
-}
-
-type gcBarrierOutput struct {
-	BarrierID  string `json:"barrier_id"`
-	BarrierTS  uint64 `json:"barrier_ts"`
-	TTLSeconds int64  `json:"ttl_seconds"`
 }
 
 type gcStateOutput struct {
@@ -188,13 +142,6 @@ func parseGCStateKeyspaceID(value string) (uint32, error) {
 		)
 	}
 	return keyspaceID, nil
-}
-
-func gcStateTTLSeconds(ttl time.Duration) int64 {
-	if ttl == gc.TTLNeverExpire {
-		return math.MaxInt64
-	}
-	return int64(ttl / time.Second)
 }
 
 func sortGCBarrierOutputs(barriers []gcBarrierOutput) {
@@ -385,17 +332,6 @@ func getGCStateIncludeExpired(cmd *cobra.Command) (bool, error) {
 	return includeExpired, nil
 }
 
-func getGCStateTimeout(cmd *cobra.Command) (time.Duration, error) {
-	timeout, err := cmd.Flags().GetDuration(gcStateTimeoutFlag)
-	if err != nil {
-		return 0, errors.WithStack(err)
-	}
-	if timeout <= 0 {
-		return 0, errors.New("timeout must be a positive duration")
-	}
-	return timeout, nil
-}
-
 func getGCStateIncludeGlobalGCBarriers(
 	cmd *cobra.Command,
 ) (bool, error) {
@@ -575,16 +511,4 @@ func newGCStateAllCommand(factory gcStateReaderFactory) *cobra.Command {
 			return writeGCStateJSON(cmd, output)
 		},
 	}
-}
-
-func writeGCStateJSON(cmd *cobra.Command, value any) error {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return errors.Annotate(err, "failed to marshal GC state JSON")
-	}
-	data = append(data, '\n')
-	if _, err := cmd.OutOrStdout().Write(data); err != nil {
-		return errors.Annotate(err, "failed to write GC state JSON")
-	}
-	return nil
 }

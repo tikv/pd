@@ -104,3 +104,69 @@ pd-ctl gc-state all --exclude-global-barriers --include-expired
 ```
 
 When combined with `--include-expired`, exclusion wins for global barriers, while expired local barriers remain visible.
+
+## Managing individual GC barriers
+
+Use `gc-state` to find barriers, then use `gc-barrier` to inspect or change one record by its exact ID. A barrier keeps the transaction safe point from advancing past its timestamp while the barrier is active. Raising that timestamp, shortening the TTL, or deleting the record can release history that a service still needs. **A new barrier cannot restore data that GC has already removed.**
+
+```text
+pd-ctl gc-barrier show <barrier-id> <scope>
+pd-ctl gc-barrier set <barrier-id> <scope> --ts <timestamp> --ttl <duration> [--execute] [--expect-cluster-id <id>]
+pd-ctl gc-barrier delete <barrier-id> <scope> [--execute] [--expect-cluster-id <id>]
+```
+
+Choose exactly one scope. The same ID can identify separate barriers in different scopes.
+
+| Scope | Effect |
+|---|---|
+| `--keyspace-id <id>` | Targets a keyspace with independent GC. Use a decimal ID from 0 through 16777215. If PD resolves it to unified GC, `show` reports the effective scope and writes are rejected. |
+| `--unified` | Targets the shared GC state of all keyspaces using unified GC (NullKeyspace). |
+| `--global` | Targets a global barrier that affects every GC scope, including independent keyspaces. |
+
+All three commands accept the usual `-u/--pd` and TLS flags and a positive `--timeout` per RPC (default `30s`). Output uses JSON numbers for IDs, timestamps, and TTLs. Use a parser that preserves 64-bit integers when passing values to another command.
+
+- `show` returns a single record, including a zero-TTL record awaiting cleanup, and fails if the ID is absent. A zero TTL may also mean that less than a second remains.
+- `set` creates or replaces the record. Always supply both the timestamp and TTL. Updating an existing record restarts its lease.
+- `delete` returns the record PD deleted. If it was absent, the command succeeds with `"deleted_barrier": null`.
+
+`set` and `delete` **preview by default**. Check the PD endpoints, cluster ID, scope, and current record. For `set`, compare the requested values with the current ones. Pass `--execute` to write and optionally `--expect-cluster-id` to reject a different cluster. A preview does not lock the record. Another client may renew or replace it before execution. If a write times out or the connection drops, check the record before retrying. Repeating a write can extend a lease or delete a replacement.
+
+### Timestamps and TTLs
+
+Use a decimal TSO or an RFC3339 timestamp with a time zone and at most millisecond precision. For example, `2026-09-10T12:00:00+08:00` maps to `468978971443200000` with a logical component of zero. PD decides whether to accept the requested timestamp. Check the stored `barrier_ts` returned by `set --execute`.
+
+An explicit `--ts 0` passes through to PD in every scope. For global barriers, PD versions that support automatic timestamp selection choose the timestamp at execution time. Older PD versions can reject zero or store it literally. During a rolling upgrade, wait until all eligible PD leaders support automatic selection before relying on it. Follow the [PD client upgrade guidance for separate TSO services](../../client/clients/gc/client.go). To renew at the same point, specify the stored TSO explicitly.
+
+Use a positive Go duration that resolves to whole seconds, such as `30s`, `1h30m`, or `24h`. Use `--ttl never` for a barrier that persists until updated or deleted. Its `ttl_seconds` is `9223372036854775807`.
+
+### Example of releasing history in stages
+
+Suppose a retired TiCDC changefeed left a barrier at 03:30 UTC in a keyspace with independent GC. You want GC to advance up to 04:00 UTC while protecting history from that point onward for another 24 hours. Replace the example IDs and times with values verified for your cluster.
+
+First, inspect the scope and confirm with the service owner that the old record is no longer needed and will not be renewed.
+
+```bash
+pd-ctl gc-state keyspace 42
+pd-ctl gc-barrier show ticdc-example --keyspace-id 42
+```
+
+Preview a temporary barrier under an unused ID. Verify the cluster ID and check that `current_barrier` is `null` before creating it.
+
+```bash
+pd-ctl gc-barrier set emergency-hold --keyspace-id 42 --ts 2026-09-10T04:00:00Z --ttl 24h
+pd-ctl gc-barrier set emergency-hold --keyspace-id 42 --ts 2026-09-10T04:00:00Z --ttl 24h \
+    --expect-cluster-id 7523456789012345678 --execute
+pd-ctl gc-barrier show emergency-hold --keyspace-id 42
+```
+
+Verify that the temporary barrier has the expected timestamp and enough time remaining. Only then preview the deletion, confirm the target, and delete the old barrier.
+
+```bash
+pd-ctl gc-barrier delete ticdc-example --keyspace-id 42
+pd-ctl gc-barrier delete ticdc-example --keyspace-id 42 --expect-cluster-id 7523456789012345678 --execute
+pd-ctl gc-state keyspace 42
+```
+
+Check both safe points over subsequent GC cycles. Other barriers or active transactions may still limit progress. Renew the temporary barrier before it expires if protection is still needed.
+
+On older PD versions that cannot return global barriers through `GetGCState`, global `show` and previews report an error. Explicit `--global --execute` operations call the write RPC directly and can still succeed if PD supports it.
