@@ -221,7 +221,7 @@ func TestStarterNativeBRBarrierOnLeaderChange(t *testing.T) {
 	re.NotEmpty(cluster.WaitLeaderChange(oldLeader.GetConfig().Name))
 
 	ctx := t.Context()
-	client, conn := testutil.MustNewGrpcClient(re, cluster.GetLeaderServer().GetAddr())
+	client, conn := testutil.MustNewGRPCClient(t.Context(), re, cluster.GetLeaderServer().GetAddr())
 	defer conn.Close()
 	advance, err := client.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{
 		Header: req.Header, KeyspaceScope: makeKeyspaceScope(keyspace.GetBootstrapKeyspaceID()), Target: 150,
@@ -355,7 +355,7 @@ func newWatchGCStatesCluster(t *testing.T, serverCount int, bootstrap bool, opts
 func newWatchGCStatesClient(t *testing.T, addr string) pdpb.PDClient {
 	t.Helper()
 	re := require.New(t)
-	client, conn := testutil.MustNewGrpcClient(re, addr)
+	client, conn := testutil.MustNewGRPCClient(t.Context(), re, addr)
 	t.Cleanup(func() {
 		re.NoError(conn.Close())
 	})
@@ -1510,7 +1510,7 @@ func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(cont
 		}
 	}))
 	defer func() { re.NoError(failpoint.Disable(joinedFailpoint)) }()
-	client, conn := testutil.MustNewGrpcClient(re, oldLeader.GetAddr())
+	client, conn := testutil.MustNewGRPCClient(t.Context(), re, oldLeader.GetAddr())
 	defer conn.Close()
 	req.ExcludeGcBarriers = true
 	type result struct {

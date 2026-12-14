@@ -182,7 +182,7 @@ func (suite *tsoConsistencyTestSuite) TestRequestTSOConcurrently() {
 			return leader.GetServer().GetTSOAllocator().IsInitialize()
 		})
 		re.NoError(suite.conn.Close())
-		suite.pdClient, suite.conn = testutil.MustNewGrpcClient(re, leader.GetAddr())
+		suite.pdClient, suite.conn = testutil.MustNewGRPCClient(suite.T().Context(), re, leader.GetAddr())
 	}
 	suite.requestTSOConcurrently(lastTS)
 }

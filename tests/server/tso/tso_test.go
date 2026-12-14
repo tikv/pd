@@ -184,7 +184,7 @@ func (s *tsoTestSuite) TestForwardedInvalidCountIsolation() {
 			}
 		}
 		re.NotNil(follower)
-		client, conn := testutil.MustNewGrpcClient(re, follower.GetAddr())
+		client, conn := testutil.MustNewGRPCClient(s.T().Context(), re, follower.GetAddr())
 		defer conn.Close()
 		ctx, cancel := context.WithTimeout(s.T().Context(), 10*time.Second)
 		defer cancel()
@@ -261,7 +261,7 @@ func (s *tsoTestSuite) TestInvalidCount() {
 			}
 		}))
 		defer func() { re.NoError(failpoint.Disable(beforeGenerate)) }()
-		client, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+		client, conn := testutil.MustNewGRPCClient(s.T().Context(), re, leader.GetAddr())
 		defer conn.Close()
 		validCtx, validCancel := context.WithTimeout(s.T().Context(), 10*time.Second)
 		defer validCancel()

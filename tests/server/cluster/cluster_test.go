@@ -1458,7 +1458,7 @@ func TestStoreTxnProtocolVersionRange(t *testing.T) {
 		re.NoError(storage.SaveStoreMeta(newTxnProtocolVersionRangeStore(storeID, storeAddr(storeID), versionRange)))
 	}
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
@@ -1544,7 +1544,7 @@ func TestStoreTxnProtocolVersionRange(t *testing.T) {
 	re.NoError(leaderServer.Run())
 	re.NotEmpty(tc.WaitLeader())
 	leaderServer = tc.GetLeaderServer()
-	grpcPDClient, conn = testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn = testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 	clusterID = leaderServer.GetClusterID()
 	// The RaftCluster is rebuilt asynchronously once the server becomes leader.

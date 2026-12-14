@@ -1017,7 +1017,7 @@ func (suite *serverTestSuite) TestStoreLimit() {
 
 func (suite *serverTestSuite) TestStoreLimitInitialLoad() {
 	re := suite.Require()
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.T().Context(), re, suite.pdLeader.GetAddr())
 	defer conn.Close()
 	resp, err := grpcPDClient.PutStore(suite.ctx, &pdpb.PutStoreRequest{
 		Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
@@ -1546,7 +1546,7 @@ func (suite *serverTestSuite) TestAffinitySplitNotifications() {
 	_, err = manager.UpdateAffinityGroupPeers(groupID, 1, []uint64{1, 2, 3})
 	re.NoError(err)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.T().Context(), re, suite.pdLeader.GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)

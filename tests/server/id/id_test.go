@@ -157,7 +157,7 @@ func (s *idAllocatorTestSuite) TestBatchAllocIDRPC() {
 	s.env.RunTestInNonMicroserviceEnv(func(cluster *tests.TestCluster) {
 		re := s.Require()
 		leader := cluster.GetLeaderServer()
-		client, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+		client, conn := testutil.MustNewGRPCClient(s.T().Context(), re, leader.GetAddr())
 		defer conn.Close()
 		var previous uint64
 		for _, count := range []uint32{0, 1, 10, 5000, math.MaxUint32, 1} {
