@@ -16,6 +16,7 @@ package safepoint_test
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -131,7 +132,7 @@ func TestGCBarrier(t *testing.T) {
 		{"set", "ticdc", shared, "--ts", "200", "--ttl", "2h"},
 		{"delete", "ticdc", shared},
 	} {
-		command := append(base, args...)
+		command := slices.Concat(base, args)
 		_, err := tests.ExecuteCommand(ctl.GetRootCmd(), command...)
 		re.ErrorContains(err, "--unified")
 		_, err = tests.ExecuteCommand(ctl.GetRootCmd(), append(command, "--execute")...)
