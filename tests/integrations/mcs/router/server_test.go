@@ -62,7 +62,7 @@ func TestServerTestSuite(t *testing.T) {
 	suite.Run(t, new(serverTestSuite))
 }
 
-func (suite *serverTestSuite) SetupSuite() {
+func (suite *serverTestSuite) setupCluster() {
 	var err error
 	re := suite.Require()
 	suite.ctx, suite.cancel = context.WithCancel(context.Background())
@@ -98,7 +98,7 @@ func (suite *serverTestSuite) SetupSuite() {
 	}
 }
 
-func (suite *serverTestSuite) TearDownSuite() {
+func (suite *serverTestSuite) tearDownCluster() {
 	if suite.routerCleanup != nil {
 		suite.routerCleanup()
 	}
@@ -113,6 +113,8 @@ func (suite *serverTestSuite) TearDownSuite() {
 }
 
 func (suite *serverTestSuite) SetupTest() {
+	// Leader changes can discard unflushed regions, so each test owns its cluster.
+	suite.setupCluster()
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/mcs/router/server/speedUpMemberLoop", `return(true)`))
 	var err error
@@ -120,11 +122,12 @@ func (suite *serverTestSuite) SetupTest() {
 	re.NoError(err)
 	// check sync work well
 	testutil.Eventually(re, func() bool {
-		return suite.routerServer.IsReady()
+		return suite.routerServer.IsReady() && suite.routerServer.GetBasicCluster().GetTotalRegionCount() == 10
 	})
 }
 
 func (suite *serverTestSuite) TearDownTest() {
+	defer suite.tearDownCluster()
 	if suite.routerCleanup != nil {
 		suite.routerCleanup()
 		suite.routerCleanup = nil
@@ -342,6 +345,7 @@ func (suite *serverTestSuite) TestSyncAfterFirstPDMemberStops() {
 	firstServer := suite.cluster.GetServer(first.Name)
 	leaderName := suite.cluster.WaitLeader()
 	re.NotEmpty(leaderName)
+	region := suite.routerServer.GetBasicCluster().GetRegion(1)
 	if leaderName != first.Name {
 		leader := suite.cluster.GetServer(leaderName)
 		testutil.Eventually(re, func() bool {
@@ -349,7 +353,6 @@ func (suite *serverTestSuite) TestSyncAfterFirstPDMemberStops() {
 		})
 		re.Equal(first.Name, suite.cluster.WaitLeaderChange(leaderName))
 	}
-	region := firstServer.GetRegionInfoByID(1)
 	checkRegionSync := func() {
 		region = region.Clone(core.WithIncVersion())
 		re.NoError(suite.cluster.HandleRegionHeartbeat(region))
@@ -367,7 +370,7 @@ func (suite *serverTestSuite) TestSyncAfterFirstPDMemberStops() {
 	})
 
 	re.NoError(firstServer.Stop())
-	// The other tests in the suite share this cluster.
+	// Restore the stopped member during cleanup.
 	defer func() { re.NoError(firstServer.Run()) }()
 	re.NotEmpty(suite.cluster.WaitLeaderChange(first.Name))
 	// Only the PD leader serves region sync, so the change reaches the router
