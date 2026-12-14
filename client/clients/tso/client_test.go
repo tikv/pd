@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -30,6 +31,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
+	"github.com/tikv/pd/client/constants"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
 	sd "github.com/tikv/pd/client/servicediscovery"
@@ -252,7 +254,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 }
 
 func TestCheckLeaderCancellation(t *testing.T) {
-	for _, transition := range []string{"new-leader", "same-url-new-generation", "caller-canceled"} {
+	for _, transition := range []string{"new-leader", "same-url-new-generation", "same-url-callback", "caller-canceled"} {
 		t.Run(transition, func(t *testing.T) {
 			re := require.New(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -263,7 +265,8 @@ func TestCheckLeaderCancellation(t *testing.T) {
 			re.NoError(cli.updateTSOLeaderURL("old"))
 			leaderSwitched := cli.leaderSwitched()
 			forwardCtx, forwardCancel := context.WithCancel(ctx)
-			stream := newTSOStream(forwardCtx, "backup", newMockTSOStreamImpl(forwardCtx, resultModeManual))
+			transport := newMockTSOStreamImpl(forwardCtx, resultModeManual)
+			stream := newTSOStream(forwardCtx, "backup", transport)
 			t.Cleanup(func() {
 				cancel()
 				cli.wg.Wait()
@@ -275,9 +278,15 @@ func TestCheckLeaderCancellation(t *testing.T) {
 			re.NoError(stream.processRequests(0, 0, 0, 1, time.Now(), func(_ tsoRequestResult, _ uint32, err error) {
 				result <- err
 			}))
-			if transition == "caller-canceled" {
+			switch transition {
+			case "same-url-callback":
+				<-cli.updateConCtxsCh
+				re.NoError(cli.updateTSOLeaderURL("old"))
+				re.Equal(leaderSwitched, cli.leaderSwitched())
+				re.Len(cli.updateConCtxsCh, 1, "same-leader discovery must still refresh connections")
+			case "caller-canceled":
 				cancel()
-			} else {
+			default:
 				re.NoError(cli.updateTSOLeaderURL("new"))
 				if transition == "same-url-new-generation" {
 					re.NoError(cli.updateTSOLeaderURL("old"))
@@ -286,11 +295,19 @@ func TestCheckLeaderCancellation(t *testing.T) {
 			// Start recovery after the transition, before any replacement stream is published.
 			cli.wg.Add(1)
 			go cli.checkLeader(ctx, stream, forwardCancel, leaderSwitched, "old", "backup", "old")
+			if transition == "same-url-callback" {
+				transport.returnResult(1, 1, 1)
+			}
 			select {
 			case err := <-result:
-				if transition == "caller-canceled" {
+				switch transition {
+				case "same-url-callback":
+					re.NoError(err)
+					re.NoError(forwardCtx.Err(), "same-leader discovery must preserve the forwarded stream")
+					re.Same(stream, cli.conCtxMgr.GetConnectionCtx("backup").Stream)
+				case "caller-canceled":
 					re.ErrorIs(err, context.Canceled)
-				} else {
+				default:
 					re.ErrorIs(err, errs.ErrClientTSOStreamClosed)
 				}
 			case <-time.After(5 * time.Second):
@@ -298,4 +315,55 @@ func TestCheckLeaderCancellation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTSODispatcherDeadlineAfterLeaderChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		conn, err := grpc.NewClient("passthrough:///old", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		re.NoError(err)
+		defer func() { re.NoError(conn.Close()) }()
+
+		var cli *Cli
+		var candidate *tsoStream
+		builds := 0
+		factory := publicationStreamBuilderFactory(func(*grpc.ClientConn) tsoStreamBuilder {
+			return publicationStreamBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
+				builds++
+				if builds != constants.MaxRetryTimes {
+					return nil, status.Error(codes.Unavailable, "direct connection unavailable")
+				}
+				time.Sleep(100 * time.Millisecond)
+				if err := cli.updateTSOLeaderURL("new"); err != nil {
+					return nil, err
+				}
+				candidate = newTSOStream(ctx, "old", newMockTSOStreamImpl(ctx, resultModeManual))
+				return candidate, nil
+			})
+		})
+		discovery := &publicationServiceDiscovery{
+			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+			connections:      map[string]*grpc.ClientConn{"old": conn, "new": conn},
+		}
+		option := opt.NewOption()
+		cli = NewClient(t.Context(), option, discovery, factory)
+		re.NoError(cli.updateTSOLeaderURL("old"))
+		defer func() {
+			cli.Close()
+			if candidate != nil {
+				candidate.WaitForClosed()
+			}
+		}()
+
+		request := cli.GetTSORequest(t.Context())
+		start := time.Now()
+		_, err = cli.DispatchRequest(request)
+		re.NoError(err)
+		_, _, err = request.Wait()
+		elapsed := time.Since(start)
+		t.Logf("request returned after %s with %d builds (stream-selection timeout %s)", elapsed, builds, option.Timeout)
+		re.True(errs.ErrClientCreateTSOStream.Equal(err), "unexpected request error: %v", err)
+		re.LessOrEqual(elapsed, option.Timeout)
+		re.Equal(constants.MaxRetryTimes, builds, "an empty refresh must check the dispatcher timeout before another build round")
+	})
 }

@@ -231,9 +231,11 @@ func newConnectionCtxManager() *cctx.Manager[*tsoStream] {
 
 func (c *Cli) updateTSOLeaderURL(url string) error {
 	c.leaderSwitchedMu.Lock()
-	c.leaderURL.Store(url)
-	close(c.leaderSwitchedCh)
-	c.leaderSwitchedCh = make(chan struct{})
+	if c.getLeaderURL() != url {
+		c.leaderURL.Store(url)
+		close(c.leaderSwitchedCh)
+		c.leaderSwitchedCh = make(chan struct{})
+	}
 	c.leaderSwitchedMu.Unlock()
 	log.Info("[tso] switch the tso leader serving url", zap.String("new-url", url))
 	// Try to create the TSO dispatcher if it is not created yet.
@@ -243,7 +245,7 @@ func (c *Cli) updateTSOLeaderURL(url string) error {
 	return nil
 }
 
-// leaderSwitched returns a channel that is closed when the leader URL is updated next time.
+// leaderSwitched returns a channel that is closed when the leader URL changes.
 // Get the channel before reading the leader URL so that an update in between is not missed.
 func (c *Cli) leaderSwitched() <-chan struct{} {
 	c.leaderSwitchedMu.Lock()
@@ -358,7 +360,8 @@ func (c *Cli) updateConnectionCtxs(ctx context.Context) bool {
 		log.Warn("[tso] update connection contexts failed", errs.ZapError(err))
 		return false
 	}
-	return true
+	// An obsolete build can finish without an error or a published stream.
+	return c.conCtxMgr.Size() > 0
 }
 
 // tryConnectToTSO will try to connect to the TSO leader. If the connection becomes unreachable
