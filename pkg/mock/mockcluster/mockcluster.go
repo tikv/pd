@@ -160,6 +160,11 @@ func (mc *Cluster) IsRegionHot(region *core.RegionInfo) bool {
 	return mc.HotCache.IsRegionHot(region, mc.GetHotRegionCacheHitsThreshold())
 }
 
+// RegionHotStatus reports whether the Region is hot and the lookup succeeded.
+func (mc *Cluster) RegionHotStatus(ctx context.Context, region *core.RegionInfo) (hot, available bool) {
+	return mc.HotCache.RegionHotStatus(ctx, region, mc.GetHotRegionCacheHitsThreshold())
+}
+
 // GetHotPeerStat returns hot peer stat with specified regionID and storeID.
 func (mc *Cluster) GetHotPeerStat(rw utils.RWType, regionID, storeID uint64) *statistics.HotPeerStat {
 	return mc.HotCache.GetHotPeerStat(rw, regionID, storeID)

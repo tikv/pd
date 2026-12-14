@@ -313,6 +313,7 @@ func SetApproximateKvSize(v int64) RegionCreateOption {
 func SetApproximateIAKvSize(v int64) RegionCreateOption {
 	return func(region *RegionInfo) {
 		region.approximateIAKvSize = v
+		region.iaData = reportedIAData(v > 0)
 	}
 }
 

@@ -197,29 +197,31 @@ func (w *HotCache) GetHotPeerStats(kind utils.RWType, minHotDegree int) map[uint
 
 // IsRegionHot checks if the region is hot.
 func (w *HotCache) IsRegionHot(region *core.RegionInfo, minHotDegree int) bool {
-	retWrite := make(chan bool, 1)
-	retRead := make(chan bool, 1)
-	checkRegionHotWriteTask := func(cache *HotPeerCache) {
-		retWrite <- cache.isRegionHotWithAnyPeers(region, minHotDegree)
-	}
-	checkRegionHotReadTask := func(cache *HotPeerCache) {
-		retRead <- cache.isRegionHotWithAnyPeers(region, minHotDegree)
-	}
-	succ1 := w.CheckWriteAsync(checkRegionHotWriteTask)
-	succ2 := w.CheckReadAsync(checkRegionHotReadTask)
-	if succ1 && succ2 {
-		return waitRet(w.ctx, retWrite) || waitRet(w.ctx, retRead)
-	}
-	return false
+	hot, _ := w.RegionHotStatus(w.ctx, region, minHotDegree)
+	return hot
 }
 
-func waitRet(ctx context.Context, ret chan bool) bool {
-	select {
-	case <-ctx.Done():
-		return false
-	case r := <-ret:
-		return r
+// RegionHotStatus returns the hot decision and whether the read and write caches could serve the lookup.
+func (w *HotCache) RegionHotStatus(ctx context.Context, region *core.RegionInfo, minHotDegree int) (hot, available bool) {
+	// Buffer both replies so a worker can finish after an early return.
+	results := make(chan bool, 2)
+	check := func(cache *HotPeerCache) { results <- cache.isRegionHotWithAnyPeers(region, minHotDegree) }
+	if !w.CheckWriteAsync(check) || !w.CheckReadAsync(check) {
+		return false, false
 	}
+	for range 2 {
+		select {
+		case <-ctx.Done():
+			return false, false
+		case <-w.ctx.Done():
+			return false, false
+		case hot := <-results:
+			if hot {
+				return true, true
+			}
+		}
+	}
+	return false, true
 }
 
 // GetHotPeerStat returns hot peer stat with specified regionID and storeID.

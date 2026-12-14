@@ -164,6 +164,7 @@ const (
 	replicaChecker      = "replica_checker"
 	splitChecker        = "split_checker"
 	splitScatterChecker = "split_scatter_checker"
+	iaLeaderCheckerName = "ia_leader_checker"
 	affinityChecker     = "affinity_checker"
 )
 
@@ -208,6 +209,7 @@ func newCheckerControllerMetrics() *checkerControllerMetrics {
 		replicaChecker,
 		mergeChecker,
 		affinityChecker,
+		iaLeaderCheckerName,
 	}
 
 	m := &checkerControllerMetrics{
