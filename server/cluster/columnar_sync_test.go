@@ -20,12 +20,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pingcap/metering_sdk/common"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/metering_sdk/common"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/metering"
