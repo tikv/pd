@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/goleak"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 
@@ -60,6 +61,22 @@ type serverTestSuite struct {
 
 func TestServerTestSuite(t *testing.T) {
 	suite.Run(t, new(serverTestSuite))
+}
+
+func TestServerTearDownAfterPartialSetup(t *testing.T) {
+	for _, hasFailpoint := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failpoint-%t", hasFailpoint), func(t *testing.T) {
+			s := &serverTestSuite{}
+			s.SetT(t)
+			s.ctx, s.cancel = context.WithCancel(t.Context())
+			defer s.cancel()
+			if hasFailpoint {
+				s.Require().NoError(failpoint.Enable("github.com/tikv/pd/pkg/mcs/router/server/speedUpMemberLoop", "return(true)"))
+			}
+			s.Require().NotPanics(s.TearDownTest)
+			s.Require().ErrorIs(s.ctx.Err(), context.Canceled)
+		})
+	}
 }
 
 func (suite *serverTestSuite) setupCluster() {
@@ -99,17 +116,21 @@ func (suite *serverTestSuite) setupCluster() {
 }
 
 func (suite *serverTestSuite) tearDownCluster() {
+	if suite.cancel != nil {
+		suite.cancel()
+	}
 	if suite.routerCleanup != nil {
 		suite.routerCleanup()
 	}
 	if suite.tsoCleanup != nil {
 		suite.tsoCleanup()
 	}
-	suite.cluster.Destroy()
+	if suite.cluster != nil {
+		suite.cluster.Destroy()
+	}
 	if suite.routerServer != nil {
 		suite.routerServer.Close()
 	}
-	suite.cancel()
 }
 
 func (suite *serverTestSuite) SetupTest() {
@@ -132,10 +153,14 @@ func (suite *serverTestSuite) TearDownTest() {
 		suite.routerCleanup()
 		suite.routerCleanup = nil
 	}
-	suite.Require().NoError(failpoint.Disable("github.com/tikv/pd/pkg/mcs/router/server/speedUpMemberLoop"))
-	testutil.Eventually(suite.Require(), func() bool {
-		return !suite.routerServer.IsReady()
-	})
+	if err := failpoint.Disable("github.com/tikv/pd/pkg/mcs/router/server/speedUpMemberLoop"); errors.Cause(err) != failpoint.ErrNotExist {
+		suite.Require().NoError(err)
+	}
+	if suite.routerServer != nil {
+		testutil.Eventually(suite.Require(), func() bool {
+			return !suite.routerServer.IsReady()
+		})
+	}
 }
 
 func (suite *serverTestSuite) TestStoreAPI() {
