@@ -155,7 +155,8 @@ func TestGRPCRateLimit(t *testing.T) {
 	leaderServer := cluster.GetServer(leader)
 	clusterID := leaderServer.GetClusterID()
 	addr := leaderServer.GetAddr()
-	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, addr)
+	// Keep the legacy helper covered by this gRPC integration test.
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, addr)
 	defer conn.Close()
 	err = leaderServer.BootstrapCluster()
 	re.NoError(err)
