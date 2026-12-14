@@ -160,57 +160,31 @@ func shouldIncludeGCBarrier(ttl time.Duration, includeExpired bool) bool {
 	return includeExpired || ttl > 0
 }
 
-type gcBarrierFields struct {
-	barrierID string
-	barrierTS uint64
-	ttl       time.Duration
-}
-
 func newGCBarrierOutputs[T any](
-	barriers []T,
+	barriers []*T,
 	includeExpired bool,
-	extract func(T) (gcBarrierFields, bool),
+	extract func(*T) gcBarrierFields,
 ) []gcBarrierOutput {
 	result := make([]gcBarrierOutput, 0, len(barriers))
 	for _, barrier := range barriers {
-		fields, ok := extract(barrier)
-		if !ok || !shouldIncludeGCBarrier(fields.ttl, includeExpired) {
+		if barrier == nil {
 			continue
 		}
-		result = append(result, gcBarrierOutput{
-			BarrierID:  fields.barrierID,
-			BarrierTS:  fields.barrierTS,
-			TTLSeconds: gcStateTTLSeconds(fields.ttl),
-		})
+		fields := extract(barrier)
+		if shouldIncludeGCBarrier(fields.ttl, includeExpired) {
+			result = append(result, fields.output())
+		}
 	}
 	sortGCBarrierOutputs(result)
 	return result
 }
 
 func newLocalGCBarrierOutputs(barriers []*gc.GCBarrierInfo, includeExpired bool) []gcBarrierOutput {
-	return newGCBarrierOutputs(barriers, includeExpired, func(barrier *gc.GCBarrierInfo) (gcBarrierFields, bool) {
-		if barrier == nil {
-			return gcBarrierFields{}, false
-		}
-		return gcBarrierFields{
-			barrierID: barrier.BarrierID,
-			barrierTS: barrier.BarrierTS,
-			ttl:       barrier.TTL,
-		}, true
-	})
+	return newGCBarrierOutputs(barriers, includeExpired, localGCBarrierFields)
 }
 
 func newGlobalGCBarrierOutputs(barriers []*gc.GlobalGCBarrierInfo, includeExpired bool) []gcBarrierOutput {
-	return newGCBarrierOutputs(barriers, includeExpired, func(barrier *gc.GlobalGCBarrierInfo) (gcBarrierFields, bool) {
-		if barrier == nil {
-			return gcBarrierFields{}, false
-		}
-		return gcBarrierFields{
-			barrierID: barrier.BarrierID,
-			barrierTS: barrier.BarrierTS,
-			ttl:       barrier.TTL,
-		}, true
-	})
+	return newGCBarrierOutputs(barriers, includeExpired, globalGCBarrierFields)
 }
 
 func newKeyspaceGCStateOutput(

@@ -40,6 +40,10 @@ import (
 )
 
 const (
+	gcBarrierShow   = "show"
+	gcBarrierSet    = "set"
+	gcBarrierDelete = "delete"
+
 	gcBarrierKeyspace = "keyspace"
 	gcBarrierUnified  = "unified"
 	gcBarrierGlobal   = "global"
@@ -89,9 +93,9 @@ func buildGCBarrierCommand(factory pdClientFactory) *cobra.Command {
 	}
 	cmd.PersistentFlags().Duration(gcStateTimeoutFlag, defaultGCStateTimeout, "timeout for each GC RPC")
 	cmd.AddCommand(
-		newGCBarrierSubcommand(factory, "show", "show a GC barrier, including records with zero remaining TTL"),
-		newGCBarrierSubcommand(factory, "set", "preview creating or updating a GC barrier and resetting its TTL"),
-		newGCBarrierSubcommand(factory, "delete", "preview deleting a GC barrier"),
+		newGCBarrierSubcommand(factory, gcBarrierShow, "show a GC barrier, including records with zero remaining TTL"),
+		newGCBarrierSubcommand(factory, gcBarrierSet, "preview creating or updating a GC barrier and resetting its TTL"),
+		newGCBarrierSubcommand(factory, gcBarrierDelete, "preview deleting a GC barrier"),
 	)
 	return cmd
 }
@@ -119,11 +123,11 @@ func newGCBarrierSubcommand(factory pdClientFactory, operation, short string) *c
 	f.StringVar(&flags.keyspaceID, "keyspace-id", "", "decimal ID of a keyspace with independent GC")
 	f.BoolVar(&flags.unified, "unified", false, "target the shared GC scope of all unified-GC keyspaces")
 	f.BoolVar(&flags.global, "global", false, "target a global barrier affecting every GC scope")
-	if operation != "show" {
+	if operation == gcBarrierSet || operation == gcBarrierDelete {
 		f.BoolVar(&flags.execute, "execute", false, "apply the change instead of previewing it")
 		f.StringVar(&flags.expectClusterID, "expect-cluster-id", "", "require this decimal cluster ID before preview or execution")
 	}
-	if operation == "set" {
+	if operation == gcBarrierSet {
 		f.StringVar(&flags.ts, "ts", "", "required decimal TSO (including 0, interpreted by PD) or RFC3339 time with millisecond precision")
 		f.StringVar(&flags.ttl, "ttl", "", "required positive whole-second duration (e.g. 24h) or never")
 	}
@@ -156,7 +160,7 @@ func (f *gcBarrierFlags) parse(cmd *cobra.Command, id string) (*gcBarrierRequest
 	default:
 		return nil, errors.New("specify exactly one of --keyspace-id, --unified or --global")
 	}
-	if r.operation != "show" && r.scope != gcBarrierGlobal && id == keypath.GCWorkerServiceSafePointID {
+	if r.operation != gcBarrierShow && r.scope != gcBarrierGlobal && id == keypath.GCWorkerServiceSafePointID {
 		return nil, errors.Errorf("barrier ID %q is reserved for local GC", id)
 	}
 	if cmd.Flags().Changed("expect-cluster-id") {
@@ -166,7 +170,7 @@ func (f *gcBarrierFlags) parse(cmd *cobra.Command, id string) (*gcBarrierRequest
 		}
 		r.expectClusterID = &clusterID
 	}
-	if r.operation == "set" {
+	if r.operation == gcBarrierSet {
 		if f.ts == "" || f.ttl == "" {
 			return nil, errors.New("set requires both --ts and --ttl")
 		}
@@ -248,13 +252,13 @@ type gcBarrierDeleteOutput struct {
 	DeletedBarrier *gcBarrierOutput `json:"deleted_barrier"`
 }
 
-func newGCBarrierOutput(id string, ts uint64, ttl time.Duration) *gcBarrierOutput {
-	out := &gcBarrierOutput{BarrierID: id, BarrierTS: ts, TTLSeconds: gcStateTTLSeconds(ttl)}
-	if ts != 0 {
-		t, _ := tsoutil.ParseTS(ts)
+func (b gcBarrierFields) outputWithTime() *gcBarrierOutput {
+	out := b.output()
+	if b.barrierTS != 0 {
+		t, _ := tsoutil.ParseTS(b.barrierTS)
 		out.BarrierTime = t.UTC().Format(time.RFC3339Nano)
 	}
-	return out
+	return &out
 }
 
 func (r *gcBarrierRequest) run(cmd *cobra.Command, factory pdClientFactory) error {
@@ -298,7 +302,7 @@ func (r *gcBarrierRequest) run(cmd *cobra.Command, factory pdClientFactory) erro
 		}
 		return err
 	}
-	if r.operation == "set" {
+	if r.operation == gcBarrierSet {
 		if barrier == nil {
 			return errors.New("received no barrier from PD after set. Verify with gc-barrier show before retrying")
 		}
@@ -344,7 +348,7 @@ func (r *gcBarrierRequest) inspect(cmd *cobra.Command, c gc.GCStatesClient, targ
 	if err != nil {
 		return errors.Annotate(err, "failed to read barriers with GetGCState")
 	}
-	if r.scope == gcBarrierKeyspace && r.operation != "show" {
+	if r.scope == gcBarrierKeyspace && r.operation != gcBarrierShow {
 		if err := r.checkKeyspace(state); err != nil {
 			return err
 		}
@@ -354,7 +358,7 @@ func (r *gcBarrierRequest) inspect(cmd *cobra.Command, c gc.GCStatesClient, targ
 	if err != nil {
 		return err
 	}
-	if r.operation == "show" {
+	if r.operation == gcBarrierShow {
 		if current == nil {
 			return errors.New("barrier not found")
 		}
@@ -382,8 +386,9 @@ func (r *gcBarrierRequest) inspect(cmd *cobra.Command, c gc.GCStatesClient, targ
 		out.TxnSafePoint = &state.TxnSafePoint
 		out.GCSafePoint = &state.GCSafePoint
 	}
-	if r.operation == "set" {
-		out.RequestedBarrier = newGCBarrierOutput(r.barrierID, r.ts, r.ttl)
+	if r.operation == gcBarrierSet {
+		requested := gcBarrierFields{barrierID: r.barrierID, barrierTS: r.ts, ttl: r.ttl}
+		out.RequestedBarrier = requested.outputWithTime()
 	}
 	return writeGCStateJSON(cmd, out)
 }
@@ -417,47 +422,58 @@ func (r *gcBarrierRequest) findBarrier(state gc.GCState) (*gcBarrierOutput, erro
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
-		for _, b := range barriers {
-			if b != nil && b.BarrierID == r.barrierID {
-				return newGCBarrierOutput(b.BarrierID, b.BarrierTS, b.TTL), nil
-			}
-		}
-		return nil, nil
+		return findGCBarrier(barriers, r.barrierID, globalGCBarrierFields), nil
 	}
 	barriers, err := state.GetGCBarriers()
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	return findGCBarrier(barriers, r.barrierID, localGCBarrierFields), nil
+}
+
+func findGCBarrier[T any](barriers []*T, id string, extract func(*T) gcBarrierFields) *gcBarrierOutput {
 	for _, b := range barriers {
-		if b != nil && b.BarrierID == r.barrierID {
-			return newGCBarrierOutput(b.BarrierID, b.BarrierTS, b.TTL), nil
+		if b == nil {
+			continue
+		}
+		fields := extract(b)
+		if fields.barrierID == id {
+			return fields.outputWithTime()
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 func (r *gcBarrierRequest) write(ctx context.Context, c gc.GCStatesClient) (*gcBarrierOutput, error) {
-	var err error
-	if r.scope == gcBarrierGlobal {
-		var b *gc.GlobalGCBarrierInfo
-		if r.operation == "set" {
-			b, err = c.SetGlobalGCBarrier(ctx, r.barrierID, r.ts, r.ttl)
+	var (
+		local  *gc.GCBarrierInfo
+		global *gc.GlobalGCBarrierInfo
+		err    error
+	)
+	switch r.operation {
+	case gcBarrierSet:
+		if r.scope == gcBarrierGlobal {
+			global, err = c.SetGlobalGCBarrier(ctx, r.barrierID, r.ts, r.ttl)
 		} else {
-			b, err = c.DeleteGlobalGCBarrier(ctx, r.barrierID)
+			local, err = c.SetGCBarrier(ctx, r.barrierID, r.ts, r.ttl)
 		}
-		if err != nil || b == nil {
-			return nil, err
+	case gcBarrierDelete:
+		if r.scope == gcBarrierGlobal {
+			global, err = c.DeleteGlobalGCBarrier(ctx, r.barrierID)
+		} else {
+			local, err = c.DeleteGCBarrier(ctx, r.barrierID)
 		}
-		return newGCBarrierOutput(b.BarrierID, b.BarrierTS, b.TTL), nil
+	default:
+		return nil, errors.Errorf("unsupported GC barrier operation %q", r.operation)
 	}
-	var b *gc.GCBarrierInfo
-	if r.operation == "set" {
-		b, err = c.SetGCBarrier(ctx, r.barrierID, r.ts, r.ttl)
-	} else {
-		b, err = c.DeleteGCBarrier(ctx, r.barrierID)
-	}
-	if err != nil || b == nil {
+	if err != nil {
 		return nil, err
 	}
-	return newGCBarrierOutput(b.BarrierID, b.BarrierTS, b.TTL), nil
+	if global != nil {
+		return globalGCBarrierFields(global).outputWithTime(), nil
+	}
+	if local != nil {
+		return localGCBarrierFields(local).outputWithTime(), nil
+	}
+	return nil, nil
 }

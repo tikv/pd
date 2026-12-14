@@ -285,9 +285,9 @@ func TestGCBarrierShowAndPreview(t *testing.T) {
 				id = unified
 			}
 			state := gc.NewGCStateWithGCBarriers(id, 100, 90, []*gc.GCBarrierInfo{
-				{BarrierID: "hold-old"}, {BarrierID: "hold", BarrierTS: 468978971443200001},
+				nil, {BarrierID: "hold-old"}, {BarrierID: "hold", BarrierTS: 468978971443200001},
 				{BarrierID: " hold ", TTL: time.Second},
-			}).WithGlobalGCBarriers([]*gc.GlobalGCBarrierInfo{{BarrierID: "hold", TTL: gc.TTLNeverExpire}})
+			}).WithGlobalGCBarriers([]*gc.GlobalGCBarrierInfo{nil, {BarrierID: "hold", TTL: gc.TTLNeverExpire}})
 			state.IsKeyspaceLevelGC = id != unified
 			client := &fakeGCBarrierClient{state: state}
 			out, _, err := runGCBarrier(t, client, tc.args...)
@@ -461,6 +461,18 @@ func TestGCBarrierReadAndPreflightErrors(t *testing.T) {
 			client := &fakeGCBarrierClient{state: tc.state, readErr: tc.readErr}
 			_, _, err := runGCBarrier(t, client, tc.args...)
 			require.ErrorContains(t, err, tc.wantErr)
+			require.Empty(t, client.writes)
+		})
+	}
+}
+
+func TestGCBarrierRejectsUnknownWrite(t *testing.T) {
+	for _, scope := range []string{gcBarrierKeyspace, gcBarrierUnified, gcBarrierGlobal} {
+		t.Run(scope, func(t *testing.T) {
+			client := &fakeGCBarrierClient{}
+			req := gcBarrierRequest{operation: "unknown", scope: scope, barrierID: "hold"}
+			_, err := req.write(t.Context(), client)
+			require.ErrorContains(t, err, "unsupported GC barrier operation")
 			require.Empty(t, client.writes)
 		})
 	}
