@@ -349,6 +349,77 @@ func TestPublishedStreamDuringFailedRecovery(t *testing.T) {
 	}
 }
 
+func TestUnusablePublicationPreservesRetryWait(t *testing.T) {
+	for _, timeout := range []time.Duration{constants.RetryInterval / 5, 2 * constants.RetryInterval} {
+		for _, remove := range []bool{false, true} {
+			t.Run(fmt.Sprintf("timeout=%s/removed=%t", timeout, remove), func(t *testing.T) {
+				re := require.New(t)
+				option := opt.NewOption()
+				option.Timeout = timeout
+				provider := newMockTSOServiceProvider(option, nil)
+				var attempts atomic.Int32
+				retried := make(chan time.Time, 1)
+				provider.createStream = func(ctx context.Context) *tsoStream {
+					if attempts.Add(1) == 1 {
+						return nil
+					}
+					retried <- time.Now()
+					if timeout < constants.RetryInterval {
+						<-ctx.Done()
+						return nil
+					}
+					return newTSOStream(ctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+				}
+				dispatcher := newTSODispatcher(t.Context(), provider)
+				var published *tsoStream
+				publicationDone := make(chan struct{})
+				publish := sync.OnceFunc(func() {
+					ctx, cancel := context.WithCancel(dispatcher.ctx)
+					published = newTSOStream(ctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+					provider.conCtxMgr.Store(ctx, cancel, mockStreamURL, published)
+					cancel()
+					if remove {
+						provider.conCtxMgr.Release(mockStreamURL)
+					}
+					close(publicationDone)
+				})
+				const waitFailpoint = "github.com/tikv/pd/client/clients/tso/beforeTSOStreamRetryWait"
+				re.NoError(failpoint.EnableCall(waitFailpoint, publish))
+				defer func() { re.NoError(failpoint.Disable(waitFailpoint)) }()
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go dispatcher.handleDispatcher(&wg)
+				defer func() {
+					dispatcher.close()
+					wg.Wait()
+					if published != nil {
+						published.WaitForClosed()
+					}
+				}()
+				req := &Request{
+					requestCtx: t.Context(), clientCtx: t.Context(), done: make(chan error, 1),
+					start: time.Now(), pool: new(sync.Pool),
+				}
+				started := time.Now()
+				dispatcher.push(req)
+				select {
+				case <-publicationDone:
+				case <-time.After(time.Second):
+					t.Fatal("the publication did not occur after subscribing to the notification")
+				}
+				_, _, err := req.waitTimeout(2 * time.Second)
+				if timeout < constants.RetryInterval {
+					re.True(errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
+					re.Equal(int32(1), attempts.Load(), "an unusable publication must not start recovery before the batch deadline")
+				} else {
+					re.NoError(err)
+					re.GreaterOrEqual((<-retried).Sub(started), constants.RetryInterval, "an unusable publication must preserve the original backoff")
+				}
+			})
+		}
+	}
+}
+
 func (s *testTSODispatcherSuite) TestDispatchRequestCancellationAfterEnqueue() {
 	for _, target := range []string{"request", "client", "tso-client"} {
 		s.Run(target, func() {

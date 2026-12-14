@@ -177,6 +177,9 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 	// Clean up the connectionCtxs when the dispatcher exits.
 	defer func() {
 		log.Info("[tso] exit tso dispatcher")
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
 		// Cancel all connections.
 		conCtxMgr.ReleaseAll()
 		if tsoBatchController != nil && tsoBatchController.GetCollectedRequestCount() != 0 {
@@ -243,6 +246,7 @@ tsoBatchLoop:
 		if maxBatchWaitInterval >= 0 {
 			tsoBatchController.AdjustBestBatchSize()
 		}
+		retryPending := false
 		streamLoopTimer.Reset(option.Timeout)
 		// Choose a stream to send the TSO gRPC request.
 	streamChoosingLoop:
@@ -256,9 +260,17 @@ tsoBatchLoop:
 				if conCtxMgr.Size() > 0 {
 					continue streamChoosingLoop
 				}
-				log.Info("[tso] tso stream is not ready")
-				if provider.updateConnectionCtxs(ctx) {
-					continue streamChoosingLoop
+				if !retryPending {
+					log.Info("[tso] tso stream is not ready")
+					if provider.updateConnectionCtxs(ctx) {
+						continue streamChoosingLoop
+					}
+					if retryTimer == nil {
+						retryTimer = time.NewTimer(constants.RetryInterval)
+					} else {
+						retryTimer.Reset(constants.RetryInterval)
+					}
+					retryPending = true
 				}
 				// Subscribe before checking availability so a concurrent publication
 				// cannot be missed while waiting to retry.
@@ -266,11 +278,7 @@ tsoBatchLoop:
 				if conCtxMgr.Size() > 0 {
 					continue streamChoosingLoop
 				}
-				if retryTimer == nil {
-					retryTimer = time.NewTimer(constants.RetryInterval)
-				} else {
-					retryTimer.Reset(constants.RetryInterval)
-				}
+				failpoint.InjectCall("beforeTSOStreamRetryWait")
 				select {
 				case <-ctx.Done():
 					// Finish the collected requests if the context is canceled.
@@ -286,10 +294,11 @@ tsoBatchLoop:
 					retryTimer.Stop()
 					continue tsoBatchLoop
 				case <-updated:
-					retryTimer.Stop()
+					// A publication only prompts another stream check. Keep the
+					// pending retry if the stream has already become unusable.
 					continue streamChoosingLoop
 				case <-retryTimer.C:
-					retryTimer.Stop()
+					retryPending = false
 					continue streamChoosingLoop
 				}
 			}
@@ -314,6 +323,9 @@ tsoBatchLoop:
 				continue
 			}
 
+			if retryPending {
+				retryTimer.Stop()
+			}
 			break streamChoosingLoop
 		}
 
