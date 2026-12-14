@@ -44,6 +44,10 @@ import (
 
 const maxPendingListLen = 100000
 
+// errWaitForPendingPeer tells fixRulePeer that a learner is not promoted
+// until a pending peer catches up. See pickOrphanToSwap.
+var errWaitForPendingPeer = errors.New("wait for the pending peer to replace the orphan peer")
+
 // RuleChecker fix/improve region by placement rules.
 type RuleChecker struct {
 	PauseController
@@ -185,6 +189,11 @@ func (c *RuleChecker) fixRulePeer(region *core.RegionInfo, fit *placement.Region
 	// fix loose matched peers.
 	for _, peer := range rf.PeersWithDifferentRole {
 		op, err := c.fixLooseMatchPeer(region, fit, rf, peer)
+		if errors.Is(err, errWaitForPendingPeer) {
+			// Do not move peers of rf to a better location either: that
+			// can make the learner a voter on its own too.
+			return nil, nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -363,11 +372,13 @@ func (c *RuleChecker) promoteLearnerReplacingOrphan(region *core.RegionInfo, fit
 // and a two-voter configuration, or when no orphan voter can be swapped
 // without weakening fault tolerance.
 //
-// wait reports that the swap is only blocked by a down or pending peer or a
-// disconnected store, and that making the target a voter on its own would
-// weaken fault tolerance. The caller then does nothing, and a later check
-// swaps once the region recovers, instead of adding the extra voter that the
-// swap avoids.
+// wait reports that the swap is only blocked by a pending peer, and that
+// making the target a voter on its own would weaken fault tolerance. The
+// caller then does nothing, and a later check swaps once the peer catches up,
+// instead of adding the extra voter that the swap avoids. A down peer or a
+// disconnected store may never recover, and fixOrphanPeers does not remove a
+// sole down orphan while rf is unsatisfied, so the caller does not wait for
+// them and makes the target a voter on its own.
 func (c *RuleChecker) pickOrphanToSwap(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, targetStoreID uint64) (orphan *metapb.Peer, wait bool) {
 	if len(fit.OrphanPeers) == 0 {
 		return nil, false
@@ -381,17 +392,18 @@ func (c *RuleChecker) pickOrphanToSwap(region *core.RegionInfo, fit *placement.R
 			return nil, false
 		}
 	}
-	busy := len(region.GetDownPeers()) > 0 || len(region.GetPendingPeers()) > 0
+	if len(region.GetDownPeers()) > 0 {
+		return nil, false
+	}
 	// Look up every store once and use these snapshots below: a store can be
 	// removed from the cluster at any time, for example by tombstone cleanup,
 	// so a second lookup could return nil.
 	stores := make(map[uint64]*core.StoreInfo, len(region.GetPeers()))
 	for _, p := range region.GetPeers() {
 		s := c.cluster.GetStore(p.GetStoreId())
-		if s == nil {
+		if s == nil || s.IsDisconnected() {
 			return nil, false
 		}
-		busy = busy || s.IsDisconnected()
 		stores[p.GetStoreId()] = s
 	}
 	// When the target store already holds a learner of rf, fit.ExtraCount
@@ -440,7 +452,7 @@ func (c *RuleChecker) pickOrphanToSwap(region *core.RegionInfo, fit *placement.R
 	if len(candidates) == 0 {
 		return nil, false
 	}
-	if busy {
+	if len(region.GetPendingPeers()) > 0 {
 		return nil, !extraVoterKeepsFaultTolerance
 	}
 	slices.SortStableFunc(candidates, func(a, b candidate) int { return b.shared - a.shared })
@@ -619,7 +631,7 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 			return op, nil
 		}
 		if wait {
-			return nil, nil
+			return nil, errWaitForPendingPeer
 		}
 		ruleCheckerFixPeerRoleCounter.Inc()
 		return operator.CreatePromoteLearnerOperator("fix-peer-role", c.cluster, region, peer)
