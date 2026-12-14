@@ -15,7 +15,9 @@
 package scheduling
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -26,7 +28,6 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
-	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -634,7 +635,7 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
 	defer tc.Destroy()
-	tc.WaitForPrimaryServing(re)
+	schedulingCluster := tc.WaitForPrimaryServing(re).GetCluster()
 
 	s := &server.GrpcServer{Server: suite.pdLeader.GetServer()}
 	for i := uint64(1); i <= 3; i++ {
@@ -686,15 +687,19 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	interval := &pdpb.TimeInterval{StartTimestamp: 0, EndTimestamp: 10}
 	downPeers := []*pdpb.PeerStats{{Peer: peers[2], DownSeconds: 100}}
 	pendingPeers := []*metapb.Peer{peers[2]}
+	bucketKeys := make([][]byte, 1025+2)
+	bucketKeys[0], bucketKeys[len(bucketKeys)-1] = startKey, endKey
+	for i := 1; i < len(bucketKeys)-1; i++ {
+		key := make([]byte, 4*units.KiB)
+		prefixLen := copy(key, "~forward-heartbeat-m")
+		binary.BigEndian.PutUint32(key[prefixLen:], uint32(i))
+		bucketKeys[i] = key
+	}
 	bucketMeta := &metapb.BucketMeta{
-		Version: 7,
-		Keys:    [][]byte{startKey, []byte("~forward-heartbeat-m"), endKey},
+		Version: 1,
+		Keys:    bucketKeys,
 	}
-	expectedBuckets := &metapb.Buckets{
-		RegionId: regionID,
-		Version:  bucketMeta.GetVersion(),
-		Keys:     bucketMeta.GetKeys(),
-	}
+	re.Greater(bucketMeta.Size(), 4*units.MiB)
 	regionReq := &pdpb.RegionHeartbeatRequest{
 		Header:          testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
 		Region:          &metapb.Region{Id: regionID, Peers: peers, StartKey: startKey, EndKey: endKey},
@@ -719,14 +724,25 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	err = stream.Send(regionReq)
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
-		region := tc.GetPrimaryServer().GetCluster().GetRegion(regionID)
+		region := schedulingCluster.GetRegion(regionID)
+		buckets := region.GetBuckets()
 		return region != nil && region.GetBytesRead() == 20 && region.GetBytesWritten() == 10 &&
 			region.GetKeysRead() == 200 && region.GetKeysWritten() == 100 && region.GetTerm() == 1 &&
 			region.GetApproximateKeys() == 300 && region.GetApproximateSize() == 30 &&
 			reflect.DeepEqual(region.GetLeader(), leaderPeer) &&
 			reflect.DeepEqual(region.GetInterval(), interval) && region.GetReadQueryNum() == 18 && region.GetWriteQueryNum() == 77 &&
 			reflect.DeepEqual(region.GetDownPeers(), downPeers) && reflect.DeepEqual(region.GetPendingPeers(), pendingPeers) &&
-			proto.Equal(expectedBuckets, region.GetBuckets()) && region.GetReadCPUUsage() == 80
+			buckets.GetRegionId() == regionID && buckets.GetVersion() == 1 &&
+			slices.EqualFunc(buckets.GetKeys(), bucketKeys, bytes.Equal) && region.GetReadCPUUsage() == 80
+	})
+
+	followup := *regionReq
+	followup.BucketMeta = nil
+	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 90}
+	re.NoError(stream.Send(&followup))
+	testutil.Eventually(re, func() bool {
+		region := schedulingCluster.GetRegion(regionID)
+		return region != nil && region.GetBytesRead() == 20 && region.GetReadCPUUsage() == 90
 	})
 }
 
