@@ -32,7 +32,6 @@ import (
 
 	"github.com/pingcap/errors"
 
-	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/gc"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/utils/keypath"
@@ -70,29 +69,23 @@ type gcBarrierRequest struct {
 	expectClusterID *uint64
 }
 
-// NewGCBarrierCommand returns the command for inspecting and managing individual GC barriers.
-func NewGCBarrierCommand() *cobra.Command {
-	return buildGCBarrierCommand(pd.NewClientWithContext)
-}
-
 func buildGCBarrierCommand(factory pdClientFactory) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "gc-barrier",
+		Use:   "barrier",
 		Short: "show, set or delete a GC barrier by its exact ID",
-		Long: "Use gc-state to list barriers, then select one by its exact ID and scope. " +
+		Long: "List barriers with 'pd-ctl gc state keyspace <id>' or 'pd-ctl gc state all'. " +
+			"Select one by its exact ID and scope. " +
 			"Set and delete preview the change unless you pass --execute. " +
 			"A preview does not lock the record. Releasing a barrier can allow GC to remove history still needed by a service.",
-		Example: "  pd-ctl gc-barrier show backup --unified\n" +
-			"  pd-ctl gc-barrier set emergency-hold --keyspace-id 42 --ts 2026-09-10T04:00:00Z --ttl 24h\n" +
-			"  pd-ctl gc-barrier delete backup --global",
+		Example: "  pd-ctl gc barrier show backup --unified\n" +
+			"  pd-ctl gc barrier set emergency-hold --keyspace-id 42 --ts 2026-09-10T04:00:00Z --ttl 24h\n" +
+			"  pd-ctl gc barrier delete backup --global",
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
-		Annotations:  map[string]string{ErrorsToStderrAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return cmd.Help()
 		},
 	}
-	cmd.PersistentFlags().Duration(gcStateTimeoutFlag, defaultGCStateTimeout, "timeout for each GC RPC")
 	cmd.AddCommand(
 		newGCBarrierSubcommand(factory, gcBarrierShow, "show a GC barrier, including records with zero remaining TTL"),
 		newGCBarrierSubcommand(factory, gcBarrierSet, "preview creating or updating a GC barrier and resetting its TTL"),
@@ -117,7 +110,7 @@ func newGCBarrierSubcommand(factory pdClientFactory, operation, short string) *c
 			if scope == gcBarrierKeyspace {
 				scope = fmt.Sprintf("keyspace %d", req.keyspaceID)
 			}
-			return errors.Annotatef(req.run(cmd, factory), "gc-barrier %s %q (%s)", operation, req.barrierID, scope)
+			return errors.Annotatef(req.run(cmd, factory), "gc barrier %s %q (%s)", operation, req.barrierID, scope)
 		},
 	}
 	f := cmd.Flags()
@@ -299,13 +292,13 @@ func (r *gcBarrierRequest) run(cmd *cobra.Command, factory pdClientFactory) erro
 	barrier, err := r.write(ctx, c)
 	if err != nil {
 		if gcBarrierWriteOutcomeUnknown(err) {
-			return errors.Annotate(err, "write outcome is unknown. Verify with gc-barrier show before retrying")
+			return errors.Annotate(err, "write outcome is unknown. Verify with gc barrier show before retrying")
 		}
 		return err
 	}
 	if r.operation == gcBarrierSet {
 		if barrier == nil {
-			return errors.New("received no barrier from PD after set. Verify with gc-barrier show before retrying")
+			return errors.New("received no barrier from PD after set. Verify with gc barrier show before retrying")
 		}
 		return writeGCStateJSON(cmd, gcBarrierSetOutput{
 			Operation: r.operation, gcBarrierTarget: target, Barrier: barrier,

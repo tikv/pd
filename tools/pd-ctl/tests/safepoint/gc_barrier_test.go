@@ -71,7 +71,7 @@ func TestGCBarrier(t *testing.T) {
 	other := fmt.Sprintf("--keyspace-id=%d", otherID)
 	shared := fmt.Sprintf("--keyspace-id=%d", sharedID)
 
-	base := []string{"-u", cluster.GetConfig().GetClientURL(), "gc-barrier"}
+	base := []string{"-u", cluster.GetConfig().GetClientURL(), "gc", "barrier"}
 	run := func(args ...string) gcBarrierCommandResult {
 		t.Helper()
 		var result gcBarrierCommandResult

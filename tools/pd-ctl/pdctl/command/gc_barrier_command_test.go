@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -99,12 +98,7 @@ func (c *fakeGCBarrierClient) DeleteGlobalGCBarrier(_ context.Context, id string
 
 func runGCBarrier(t *testing.T, client *fakeGCBarrierClient, args ...string) (output, warnings string, err error) {
 	t.Helper()
-	root := &cobra.Command{Use: "pd-ctl", SilenceErrors: true}
-	root.PersistentFlags().StringP("pd", "u", "http://pd:2379", "")
-	for _, flag := range []string{"cacert", "cert", "key"} {
-		root.PersistentFlags().String(flag, flag+".pem", "")
-	}
-	root.AddCommand(buildGCBarrierCommand(func(
+	root := newGCTestRoot(nil, func(
 		_ context.Context, _ caller.Component, _ []string, security pd.SecurityOption, opts ...opt.ClientOption,
 	) (pd.Client, error) {
 		require.NotNil(t, client, "invalid arguments must fail before connecting to PD")
@@ -115,11 +109,11 @@ func runGCBarrier(t *testing.T, client *fakeGCBarrierClient, args ...string) (ou
 		}
 		client.timeout = options.Timeout
 		return client, nil
-	}))
+	})
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
-	root.SetArgs(append([]string{"gc-barrier"}, args...))
+	root.SetArgs(append([]string{"gc", "barrier"}, args...))
 	err = root.Execute()
 	if client != nil {
 		require.Truef(t, client.closed, "client was not closed for %v", args)
@@ -488,7 +482,7 @@ func TestGCBarrierWriteErrors(t *testing.T) {
 			}
 			if code == codes.DeadlineExceeded || code == codes.Unavailable {
 				require.ErrorContains(t, err, "outcome is unknown")
-				require.ErrorContains(t, err, "gc-barrier show")
+				require.ErrorContains(t, err, "gc barrier show")
 			}
 			require.Empty(t, client.reads)
 			require.Equal(t, []gcBarrierWrite{{method: "DeleteGlobalGCBarrier", id: "hold"}}, client.writes)
