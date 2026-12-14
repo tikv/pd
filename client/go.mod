@@ -44,3 +44,5 @@ require (
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+replace github.com/pingcap/kvproto v0.0.0-20261110031835-14a9fc66a316 => github.com/wfxr/kvproto v0.0.0-20261214022820-33a9f0fcc18d

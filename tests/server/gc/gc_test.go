@@ -18,12 +18,14 @@ import (
 	"context"
 	"math"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/keyspace"
@@ -68,6 +70,37 @@ func TestGCOperations(t *testing.T) {
 	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	header := testutil.NewRequestHeader(clusterID)
+
+	// This hook is reached only after a successful combined state and global
+	// barrier read. It proves that the default RPC remains on its no-global-read
+	// path while a request that explicitly opts in executes the combined read.
+	var combinedReadCount atomic.Int64
+	combinedReadFailpoint := "github.com/tikv/pd/pkg/gc/" +
+		"getGCStateWithGlobalGCBarriersAfterRead"
+	re.NoError(failpoint.EnableCall(combinedReadFailpoint, func() {
+		combinedReadCount.Add(1)
+	}))
+	defer func() {
+		re.NoError(failpoint.Disable(combinedReadFailpoint))
+	}()
+
+	defaultResp, err := grpcPDClient.GetGCState(ctx, &pdpb.GetGCStateRequest{
+		Header:        header,
+		KeyspaceScope: &pdpb.KeyspaceScope{KeyspaceId: constant.NullKeyspaceID},
+	})
+	re.NoError(err)
+	re.Nil(defaultResp.GetGlobalGcBarriers())
+	re.Zero(combinedReadCount.Load())
+
+	optedInResp, err := grpcPDClient.GetGCState(ctx, &pdpb.GetGCStateRequest{
+		Header:                  header,
+		KeyspaceScope:           &pdpb.KeyspaceScope{KeyspaceId: constant.NullKeyspaceID},
+		IncludeGlobalGcBarriers: true,
+	})
+	re.NoError(err)
+	re.NotNil(optedInResp.GetGlobalGcBarriers())
+	re.Empty(optedInResp.GetGlobalGcBarriers().GetBarriers())
+	re.Equal(int64(1), combinedReadCount.Load())
 
 	testInKeyspace := func(keyspaceID uint32) {
 		{
@@ -217,6 +250,13 @@ func TestGCOperations(t *testing.T) {
 			re.Equal(uint64(15), resp.GetGcState().GetGcBarriers()[0].GetBarrierTs())
 			re.Greater(resp.GetGcState().GetGcBarriers()[0].GetTtlSeconds(), int64(3500))
 			re.Less(resp.GetGcState().GetGcBarriers()[0].GetTtlSeconds(), int64(3601))
+
+			req.ExcludeGcBarriers = true
+			resp, err = grpcPDClient.GetGCState(ctx, req)
+			re.NoError(err)
+			re.NotNil(resp.Header)
+			re.Nil(resp.Header.Error)
+			re.Empty(resp.GetGcState().GetGcBarriers())
 		}
 	}
 
@@ -265,6 +305,15 @@ func TestGCOperations(t *testing.T) {
 		re.Equal(uint64(15), gcState.GetGcBarriers()[0].GetBarrierTs())
 		re.Greater(gcState.GetGcBarriers()[0].GetTtlSeconds(), int64(3500))
 		re.Less(gcState.GetGcBarriers()[0].GetTtlSeconds(), int64(3601))
+	}
+
+	req.ExcludeGcBarriers = true
+	resp, err = grpcPDClient.GetAllKeyspacesGCStates(ctx, req)
+	re.NoError(err)
+	re.NotNil(resp.Header)
+	re.Nil(resp.Header.Error)
+	for _, gcState := range resp.GetGcStates() {
+		re.Empty(gcState.GetGcBarriers())
 	}
 
 	// Global GC Barrier API
@@ -320,6 +369,99 @@ func TestGCOperations(t *testing.T) {
 		re.Equal("b2", resp.GetNewBarrierInfo().GetBarrierId())
 		re.Equal(uint64(24), resp.GetNewBarrierInfo().GetBarrierTs())
 		re.Equal(math.MaxInt64, int(resp.GetNewBarrierInfo().GetTtlSeconds()))
+	}
+
+	for _, keyspaceID := range []uint32{constant.NullKeyspaceID, ks1.GetId()} {
+		resp, err := grpcPDClient.GetGCState(ctx, &pdpb.GetGCStateRequest{
+			Header:                  header,
+			KeyspaceScope:           &pdpb.KeyspaceScope{KeyspaceId: keyspaceID},
+			ExcludeGcBarriers:       true,
+			IncludeGlobalGcBarriers: true,
+		})
+		re.NoError(err)
+		re.Len(resp.GetGlobalGcBarriers().GetBarriers(), 2)
+		re.Empty(resp.GetGcState().GetGcBarriers())
+
+		barriers := append([]*pdpb.GlobalGCBarrierInfo(nil), resp.GetGlobalGcBarriers().GetBarriers()...)
+		slices.SortFunc(barriers, func(a, b *pdpb.GlobalGCBarrierInfo) int {
+			if a.GetBarrierId() < b.GetBarrierId() {
+				return -1
+			}
+			if a.GetBarrierId() > b.GetBarrierId() {
+				return 1
+			}
+			return 0
+		})
+		re.Equal("b1", barriers[0].GetBarrierId())
+		re.Equal(uint64(20), barriers[0].GetBarrierTs())
+		re.GreaterOrEqual(barriers[0].GetTtlSeconds(), int64(3595))
+		re.LessOrEqual(barriers[0].GetTtlSeconds(), int64(3600))
+		re.Equal("b2", barriers[1].GetBarrierId())
+		re.Equal(uint64(24), barriers[1].GetBarrierTs())
+		re.Equal(int64(math.MaxInt64), barriers[1].GetTtlSeconds())
+	}
+
+	localObserver, err := grpcPDClient.SetGCBarrier(ctx, &pdpb.SetGCBarrierRequest{
+		Header:        header,
+		KeyspaceScope: &pdpb.KeyspaceScope{KeyspaceId: constant.NullKeyspaceID},
+		BarrierId:     "local-observer",
+		BarrierTs:     26,
+		TtlSeconds:    math.MaxInt64,
+	})
+	re.NoError(err)
+	re.Nil(localObserver.GetHeader().GetError())
+	localAndGlobalResp, err := grpcPDClient.GetGCState(ctx, &pdpb.GetGCStateRequest{
+		Header:                  header,
+		KeyspaceScope:           &pdpb.KeyspaceScope{KeyspaceId: constant.NullKeyspaceID},
+		IncludeGlobalGcBarriers: true,
+	})
+	re.NoError(err)
+	re.Len(localAndGlobalResp.GetGlobalGcBarriers().GetBarriers(), 2)
+	re.Len(localAndGlobalResp.GetGcState().GetGcBarriers(), 1)
+	re.Equal("local-observer", localAndGlobalResp.GetGcState().GetGcBarriers()[0].GetBarrierId())
+
+	_, err = leaderServer.GetServer().GetGCStateManager().SetGlobalGCBarrier(
+		ctx,
+		"expired",
+		25,
+		time.Second,
+		time.Now().Add(-2*time.Second),
+	)
+	re.NoError(err)
+	expiredResp, err := grpcPDClient.GetGCState(ctx, &pdpb.GetGCStateRequest{
+		Header:                  header,
+		KeyspaceScope:           &pdpb.KeyspaceScope{KeyspaceId: constant.NullKeyspaceID},
+		ExcludeGcBarriers:       true,
+		IncludeGlobalGcBarriers: true,
+	})
+	re.NoError(err)
+	barriersWithExpired := append([]*pdpb.GlobalGCBarrierInfo(nil), expiredResp.GetGlobalGcBarriers().GetBarriers()...)
+	slices.SortFunc(barriersWithExpired, func(a, b *pdpb.GlobalGCBarrierInfo) int {
+		if a.GetBarrierId() < b.GetBarrierId() {
+			return -1
+		}
+		if a.GetBarrierId() > b.GetBarrierId() {
+			return 1
+		}
+		return 0
+	})
+	re.Len(barriersWithExpired, 3)
+	re.Equal("b1", barriersWithExpired[0].GetBarrierId())
+	re.Equal("b2", barriersWithExpired[1].GetBarrierId())
+	re.Equal("expired", barriersWithExpired[2].GetBarrierId())
+	re.Equal(uint64(25), barriersWithExpired[2].GetBarrierTs())
+	re.Zero(barriersWithExpired[2].GetTtlSeconds())
+
+	{
+		req := &pdpb.GetAllKeyspacesGCStatesRequest{
+			Header:                  header,
+			ExcludeGlobalGcBarriers: true,
+		}
+		resp, err := grpcPDClient.GetAllKeyspacesGCStates(ctx, req)
+		re.NoError(err)
+		re.NotNil(resp.Header)
+		re.Nil(resp.Header.Error)
+		re.Empty(resp.GetGlobalGcBarriers())
 	}
 
 	{

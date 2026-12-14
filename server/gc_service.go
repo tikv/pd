@@ -440,7 +440,7 @@ func (s *GrpcServer) GetAllGCSafePointV2(ctx context.Context, request *pdpb.GetA
 		return &pdpb.GetAllGCSafePointV2Response{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx)
+	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx, true)
 	if err != nil {
 		return &pdpb.GetAllGCSafePointV2Response{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
@@ -704,17 +704,43 @@ func (s *GrpcServer) GetGCState(ctx context.Context, request *pdpb.GetGCStateReq
 		return &pdpb.GetGCStateResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	gcState, err := s.gcStateManager.GetGCState(getKeyspaceID(request.GetKeyspaceScope()))
+	var (
+		gcState          gc.GCState
+		globalGCBarriers []*endpoint.GlobalGCBarrier
+	)
+	keyspaceID := getKeyspaceID(request.GetKeyspaceScope())
+	if request.GetIncludeGlobalGcBarriers() {
+		gcState, globalGCBarriers, err = s.gcStateManager.GetGCStateWithGlobalGCBarriers(
+			keyspaceID,
+			request.GetExcludeGcBarriers(),
+		)
+	} else {
+		gcState, err = s.gcStateManager.GetGCState(
+			keyspaceID,
+			request.GetExcludeGcBarriers(),
+		)
+	}
 	if err != nil {
 		return &pdpb.GetGCStateResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
 	}
 
-	return &pdpb.GetGCStateResponse{
+	now := time.Now()
+	response := &pdpb.GetGCStateResponse{
 		Header:  grpcutil.WrapHeader(),
-		GcState: gcStateToProto(gcState, time.Now()),
-	}, nil
+		GcState: gcStateToProto(gcState, now),
+	}
+	if request.GetIncludeGlobalGcBarriers() {
+		barriers := make([]*pdpb.GlobalGCBarrierInfo, 0, len(globalGCBarriers))
+		for _, barrier := range globalGCBarriers {
+			barriers = append(barriers, globalGCBarrierToProto(barrier, now))
+		}
+		response.GlobalGcBarriers = &pdpb.GlobalGCBarriersInfo{
+			Barriers: barriers,
+		}
+	}
+	return response, nil
 }
 
 // GetAllKeyspacesGCStates gets the GC states of all keyspaces.
@@ -740,7 +766,7 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 		return &pdpb.GetAllKeyspacesGCStatesResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx)
+	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx, request.GetExcludeGcBarriers())
 	if err != nil {
 		return &pdpb.GetAllKeyspacesGCStatesResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
@@ -752,15 +778,18 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 		gcStatesPb = append(gcStatesPb, gcStateToProto(gcState, now))
 	}
 
-	globalBarriers, err := s.gcStateManager.LoadAllGlobalGCBarriers()
-	if err != nil {
-		return &pdpb.GetAllKeyspacesGCStatesResponse{
-			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
-		}, nil
-	}
-	gcBarriersPb := make([]*pdpb.GlobalGCBarrierInfo, 0, len(globalBarriers))
-	for _, barrier := range globalBarriers {
-		gcBarriersPb = append(gcBarriersPb, globalGCBarrierToProto(barrier, now))
+	var gcBarriersPb []*pdpb.GlobalGCBarrierInfo
+	if !request.GetExcludeGlobalGcBarriers() {
+		globalBarriers, err := s.gcStateManager.LoadAllGlobalGCBarriers()
+		if err != nil {
+			return &pdpb.GetAllKeyspacesGCStatesResponse{
+				Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
+			}, nil
+		}
+		gcBarriersPb = make([]*pdpb.GlobalGCBarrierInfo, 0, len(globalBarriers))
+		for _, barrier := range globalBarriers {
+			gcBarriersPb = append(gcBarriersPb, globalGCBarrierToProto(barrier, now))
+		}
 	}
 
 	return &pdpb.GetAllKeyspacesGCStatesResponse{

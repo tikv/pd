@@ -294,8 +294,15 @@ func (c gcStatesClient) DeleteGCBarrier(ctx context.Context, barrierID string) (
 	return pbToGCBarrierInfo(resp.GetDeletedBarrierInfo(), start), nil
 }
 
-// GetGCState gets the current GC state.
+var _ gc.StatesReader = (*gcStatesClient)(nil)
+
+// GetGCState preserves the 2603 default of returning local barriers only.
 func (c gcStatesClient) GetGCState(ctx context.Context) (gc.GCState, error) {
+	return c.GetGCStateWithOptions(ctx, gc.ExcludeGCBarriers(false))
+}
+
+// GetGCStateWithOptions gets the current GC state with the requested barriers.
+func (c gcStatesClient) GetGCStateWithOptions(ctx context.Context, opts ...gc.GCStatesAPIOption) (gc.GCState, error) {
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span = span.Tracer().StartSpan("pdclient.GetGCState", opentracing.ChildOf(span.Context()))
 		defer span.Finish()
@@ -303,11 +310,18 @@ func (c gcStatesClient) GetGCState(ctx context.Context) (gc.GCState, error) {
 	start := time.Now()
 	defer func() { metrics.CmdDurationGetGCState.Observe(time.Since(start).Seconds()) }()
 
+	options := gc.DefaultGCStatesAPIOptions()
+	for _, opt := range opts {
+		opt(&options)
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, c.client.inner.option.Timeout)
 	defer cancel()
 	req := &pdpb.GetGCStateRequest{
-		Header:        c.client.requestHeader(),
-		KeyspaceScope: wrapKeyspaceScope(c.keyspaceID),
+		Header:                  c.client.requestHeader(),
+		KeyspaceScope:           wrapKeyspaceScope(c.keyspaceID),
+		ExcludeGcBarriers:       options.ExcludeGCBarriers,
+		IncludeGlobalGcBarriers: !options.ExcludeGlobalGCBarriers,
 	}
 	protoClient, ctx := c.client.getClientAndContext(ctx)
 	if protoClient == nil {
@@ -318,25 +332,49 @@ func (c gcStatesClient) GetGCState(ctx context.Context) (gc.GCState, error) {
 		return gc.GCState{}, err
 	}
 
-	gcState := resp.GetGcState()
-	return pbToGCState(gcState, start), nil
+	return pbToGCStateWithGlobalGCBarriers(
+		resp.GetGcState(),
+		resp.GetGlobalGcBarriers(),
+		start,
+		options.ExcludeGCBarriers,
+	), nil
 }
 
-func pbToGCState(pb *pdpb.GCState, reqStartTime time.Time) gc.GCState {
+func pbToGCState(pb *pdpb.GCState, reqStartTime time.Time, excludeGCBarriers bool) gc.GCState {
 	keyspaceID := constants.NullKeyspaceID
 	if pb.KeyspaceScope != nil {
-		keyspaceID = pb.KeyspaceScope.KeyspaceId
+		keyspaceID = pb.KeyspaceScope.GetKeyspaceId()
 	}
-	gcBarriers := make([]*gc.GCBarrierInfo, 0, len(pb.GetGcBarriers()))
-	for _, b := range pb.GetGcBarriers() {
-		gcBarriers = append(gcBarriers, pbToGCBarrierInfo(b, reqStartTime))
+	var state gc.GCState
+	if excludeGCBarriers {
+		state = gc.NewGCStateWithoutGCBarriers(keyspaceID, pb.GetTxnSafePoint(), pb.GetGcSafePoint())
+	} else {
+		gcBarriers := make([]*gc.GCBarrierInfo, 0, len(pb.GetGcBarriers()))
+		for _, b := range pb.GetGcBarriers() {
+			gcBarriers = append(gcBarriers, pbToGCBarrierInfo(b, reqStartTime))
+		}
+		state = gc.NewGCStateWithGCBarriers(keyspaceID, pb.GetTxnSafePoint(), pb.GetGcSafePoint(), gcBarriers)
 	}
-	return gc.GCState{
-		KeyspaceID:   keyspaceID,
-		TxnSafePoint: pb.GetTxnSafePoint(),
-		GCSafePoint:  pb.GetGcSafePoint(),
-		GCBarriers:   gcBarriers,
+	state.IsKeyspaceLevelGC = pb.GetIsKeyspaceLevelGc()
+	return state
+}
+
+func pbToGCStateWithGlobalGCBarriers(
+	state *pdpb.GCState,
+	globalBarriers *pdpb.GlobalGCBarriersInfo,
+	reqStartTime time.Time,
+	excludeGCBarriers bool,
+) gc.GCState {
+	result := pbToGCState(state, reqStartTime, excludeGCBarriers)
+	if globalBarriers == nil {
+		return result
 	}
+
+	barriers := make([]*gc.GlobalGCBarrierInfo, 0, len(globalBarriers.GetBarriers()))
+	for _, barrier := range globalBarriers.GetBarriers() {
+		barriers = append(barriers, pbToGlobalGCBarrierInfo(barrier, reqStartTime))
+	}
+	return result.WithGlobalGCBarriers(barriers)
 }
 
 // SetGlobalGCBarrier sets (creates or updates) a global GC barrier.
@@ -393,8 +431,13 @@ func (c gcStatesClient) DeleteGlobalGCBarrier(ctx context.Context, barrierID str
 	return pbToGlobalGCBarrierInfo(resp.GetDeletedBarrierInfo(), start), nil
 }
 
-// GetAllKeyspacesGCStates gets the GC states from all keyspaces.
+// GetAllKeyspacesGCStates preserves the 2603 default of returning both kinds of barriers.
 func (c gcStatesClient) GetAllKeyspacesGCStates(ctx context.Context) (gc.ClusterGCStates, error) {
+	return c.GetAllKeyspacesGCStatesWithOptions(ctx, gc.ExcludeGCBarriers(false), gc.ExcludeGlobalGCBarriers(false))
+}
+
+// GetAllKeyspacesGCStatesWithOptions gets the GC states with the requested barriers.
+func (c gcStatesClient) GetAllKeyspacesGCStatesWithOptions(ctx context.Context, opts ...gc.GCStatesAPIOption) (gc.ClusterGCStates, error) {
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span = span.Tracer().StartSpan("pdclient.GetAllKeyspacesGCState", opentracing.ChildOf(span.Context()))
 		defer span.Finish()
@@ -402,10 +445,17 @@ func (c gcStatesClient) GetAllKeyspacesGCStates(ctx context.Context) (gc.Cluster
 	start := time.Now()
 	defer func() { metrics.CmdDurationGetAllKeyspacesGCStates.Observe(time.Since(start).Seconds()) }()
 
+	options := gc.DefaultGCStatesAPIOptions()
+	for _, opt := range opts {
+		opt(&options)
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, c.client.inner.option.Timeout)
 	defer cancel()
 	req := &pdpb.GetAllKeyspacesGCStatesRequest{
-		Header: c.client.requestHeader(),
+		Header:                  c.client.requestHeader(),
+		ExcludeGcBarriers:       options.ExcludeGCBarriers,
+		ExcludeGlobalGcBarriers: options.ExcludeGlobalGCBarriers,
 	}
 	protoClient, ctx := c.client.getClientAndContext(ctx)
 	if protoClient == nil {
@@ -417,8 +467,7 @@ func (c gcStatesClient) GetAllKeyspacesGCStates(ctx context.Context) (gc.Cluster
 		return gc.ClusterGCStates{}, err
 	}
 
-	var ret gc.ClusterGCStates
-	ret.GCStates = make(map[uint32]gc.GCState, len(resp.GetGcStates()))
+	gcStates := make(map[uint32]gc.GCState, len(resp.GetGcStates()))
 	for _, state := range resp.GetGcStates() {
 		var keyspaceID uint32
 		if state.KeyspaceScope == nil {
@@ -426,10 +475,18 @@ func (c gcStatesClient) GetAllKeyspacesGCStates(ctx context.Context) (gc.Cluster
 		} else {
 			keyspaceID = state.KeyspaceScope.KeyspaceId
 		}
-		ret.GCStates[keyspaceID] = pbToGCState(state, start)
+		gcStates[keyspaceID] = pbToGCState(state, start, options.ExcludeGCBarriers)
+	}
+	if options.ExcludeGlobalGCBarriers {
+		return gc.NewClusterGCStatesWithoutGlobalGCBarriers(gcStates), nil
+	}
+
+	var globalGCBarriers []*gc.GlobalGCBarrierInfo
+	if n := len(resp.GetGlobalGcBarriers()); n > 0 {
+		globalGCBarriers = make([]*gc.GlobalGCBarrierInfo, 0, n)
 	}
 	for _, barrier := range resp.GetGlobalGcBarriers() {
-		ret.GlobalGCBarriers = append(ret.GlobalGCBarriers, pbToGlobalGCBarrierInfo(barrier, start))
+		globalGCBarriers = append(globalGCBarriers, pbToGlobalGCBarrierInfo(barrier, start))
 	}
-	return ret, nil
+	return gc.NewClusterGCStatesWithGlobalGCBarriers(gcStates, globalGCBarriers), nil
 }
