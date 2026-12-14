@@ -16,6 +16,8 @@ ROOT_PATH := $(shell pwd)/../..
 GO_TOOLS_BIN_PATH := $(ROOT_PATH)/.tools/bin
 PATH := $(GO_TOOLS_BIN_PATH):$(PATH)
 SHELL := env PATH='$(PATH)' GOBIN='$(GO_TOOLS_BIN_PATH)' $(shell which bash)
+# Resolve auto toolchain once so go run does not switch to an older toolchain.
+GO_EFFECTIVE_TOOLCHAIN := $(shell GOTOOLCHAIN=auto go env GOVERSION)
 
 static: install-tools
 	@ echo "gofmt ..."
@@ -23,7 +25,7 @@ static: install-tools
 	@ echo "golangci-lint ..."
 	@ golangci-lint run -c $(ROOT_PATH)/.golangci.yml --verbose ./... --allow-parallel-runners
 	@ echo "modernize ..."
-	@ go run golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize@v0.52.0 -test ./...
+	@ GOTOOLCHAIN=$(GO_EFFECTIVE_TOOLCHAIN) go run golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize@v0.52.0 -test ./...
 	@ echo "leakcheck ..."
 	@ leakcheck -exclude-packages="tests/integrations/realcluster" ./...
 
