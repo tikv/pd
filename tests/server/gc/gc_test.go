@@ -1174,7 +1174,7 @@ func TestGetGCStateRejectsOldLeaderAfterTransfer(t *testing.T) {
 	re.ErrorContains(err, "not leader")
 }
 
-func TestGetGCStateCacheAfterLeaderTransfer(t *testing.T) {
+func TestGlobalBarrierReadLeavesCacheColdAfterLeaderTransfer(t *testing.T) {
 	re := require.New(t)
 	cluster := newWatchGCStatesCluster(t, 2, true)
 	oldLeader := cluster.GetLeaderServer()
@@ -1220,38 +1220,23 @@ func TestGetGCStateCacheAfterLeaderTransfer(t *testing.T) {
 		re.Nil(got.resp.GetHeader().GetError())
 		re.Equal(want, got.resp.GetGcState().GetTxnSafePoint())
 	}
-	check(100, read(false)) // Warm the new leader's cache.
 
-	// Hold just the first combined read between taking its snapshot and publishing it.
-	const hook = "github.com/tikv/pd/pkg/gc/getGCStateWithGlobalGCBarriersAfterRead"
-	var first atomic.Bool
-	snapshotRead, release := make(chan struct{}), make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
-	re.NoError(failpoint.EnableCall(hook, func() {
-		if first.CompareAndSwap(false, true) {
-			close(snapshotRead)
-			<-release
-		}
-	}))
-	defer func() { re.NoError(failpoint.Disable(hook)) }()
-	defer unblock()
+	// Pause the global-only read after it sees 100, with the new leader's cache still cold.
+	snapshot := enableBlockingFailpoint(re, "github.com/tikv/pd/pkg/gc/getGCStateWithGlobalGCBarriersAfterRead")
+	defer snapshot.releaseAndDisable(re)
 	delayed := make(chan result, 1)
 	go func() { delayed <- read(true) }()
-	select {
-	case <-snapshotRead:
-	case <-time.After(5 * time.Second):
-		t.Fatal("combined read did not reach cache publication")
-	}
+	snapshot.wait(re, "after reading the global barriers and safe points")
 
 	write.releaseAndDisable(re)
 	re.NoError(<-written)
 	re.Nil(advanced.GetHeader().GetError())
 	re.Equal(uint64(200), advanced.GetNewTxnSafePoint())
-	check(200, read(true))
-	check(200, read(false)) // The fresh snapshot must refresh the warm cache.
-	unblock()
+
+	snapshot.releaseAndDisable(re)
 	check(100, <-delayed)
-	check(200, read(false)) // Publishing the older snapshot must preserve the newer entry.
+	// The first ordinary read must fetch the completed advance from storage.
+	check(200, read(false))
 }
 
 func TestGetGCStateReturnsCachedStateIfLeaderLostBeforeReply(t *testing.T) {

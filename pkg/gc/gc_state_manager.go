@@ -166,7 +166,6 @@ func (c *gcStateCache) storeWithContext(ctx context.Context, keyspaceID uint32, 
 }
 
 func (shard *gcStateCacheShard) storeLocked(keyspaceID uint32, entry gcStateCacheEntry) {
-	// Readers can publish out of order when a previous leader commits an in-flight write.
 	// Keep the two safe points from the same snapshot and only advance the cached pair.
 	current := shard.gcStateCache[keyspaceID]
 	if entry.TxnSafePoint >= current.TxnSafePoint && entry.GCSafePoint >= current.GCSafePoint {
@@ -1062,9 +1061,9 @@ func (m *GCStateManager) getGCStateSnapshotLocked(ctx context.Context, keyspaceI
 		failpoint.InjectCall("getGCStateWithGlobalGCBarriersAfterRead")
 	}
 
-	// Local-barrier reads bypass the cache. Preserve cache fills for the reads
-	// that asked for safe points without local barriers.
-	if !includeLocal {
+	// A barrier snapshot can predate a write committed by the previous leader.
+	// Return it to this caller without publishing it to subsequent readers.
+	if !includeLocal && !includeGlobal {
 		if err := m.gcStateCache.storeWithContext(ctx, keyspaceID, gcStateCacheEntry{
 			TxnSafePoint: snapshot.TxnSafePoint,
 			GCSafePoint:  snapshot.GCSafePoint,
@@ -1185,7 +1184,6 @@ func (m *GCStateManager) GetAllKeyspacesGCStates(ctx context.Context, excludeGCB
 				actualKeyspaces[keyspaceID] = struct{}{}
 			})
 
-		var evict []uint32
 		for keyspaceID := range gcStates {
 			if _, ok := actualKeyspaces[keyspaceID]; ok {
 				continue
@@ -1193,16 +1191,8 @@ func (m *GCStateManager) GetAllKeyspacesGCStates(ctx context.Context, excludeGCB
 			delete(gcStates, keyspaceID)
 			// An incomplete scan may not have reached an active keyspace yet.
 			if err == nil {
-				evict = append(evict, keyspaceID)
-			}
-		}
-		// An in-flight reader could refill an evicted entry with an older snapshot.
-		// If the lock is busy, leave eviction to a later scan so the next batch can start.
-		if len(evict) > 0 && m.mu.TryLock() {
-			for _, keyspaceID := range evict {
 				m.gcStateCache.remove(keyspaceID)
 			}
-			m.mu.Unlock()
 		}
 
 		failpoint.Inject("onGetAllKeyspacesGCStatesFinish", func() {})

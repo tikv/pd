@@ -478,6 +478,22 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchLeadershipGeneration() {
 	re.ErrorIs(second.Err(), errs.ErrNotLeader)
 }
 
+func TestGCStateCachePreservesSafePointPair(t *testing.T) {
+	cache := newGCStateCache()
+	const id = uint32(2)
+	current := gcStateCacheEntry{TxnSafePoint: 100, GCSafePoint: 80}
+	cache.store(id, current)
+	for _, older := range []gcStateCacheEntry{
+		{TxnSafePoint: 90, GCSafePoint: 85},
+		{TxnSafePoint: 110, GCSafePoint: 70},
+	} {
+		cache.store(id, older)
+		cached, ok := cache.load(id)
+		require.True(t, ok)
+		require.Equal(t, current, cached)
+	}
+}
+
 func TestGCStateLeadershipClearsCacheBeforeEnablingReads(t *testing.T) {
 	for _, replacingLeader := range []bool{false, true} {
 		name := "follower-promotion"
@@ -2475,21 +2491,55 @@ func (s *gcStateManagerTestSuite) TestGetGCStateWithGlobalGCBarriers() {
 			globalGCBarrierIDs(barriers),
 		)
 	}
+}
 
-	s.manager.gcStateCache.remove(constant.NullKeyspaceID)
-	tracker := s.trackGCStateCacheAccessCounters()
-	_, _, err = s.manager.GetGCStateWithGlobalGCBarriers(
-		context.Background(),
-		constant.NullKeyspaceID,
-		true,
-	)
-	re.NoError(err)
-	re.Equal(gcStateCacheAccessCounterSnapshot{}, tracker.snapshot())
+func (s *gcStateManagerTestSuite) TestBarrierReadsBypassSafePointCache() {
+	ctx := s.T().Context()
+	id := constant.NullKeyspaceID
+	s.Require().NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+		if err := wb.SetTxnSafePoint(id, 200); err != nil {
+			return err
+		}
+		return wb.SetGCSafePoint(id, 150)
+	}))
 
-	_, err = s.manager.GetGCState(context.Background(), constant.NullKeyspaceID, true)
-	re.NoError(err)
-	re.Equal(1, tracker.snapshot().hit)
-	re.Zero(tracker.snapshot().miss)
+	for _, tc := range []struct {
+		name          string
+		local, global bool
+	}{
+		{name: "local", local: true},
+		{name: "global", global: true},
+		{name: "local and global", local: true, global: true},
+	} {
+		s.Run(tc.name, func() {
+			re := s.Require()
+			read := func() {
+				s.T().Helper()
+				var state GCState
+				var err error
+				if tc.global {
+					state, _, err = s.manager.GetGCStateWithGlobalGCBarriers(ctx, id, !tc.local)
+				} else {
+					state, err = s.manager.GetGCState(ctx, id, false)
+				}
+				re.NoError(err)
+				re.Equal(uint64(200), state.TxnSafePoint)
+				re.Equal(uint64(150), state.GCSafePoint)
+			}
+
+			s.manager.gcStateCache.remove(id)
+			read()
+			_, ok := s.manager.gcStateCache.load(id)
+			re.False(ok)
+
+			previous := gcStateCacheEntry{TxnSafePoint: 100, GCSafePoint: 50}
+			s.manager.gcStateCache.store(id, previous)
+			read()
+			cached, ok := s.manager.gcStateCache.load(id)
+			re.True(ok)
+			re.Equal(previous, cached)
+		})
+	}
 }
 
 func (s *gcStateManagerTestSuite) TestGetGCStateWithGlobalGCBarriersReturnsNoPartialResult() {
@@ -2570,12 +2620,13 @@ func (s *gcStateManagerTestSuite) TestGetGCStateWithGlobalGCBarriersReturnsConsi
 	re.Equal(after, barriers[0].BarrierTS)
 }
 
-func (s *gcStateManagerTestSuite) TestGetGCStateWithGlobalGCBarriersCanceledBeforeCacheFill() {
+func (s *gcStateManagerTestSuite) TestGetGCStateWithGlobalGCBarriersCanceledAfterRead() {
 	re := s.Require()
 	ctx, cancel := context.WithCancel(s.T().Context())
 	defer cancel()
 	id := constant.NullKeyspaceID
-	s.manager.gcStateCache.remove(id)
+	_, err := s.manager.SetGlobalGCBarrier(ctx, "snapshot", gcTestTS(100), time.Hour, time.Now())
+	re.NoError(err)
 	const hook = "github.com/tikv/pd/pkg/gc/getGCStateWithGlobalGCBarriersAfterRead"
 	re.NoError(failpoint.EnableCall(hook, cancel))
 	defer func() { re.NoError(failpoint.Disable(hook)) }()
@@ -2584,8 +2635,6 @@ func (s *gcStateManagerTestSuite) TestGetGCStateWithGlobalGCBarriersCanceledBefo
 	re.ErrorIs(err, context.Canceled)
 	re.Empty(state)
 	re.Nil(barriers)
-	_, cached := s.manager.gcStateCache.load(id)
-	re.False(cached)
 }
 
 func (s *gcStateManagerTestSuite) TestGetGCState() {
@@ -2761,71 +2810,6 @@ func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesExcludingGCBarriers
 	_, ok = allStates[keyspaceIDArchived]
 	re.False(ok)
 	_, ok = s.manager.gcStateCache.load(keyspaceIDArchived)
-	re.False(ok)
-}
-
-func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesDefersEvictionDuringSnapshotRead() {
-	re := s.Require()
-	ctx, cancel := context.WithTimeout(s.T().Context(), 10*time.Second)
-	defer cancel()
-	const id uint32 = 2
-	_, err := s.manager.keyspaceManager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_DISABLED, time.Now().Unix())
-	re.NoError(err)
-	// Model a writer on another PD, which updates storage without filling this manager's cache.
-	write := func(ts uint64) {
-		re.NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
-			return wb.SetTxnSafePoint(id, ts)
-		}))
-	}
-	write(100)
-
-	const hook = "github.com/tikv/pd/pkg/gc/getGCStateWithGlobalGCBarriersAfterRead"
-	read, resume := make(chan struct{}), make(chan struct{})
-	release := sync.OnceFunc(func() { close(resume) })
-	re.NoError(failpoint.EnableCall(hook, func() { close(read); <-resume }))
-	defer func() {
-		release()
-		re.NoError(failpoint.Disable(hook))
-	}()
-	var old GCState
-	var readErr error
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		old, _, readErr = s.manager.GetGCStateWithGlobalGCBarriers(ctx, id, true)
-	}()
-	gcWarmupWait(s.T(), read)
-	write(200)
-	state, err := s.manager.GetGCState(ctx, id, true)
-	re.NoError(err)
-	re.Equal(uint64(200), state.TxnSafePoint)
-
-	// Both this scan and the next batch must finish while the old reader is paused.
-	for range 2 {
-		states, err := s.manager.GetAllKeyspacesGCStates(ctx, true)
-		re.NoError(err)
-		re.NotContains(states, id)
-	}
-	cached, ok := s.manager.gcStateCache.load(id)
-	re.True(ok)
-	re.Equal(uint64(200), cached.TxnSafePoint)
-
-	release()
-	gcWarmupWait(s.T(), readDone)
-	re.NoError(readErr)
-	re.Equal(uint64(100), old.TxnSafePoint)
-	state, err = s.manager.GetGCState(ctx, id, true)
-	re.NoError(err)
-	re.Equal(uint64(200), state.TxnSafePoint)
-	persisted, err := s.provider.LoadTxnSafePoint(id)
-	re.NoError(err)
-	re.Equal(uint64(200), persisted)
-
-	// A later scan can reclaim the entry once the reader has finished.
-	states, err := s.manager.GetAllKeyspacesGCStates(ctx, true)
-	re.NoError(err)
-	re.NotContains(states, id)
-	_, ok = s.manager.gcStateCache.load(id)
 	re.False(ok)
 }
 
