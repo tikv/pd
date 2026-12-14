@@ -30,7 +30,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
@@ -837,11 +836,14 @@ func TestAffinityCheckerMergePath(t *testing.T) {
 
 type affinityBoundaryCluster struct {
 	*mockcluster.Cluster
-	boundaries keyspace.BoundaryCache
+	txnBoundaryID *uint32
 }
 
-func (c *affinityBoundaryCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int) (rawIDs, txnIDs []uint32, ready bool) {
-	return c.boundaries.Lookup(raw, txn, limit, constant.Txn)
+func (c *affinityBoundaryCluster) GetKeyspaceBoundaryIDs(_, txn *keyspace.IDRange, _ int, _ bool) (rawIDs, txnIDs []uint32, ready bool) {
+	if c.txnBoundaryID != nil && txn != nil && txn.Start <= *c.txnBoundaryID && *c.txnBoundaryID <= txn.End {
+		return nil, []uint32{*c.txnBoundaryID}, true
+	}
+	return nil, nil, true
 }
 
 func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
@@ -876,7 +878,7 @@ func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
 	})
 	manager.SyncGroupFromEtcd(group)
 	re.NoError(regionLabeler.SetLabelRule(rule))
-	re.NoError(manager.SyncKeyRangesFromEtcd(rule))
+	manager.SyncKeyRangesBatch([]affinity.LabelRuleChange{affinity.NewLabelRuleChange(rule.ID, rule)})
 	re.Empty(regionLabeler.GetSplitKeys(left.TxnLeftBound, right.TxnRightBound))
 	_, err := manager.UpdateAffinityGroupPeers(group.ID, group.LeaderStoreID, group.VoterStoreIDs)
 	re.NoError(err)
@@ -884,12 +886,11 @@ func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
 	re.True(aligned)
 
 	checker := newTestAffinityChecker(t.Context(), cluster, opt)
-	meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id + 1}}
-	cluster.boundaries.Replace([]*keyspacepb.KeyspaceMeta{meta})
+	boundaryID := uint32(id + 1)
+	cluster.txnBoundaryID = &boundaryID
 	re.Empty(checker.mergeCheck(source, groupState))
 
-	meta.State = keyspacepb.KeyspaceState_TOMBSTONE
-	cluster.boundaries.Apply([]*keyspacepb.KeyspaceMeta{meta})
+	cluster.txnBoundaryID = nil
 	ops := checker.mergeCheck(source, groupState)
 	re.Len(ops, 2)
 	re.Equal("affinity-merge-region", ops[0].Desc())
@@ -2508,6 +2509,35 @@ func TestAffinityTargetStoreConditions(t *testing.T) {
 			re.Equal(1.0, promtestutil.ToFloat64(counter)-before)
 		})
 	}
+}
+
+func TestAffinityPreparingVoterTarget(t *testing.T) {
+	re := require.New(t)
+	f := newAffinityBalanceTest(t, 4)
+	id := f.seed("100", 1, 1)[0]
+	f.policy(affinity.BalancePolicyAuto, id)
+	_, err := f.affinityManager.UpdateAffinityGroupPeers(id, 1, []uint64{1, 2, 4})
+	re.NoError(err)
+	region, group := f.GetRegion(1), f.affinityManager.GetAffinityGroupState(id)
+	re.True(group.AffinitySchedulingAllowed)
+	f.PutStore(f.GetStore(4).Clone(core.SetNodeState(metapb.NodeState_Preparing)))
+
+	re.Equal(balanceAllowed, f.balanceStoreActionStatus(4, false, false))
+	status, specialUseOnly := f.affinityTargetStoreStatus(region, group)
+	re.Equal(balanceAllowed, status)
+	re.False(specialUseOnly)
+	re.Len(f.Check(region), 1)
+
+	f.blockStore(4, "special use")
+	re.True(f.GetStore(4).IsPreparing())
+	re.Equal(balanceTemporarilyBlocked, f.balanceStoreActionStatus(4, false, false))
+	status, specialUseOnly = f.affinityTargetStoreStatus(region, group)
+	re.Equal(balanceTemporarilyBlocked, status)
+	re.False(specialUseOnly)
+	before := promtestutil.ToFloat64(affinityCheckerTargetStoreBlockedCounter)
+	re.Empty(f.Check(region))
+	re.Equal(before+1, promtestutil.ToFloat64(affinityCheckerTargetStoreBlockedCounter))
+	re.Equal(group, f.affinityManager.GetAffinityGroupState(id))
 }
 
 func TestAffinityCheckConvergesDifferentLeadersOnSameVoters(t *testing.T) {
