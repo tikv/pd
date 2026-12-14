@@ -626,7 +626,13 @@ func (c *ResourceGroupsController) loadResourceGroupSnapshot(ctx context.Context
 		snapshot.defaultGroup, _, err = c.loadResourceGroupMeta(ctx, defaultResourceGroupName)
 		if err != nil {
 			if c.shouldUseDegradedResourceGroup(err) {
-				snapshot.defaultGroup = c.getDegradedResourceGroup(defaultResourceGroupName)
+				// Recovery publishes cached metadata, so retry instead of persisting
+				// a synthetic default. A concurrent real cache fill is still usable.
+				if gc, ok := c.loadGroupController(defaultResourceGroupName); ok {
+					snapshot.defaultGroup = gc.getMeta()
+				} else {
+					return nil, err
+				}
 			} else {
 				log.Warn("[resource group controller] get default resource group meta for snapshot failed", zap.Error(err))
 			}

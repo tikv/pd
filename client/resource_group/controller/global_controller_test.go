@@ -284,7 +284,7 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 		{name: "snapshot default", uncachedDefault: true},
 		{name: "slow default", uncachedDefault: true, missingDefault: true, blockedReload: "default"},
 		{name: "stop slow default", uncachedDefault: true, missingDefault: true, blockedReload: "default", stopReload: true},
-		{name: "unavailable default", uncachedDefault: true, missingDefault: true, failDefault: true},
+		{name: "degraded default retry", uncachedDefault: true, missingDefault: true, failDefault: true},
 		{name: "failed default with concurrent fill", uncachedDefault: true, missingDefault: true, failDefault: true, blockedReload: "default"},
 		{name: "replayed metadata", replay: true},
 	} {
@@ -351,7 +351,12 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 					requestUnitConfig = &customRU
 					expectedCost = 42.5
 				}
-				controller, err := NewResourceGroupController(ctx, 1, provider, requestUnitConfig, constants.NullKeyspaceID)
+				retryDefault := tc.failDefault && tc.blockedReload == ""
+				var options []ResourceControlCreateOption
+				if tc.failDefault {
+					options = append(options, WithDegradedRUSettings(group(defaultResourceGroupName, 0).RUSettings))
+				}
+				controller, err := NewResourceGroupController(ctx, 1, provider, requestUnitConfig, constants.NullKeyspaceID, options...)
 				re.NoError(err)
 				if requestUnitConfig != nil {
 					re.Equal(expectedCost, controller.GetConfig().ReadBaseCost)
@@ -390,8 +395,15 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 					if tc.blockedReload == "default" {
 						defaultReload.Run(blockReload)
 					}
+					if retryDefault {
+						provider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, defaultResourceGroupName), mock.Anything).
+							Return(defaultResponse, nil).Once()
+					}
 				}
 				metaReload := mockResourceGroupSnapshot(t, provider, controller.keyspaceID, groups, 20, nil).Once()
+				if retryDefault {
+					metaReload.Twice()
+				}
 				if tc.blockedReload == "metadata" {
 					metaReload.Run(blockReload)
 				}
@@ -474,7 +486,11 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 					unblockReload()
 					synctest.Wait()
 				}
-				if tc.failReload {
+				if retryDefault {
+					_, cached := controller.loadGroupController(defaultResourceGroupName)
+					re.False(cached, "synthetic degraded defaults must remain uncached")
+				}
+				if tc.failReload || retryDefault {
 					cached := requireCachedGroup(t, controller, "changed")
 					re.Equal(uint32(1), cached.getMeta().Priority, "failed snapshots must preserve cached state")
 					time.Sleep(watchRetryInterval)
@@ -486,23 +502,19 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 					re.False(cached.tombstone.Load())
 				}
 				for _, name := range []string{"deleted", "deleted-too"} {
-					deleted, ok := controller.loadGroupController(name)
-					if tc.failDefault && tc.blockedReload != "default" {
-						re.False(ok, "unavailable defaults must not cause another RPC per deleted group")
-					} else {
-						re.True(ok)
-						re.True(deleted.tombstone.Load())
-						if tc.blockedReload == "default" {
-							re.Equal(uint32(8), deleted.getMeta().Priority, "tombstones must use the concurrent default cache fill")
-						}
+					deleted := requireCachedGroup(t, controller, name)
+					re.True(deleted.tombstone.Load())
+					if tc.blockedReload == "default" {
+						re.Equal(uint32(8), deleted.getMeta().Priority, "tombstones must use the concurrent default cache fill")
 					}
 				}
-				if !tc.failDefault || tc.blockedReload == "default" {
-					defaultGC := requireCachedGroup(t, controller, defaultResourceGroupName)
-					controller.tokenResponseChan <- []*rmpb.TokenBucketResponse{{ResourceGroupName: defaultResourceGroupName}}
-					synctest.Wait()
-					re.True(defaultGC.initialRequestCompleted.Load(), "default token responses must have a cached destination")
+				defaultGC := requireCachedGroup(t, controller, defaultResourceGroupName)
+				if retryDefault {
+					re.Equal(uint32(1), defaultGC.getMeta().Priority, "retry must restore the real default metadata")
 				}
+				controller.tokenResponseChan <- []*rmpb.TokenBucketResponse{{ResourceGroupName: defaultResourceGroupName}}
+				synctest.Wait()
+				re.True(defaultGC.initialRequestCompleted.Load(), "default token responses must have a cached destination")
 				alreadyDeleted := requireCachedGroup(t, controller, "already-deleted")
 				re.True(alreadyDeleted.tombstone.Load())
 				alreadyDeleted.mu.Lock()
