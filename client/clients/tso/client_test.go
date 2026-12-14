@@ -64,7 +64,7 @@ func (s *publicationServiceDiscovery) GetServingURL() string    { return s.leade
 func (*publicationServiceDiscovery) GetBackupURLs() []string    { return []string{"backup"} }
 
 func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
-	for _, path := range []string{"direct", "forwarding", "recovery", "proxy"} {
+	for _, path := range []string{"direct", "forwarding", "late-direct-failure", "recovery", "proxy"} {
 		transitions := []string{"new-leader", "same-url-new-generation"}
 		switch path {
 		case "direct":
@@ -116,7 +116,9 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				releaseBuild := make(chan struct{})
 				release := sync.OnceFunc(func() { close(releaseBuild) })
 				var buildBlocked, failDirect atomic.Bool
-				failDirect.Store(path == "forwarding")
+				forwarding := path == "forwarding" || path == "late-direct-failure"
+				failDirect.Store(forwarding)
+				directAttempts := 0
 				blockedURL := "old"
 				if path == "forwarding" {
 					blockedURL = "backup"
@@ -125,6 +127,13 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 					url := endpoints[cc]
 					return publicationStreamBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
 						if url == "old" && failDirect.Load() {
+							directAttempts++
+							if path == "late-direct-failure" && directAttempts == constants.MaxRetryTimes {
+								// Publish the new route before the final old dial fails and starts fallback.
+								blocked <- builtStream{ctx: ctx}
+								<-releaseBuild
+								buildBlocked.Store(true)
+							}
 							return nil, status.Error(codes.Unavailable, "direct connection unavailable")
 						}
 						stream := newTSOStream(ctx, url, newMockTSOStreamImpl(ctx, resultModeGenerated))
@@ -141,7 +150,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 					})
 				})
 				option := opt.NewOption()
-				option.EnableForwarding = path == "forwarding"
+				option.EnableForwarding = forwarding
 				cli := NewClient(ctx, option, discovery, factory)
 				// Drive recovery explicitly so only the controlled attempts can publish.
 				cli.dispatcher.Store(&tsoDispatcher{})
@@ -224,7 +233,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 					}
 				}
 				re.ErrorIs(old.ctx.Err(), context.Canceled, "obsolete builds must release their streams")
-				if transition != "same-url-new-generation" && transition != "before-new-stream" {
+				if transition == "new-leader" || transition == "unchanged-leader" || path == "late-direct-failure" {
 					re.Same(fresh, cli.conCtxMgr.GetConnectionCtx(freshURL))
 					re.NoError(fresh.Ctx.Err(), "old recovery must preserve the usable route")
 				}

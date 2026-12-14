@@ -370,11 +370,12 @@ func (c *Cli) updateConnectionCtxs(ctx context.Context) bool {
 // connection comes back to normal.
 func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 	var (
-		networkErrNum uint64
-		err           error
-		stream        *tsoStream
-		url           string
-		cc            *grpc.ClientConn
+		networkErrNum  uint64
+		err            error
+		stream         *tsoStream
+		url            string
+		cc             *grpc.ClientConn
+		leaderSwitched <-chan struct{}
 	)
 
 	timer := time.NewTimer(constants.RetryInterval)
@@ -385,7 +386,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		// switches, so a slow attempt does not add a full interval on top of itself.
 		timer.Reset(constants.RetryInterval)
 		c.svcDiscovery.ScheduleCheckMemberChanged()
-		leaderSwitched := c.leaderSwitched()
+		leaderSwitched = c.leaderSwitched()
 		cc, url = c.getTSOLeaderClientConn()
 		reused := false
 		if !c.updateStreamsForLeader(leaderSwitched, func() {
@@ -447,12 +448,11 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 	}
 
 	if networkErrNum == constants.MaxRetryTimes {
-		// encounter the network error
-		leaderSwitched := c.leaderSwitched()
+		// Keep fallback in the generation of the direct attempt that exhausted the retries.
 		backupClientConn, backupURL := c.backupClientConn()
 		if backupClientConn != nil {
 			log.Info("[tso] fall back to use follower to forward tso stream", zap.String("follower-url", backupURL))
-			forwardedHost := c.getLeaderURL()
+			forwardedHost := url
 			if len(forwardedHost) == 0 {
 				return errors.Errorf("cannot find the tso leader")
 			}
