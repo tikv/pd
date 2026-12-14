@@ -2337,9 +2337,14 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucketsWithMultiKey
 	const numKeyspaces = 5
 	var (
 		groups       = make([]*rmpb.ResourceGroup, numKeyspaces)
-		clients      = make([]pd.Client, numKeyspaces)
+		clients      = make([]pd.Client, 0, numKeyspaces)
 		consumptions = make([]*rmpb.Consumption, numKeyspaces)
 	)
+	defer func() {
+		for _, client := range clients {
+			client.Close()
+		}
+	}()
 
 	// Setup: Use a loop to create 5 keyspaces, resource groups, and clients
 	for i := range numKeyspaces {
@@ -2348,8 +2353,7 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucketsWithMultiKey
 		groupName := fmt.Sprintf("rg_multi_%d", keyspaceID)
 		// Create a specific client for this keyspace
 		client := suite.setupKeyspaceClient(re, keyspaceID)
-		defer client.Close()
-		clients[i] = client
+		clients = append(clients, client)
 		// Create and save keyspace metadata
 		keyspaceMeta := &keyspacepb.KeyspaceMeta{
 			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID},
