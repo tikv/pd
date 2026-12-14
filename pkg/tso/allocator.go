@@ -61,8 +61,8 @@ type Allocator struct {
 	// for election use
 	member          member.Election
 	timestampOracle *timestampOracle
-	// timestampStateMu serializes timestamp initialization and reset.
-	// timestampStateID changes after each successful initialization and every reset,
+	// timestampStateMu serializes initialization, user timestamp resets, and allocator resets.
+	// timestampStateID changes after each successful initialization and allocator reset,
 	// so an UpdateTSO failure can only reset the state it started with.
 	timestampStateMu sync.Mutex
 	timestampStateID uint64
@@ -154,6 +154,7 @@ func (a *Allocator) Close() {
 
 // Initialize will initialize the created TSO allocator.
 func (a *Allocator) Initialize() error {
+	failpoint.InjectCall("beforeAllocatorInitialize", a.keyspaceGroupID)
 	a.timestampStateMu.Lock()
 	defer a.timestampStateMu.Unlock()
 	// Refuse to initialize once the allocator starts to close. An Initialize that has passed
@@ -223,6 +224,8 @@ func (a *Allocator) SetTSO(tso uint64, ignoreSmaller, skipUpperBoundCheck bool) 
 }
 
 func (a *Allocator) setTSOWithContext(ctx context.Context, tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
+	a.timestampStateMu.Lock()
+	defer a.timestampStateMu.Unlock()
 	return a.timestampOracle.resetUserTimestamp(ctx, tso, ignoreSmaller, skipUpperBoundCheck)
 }
 

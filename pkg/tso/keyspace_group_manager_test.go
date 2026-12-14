@@ -1475,18 +1475,9 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSStopsRecollecting() {
 
 type blockedTSOStorage struct {
 	endpoint.TSOStorage
-	entered     chan struct{}
-	release     <-chan struct{}
-	once        sync.Once
-	loadEntered chan struct{}
-	loadOnce    sync.Once
-}
-
-func (s *blockedTSOStorage) LoadTimestamp(groupID uint32) (time.Time, error) {
-	if s.loadEntered != nil {
-		s.loadOnce.Do(func() { close(s.loadEntered) })
-	}
-	return s.TSOStorage.LoadTimestamp(groupID)
+	entered chan struct{}
+	release <-chan struct{}
+	once    sync.Once
 }
 
 func (s *blockedTSOStorage) SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership) error {
@@ -1542,7 +1533,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked
 			release := sync.OnceFunc(func() { close(releaseSave) })
 			storage := &blockedTSOStorage{
 				TSOStorage: target.timestampOracle.storage, entered: make(chan struct{}),
-				release: releaseSave, loadEntered: make(chan struct{}),
+				release: releaseSave,
 			}
 			// Exclude initialization and timestamp updates while replacing the storage.
 			target.timestampStateMu.Lock()
@@ -1604,6 +1595,15 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked
 				re.FailNow("group update was blocked by the target timestamp save")
 			}
 			if change == "first target request" {
+				initializing := make(chan struct{})
+				var initializeOnce sync.Once
+				fp := "github.com/tikv/pd/pkg/tso/beforeAllocatorInitialize"
+				re.NoError(failpoint.EnableCall(fp, func(groupID uint32) {
+					if groupID == 2 {
+						initializeOnce.Do(func() { close(initializing) })
+					}
+				}))
+				defer func() { re.NoError(failpoint.Disable(fp)) }()
 				firstRequest := make(chan error, 1)
 				go func() {
 					_, _, err := mgr.HandleTSORequest(suite.ctx, 102, 2, 1)
@@ -1614,7 +1614,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked
 					re.NoError(<-firstRequest)
 				}()
 				select {
-				case <-storage.loadEntered:
+				case <-initializing:
 				case <-time.After(time.Second):
 					re.FailNow("first target request did not enter initialization")
 				}

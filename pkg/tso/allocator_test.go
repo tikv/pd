@@ -29,8 +29,101 @@ import (
 
 	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
+
+type initializationWindowStorage struct {
+	mu          sync.Mutex
+	window      time.Time
+	loadEntered chan struct{}
+	releaseLoad <-chan struct{}
+}
+
+func (s *initializationWindowStorage) LoadTimestamp(uint32) (time.Time, error) {
+	s.mu.Lock()
+	window, entered, release := s.window, s.loadEntered, s.releaseLoad
+	s.loadEntered, s.releaseLoad = nil, nil
+	s.mu.Unlock()
+	if entered != nil {
+		close(entered)
+		<-release
+	}
+	return window, nil
+}
+
+func (s *initializationWindowStorage) SaveTimestamp(_ context.Context, _ uint32, window time.Time, _ *election.Leadership) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !window.After(s.window) {
+		return errors.New("timestamp window must increase")
+	}
+	s.window = window
+	return nil
+}
+
+func (*initializationWindowStorage) DeleteTimestamp(context.Context, uint32) error { return nil }
+
+func TestAllocatorSerializesInitializationAndCatchUp(t *testing.T) {
+	re := require.New(t)
+	storage := &initializationWindowStorage{}
+	allocator := NewAllocator(t.Context(), 11876, &mockElection{}, storage, &TestServiceConfig{
+		TSOUpdatePhysicalInterval: time.Hour,
+		TSOSaveInterval:           time.Second,
+		MaxResetTSGap:             time.Hour,
+	})
+	defer allocator.Close()
+	re.NoError(allocator.Initialize())
+
+	loaded, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	storage.mu.Lock()
+	storage.loadEntered, storage.releaseLoad = loaded, resume
+	storage.mu.Unlock()
+	var wg sync.WaitGroup
+	defer func() {
+		release()
+		wg.Wait()
+	}()
+	var initializeErr, resetErr error
+	wg.Go(func() {
+		initializeErr = allocator.Initialize()
+	})
+	select {
+	case <-loaded:
+	case <-time.After(5 * time.Second):
+		re.FailNow("initialization did not load the timestamp window")
+	}
+
+	// Catch-up must wait until initialization has finished using the loaded window.
+	// Otherwise initialization combines that old window with catch-up's new cache
+	// and attempts to persist a window older than the one catch-up just saved.
+	catchUp := tsoutil.GenerateTimestamp(time.Now().Add(time.Minute), 1)
+	resetStarted, resetDone := make(chan struct{}), make(chan struct{})
+	wg.Go(func() {
+		close(resetStarted)
+		resetErr = allocator.setTSOWithContext(t.Context(), tsoutil.GenerateTS(catchUp), true, true)
+		close(resetDone)
+	})
+	<-resetStarted
+	resetBeforeInitialization := false
+	select {
+	case <-resetDone:
+		resetBeforeInitialization = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	wg.Wait()
+	re.NoError(initializeErr, "catch-up must not invalidate a successfully loaded window")
+	re.NoError(resetErr)
+	re.False(resetBeforeInitialization, "catch-up completed while initialization still held an old window")
+	ts, err := allocator.GenerateTSO(t.Context(), 1)
+	re.NoError(err)
+	re.Positive(tsoutil.CompareTimestamp(&ts, catchUp))
+	persisted, err := storage.LoadTimestamp(11876)
+	re.NoError(err)
+	re.Greater(persisted.UnixMilli(), catchUp.Physical)
+}
 
 type staleUpdateElection struct {
 	mockElection
