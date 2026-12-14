@@ -1188,6 +1188,10 @@ func (suite *resourceManagerClientTestSuite) TestResourcePenalty() {
 		resp, err := cli.AddResourceGroup(suite.ctx, group)
 		re.NoError(err)
 		re.Contains(resp, "Success!")
+		testutil.Eventually(re, func() bool {
+			actual, err := cli.GetResourceGroup(suite.ctx, name)
+			return err == nil && actual != nil
+		})
 	}
 
 	cfg := &controller.RequestUnitConfig{
