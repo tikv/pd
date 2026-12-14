@@ -1621,15 +1621,26 @@ func (r *RegionsInfo) GetOverlaps(region *RegionInfo) []*RegionInfo {
 	return r.tree.overlaps(&regionItem{RegionInfo: region})
 }
 
-// RemoveRegion removes RegionInfo from regionTree and regionMap
+// RemoveRegion removes RegionInfo from regionTree and regionMap.
 func (r *RegionsInfo) RemoveRegion(region *RegionInfo) {
+	if region == nil {
+		return
+	}
+	r.removeRegionByID(region.GetMeta().GetId())
+}
+
+func (r *RegionsInfo) removeRegionByID(id uint64) {
 	r.t.Lock()
-	// Remove from tree and regions.
-	r.tree.remove(region)
-	delete(r.regions, region.GetID())
+	current := r.getRegionLocked(id)
+	if current == nil {
+		r.t.Unlock()
+		return
+	}
+	r.tree.remove(current)
+	delete(r.regions, id)
 	r.t.Unlock()
 	if sizeTree := r.sizeTree.Load(); sizeTree != nil {
-		sizeTree.notify(region.GetID())
+		sizeTree.notify(id)
 	}
 }
 
@@ -1654,12 +1665,20 @@ func (r *RegionsInfo) ResetRegionCache() {
 	r.overlapTree = newRegionTreeWithCountRef()
 }
 
-// RemoveRegionFromSubTree removes RegionInfo from regionSubTrees
+// RemoveRegionFromSubTree removes RegionInfo from regionSubTrees.
 func (r *RegionsInfo) RemoveRegionFromSubTree(region *RegionInfo) {
+	if region == nil {
+		return
+	}
+	r.removeRegionFromSubTreeByID(region.GetMeta().GetId())
+}
+
+func (r *RegionsInfo) removeRegionFromSubTreeByID(id uint64) {
 	r.st.Lock()
 	defer r.st.Unlock()
-	// Remove from leaders and followers.
-	r.removeRegionFromSubTreeLocked(region)
+	if item := r.subRegions[id]; item != nil {
+		r.removeRegionFromSubTreeLocked(item.RegionInfo)
+	}
 }
 
 // removeRegionFromSubTreeLocked removes RegionInfo from regionSubTrees
@@ -1678,10 +1697,8 @@ func (r *RegionsInfo) removeRegionFromSubTreeLocked(region *RegionInfo) {
 
 // RemoveRegionIfExist removes RegionInfo from regionTree and regionMap if exists.
 func (r *RegionsInfo) RemoveRegionIfExist(id uint64) {
-	if region := r.GetRegion(id); region != nil {
-		r.RemoveRegion(region)
-		r.RemoveRegionFromSubTree(region)
-	}
+	r.removeRegionByID(id)
+	r.removeRegionFromSubTreeByID(id)
 }
 
 type peerSlice []*metapb.Peer

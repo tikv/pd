@@ -80,9 +80,10 @@ func TestRegionSizeTreeRebuildsAndScansInBatches(t *testing.T) {
 	regionCount := ScanRegionLimit + 2
 	for i := range regionCount {
 		endKey := fmt.Sprintf("%04d", i+1)
-		if i == 0 {
+		switch i {
+		case 0:
 			endKey = "0000m"
-		} else if i == regionCount-1 {
+		case regionCount - 1:
 			endKey = ""
 		}
 		regions.PutRegion(newRegionSizeTreeTestRegion(
@@ -417,6 +418,51 @@ func TestRegionSizeTreeCoalescesRemoveAndSameIDReplacement(t *testing.T) {
 
 	re.Equal(1, regionSizeTreeLengthForTest(tree))
 	re.Equal(int64(40), regionSizeTreeSizeForTest(tree))
+}
+
+func TestRegionSizeTreeRemoveStaleRegionAfterSplit(t *testing.T) {
+	re := require.New(t)
+	a, m, z := []byte("a"), []byte("m"), []byte("z")
+	regions := NewRegionsInfo()
+	original := NewTestRegionInfo(1, 1, a, z, SetApproximateSize(100), SetRegionVersion(1))
+	regions.PutRegion(original)
+	startRegionSizeTreeForTest(t, regions)
+	oldR := regions.GetRegion(original.GetID())
+
+	// Root updates to the post-split range while the subtree still holds original [a, z).
+	right := NewTestRegionInfo(original.GetID(), 1, m, z, SetApproximateSize(60), SetRegionVersion(2))
+	left := NewTestRegionInfo(2, 1, a, m, SetApproximateSize(40), SetRegionVersion(2))
+	_, err := regions.CheckAndPutRootTree(ContextTODO(), right)
+	re.NoError(err)
+	_, err = regions.CheckAndPutRootTree(ContextTODO(), left)
+	re.NoError(err)
+
+	regions.RemoveRegionIfExist(oldR.GetID())
+	regions.CheckAndPutSubTree(left)
+	re.Nil(regions.GetRegion(right.GetID()))
+	re.Equal(1, regions.GetStoreLeaderCount(1))
+	re.Equal(int64(40), regions.GetStoreLeaderRegionSize(1))
+	re.Equal(int64(40), regions.GetRegionSizeByRange(a, z))
+	re.Zero(regions.GetRegionSizeByRange(m, z))
+	requireTotalRegionSizeEventually(t, regions, 40)
+	re.Equal(int64(40), getRegionSizeFromReadyTree(t, regions, a, z))
+	re.Zero(getRegionSizeFromReadyTree(t, regions, m, z))
+
+	// Stale pre-split snapshot passed to RemoveRegion removes only from root/sizeTree,
+	// and subsequent heartbeats for the same ID converge cleanly.
+	regions.PutRegion(right)
+	regions.RemoveRegion(oldR)
+	re.Nil(regions.GetRegion(right.GetID()))
+	requireTotalRegionSizeEventually(t, regions, 40)
+	regions.PutRegion(right)
+	re.Same(right, regions.GetRegion(right.GetID()))
+	re.Equal(2, regions.GetStoreLeaderCount(1))
+	re.Equal(int64(100), regions.GetStoreLeaderRegionSize(1))
+	re.Equal(int64(100), regions.GetRegionSizeByRange(a, z))
+	re.Equal(int64(60), regions.GetRegionSizeByRange(m, z))
+	requireTotalRegionSizeEventually(t, regions, 100)
+	re.Equal(int64(100), getRegionSizeFromReadyTree(t, regions, a, z))
+	re.Equal(int64(60), getRegionSizeFromReadyTree(t, regions, m, z))
 }
 
 func TestRegionSizeTreeConvergesAfterCoalescedOverlapReplacementRemoval(t *testing.T) {
