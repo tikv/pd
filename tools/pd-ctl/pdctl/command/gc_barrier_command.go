@@ -300,11 +300,11 @@ func (r *gcBarrierRequest) run(cmd *cobra.Command, factory pdClientFactory) erro
 		if barrier == nil {
 			return errors.New("received no barrier from PD after set. Verify with gc barrier show before retrying")
 		}
-		return writeGCStateJSON(cmd, gcBarrierSetOutput{
+		return writeJSON(cmd, gcBarrierSetOutput{
 			Operation: r.operation, gcBarrierTarget: target, Barrier: barrier,
 		})
 	}
-	return writeGCStateJSON(cmd, gcBarrierDeleteOutput{
+	return writeJSON(cmd, gcBarrierDeleteOutput{
 		Operation: r.operation, gcBarrierTarget: target, BarrierID: r.barrierID, DeletedBarrier: barrier,
 	})
 }
@@ -365,7 +365,7 @@ func (r *gcBarrierRequest) inspect(cmd *cobra.Command, c gc.GCStatesClient, targ
 				out.Scope = gcBarrierUnified
 			}
 		}
-		return writeGCStateJSON(cmd, out)
+		return writeJSON(cmd, out)
 	}
 
 	out := gcBarrierPreview{
@@ -384,7 +384,7 @@ func (r *gcBarrierRequest) inspect(cmd *cobra.Command, c gc.GCStatesClient, targ
 		requested := gcBarrierFields{barrierID: r.barrierID, barrierTS: r.ts, ttl: r.ttl}
 		out.RequestedBarrier = requested.outputWithTime()
 	}
-	return writeGCStateJSON(cmd, out)
+	return writeJSON(cmd, out)
 }
 
 // Retain the configured endpoints, excluding credentials and query strings.

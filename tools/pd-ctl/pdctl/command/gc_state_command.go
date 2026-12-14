@@ -414,7 +414,7 @@ func newGCStateKeyspaceCommand(factory gcStateReaderFactory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writeGCStateJSON(cmd, output)
+			return writeJSON(cmd, output)
 		},
 	}
 }
@@ -475,7 +475,7 @@ func newGCStateAllCommand(factory gcStateReaderFactory) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writeGCStateJSON(cmd, output)
+			return writeJSON(cmd, output)
 		},
 	}
 }

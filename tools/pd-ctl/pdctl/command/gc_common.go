@@ -86,7 +86,7 @@ func globalGCBarrierFields(b *gc.GlobalGCBarrierInfo) gcBarrierFields {
 }
 
 func (b gcBarrierFields) output() gcBarrierOutput {
-	return gcBarrierOutput{BarrierID: b.barrierID, BarrierTS: b.barrierTS, TTLSeconds: gcStateTTLSeconds(b.ttl)}
+	return gcBarrierOutput{BarrierID: b.barrierID, BarrierTS: b.barrierTS, TTLSeconds: gcBarrierTTLSeconds(b.ttl)}
 }
 
 func newGCPDClient(cmd *cobra.Command, clientFactory pdClientFactory) (pd.Client, error) {
@@ -130,21 +130,21 @@ func getGCTimeout(cmd *cobra.Command) (time.Duration, error) {
 	return timeout, nil
 }
 
-func gcStateTTLSeconds(ttl time.Duration) int64 {
+func gcBarrierTTLSeconds(ttl time.Duration) int64 {
 	if ttl == gc.TTLNeverExpire {
 		return math.MaxInt64
 	}
 	return int64(ttl / time.Second)
 }
 
-func writeGCStateJSON(cmd *cobra.Command, value any) error {
+func writeJSON(cmd *cobra.Command, value any) error {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
-		return errors.Annotate(err, "failed to marshal GC state JSON")
+		return errors.Annotate(err, "failed to marshal JSON output")
 	}
 	data = append(data, '\n')
 	if _, err := cmd.OutOrStdout().Write(data); err != nil {
-		return errors.Annotate(err, "failed to write GC state JSON")
+		return errors.Annotate(err, "failed to write JSON output")
 	}
 	return nil
 }
