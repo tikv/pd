@@ -148,6 +148,10 @@
 # hot-regions-reserved-days= 7
 ## The number of Leader scheduling tasks performed at the same time.
 # leader-schedule-limit = 4
+## After observing a stable leader for a minute, patrol may try one transfer
+## to the preferred IA voter. Returns respect placement rules, schedule=deny,
+## active affinity groups and current Region health and heat.
+# enable-ia-sticky-leader = false
 ## The number of Region scheduling tasks performed at the same time.
 # region-schedule-limit = 2048
 ## The number of Replica scheduling tasks performed at the same time.

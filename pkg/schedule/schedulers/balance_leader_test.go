@@ -33,6 +33,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
@@ -776,4 +777,36 @@ func updateAndResortStoresInCandidateStores(tc *mockcluster.Cluster) {
 		}
 		cs.resortStoreWithPos(offsets[0])
 	}
+}
+
+func (suite *balanceLeaderSchedulerTestSuite) TestStickyIALeaderIsPreservedByBalance() {
+	tc := suite.tc
+	peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}
+	hb := &pdpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 9, RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1}, Peers: peers}, Leader: peers[0], ApproximateIaKvSize: 7, ApproximateSize: 10 * units.MiB}
+	home := core.RegionFromHeartbeat(hb, 0).PreferredIALeaderStore()
+	for _, p := range peers {
+		if p.StoreId == home {
+			hb.Leader = p
+			tc.AddLeaderStore(p.StoreId, 100)
+		} else {
+			tc.AddLeaderStore(p.StoreId, 1)
+		}
+	}
+	tc.PutRegion(core.RegionFromHeartbeat(hb, 0))
+	suite.NotEmpty(suite.schedule())
+	cfg := tc.GetScheduleConfig().Clone()
+	cfg.EnableIAStickyLeader = true
+	tc.SetScheduleConfig(cfg)
+	suite.Empty(suite.schedule())
+	synced := core.NewRegionInfo(hb.Region, hb.Leader, core.SetSource(core.Sync), core.SetApproximateSize(10))
+	tc.PutRegion(synced)
+	suite.Empty(suite.schedule())
+	tc.PutRegion(core.RegionFromHeartbeat(hb, 0))
+	// Administrative range scattering can still move this leader.
+	scatter := newBalanceLeaderScheduler(suite.oc, suite.lb.(*balanceLeaderScheduler).conf, WithBalanceLeaderName("scatter-range-leader"))
+	ops, _ := scatter.Schedule(tc, false)
+	suite.NotEmpty(ops)
+	hb.ApproximateIaKvSize = 0
+	tc.PutRegion(core.RegionFromHeartbeat(hb, 0))
+	suite.NotEmpty(suite.schedule())
 }

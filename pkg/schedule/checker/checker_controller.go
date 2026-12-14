@@ -75,6 +75,7 @@ type Controller struct {
 	mergeChecker            *MergeChecker
 	affinityChecker         *AffinityChecker
 	jointStateChecker       *JointStateChecker
+	iaLeader                *iaLeaderChecker
 	priorityInspector       *PriorityInspector
 	splitScatter            *splitScatterController
 	pendingProcessedRegions *cache.TTLUint64
@@ -113,6 +114,7 @@ func NewController(ctx context.Context, cluster sche.CheckerCluster, conf config
 		mergeChecker:            NewMergeChecker(ctx, cluster, conf),
 		affinityChecker:         NewAffinityChecker(ctx, cluster, conf),
 		jointStateChecker:       NewJointStateChecker(cluster),
+		iaLeader:                newIALeaderChecker(ctx),
 		priorityInspector:       NewPriorityInspector(cluster, conf),
 		pendingProcessedRegions: pendingProcessedRegions,
 		suspectKeyRanges:        cache.NewStringTTL(ctx, time.Minute, 3*time.Minute),
@@ -406,6 +408,13 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 	}
 	ops := c.CheckRegion(region)
 	if len(ops) == 0 {
+		// A voluntary return only uses idle patrol capacity. Never queue it
+		// behind other work with a stale target or a stale hotness decision.
+		if c.conf.IsIAStickyLeaderEnabled() {
+			measure(c.metrics.checkRegionHistograms[iaLeaderCheckerName], func() {
+				c.iaLeader.tryReturn(c, region, time.Now())
+			})
+		}
 		return
 	}
 

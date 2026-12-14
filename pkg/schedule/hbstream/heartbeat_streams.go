@@ -37,6 +37,8 @@ import (
 
 // Operation is detailed scheduling step of a region.
 type Operation struct {
+	// BestEffort drops the command if the heartbeat queue is full.
+	BestEffort bool
 	ChangePeer *pdpb.ChangePeer
 	// Pd can return transfer_leader to let TiKV does leader transfer itself.
 	TransferLeader *pdpb.TransferLeader
@@ -235,8 +237,8 @@ func (s *HeartbeatStreams) BindStream(storeID uint64, stream HeartbeatStream) {
 	}
 }
 
-// SendMsg sends a message to related store. ChangeSplit is best effort and may
-// be dropped when the queue is full.
+// SendMsg sends a message to the related store. ChangeSplit and other
+// best-effort operations may be dropped when the queue is full.
 func (s *HeartbeatStreams) SendMsg(region *core.RegionInfo, op *Operation) {
 	if region.GetLeader() == nil {
 		return
@@ -275,7 +277,7 @@ func (s *HeartbeatStreams) SendMsg(region *core.RegionInfo, op *Operation) {
 		}
 	}
 
-	if op.ChangeSplit != nil {
+	if op.ChangeSplit != nil || op.BestEffort {
 		select {
 		case s.msgCh <- resp:
 		default:

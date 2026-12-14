@@ -24,6 +24,7 @@ import (
 	"weak"
 
 	"github.com/sasha-s/go-deadlock"
+	"github.com/smallnest/chanx"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -542,6 +543,25 @@ func TestWriteRegionTermChangeSkipsOnlyFirstSample(t *testing.T) {
 				report(fresh)
 			}
 			re.Len(cache.GetHotPeerStats(utils.Write, 3), 3)
+		})
+	}
+}
+
+func TestRegionHotStatusRequiresBothQueues(t *testing.T) {
+	for _, blocked := range []utils.RWType{utils.Read, utils.Write} {
+		t.Run(blocked.String(), func(t *testing.T) {
+			// One queue can accept the request. The other has no buffer or consumer.
+			queue := func(kind utils.RWType) *HotPeerCache {
+				size := 1
+				if kind == blocked {
+					size = 0
+				}
+				return &HotPeerCache{taskQueue: &chanx.UnboundedChan[func(*HotPeerCache)]{In: make(chan func(*HotPeerCache), size)}}
+			}
+			w := &HotCache{ctx: t.Context(), readCache: queue(utils.Read), writeCache: queue(utils.Write)}
+			hot, available := w.RegionHotStatus(t.Context(), core.NewTestRegionInfo(1, 1, nil, nil), 1)
+			require.False(t, hot)
+			require.False(t, available)
 		})
 	}
 }

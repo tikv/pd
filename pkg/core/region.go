@@ -29,6 +29,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/dgryski/go-farm"
 	"github.com/docker/go-units"
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
@@ -136,6 +137,7 @@ type RegionInfo struct {
 	approximateSize           int64
 	approximateKvSize         int64  // Unit: MiB
 	approximateIAKvSize       uint64 // Unit: bytes
+	iaStatsKnown              bool   // PD follower sync omits the IA byte count.
 	approximateColumnarKvSize int64  // Unit: MiB
 	approximateKeys           int64
 	interval                  *pdpb.TimeInterval
@@ -331,6 +333,7 @@ func RegionFromHeartbeat(heartbeat RegionHeartbeatRequest, flowRoundDivisor uint
 		readKeys:            heartbeat.GetKeysRead(),
 		approximateSize:     int64(regionSize),
 		approximateIAKvSize: heartbeat.GetApproximateIaKvSize(),
+		iaStatsKnown:        true,
 		approximateKeys:     int64(heartbeat.GetApproximateKeys()),
 		interval:            heartbeat.GetInterval(),
 		queryStats:          heartbeat.GetQueryStats(),
@@ -384,7 +387,12 @@ func (r *RegionInfo) Inherit(origin *RegionInfo, bucketEnable bool) {
 		if origin != nil {
 			r.approximateSize = origin.approximateSize
 			r.approximateKeys = origin.approximateKeys
-			r.approximateIAKvSize = origin.approximateIAKvSize
+			// CSE can report a positive IA marker before the size is ready.
+			// Inherit the previous statistics without losing that marker.
+			if !r.HasIAData() || origin.HasIAData() {
+				r.approximateIAKvSize = origin.approximateIAKvSize
+				r.iaStatsKnown = origin.iaStatsKnown
+			}
 		} else {
 			r.approximateSize = EmptyRegionApproximateSize
 		}
@@ -421,6 +429,7 @@ func (r *RegionInfo) Clone(opts ...RegionCreateOption) *RegionInfo {
 		approximateSize:           r.approximateSize,
 		approximateKvSize:         r.approximateKvSize,
 		approximateIAKvSize:       r.approximateIAKvSize,
+		iaStatsKnown:              r.iaStatsKnown,
 		approximateColumnarKvSize: r.approximateColumnarKvSize,
 		approximateKeys:           r.approximateKeys,
 		interval:                  typeutil.DeepClone(r.interval, TimeIntervalFactory),
@@ -801,6 +810,32 @@ func (r *RegionInfo) GetApproximateKvSize() int64 {
 	return r.approximateKvSize
 }
 
+// HasReportedIAStats reports whether a TiKV heartbeat supplied the IA byte count.
+func (r *RegionInfo) HasReportedIAStats() bool { return r.iaStatsKnown }
+
+// PreferredIALeaderStore returns the preferred data voter for a Region with
+// reported IA row data. Hash Store IDs so replacing a peer preserves affinity.
+func (r *RegionInfo) PreferredIALeaderStore() uint64 {
+	if !r.HasIAData() {
+		return 0
+	}
+	var key [16]byte
+	binary.LittleEndian.PutUint64(key[:8], r.GetID())
+	var best, bestScore uint64
+	for _, p := range r.GetPeers() {
+		if p.GetRole() != metapb.PeerRole_Voter || p.GetIsWitness() {
+			continue
+		}
+		id := p.GetStoreId()
+		binary.LittleEndian.PutUint64(key[8:], id)
+		score := farm.Fingerprint64(key[:])
+		if best == 0 || score > bestScore || (score == bestScore && id > best) {
+			best, bestScore = id, score
+		}
+	}
+	return best
+}
+
 // GetApproximateIAKvSize returns the approximate IA row-based logical KV size in MiB.
 func (r *RegionInfo) GetApproximateIAKvSize() int64 {
 	return int64(r.approximateIAKvSize / units.MiB)
@@ -1089,6 +1124,7 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 				region.GetApproximateKvSize() != origin.GetApproximateKvSize() ||
 				region.GetApproximateIAKvSize() != origin.GetApproximateIAKvSize() ||
 				region.HasIAData() != origin.HasIAData() ||
+				region.iaStatsKnown != origin.iaStatsKnown ||
 				region.GetApproximateColumnarKvSize() != origin.GetApproximateColumnarKvSize() {
 				saveCache = true
 				return

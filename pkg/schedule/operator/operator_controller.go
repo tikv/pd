@@ -169,6 +169,11 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 			if source == DispatchFromHeartBeat && oc.checkStaleOperator(op, step, region) {
 				return
 			}
+			// Still observe completion and timeout, but only addOperatorInner
+			// can send a one-shot transfer.
+			if tl, ok := step.(TransferLeader); ok && tl.SendOnce {
+				return
+			}
 			oc.SendScheduleCommand(region, step, source)
 		case SUCCESS:
 			if op.ContainNonWitnessStep() {
@@ -627,7 +632,10 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 	var step OpStep
 	if region := oc.cluster.GetRegion(op.RegionID()); region != nil {
 		if step = op.Check(region); step != nil {
-			oc.SendScheduleCommand(region, step, DispatchFromCreate)
+			if tl, ok := step.(TransferLeader); !ok || !tl.SendOnce ||
+				(op.Status() == STARTED && oc.GetOperator(regionID) == op && region.GetLeader().GetStoreId() == tl.FromStore) {
+				oc.SendScheduleCommand(region, step, DispatchFromCreate)
+			}
 		}
 	}
 
