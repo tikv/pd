@@ -67,7 +67,7 @@ var newMetadataLoopWatcher = func(
 	postEventsFn func([]*clientv3.Event) error,
 	isWithPrefix bool,
 ) metadataLoopWatcher {
-	return etcdutil.NewLoopWatcher(
+	watcher := etcdutil.NewLoopWatcher(
 		ctx,
 		wg,
 		client,
@@ -79,6 +79,8 @@ var newMetadataLoopWatcher = func(
 		postEventsFn,
 		isWithPrefix,
 	)
+	watcher.SetReconcileDeletedKeys()
+	return watcher
 }
 
 func parseResourceGroupWatchPath(path string) (resourceGroupWatchTarget, bool) {
