@@ -170,22 +170,53 @@ func (suite *resourceManagerWatcherMatrixTestSuite) TestWatcherRecoversAfterComp
 		KeyspaceId:        &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: suite.keyspaceID}},
 	}
 	suite.waitForGroup(re, rmClient, req, 5, 500)
+	removedGroup := newWatcherMatrixResourceGroup("compaction_removed_group", 5, 500, &suite.keyspaceID)
+	suite.putResourceGroup(re, pdClient, removedGroup)
+	suite.waitForGroup(re, rmClient, &rmpb.GetResourceGroupRequest{
+		ResourceGroupName: removedGroup.GetName(),
+		KeyspaceId:        req.KeyspaceId,
+	}, 5, 500)
 
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock", "return(true)"))
 
 	group.Priority = 6
 	group.RUSettings.RU.Settings.FillRate = 600
 	suite.putResourceGroup(re, pdClient, group)
+	deleted, err := pdClient.DeleteResourceGroup(suite.ctx, &rmpb.DeleteResourceGroupRequest{
+		ResourceGroupName: removedGroup.GetName(),
+		KeyspaceId:        req.KeyspaceId,
+	})
+	re.NoError(err)
+	re.Nil(deleted.GetError())
 	suite.compactGroupSetting(re, group.GetName(), suite.keyspaceID)
 
 	testutil.Eventually(re, func() bool {
 		b, err := os.ReadFile(logFile)
 		re.NoError(err)
 		l := string(b)
-		return strings.Contains(l, "resource-manager-metadata-watcher") &&
-			strings.Contains(l, "watch channel is blocked for a long time")
+		for line := range strings.SplitSeq(l, "\n") {
+			if strings.Contains(line, "resource-manager-metadata-watcher") &&
+				strings.Contains(line, "watch channel is blocked for a long time") {
+				return true
+			}
+		}
+		return false
 	}, testutil.WithWaitFor(etcdutil.WatchChTimeoutDuration+2*etcdutil.RequestProgressInterval), testutil.WithTickInterval(100*time.Millisecond))
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock"))
+	// Recover the compacted update before another write can hide a missed event.
+	suite.waitForGroup(re, rmClient, req, 6, 600)
+	testutil.Eventually(re, func() bool {
+		groups, err := rmClient.ListResourceGroups(suite.ctx, &rmpb.ListResourceGroupsRequest{KeyspaceId: req.KeyspaceId})
+		if err != nil || groups.GetError() != nil {
+			return false
+		}
+		for _, group := range groups.GetGroups() {
+			if group.GetName() == removedGroup.GetName() {
+				return false
+			}
+		}
+		return true
+	})
 
 	group.Priority = 7
 	group.RUSettings.RU.Settings.FillRate = 700
@@ -280,6 +311,11 @@ func (suite *resourceManagerWatcherMatrixTestSuite) compactGroupSetting(re *requ
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err = client.Compact(ctx, resp.Header.Revision)
+	// Compact strictly past the update, so restarting at the compact revision
+	// cannot replay it. The fence is outside the resource-group watch prefix.
+	fence, err := client.Put(ctx, "/test/watcher-compaction-fence", "")
+	re.NoError(err)
+	re.Greater(fence.Header.Revision, resp.Header.Revision)
+	_, err = client.Compact(ctx, fence.Header.Revision)
 	re.NoError(err)
 }
