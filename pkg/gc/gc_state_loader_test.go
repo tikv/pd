@@ -669,8 +669,8 @@ func TestGCStateLoadWaiterCancellationAndOverlap(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	waiting := make(chan struct{}, 2)
-	const hook = "github.com/tikv/pd/pkg/gc/beforeGCStateLoadJoinedWait"
-	require.NoError(t, failpoint.EnableCall(hook, func() { waiting <- struct{}{} }))
+	const hook = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
+	require.NoError(t, failpoint.EnableCall(hook, func(uint32) { waiting <- struct{}{} }))
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
 	ownerCtx, cancelOwner := context.WithCancel(t.Context())
 	defer cancelOwner()
@@ -678,6 +678,12 @@ func TestGCStateLoadWaiterCancellationAndOverlap(t *testing.T) {
 	defer cancelWaiter()
 	owner := startGCStateRead(ownerCtx, m, 2)
 	gcWarmupWait(t, entered)
+	// Warmup can hold the generation lock while assembling another batch.
+	// Foreground readers must still be able to join and cancel independently.
+	generation := m.activeGeneration.Load()
+	generation.mu.Lock()
+	unlock := sync.OnceFunc(generation.mu.Unlock)
+	defer unlock()
 	waiter := startGCStateRead(waiterCtx, m, 2)
 	liveWaiter := startGCStateRead(t.Context(), m, 2)
 	// Both readers have joined the owner's flight before either caller cancels.
@@ -687,6 +693,7 @@ func TestGCStateLoadWaiterCancellationAndOverlap(t *testing.T) {
 	requireGCStateReadResult(t, "canceled joined reader", waiter, context.Canceled)
 	cancelOwner()
 	requireGCStateReadResult(t, "canceled owner", owner, context.Canceled)
+	unlock()
 	// A cache miss for another scope can complete while the first read is still in storage.
 	m.gcStateCache.remove(constant.NullKeyspaceID)
 	other := startGCStateRead(t.Context(), m, constant.NullKeyspaceID)
@@ -700,25 +707,31 @@ func TestGCStateLoadWaiterCancellationWhileManagerLocked(t *testing.T) {
 	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
-	const hook = "github.com/tikv/pd/pkg/gc/beforeGCStateLoadManagerLock"
-	started := make(chan struct{})
-	require.NoError(t, failpoint.EnableCall(hook, sync.OnceFunc(func() { close(started) })))
-	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	const beforeLock = "github.com/tikv/pd/pkg/gc/beforeGCStateLoadManagerLock"
+	const joined = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
+	events := make(chan string, 1)
+	require.NoError(t, failpoint.EnableCall(beforeLock, func() { events <- "start" }))
+	defer func() { require.NoError(t, failpoint.Disable(beforeLock)) }()
+	require.NoError(t, failpoint.EnableCall(joined, func(uint32) { events <- "join" }))
+	defer func() { require.NoError(t, failpoint.Disable(joined)) }()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	m.mu.Lock()
 	unlock := sync.OnceFunc(m.mu.Unlock)
 	defer unlock()
-	result := make(chan error, 1)
-	go func() { _, err := m.GetGCState(ctx, constant.NullKeyspaceID, true); result <- err }()
-	gcWarmupWait(t, started)
-	cancel()
-	select {
-	case err := <-result:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(5 * time.Second):
-		t.Fatal("request cancellation waited for the loader's manager lock")
+	// Even with just one caller at a time, retries must reuse the loader
+	// left waiting for the read lock by the first canceled request.
+	for _, want := range []string{"start", "join", "join"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		result := startGCStateRead(ctx, m, constant.NullKeyspaceID)
+		select {
+		case event := <-events:
+			cancel()
+			require.Equal(t, want, event)
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatal("reader neither started nor joined a load")
+		}
+		requireGCStateReadResult(t, "canceled reader", result, context.Canceled)
 	}
 	unlock()
 	// The leader-owned load can still fill the cache after its only waiter leaves.

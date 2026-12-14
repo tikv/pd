@@ -273,9 +273,61 @@ func validateGCSafePointPair(pair endpoint.GCSafePointReadResult) error {
 	return nil
 }
 
-// loadGCState gives each foreground request independent cancellation. The owner
-// goroutine owns the entire loader call. Joined requests only wait after it
-// has released the manager lock.
+// Register before starting the loader so canceled retries behind a GC writer
+// leave at most one goroutine waiting for the manager lock per scope.
+func (m *GCStateManager) waitForGCStateLoad(ctx context.Context, generation *gcStateGeneration, id uint32) error {
+	if m.activeGeneration.Load() != generation {
+		return errs.ErrNotLeader
+	}
+	actual, joined := generation.foregroundLoads.Load(id)
+	if !joined {
+		actual, joined = generation.foregroundLoads.LoadOrStore(id, &gcStateLoadFlight{done: make(chan struct{})})
+	}
+	flight := actual.(*gcStateLoadFlight)
+	if joined {
+		failpoint.InjectCall("getGCStateCacheAccess", "miss")
+		gcStateCacheAccessMissCounter.Inc()
+		failpoint.InjectCall("onGCStateLoadJoined", id)
+	} else {
+		go m.runForegroundGCStateLoad(generation.ctx, generation, id, flight)
+	}
+	// Retirement wakes callers even if the loader is still waiting for the
+	// manager lock. Only the loader completes the foreground flight.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-generation.done:
+		return errs.ErrNotLeader
+	case <-flight.done:
+		return flight.err
+	}
+}
+
+// The generation owns the load even when all its callers have canceled.
+func (m *GCStateManager) runForegroundGCStateLoad(ctx context.Context, generation *gcStateGeneration, id uint32, flight *gcStateLoadFlight) {
+	pending := true
+	result, err := m.loadGCStateBatch(ctx, generation, func() (uint32, bool) {
+		if !pending {
+			return 0, false
+		}
+		pending = false
+		return id, true
+	})
+	if err == nil {
+		err = result.failed[id]
+		// Warmup may already own the batch flight. Wait only after the
+		// batch has released the manager lock.
+		if batchFlight := result.joined[id]; batchFlight != nil {
+			err = batchFlight.wait(ctx)
+			failpoint.InjectCall("afterGCStateLoadJoinedWait")
+		}
+	}
+
+	flight.err = err
+	generation.foregroundLoads.CompareAndDelete(id, flight)
+	close(flight.done)
+}
+
 func (m *GCStateManager) loadGCState(ctx context.Context, generation *gcStateGeneration, id uint32) (GCState, error) {
 	// Successful safe-point writes refresh the cache, but failed writes invalidate
 	// it. Repeated failures can remove successful fills before this waiter rechecks
@@ -285,47 +337,20 @@ func (m *GCStateManager) loadGCState(ctx context.Context, generation *gcStateGen
 		if err := ctx.Err(); err != nil {
 			return GCState{}, err
 		}
-		ready := make(chan gcStateLoadResult, 1)
-		go func() {
-			pending := true
-			result, err := m.loadGCStateBatch(context.WithoutCancel(ctx), generation, func() (uint32, bool) {
-				if !pending {
-					return 0, false
-				}
-				pending = false
-				return id, true
-			})
-			if err != nil {
-				ready <- gcStateLoadResult{failed: map[uint32]error{id: err}}
-				return
-			}
-			ready <- result
-		}()
-		var result gcStateLoadResult
-		select {
-		case <-ctx.Done():
-			return GCState{}, ctx.Err()
-		case result = <-ready:
-		}
-		loadErr := result.failed[id]
-		if flight := result.joined[id]; flight != nil {
-			failpoint.InjectCall("beforeGCStateLoadJoinedWait")
-			loadErr = flight.wait(ctx)
-			failpoint.InjectCall("afterGCStateLoadJoinedWait")
-		}
+		loadErr := m.waitForGCStateLoad(ctx, generation, id)
 		failpoint.InjectCall("afterGCStateLoadCompleted")
-		// A shared result can become ready at the same time as cancellation.
+		// A shared result can race with cancellation or retirement. Report
+		// leadership loss before propagating a canceled loader's error.
 		if err := ctx.Err(); err != nil {
 			return GCState{}, err
+		}
+		if m.activeGeneration.Load() != generation {
+			return GCState{}, errs.ErrNotLeader
 		}
 		if loadErr != nil {
 			return GCState{}, loadErr
 		}
-		// Foreground waiters never return a flight's old payload. Recheck generation
-		// around the cache read, and retry if an intervening writer invalidated it.
-		if m.activeGeneration.Load() != generation {
-			return GCState{}, errs.ErrNotLeader
-		}
+		// Recheck the cache in case an intervening writer invalidated the load.
 		cached, ok := m.gcStateCache.load(id)
 		if err := ctx.Err(); err != nil {
 			return GCState{}, err
