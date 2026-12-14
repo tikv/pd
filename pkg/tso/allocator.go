@@ -219,7 +219,11 @@ func (a *Allocator) handleTSOUpdateFailure(stateIDBeforeUpdate uint64, err error
 
 // SetTSO sets the physical part with given TSO.
 func (a *Allocator) SetTSO(tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
-	return a.timestampOracle.resetUserTimestamp(tso, ignoreSmaller, skipUpperBoundCheck)
+	return a.setTSOWithContext(context.Background(), tso, ignoreSmaller, skipUpperBoundCheck)
+}
+
+func (a *Allocator) setTSOWithContext(ctx context.Context, tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
+	return a.timestampOracle.resetUserTimestamp(ctx, tso, ignoreSmaller, skipUpperBoundCheck)
 }
 
 // GenerateTSO is used to generate the given number of TSOs. Make sure you have initialized the TSO allocator before calling this method.

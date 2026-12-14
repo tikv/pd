@@ -1352,7 +1352,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSDuringSplitFinish() {
 			// read the minimum before the target leaves the split state.
 			sourceTS.Physical += time.Second.Milliseconds()
 			re.NoError(source.SetTSO(tsoutil.GenerateTS(&sourceTS), false, true))
-			before, asked, total, err := mgr.GetMinTS()
+			before, asked, total, err := mgr.GetMinTS(suite.ctx)
 			re.NoError(err)
 			re.Equal(uint32(2), asked)
 			re.Equal(uint32(2), total)
@@ -1368,7 +1368,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSDuringSplitFinish() {
 				re.Error(splitErr)
 				re.True(group.IsSplitTarget())
 			}
-			after, _, _, err := mgr.GetMinTS()
+			after, _, _, err := mgr.GetMinTS(suite.ctx)
 			re.NoError(err)
 			re.Positive(tsoutil.CompareTimestamp(&after, &before), "minimum timestamp must advance across split completion")
 			for _, allocator := range []*Allocator{source, target} {
@@ -1420,7 +1420,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSReusesSourceSample() {
 				}
 			}))
 			defer func() { re.NoError(failpoint.Disable(fp)) }()
-			minimum, asked, total, err := mgr.GetMinTS()
+			minimum, asked, total, err := mgr.GetMinTS(suite.ctx)
 			re.NoError(err)
 			re.Equal(int32(2), samples.Load())
 			re.Equal(uint32(2), asked)
@@ -1430,11 +1430,63 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSReusesSourceSample() {
 	}
 }
 
+func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSStopsRecollecting() {
+	for _, cancelled := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("cancelled=%t", cancelled), func() {
+			re := suite.Require()
+			mgr := suite.newUniqueKeyspaceGroupManager(0)
+			defer mgr.Close()
+			members := []endpoint.KeyspaceGroupMember{
+				{Address: mgr.tsoServiceID.ServiceAddr},
+				{Address: mgr.tsoServiceID.ServiceAddr},
+			}
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{ID: 0, Members: members, Keyspaces: []uint32{10}})
+			allocator, err := mgr.GetAllocator(0)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return allocator.isServing() && allocator.IsInitialize() })
+			ctx, cancel := context.WithCancel(suite.ctx)
+			defer cancel()
+			var samples atomic.Int32
+			fp := "github.com/tikv/pd/pkg/tso/afterGetMinTSSample"
+			re.NoError(failpoint.EnableCall(fp, func() {
+				if samples.Add(1) <= 4 {
+					// Keep changing an unrelated group's metadata. Stop after
+					// four updates so an unbounded implementation also terminates.
+					mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+						ID: 1, Members: []endpoint.KeyspaceGroupMember{{Address: "other"}}, Keyspaces: []uint32{20},
+					})
+				}
+				if cancelled {
+					cancel()
+				}
+			}))
+			defer func() { re.NoError(failpoint.Disable(fp)) }()
+			_, _, _, err = mgr.GetMinTS(ctx)
+			if cancelled {
+				re.ErrorIs(err, context.Canceled)
+				re.Equal(int32(1), samples.Load())
+			} else {
+				re.ErrorContains(err, "keyspace group state changed")
+				re.Equal(int32(3), samples.Load())
+			}
+		})
+	}
+}
+
 type blockedTSOStorage struct {
 	endpoint.TSOStorage
-	entered chan struct{}
-	release <-chan struct{}
-	once    sync.Once
+	entered     chan struct{}
+	release     <-chan struct{}
+	once        sync.Once
+	loadEntered chan struct{}
+	loadOnce    sync.Once
+}
+
+func (s *blockedTSOStorage) LoadTimestamp(groupID uint32) (time.Time, error) {
+	if s.loadEntered != nil {
+		s.loadOnce.Do(func() { close(s.loadEntered) })
+	}
+	return s.TSOStorage.LoadTimestamp(groupID)
 }
 
 func (s *blockedTSOStorage) SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership) error {
@@ -1448,7 +1500,7 @@ func (s *blockedTSOStorage) SaveTimestamp(ctx context.Context, groupID uint32, t
 }
 
 func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked() {
-	for _, change := range []string{"metadata update", "split finishes", "group added"} {
+	for _, change := range []string{"metadata update", "split finishes", "group added", "first target request", "request cancelled"} {
 		suite.Run(change, func() {
 			re := suite.Require()
 			cfg := suite.createConfig()
@@ -1488,7 +1540,10 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked
 
 			releaseSave := make(chan struct{})
 			release := sync.OnceFunc(func() { close(releaseSave) })
-			storage := &blockedTSOStorage{TSOStorage: target.timestampOracle.storage, entered: make(chan struct{}), release: releaseSave}
+			storage := &blockedTSOStorage{
+				TSOStorage: target.timestampOracle.storage, entered: make(chan struct{}),
+				release: releaseSave, loadEntered: make(chan struct{}),
+			}
 			// Exclude initialization and timestamp updates while replacing the storage.
 			target.timestampStateMu.Lock()
 			target.timestampOracle.tsoMux.Lock()
@@ -1499,8 +1554,10 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked
 			var asked, total uint32
 			var minErr error
 			minDone := make(chan struct{})
+			minCtx, cancelMin := context.WithCancel(suite.ctx)
+			defer cancelMin()
 			go func() {
-				minimum, asked, total, minErr = mgr.GetMinTS()
+				minimum, asked, total, minErr = mgr.GetMinTS(minCtx)
 				close(minDone)
 			}()
 			defer func() {
@@ -1512,6 +1569,16 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked
 			case <-time.After(5 * time.Second):
 				re.FailNow("GetMinTS did not reach the target timestamp save")
 			}
+			if change == "request cancelled" {
+				cancelMin()
+				select {
+				case <-minDone:
+					re.ErrorIs(minErr, context.Canceled)
+				case <-time.After(time.Second):
+					re.FailNow("cancelled GetMinTS did not stop its timestamp save")
+				}
+				return
+			}
 
 			var updateErr error
 			updateDone := make(chan struct{})
@@ -1519,7 +1586,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked
 				switch change {
 				case "metadata update":
 					mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{ID: 3, Members: members, Keyspaces: []uint32{103}})
-				case "split finishes":
+				case "split finishes", "first target request":
 					updateErr = mgr.finishSplitKeyspaceGroup(2)
 				case "group added":
 					mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{ID: 0, Members: members, Keyspaces: []uint32{100}})
@@ -1535,6 +1602,22 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked
 				re.NoError(updateErr)
 			case <-time.After(time.Second):
 				re.FailNow("group update was blocked by the target timestamp save")
+			}
+			if change == "first target request" {
+				firstRequest := make(chan error, 1)
+				go func() {
+					_, _, err := mgr.HandleTSORequest(suite.ctx, 102, 2, 1)
+					firstRequest <- err
+				}()
+				defer func() {
+					release()
+					re.NoError(<-firstRequest)
+				}()
+				select {
+				case <-storage.loadEntered:
+				case <-time.After(time.Second):
+					re.FailNow("first target request did not enter initialization")
+				}
 			}
 			allocators := []*Allocator{source, target, unrelated}
 			if change == "group added" {

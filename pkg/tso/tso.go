@@ -84,8 +84,8 @@ func (t *timestampOracle) getStorageTimeout() time.Duration {
 	return timeout - time.Second
 }
 
-func (t *timestampOracle) saveTimestamp(ts time.Time) error {
-	ctx, cancel := context.WithTimeout(context.Background(), t.getStorageTimeout())
+func (t *timestampOracle) saveTimestamp(ctx context.Context, ts time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, t.getStorageTimeout())
 	defer cancel()
 	return t.storage.SaveTimestamp(ctx, t.keyspaceGroupID, ts, t.member.GetLeadership())
 }
@@ -216,7 +216,7 @@ func (t *timestampOracle) syncTimestamp() error {
 	})
 	save := next.Add(t.saveInterval)
 	start := time.Now()
-	if err = t.saveTimestamp(save); err != nil {
+	if err = t.saveTimestamp(context.Background(), save); err != nil {
 		t.metrics.errSaveSyncTSEvent.Inc()
 		return err
 	}
@@ -249,9 +249,12 @@ func (t *timestampOracle) isInitialized() bool {
 // resetUserTimestamp update the TSO in memory with specified TSO by an atomically way.
 // When ignoreSmaller is true, a smaller tso resetting error will be ignored and do nothing.
 // The TSO in memory can only be set to one which is smaller than current TSO + `maxResetTSGap`.
-func (t *timestampOracle) resetUserTimestamp(tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
+func (t *timestampOracle) resetUserTimestamp(ctx context.Context, tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
 	t.tsoMux.Lock()
 	defer t.tsoMux.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !t.member.IsServing() {
 		t.metrics.errLeaseResetTSEvent.Inc()
 		return errs.ErrResetUserTimestamp.FastGenByArgs(errs.NotLeaderErr)
@@ -290,7 +293,7 @@ func (t *timestampOracle) resetUserTimestamp(tso uint64, ignoreSmaller, skipUppe
 	if typeutil.SubRealTimeByWallClock(t.getLastSavedTime(), nextPhysical) <= updateTimestampGuard {
 		save := nextPhysical.Add(t.saveInterval)
 		start := time.Now()
-		if err := t.saveTimestamp(save); err != nil {
+		if err := t.saveTimestamp(ctx, save); err != nil {
 			t.metrics.errSaveResetTSEvent.Inc()
 			return err
 		}
@@ -402,7 +405,7 @@ func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
 		}
 		save := next.Add(t.saveInterval)
 		start := time.Now()
-		if err := t.saveTimestamp(save); err != nil {
+		if err := t.saveTimestamp(context.Background(), save); err != nil {
 			log.Warn("save timestamp failed",
 				logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
 				zap.Error(err))
