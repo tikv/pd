@@ -581,7 +581,8 @@ func (c *ResourceGroupsController) loadResourceGroups(ctx context.Context) ([]*r
 		if !resp.More {
 			return groups, revision, nil
 		}
-		key = append(resp.Kvs[len(resp.Kvs)-1].Key, 0)
+		key = resp.Kvs[len(resp.Kvs)-1].Key
+		key = append(key, 0)
 	}
 }
 

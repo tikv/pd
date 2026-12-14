@@ -1453,27 +1453,12 @@ func TestEvictSlowStoreMultiLevelMatch(t *testing.T) {
 // TestEvictSlowStoreMultiLevelDiffer: with the "zone,rack" domain, stores in the same zone
 // but different racks are NOT a single domain, so no group eviction.
 func TestEvictSlowStoreMultiLevelDiffer(t *testing.T) {
-	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "rack": "r1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "rack": "r2", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "rack": "r3", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "rack": "r4", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "rack", "zone", "rack", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
-
-	ops, _ := es.Schedule(tc, false)
-	re.Empty(ops)
-	re.Empty(conf.evictedStores())
+	checkNoGroupEviction(t, []map[string]string{
+		{"zone": "z1", "rack": "r1", "host": "h1"},
+		{"zone": "z1", "rack": "r2", "host": "h2"},
+		{"zone": "z2", "rack": "r3", "host": "h3"},
+		{"zone": "z3", "rack": "r4", "host": "h4"},
+	})
 }
 
 // TestEvictSlowStoreSameIsolationValueDifferentPrefix: with isolation-level "rack" over
@@ -1481,28 +1466,12 @@ func TestEvictSlowStoreMultiLevelDiffer(t *testing.T) {
 // different zones are different domains, because PD isolates on the whole "zone,rack"
 // prefix. Comparing only the isolation-level label would wrongly group them.
 func TestEvictSlowStoreSameIsolationValueDifferentPrefix(t *testing.T) {
-	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-
-	// Stores 1 and 2 both have rack=r1 but live in different zones.
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "rack": "r1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z2", "rack": "r1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z3", "rack": "r2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z4", "rack": "r3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "rack", "zone", "rack", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
-
-	ops, _ := es.Schedule(tc, false)
-	re.Empty(ops)
-	re.Empty(conf.evictedStores())
+	checkNoGroupEviction(t, []map[string]string{
+		{"zone": "z1", "rack": "r1", "host": "h1"},
+		{"zone": "z2", "rack": "r1", "host": "h2"},
+		{"zone": "z3", "rack": "r2", "host": "h3"},
+		{"zone": "z4", "rack": "r3", "host": "h4"},
+	})
 }
 
 // TestGroupIsolationLabels covers how the drainable domain is derived from placement rules.
@@ -2417,4 +2386,28 @@ func TestEvictSlowStoreExpansionSeesLiveMarks(t *testing.T) {
 	re.NoError(tc.SlowStoreEvicted(2))
 	es.scheduleDiskSlowStore(cache)
 	re.Equal([]uint64{1}, es.conf.evictedStores())
+}
+
+func checkNoGroupEviction(t *testing.T, labels []map[string]string) {
+	t.Helper()
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+
+	for i, storeLabels := range labels {
+		tc.AddLabelsStore(uint64(i+1), 0, storeLabels)
+	}
+	tc.AddLeaderRegion(1, 1, 3, 4)
+	tc.AddLeaderRegion(2, 2, 3, 4)
+
+	es := createTestEvictSlowStoreScheduler(re, oc)
+	enableGroupEviction(re, tc, es, "rack", "zone", "rack", "host")
+	conf := es.(*evictSlowStoreScheduler).conf
+
+	setStoreSlowScore(tc, 1, 100)
+	setStoreSlowScore(tc, 2, 100)
+
+	ops, _ := es.Schedule(tc, false)
+	re.Empty(ops)
+	re.Empty(conf.evictedStores())
 }
