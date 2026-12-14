@@ -107,7 +107,6 @@ func TestDeletedGroupCleanerPreservesTimestamp(t *testing.T) {
 	window := time.Now().Add(time.Hour)
 	re.NoError(manager.storage.Save(keypath.TimestampPath(groupID), string(typeutil.Uint64ToBytes(uint64(window.UnixNano())))))
 	manager.deletedGroups[groupID] = struct{}{}
-	manager.requestedGroups[groupID] = struct{}{}
 
 	manager.wg.Add(1)
 	go manager.deletedGroupCleaner()
@@ -115,10 +114,6 @@ func TestDeletedGroupCleanerPreservesTimestamp(t *testing.T) {
 	re.Eventually(func() bool {
 		return manager.getDeletedGroupNum() == 0
 	}, 5*time.Second, 10*time.Millisecond)
-	manager.RLock()
-	_, requested := manager.requestedGroups[groupID]
-	manager.RUnlock()
-	re.False(requested)
 	persisted, err := manager.storage.LoadTimestamp(groupID)
 	re.NoError(err)
 	re.Equal(window.UnixNano(), persisted.UnixNano())

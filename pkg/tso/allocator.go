@@ -21,6 +21,7 @@ import (
 	"runtime/trace"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -66,6 +67,9 @@ type Allocator struct {
 	// so an UpdateTSO failure can only reset the state it started with.
 	timestampStateMu sync.Mutex
 	timestampStateID uint64
+	// firstRequestSynced is set under timestampStateMu after the first request
+	// synchronizes storage. It lasts for this allocator's assignment.
+	firstRequestSynced atomic.Bool
 
 	// observability
 	tsoAllocatorRoleGauge prometheus.Gauge
@@ -157,6 +161,25 @@ func (a *Allocator) Initialize() error {
 	failpoint.InjectCall("beforeAllocatorInitialize", a.keyspaceGroupID)
 	a.timestampStateMu.Lock()
 	defer a.timestampStateMu.Unlock()
+	return a.initializeLocked()
+}
+
+func (a *Allocator) initializeOnFirstRequest() error {
+	failpoint.InjectCall("beforeAllocatorInitialize", a.keyspaceGroupID)
+	a.timestampStateMu.Lock()
+	defer a.timestampStateMu.Unlock()
+	if a.firstRequestSynced.Load() {
+		return nil
+	}
+	if err := a.initializeLocked(); err != nil {
+		return err
+	}
+	a.firstRequestSynced.Store(true)
+	return nil
+}
+
+// initializeLocked synchronizes the timestamp while timestampStateMu is held.
+func (a *Allocator) initializeLocked() error {
 	// Refuse to initialize once the allocator starts to close. An Initialize that has passed
 	// this check finishes before the reset, which takes timestampStateMu after the context is
 	// canceled, so the closing allocator still ends up reset.

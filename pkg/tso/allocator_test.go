@@ -34,6 +34,7 @@ import (
 )
 
 type initializationWindowStorage struct {
+	loads       atomic.Int32
 	mu          sync.Mutex
 	window      time.Time
 	loadEntered chan struct{}
@@ -41,6 +42,7 @@ type initializationWindowStorage struct {
 }
 
 func (s *initializationWindowStorage) LoadTimestamp(uint32) (time.Time, error) {
+	s.loads.Add(1)
 	s.mu.Lock()
 	window, entered, release := s.window, s.loadEntered, s.releaseLoad
 	s.loadEntered, s.releaseLoad = nil, nil
@@ -63,6 +65,67 @@ func (s *initializationWindowStorage) SaveTimestamp(_ context.Context, _ uint32,
 }
 
 func (*initializationWindowStorage) DeleteTimestamp(context.Context, uint32) error { return nil }
+
+func TestConcurrentFirstRequestsShareInitialization(t *testing.T) {
+	re := require.New(t)
+	storage := &initializationWindowStorage{}
+	allocator := NewAllocator(t.Context(), 1, &mockElection{}, storage, &TestServiceConfig{
+		TSOUpdatePhysicalInterval: time.Hour,
+		TSOSaveInterval:           time.Second,
+		MaxResetTSGap:             time.Hour,
+	})
+	defer allocator.Close()
+	re.NoError(allocator.Initialize())
+	storage.loads.Store(0)
+
+	manager := &state{}
+	manager.initialize()
+	manager.allocators[1] = allocator
+	loaded, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	storage.mu.Lock()
+	storage.loadEntered, storage.releaseLoad = loaded, resume
+	storage.mu.Unlock()
+	var wg sync.WaitGroup
+	defer func() {
+		release()
+		wg.Wait()
+	}()
+
+	const requests = 16
+	allEntered := make(chan struct{})
+	var entered atomic.Int32
+	const fp = "github.com/tikv/pd/pkg/tso/beforeAllocatorInitialize"
+	re.NoError(failpoint.EnableCall(fp, func(groupID uint32) {
+		if groupID == 1 && entered.Add(1) == requests {
+			close(allEntered)
+		}
+	}))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(fp)) })
+	errs := make(chan error, requests)
+	for range requests {
+		wg.Go(func() { errs <- manager.markGroupRequested(1, allocator) })
+	}
+	for _, reached := range []<-chan struct{}{loaded, allEntered} {
+		select {
+		case <-reached:
+		case <-time.After(5 * time.Second):
+			re.FailNow("first requests did not reach the blocked initialization")
+		}
+	}
+	release()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		re.NoError(err)
+	}
+	re.Equal(int32(1), storage.loads.Load(), "concurrent first requests must share one storage read")
+	re.NoError(manager.markGroupRequested(1, allocator))
+	re.Equal(int32(1), storage.loads.Load(), "later requests must use the synchronized allocator")
+	ts, err := allocator.GenerateTSO(t.Context(), 1)
+	re.NoError(err)
+	re.Positive(ts.Physical)
+}
 
 func TestAllocatorSerializesInitializationAndCatchUp(t *testing.T) {
 	re := require.New(t)

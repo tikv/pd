@@ -113,10 +113,6 @@ type state struct {
 	// deletedGroups is the cache of deleted keyspace group related information.
 	// Being merged will cause the group to be added to this map and finally be deleted after the merge.
 	deletedGroups map[uint32]struct{}
-	// requestedGroups is the cache of requested keyspace group related information.
-	// Once a group receives its first TSO request and pass the certain check, it will be added to this map.
-	// Being merged will cause the group to be removed from this map eventually if the merge is successful.
-	requestedGroups map[uint32]struct{}
 
 	// modRevision is the modification revision of keyspace space.
 	// It is used to indicate that server must return the newer keyspace infos avoid to tso fallback the older keyspace.
@@ -127,7 +123,6 @@ func (s *state) initialize() {
 	s.keyspaceLookupTable = make(map[uint32]uint32)
 	s.splittingGroups = make(map[uint32]time.Time)
 	s.deletedGroups = make(map[uint32]struct{})
-	s.requestedGroups = make(map[uint32]struct{})
 }
 
 func (s *state) deInitialize() {
@@ -212,16 +207,15 @@ func (s *state) cleanKeyspaceGroup(groupID uint32) {
 	s.Lock()
 	defer s.Unlock()
 	delete(s.deletedGroups, groupID)
-	delete(s.requestedGroups, groupID)
 }
 
 // markGroupRequested synchronizes a group's timestamp on its first request.
-// Initialization runs outside the state lock and is recorded only if the
-// allocator is still installed when initialization finishes.
+// Initialization runs outside the state lock. Concurrent first requests share
+// the allocator's synchronization, then recheck that it is still installed.
 func (s *state) markGroupRequested(groupID uint32, allocator *Allocator) error {
 	// Fast path to check if the keyspace group has been marked as requested.
 	s.RLock()
-	_, ok := s.requestedGroups[groupID]
+	ok := allocator.firstRequestSynced.Load()
 	current := s.allocators[groupID] == allocator
 	s.RUnlock()
 	if !current {
@@ -230,15 +224,14 @@ func (s *state) markGroupRequested(groupID uint32, allocator *Allocator) error {
 	if ok {
 		return nil
 	}
-	if err := allocator.Initialize(); err != nil {
+	if err := allocator.initializeOnFirstRequest(); err != nil {
 		return err
 	}
-	s.Lock()
-	defer s.Unlock()
+	s.RLock()
+	defer s.RUnlock()
 	if s.allocators[groupID] != allocator {
 		return genNotServedErr(errs.ErrGetAllocator, groupID)
 	}
-	s.requestedGroups[groupID] = struct{}{}
 	return nil
 }
 
