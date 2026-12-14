@@ -15,6 +15,8 @@ The details about how to use `pd-ctl` can be found in [PD Control User Guide](ht
 
 Run `pd-ctl gc` or `pd-ctl gc --help` to see the available commands. Both `gc state` and `gc barrier` accept `--timeout` to set a positive timeout per RPC (default `30s`). They write JSON results to stdout and warnings and errors to stderr.
 
+If your scripts use `pd-ctl gc-state`, replace it with `pd-ctl gc state`. The old command is no longer available.
+
 ### GC state troubleshooting
 
 Use `gc state keyspace <id>` or `gc state all` to inspect the safe points and barriers that can block GC. Both commands are read-only and emit deterministic JSON for scripts and diffs.
