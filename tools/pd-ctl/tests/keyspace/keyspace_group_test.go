@@ -149,7 +149,8 @@ func (suite *keyspaceGroupTestSuite) SetupTest() {
 
 func (suite *keyspaceGroupTestSuite) TearDownTest() {
 	re := suite.Require()
-	defer suite.cancel()
+	// Cancel background keyspace creation before destroying the etcd cluster.
+	suite.cancel()
 	if suite.tsoCluster != nil {
 		suite.tsoCluster.Destroy()
 	}
