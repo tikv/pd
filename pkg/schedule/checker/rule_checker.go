@@ -48,6 +48,8 @@ const maxPendingListLen = 100000
 // until a pending peer catches up. See pickOrphanToSwap.
 var errWaitForPendingPeer = errors.New("wait for the pending peer to replace the orphan peer")
 
+var errNoJointStep = errors.New("the swap has no joint consensus step")
+
 // RuleChecker fix/improve region by placement rules.
 type RuleChecker struct {
 	PauseController
@@ -317,6 +319,9 @@ func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *pl
 		return nil, wait
 	}
 	op, err := operator.CreateMovePeerOperator("replace-orphan-rule-peer", c.cluster, region, operator.OpReplica, orphan.GetStoreId(), newPeer)
+	if err == nil && !hasJointStep(op) {
+		err = errNoJointStep
+	}
 	if err != nil {
 		log.Debug("fail to replace orphan peer with rule peer, fall back to add rule peer",
 			zap.Uint64("region-id", region.GetID()), zap.Uint64("orphan-store-id", orphan.GetStoreId()),
@@ -347,6 +352,9 @@ func (c *RuleChecker) promoteLearnerReplacingOrphan(region *core.RegionInfo, fit
 		PromoteLearner(learner.GetStoreId()).
 		RemovePeer(orphan.GetStoreId()).
 		Build(operator.OpReplica)
+	if err == nil && !hasJointStep(op) {
+		err = errNoJointStep
+	}
 	if err != nil {
 		log.Debug("fail to replace orphan peer with learner, fall back to promote learner",
 			zap.Uint64("region-id", region.GetID()), zap.Uint64("orphan-store-id", orphan.GetStoreId()),
@@ -355,6 +363,19 @@ func (c *RuleChecker) promoteLearnerReplacingOrphan(region *core.RegionInfo, fit
 	}
 	op.SetPriorityLevel(constant.High)
 	return op, false
+}
+
+// hasJointStep reports whether op makes its changes in a joint consensus step.
+// The builder reads the joint consensus setting again, so a swap built after
+// the setting was turned off is a sequential plan that passes through the
+// extra voter, and is not used.
+func hasJointStep(op *operator.Operator) bool {
+	for i := range op.Len() {
+		if _, ok := op.Step(i).(operator.ChangePeerV2Enter); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // pickOrphanToSwap returns the orphan voter to remove in the same joint change

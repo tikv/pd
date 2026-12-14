@@ -3272,8 +3272,12 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 			case applyFirst:
 				region = suite.applyOperator(region, op, tc.checkZoneLoss)
 			case converge:
+				// Apply the checked operator, then the rest.
+				region = suite.applyOperator(region, op, tc.checkZoneLoss).Clone(core.WithDownPeers(nil))
+				suite.cluster.PutRegion(region)
 				var descs []string
 				region, descs = suite.runRuleCheckerUntilStable(region, tc.checkZoneLoss)
+				descs = append([]string{op.Desc()}, descs...)
 				re.True(suite.ruleManager.FitRegion(suite.cluster, region).IsSatisfied(), "%v", region.GetPeers())
 				if tc.descs != nil {
 					re.Equal(tc.descs, descs)
