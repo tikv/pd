@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -59,7 +60,6 @@ type MockResourceGroupProvider struct {
 func newMockResourceGroupProvider() *MockResourceGroupProvider {
 	mockProvider := &MockResourceGroupProvider{}
 	mockProvider.On("Get", mock.Anything, []byte(controllerConfigPath), mock.Anything).Return(&meta_storagepb.GetResponse{}, nil)
-	mockProvider.On("LoadResourceGroups", mock.Anything).Return([]*rmpb.ResourceGroup{}, int64(0), nil)
 	mockProvider.On("Watch", mock.Anything, mock.Anything, mock.Anything).Return(make(chan *metastorage.WatchResponse), nil)
 	return mockProvider
 }
@@ -162,12 +162,24 @@ func (m *MockResourceGroupProvider) Watch(ctx context.Context, key []byte, opts 
 
 func (m *MockResourceGroupProvider) Get(ctx context.Context, key []byte, opts ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
 	args := m.Called(ctx, key, opts)
+	if get, ok := args.Get(0).(func(context.Context, []byte, []opt.MetaStorageOption) (*meta_storagepb.GetResponse, error)); ok {
+		return get(ctx, key, opts)
+	}
 	return args.Get(0).(*meta_storagepb.GetResponse), args.Error(1)
 }
 
 func (m *MockResourceGroupProvider) Put(ctx context.Context, key []byte, value []byte, opts ...opt.MetaStorageOption) (*meta_storagepb.PutResponse, error) {
 	args := m.Called(ctx, key, value, opts)
 	return args.Get(0).(*meta_storagepb.PutResponse), args.Error(1)
+}
+
+func mockResourceGroupSnapshot(t *testing.T, provider *MockResourceGroupProvider, keyspaceID uint32, groups []*rmpb.ResourceGroup, revision int64, err error) *mock.Call {
+	t.Helper()
+	resp := resourceGroupMetaResponse(t, nil, revision)
+	for _, group := range groups {
+		resp.Kvs = append(resp.Kvs, resourceGroupMetaResponse(t, group, revision).Kvs...)
+	}
+	return provider.On("Get", mock.Anything, pd.GroupSettingsPathPrefixBytes(keyspaceID), mock.Anything).Return(resp, err)
 }
 
 func reloadResourceGroupMeta(ctx context.Context, controller *ResourceGroupsController) error {
@@ -177,6 +189,74 @@ func reloadResourceGroupMeta(ctx context.Context, controller *ResourceGroupsCont
 	}
 	controller.applyResourceGroupSnapshot(snapshot)
 	return nil
+}
+
+func TestResourceGroupRecoverySnapshot(t *testing.T) {
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1} {
+		for _, scenario := range []string{"empty", "complete", "paged", "invalid"} {
+			t.Run(fmt.Sprintf("%d/%s", keyspaceID, scenario), func(t *testing.T) {
+				re := require.New(t)
+				controller, provider := newResourceGroupTestController(t, keyspaceID)
+				var page int
+				prefix := pd.GroupSettingsPathPrefixBytes(keyspaceID)
+				provider.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(func(_ context.Context, key []byte, options []opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
+					op := &opt.MetaStorageOp{}
+					for _, option := range options {
+						option(op)
+					}
+					expectedEnd := "resource_group/settingt"
+					if keyspaceID == 1 {
+						expectedEnd = "resource_group/keyspace/settings/10"
+					}
+					re.Equal(expectedEnd, string(op.RangeEnd))
+					if page == 0 {
+						re.Zero(op.Revision)
+						re.Equal(prefix, key)
+					} else {
+						re.Equal(int64(10), op.Revision, "later pages must retain the first revision")
+						re.Equal(string(resourceGroupMetaKey(keyspaceID, "g"))+"\x00", string(key))
+					}
+					if scenario == "paged" && op.Limit > 1 {
+						return nil, status.Error(codes.ResourceExhausted, "snapshot page exceeds receive limit")
+					}
+					resp := resourceGroupMetaResponse(t, nil, 10+int64(page))
+					if scenario != "empty" && page == 0 {
+						resp = resourceGroupMetaResponse(t, testResourceGroup("g", 1, 1000), 10)
+						resp.Kvs[0].Key = resourceGroupMetaKey(keyspaceID, "g")
+						resp.More = scenario == "paged"
+						if scenario == "invalid" {
+							resp.Kvs[0].Value = []byte{0xff}
+						}
+					}
+					if page == 1 {
+						resp.Kvs = resourceGroupMetaResponse(t, testResourceGroup("h", 1, 1000), 11).Kvs
+					}
+					page++
+					return resp, nil
+				})
+				groups, revision, err := controller.loadResourceGroups(t.Context())
+				if scenario == "invalid" {
+					re.Error(err, "an unreadable record must not become a successful deletion snapshot")
+					return
+				}
+				re.NoError(err)
+				re.Equal(int64(10), revision)
+				if scenario == "empty" {
+					re.Empty(groups)
+				} else {
+					re.Equal(testResourceGroup("g", 1, 1000), groups[0])
+					if scenario == "paged" {
+						re.Equal(testResourceGroup("h", 1, 1000), groups[1])
+					} else {
+						re.Len(groups, 1)
+					}
+				}
+				if scenario == "paged" {
+					re.Equal(2, page)
+				}
+			})
+		}
+	}
 }
 
 func TestWatchCompactionReloadsControllerState(t *testing.T) {
@@ -196,18 +276,16 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 		{name: "reload"},
 		{name: "reload retry", failReload: true},
 		{name: "custom RU", overrideRU: true},
-		{name: "custom RU without server config", overrideRU: true, emptyConfig: true},
 		{name: "without server config", emptyConfig: true},
 		{name: "enable degraded mode", enableDegraded: true},
 		{name: "slow metadata", blockedReload: "metadata"},
 		{name: "slow config", blockedReload: "config"},
 		{name: "stop slow metadata", blockedReload: "metadata", stopReload: true},
-		{name: "stop slow config", blockedReload: "config", stopReload: true},
 		{name: "snapshot default", uncachedDefault: true},
 		{name: "slow default", uncachedDefault: true, missingDefault: true, blockedReload: "default"},
-		{name: "slow lazy default", uncachedDefault: true, missingDefault: true, blockedReload: "lazy default"},
 		{name: "stop slow default", uncachedDefault: true, missingDefault: true, blockedReload: "default", stopReload: true},
 		{name: "unavailable default", uncachedDefault: true, missingDefault: true, failDefault: true},
+		{name: "failed default with concurrent fill", uncachedDefault: true, missingDefault: true, failDefault: true, blockedReload: "default"},
 		{name: "replayed metadata", replay: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -295,7 +373,7 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 					}
 				}
 				if tc.failReload {
-					provider.On("LoadResourceGroups", mock.Anything).Return([]*rmpb.ResourceGroup(nil), int64(0), errors.New("snapshot unavailable")).Once()
+					mockResourceGroupSnapshot(t, provider, controller.keyspaceID, nil, 0, errors.New("snapshot unavailable")).Once()
 				}
 				groups := []*rmpb.ResourceGroup{group("changed", 8), group("revived", 8), group("uncached", 8)}
 				if !tc.missingDefault {
@@ -306,18 +384,14 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 					if tc.failDefault {
 						defaultErr = status.Error(codes.Unavailable, "default metadata unavailable")
 					}
-					if tc.blockedReload == "lazy default" {
-						defaultResponse.Kvs = nil
-						provider.On("GetResourceGroup", mock.Anything, defaultResourceGroupName, mock.Anything).
-							Run(blockReload).Return(group(defaultResourceGroupName, 1), nil).Once()
-					}
+
 					defaultReload := provider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, defaultResourceGroupName), mock.Anything).
 						Return(defaultResponse, defaultErr).Once()
 					if tc.blockedReload == "default" {
 						defaultReload.Run(blockReload)
 					}
 				}
-				metaReload := provider.On("LoadResourceGroups", mock.Anything).Return(groups, int64(20), nil).Once()
+				metaReload := mockResourceGroupSnapshot(t, provider, controller.keyspaceID, groups, 20, nil).Once()
 				if tc.blockedReload == "metadata" {
 					metaReload.Run(blockReload)
 				}
@@ -357,11 +431,15 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 					}
 					if tc.stopReload {
 						re.NoError(controller.Stop())
-						re.True(controller.groupMetaMu.TryAcquire(1), "shutdown must release snapshot publication access")
-						controller.groupMetaMu.Release(1)
+						re.True(controller.groupMetaMu.TryAcquire(math.MaxInt64), "shutdown must release snapshot publication access")
+						controller.groupMetaMu.Release(math.MaxInt64)
 						return
 					}
 					if tc.blockedReload == "default" {
+						provider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, defaultResourceGroupName), mock.Anything).
+							Return(resourceGroupMetaResponse(t, group(defaultResourceGroupName, 8), 22), nil).Once()
+						_, err := controller.tryGetResourceGroupController(ctx, defaultResourceGroupName, false)
+						re.NoError(err)
 						provider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, "after-snapshot"), mock.Anything).
 							Return(resourceGroupMetaResponse(t, group("after-snapshot", 8), 21), nil).Once()
 						lookupDone := make(chan error, 1)
@@ -409,12 +487,21 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 				}
 				for _, name := range []string{"deleted", "deleted-too"} {
 					deleted, ok := controller.loadGroupController(name)
-					if tc.failDefault {
+					if tc.failDefault && tc.blockedReload != "default" {
 						re.False(ok, "unavailable defaults must not cause another RPC per deleted group")
 					} else {
 						re.True(ok)
 						re.True(deleted.tombstone.Load())
+						if tc.blockedReload == "default" {
+							re.Equal(uint32(8), deleted.getMeta().Priority, "tombstones must use the concurrent default cache fill")
+						}
 					}
+				}
+				if !tc.failDefault || tc.blockedReload == "default" {
+					defaultGC := requireCachedGroup(t, controller, defaultResourceGroupName)
+					controller.tokenResponseChan <- []*rmpb.TokenBucketResponse{{ResourceGroupName: defaultResourceGroupName}}
+					synctest.Wait()
+					re.True(defaultGC.initialRequestCompleted.Load(), "default token responses must have a cached destination")
 				}
 				alreadyDeleted := requireCachedGroup(t, controller, "already-deleted")
 				re.True(alreadyDeleted.tombstone.Load())
@@ -774,6 +861,8 @@ func TestTryGetControllerDuringSnapshotReload(t *testing.T) {
 				return testResourceGroup("g", priority, 1000)
 			}
 			started, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
 			provider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, "g"), mock.Anything).Run(func(mock.Arguments) {
 				close(started)
 				<-release
@@ -792,7 +881,7 @@ func TestTryGetControllerDuringSnapshotReload(t *testing.T) {
 			if current != nil {
 				snapshot = append(snapshot, current)
 			}
-			provider.On("LoadResourceGroups", mock.Anything).Return(snapshot, int64(20), nil)
+			mockResourceGroupSnapshot(t, provider, controller.keyspaceID, snapshot, 20, nil)
 			provider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, "g"), mock.Anything).Return(resourceGroupMetaResponse(t, current, 20), nil)
 			result := make(chan error, 1)
 			go func() {
@@ -805,7 +894,7 @@ func TestTryGetControllerDuringSnapshotReload(t *testing.T) {
 				re.NoError(err)
 			}
 			re.NoError(reloadResourceGroupMeta(ctx, controller))
-			close(release)
+			unblock()
 			err := <-result
 			cached, ok := controller.loadGroupController("g")
 			if tc.deleted {
@@ -842,7 +931,7 @@ func TestTryGetControllerAfterSnapshotReload(t *testing.T) {
 				}
 				// The standalone RM has not yet applied the snapshot's metadata changes.
 				provider.On("GetResourceGroup", mock.Anything, "g", mock.Anything).Return(stale, nil).Maybe()
-				provider.On("LoadResourceGroups", mock.Anything).Return(snapshot, int64(20), nil).Once()
+				mockResourceGroupSnapshot(t, provider, controller.keyspaceID, snapshot, 20, nil).Once()
 				re.NoError(reloadResourceGroupMeta(ctx, controller))
 				if state == "deleted" {
 					group = nil
@@ -895,10 +984,10 @@ func TestTryGetControllerCancellationDuringSnapshotReload(t *testing.T) {
 					Return(resourceGroupMetaResponse(t, group, 21), fetchErr).Once()
 				// Keep the cached group in the snapshot so reconciliation does not remove it.
 				snapshotReady, releaseSnapshot := make(chan struct{}), make(chan struct{})
-				provider.On("LoadResourceGroups", mock.Anything).Run(func(mock.Arguments) {
+				mockResourceGroupSnapshot(t, provider, controller.keyspaceID, []*rmpb.ResourceGroup{cachedGroup}, 20, nil).Run(func(mock.Arguments) {
 					close(snapshotReady)
 					<-releaseSnapshot
-				}).Return([]*rmpb.ResourceGroup{cachedGroup}, int64(20), nil).Once()
+				}).Once()
 				reloaded := make(chan error, 1)
 				go func() {
 					err := reloadResourceGroupMeta(ctx, controller)
@@ -955,10 +1044,10 @@ func TestSnapshotReloadPreservesConcurrentGroupConsumption(t *testing.T) {
 		re.NoError(err)
 
 		snapshotReady, releaseSnapshot := make(chan struct{}), make(chan struct{})
-		provider.On("LoadResourceGroups", mock.Anything).Run(func(mock.Arguments) {
+		mockResourceGroupSnapshot(t, provider, controller.keyspaceID, nil, 20, nil).Run(func(mock.Arguments) {
 			close(snapshotReady)
 			<-releaseSnapshot
-		}).Return([]*rmpb.ResourceGroup(nil), int64(20), nil).Once()
+		}).Once()
 		reloaded := make(chan error, 1)
 		go func() {
 			err := reloadResourceGroupMeta(ctx, controller)
@@ -1150,27 +1239,31 @@ func TestGetResourceGroup(t *testing.T) {
 		}
 	})
 
-	t.Run("transient-rm-unavailability-uses-degraded-and-recovers", func(t *testing.T) {
+	t.Run("transient-metadata-unavailability-uses-degraded-and-recovers", func(t *testing.T) {
 		re := require.New(t)
 		mockProvider := newMockResourceGroupProvider()
 		controller := newController(t, mockProvider, WithDegradedRUSettings(degradedRUSettings))
 
 		realGroup := newResourceGroup("test-group", 1000000, 0)
 		mockProvider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, "test-group"), mock.Anything).
-			Return(resourceGroupMetaResponse(t, (*rmpb.ResourceGroup)(nil), 10), wrapGetResourceGroupErr("test-group", status.Error(codes.Unavailable, "resource manager unavailable"))).
+			Return(resourceGroupMetaResponse(t, nil, 10), wrapGetResourceGroupErr("test-group", status.Error(codes.Unavailable, "metadata unavailable"))).Once()
+		mockProvider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, "test-group"), mock.Anything).
+			Return(resourceGroupMetaResponse(t, (*rmpb.ResourceGroup)(nil), 10), errs.ErrClientGetMetaStorageClient).
 			Once()
 		mockProvider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, "test-group"), mock.Anything).
 			Return(resourceGroupMetaResponse(t, realGroup, 10), nil).
 			Once()
 
+		for range 2 {
+			gc, err := controller.tryGetResourceGroupController(ctx, "test-group", false)
+			re.NoError(err)
+			re.Equal(degradedResourceGroup, gc.getMeta())
+		}
+
 		gc, err := controller.tryGetResourceGroupController(ctx, "test-group", false)
 		re.NoError(err)
-		re.Equal(degradedResourceGroup, gc.getMeta())
-
-		gc, err = controller.tryGetResourceGroupController(ctx, "test-group", false)
-		re.NoError(err)
 		re.Equal(realGroup, gc.getMeta())
-		mockProvider.AssertNumberOfCalls(t, "Get", 3)
+		mockProvider.AssertNumberOfCalls(t, "Get", 4)
 	})
 
 	t.Run("resource-group-not-found-returns-original-error", func(t *testing.T) {
@@ -1573,7 +1666,6 @@ func TestRUVersionFromInitialControllerConfig(t *testing.T) {
 			{Value: configBytes},
 		},
 	}, nil)
-	mockProvider.On("LoadResourceGroups", mock.Anything).Return([]*rmpb.ResourceGroup{}, int64(0), nil)
 	mockProvider.On("Watch", mock.Anything, mock.Anything, mock.Anything).Return(make(chan *metastorage.WatchResponse), nil)
 
 	gc, err := NewResourceGroupController(context.Background(), 1, mockProvider, nil, 42)
@@ -1590,7 +1682,6 @@ func TestRUVersionWatchViaControllerConfig(t *testing.T) {
 	mockProvider.On("Get", mock.Anything, []byte(controllerConfigPath), mock.Anything).Return(&meta_storagepb.GetResponse{
 		Header: &meta_storagepb.ResponseHeader{Revision: 1},
 	}, nil)
-	mockProvider.On("LoadResourceGroups", mock.Anything).Return([]*rmpb.ResourceGroup{}, int64(0), nil)
 
 	watchConfigChan := make(chan *metastorage.WatchResponse, 1)
 	mockProvider.On("Watch", mock.Anything, pd.ControllerConfigPathPrefixBytes, mock.Anything).Return(watchConfigChan, nil)

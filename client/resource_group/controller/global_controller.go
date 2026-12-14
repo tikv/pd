@@ -534,6 +534,7 @@ func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceG
 	}
 	newGC.metaRevision = revision
 	if c.groupsController.CompareAndSwap(name, gc, newGC) {
+		metrics.ResourceGroupStatusGauge.WithLabelValues(name, name).Set(1)
 		log.Info("[resource group controller] re-create resource group cost controller for tombstone", zap.String("name", name))
 	}
 }
@@ -545,12 +546,51 @@ type resourceGroupSnapshot struct {
 	defaultGroup *rmpb.ResourceGroup
 }
 
+// loadResourceGroups reads a complete recovery snapshot at a fixed revision.
+func (c *ResourceGroupsController) loadResourceGroups(ctx context.Context) ([]*rmpb.ResourceGroup, int64, error) {
+	prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
+	end := append([]byte(nil), prefix...)
+	end[len(end)-1]++
+	key := prefix
+	var revision int64
+	limit := int64(128)
+	groups := make([]*rmpb.ResourceGroup, 0)
+	for {
+		resp, err := c.provider.Get(ctx, key, opt.WithRangeEnd(end), opt.WithLimit(limit), opt.WithRev(revision))
+		if status.Code(err) == codes.ResourceExhausted && limit > 1 {
+			// A count limit alone cannot bound the serialized size of a page.
+			limit /= 2
+			continue
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if resp.Header.Error != nil {
+			return nil, resp.Header.Revision, errors.New(resp.Header.Error.Message)
+		}
+		if revision == 0 {
+			revision = resp.Header.Revision
+		}
+		for _, item := range resp.Kvs {
+			group := &rmpb.ResourceGroup{}
+			if err := proto.Unmarshal(item.Value, group); err != nil {
+				return nil, 0, err
+			}
+			groups = append(groups, group)
+		}
+		if !resp.More {
+			return groups, revision, nil
+		}
+		key = append(resp.Kvs[len(resp.Kvs)-1].Key, 0)
+	}
+}
+
 func (c *ResourceGroupsController) loadResourceGroupSnapshot(ctx context.Context) (*resourceGroupSnapshot, error) {
 	// Exclude cache publication until the snapshot's deletion candidates are fixed.
 	if err := c.groupMetaMu.Acquire(ctx, math.MaxInt64); err != nil {
 		return nil, err
 	}
-	groups, revision, err := c.provider.LoadResourceGroups(ctx)
+	groups, revision, err := c.loadResourceGroups(ctx)
 	if err != nil {
 		c.groupMetaMu.Release(math.MaxInt64)
 		return nil, err
@@ -603,8 +643,27 @@ func (c *ResourceGroupsController) applyResourceGroupSnapshot(snapshot *resource
 	for _, group := range snapshot.groups {
 		c.updateResourceGroupMeta(group, snapshot.revision)
 	}
+	if len(snapshot.deleted) == 0 {
+		return
+	}
+	// Register the default locally, as the ordinary deletion lookup does. A
+	// concurrent cache fill may already contain metadata newer than the snapshot.
+	defaultGroup := snapshot.defaultGroup
+	if gc, ok := c.loadGroupController(defaultResourceGroupName); ok {
+		defaultGroup = gc.getMeta()
+	} else if defaultGroup != nil {
+		gc, err := newGroupCostController(defaultGroup, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+		if err != nil {
+			log.Warn("[resource group controller] create default resource group cost controller for snapshot failed", zap.Error(err))
+			defaultGroup = nil
+		} else {
+			gc.metaRevision = snapshot.revision
+			gc, _ = c.loadOrStoreGroupController(defaultResourceGroupName, gc)
+			defaultGroup = gc.getMeta()
+		}
+	}
 	for _, name := range snapshot.deleted {
-		c.applyResourceGroupTombstone(name, snapshot.defaultGroup, snapshot.revision)
+		c.applyResourceGroupTombstone(name, defaultGroup, snapshot.revision)
 	}
 }
 
@@ -698,7 +757,7 @@ func (c *ResourceGroupsController) shouldUseDegradedResourceGroup(err error) boo
 		return false
 	}
 	causeErr := unwrapGetResourceGroupError(err)
-	if errs.IsLeaderChange(causeErr) {
+	if errs.IsLeaderChange(causeErr) || errs.ErrClientGetMetaStorageClient.Equal(causeErr) {
 		return true
 	}
 	switch status.Code(causeErr) {
