@@ -20,8 +20,6 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/docker/go-units"
-
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/replication_modepb"
@@ -311,10 +309,10 @@ func SetApproximateKvSize(v int64) RegionCreateOption {
 	}
 }
 
-// SetApproximateIAKvSize sets the approximate IA size for the region in MiB.
+// SetApproximateIAKvSize sets the approximate IA size for the region.
 func SetApproximateIAKvSize(v int64) RegionCreateOption {
 	return func(region *RegionInfo) {
-		region.approximateIAKvSize = uint64(v) * units.MiB
+		region.approximateIAKvSize = v
 	}
 }
 

@@ -82,11 +82,14 @@ func (c *opCounter) getCountByKind(kind OpKind) uint64 {
 
 // Controller is used to limit the speed of scheduling.
 type Controller struct {
-	operators sync.Map
-	ctx       context.Context
-	config    config.SharedConfigProvider
-	cluster   *core.BasicCluster
-	hbStreams *hbstream.HeartbeatStreams
+	// operatorsMu coordinates publication and removal with merge cooldowns.
+	// Operator execution and command dispatch do not hold it.
+	operatorsMu syncutil.Mutex
+	operators   sync.Map
+	ctx         context.Context
+	config      config.SharedConfigProvider
+	cluster     *core.BasicCluster
+	hbStreams   *hbstream.HeartbeatStreams
 
 	// fast path, TTLUint64 is safe for concurrent.
 	fastOperators *cache.TTLUint64
@@ -555,33 +558,53 @@ func isHigherPriorityOperator(new, old *Operator) bool {
 	return new.GetPriorityLevel() > old.GetPriorityLevel()
 }
 
+func (oc *Controller) publishOperator(op *Operator) (*Operator, CancelReasonType) {
+	oc.operatorsMu.Lock()
+	defer oc.operatorsMu.Unlock()
+
+	var oldOp *Operator
+	if old, ok := oc.operators.Load(op.RegionID()); ok {
+		oldOp = old.(*Operator)
+		if !isHigherPriorityOperator(op, oldOp) {
+			return oldOp, AlreadyExist
+		}
+		oc.recordMergeTimeout(oldOp)
+	}
+	// Preliminary admission may have passed before a concurrent timeout.
+	// Recheck both regions while publication and timeout removal are serialized.
+	if op.SchedulerKind() != OpAdmin && op.HasRelatedMergeRegion() &&
+		(oc.IsMergeInCooldown(op.RegionID()) || oc.IsMergeInCooldown(op.GetRelatedMergeRegion())) {
+		return oldOp, MergeInCooldown
+	}
+	oc.operators.Store(op.RegionID(), op)
+	return oldOp, ""
+}
+
+// recordMergeTimeout is called with operatorsMu held before a timed-out merge
+// leaves the operator map, including when a higher-priority operator replaces it.
+func (oc *Controller) recordMergeTimeout(op *Operator) {
+	if op.Status() == TIMEOUT && op.HasRelatedMergeRegion() {
+		oc.mergeCooldown.Put(op.RegionID(), nil)
+		oc.mergeCooldown.Put(op.GetRelatedMergeRegion(), nil)
+	}
+}
+
 func (oc *Controller) addOperatorInner(op *Operator) bool {
 	regionID := op.RegionID()
 
-	old, loaded := oc.operators.LoadOrStore(regionID, op)
-	if loaded {
-		// If there is an old operator and it has lower priority, replace it
-		oldOp := old.(*Operator)
-		if !isHigherPriorityOperator(op, oldOp) {
-			log.Debug("operator already exists with higher or equal priority",
-				zap.Uint64("region-id", regionID),
-				zap.Reflect("old", oldOp),
-				zap.Reflect("new", op))
-			_ = op.Cancel(AlreadyExist)
-			oc.buryOperator(op)
-			operatorCounter.WithLabelValues(op.Desc(), "redundant").Inc()
-			return false
-		}
-		// replace old operator
-		if !oc.operators.CompareAndSwap(regionID, oldOp, op) {
-			_ = op.Cancel()
-			oc.buryOperator(op)
-			log.Debug("operator changed during replace, skip this add",
-				zap.Uint64("region-id", regionID),
-				zap.Reflect("old", oldOp),
-				zap.Reflect("new", op))
-			return false
-		}
+	oldOp, reason := oc.publishOperator(op)
+	if reason != "" {
+		log.Debug("cancel add operator",
+			zap.Uint64("region-id", regionID),
+			zap.String("reason", string(reason)),
+			zap.Reflect("old", oldOp),
+			zap.Reflect("new", op))
+		_ = op.Cancel(reason)
+		oc.buryOperator(op)
+		operatorCounter.WithLabelValues(op.Desc(), "redundant").Inc()
+		return false
+	}
+	if oldOp != nil {
 		oc.counts.dec(oldOp.SchedulerKind())
 		oc.ack(oldOp)
 		if oldOp.HasRelatedMergeRegion() {
@@ -689,16 +712,11 @@ func (oc *Controller) RemoveOperators(reasons ...CancelReasonType) {
 
 func (oc *Controller) removeOperatorsWithoutBury() []*Operator {
 	var removed []*Operator
-	oc.operators.Range(func(regionID, value any) bool {
+	oc.operators.Range(func(_, value any) bool {
 		op := value.(*Operator)
-		oc.operators.Delete(regionID)
-		oc.counts.dec(op.SchedulerKind())
-		operatorCounter.WithLabelValues(op.Desc(), "remove").Inc()
-		oc.ack(op)
-		if op.HasRelatedMergeRegion() {
-			oc.removeRelatedMergeOperator(op)
+		if oc.removeOperatorWithoutBury(op) {
+			removed = append(removed, op)
 		}
-		removed = append(removed, op)
 		return true
 	})
 	return removed
@@ -725,12 +743,14 @@ func (oc *Controller) RemoveOperator(op *Operator, reasons ...CancelReasonType) 
 
 func (oc *Controller) removeOperatorWithoutBury(op *Operator) bool {
 	regionID := op.RegionID()
-	if oc.operators.CompareAndDelete(regionID, op) {
-		if op.Status() == TIMEOUT && op.HasRelatedMergeRegion() {
-			oc.mergeCooldown.Put(regionID, nil)
-			oc.mergeCooldown.Put(op.GetRelatedMergeRegion(), nil)
-		}
+	oc.operatorsMu.Lock()
+	removed := oc.operators.CompareAndDelete(regionID, op)
+	if removed {
+		oc.recordMergeTimeout(op)
+	}
+	oc.operatorsMu.Unlock()
 
+	if removed {
 		oc.counts.dec(op.SchedulerKind())
 		operatorCounter.WithLabelValues(op.Desc(), "remove").Inc()
 		oc.ack(op)
@@ -1008,7 +1028,9 @@ func NewTotalOpInfluence(operators []*Operator, cluster *core.BasicCluster) *OpI
 
 // SetOperator is only used for test.
 func (oc *Controller) SetOperator(op *Operator) {
+	oc.operatorsMu.Lock()
 	oc.operators.Store(op.RegionID(), op)
+	oc.operatorsMu.Unlock()
 	oc.counts.inc(op.SchedulerKind())
 }
 

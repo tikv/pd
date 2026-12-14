@@ -945,7 +945,7 @@ func newRegionInfoWithBytes(id uint64, startKey, endKey []byte) *core.RegionInfo
 	)
 }
 
-func (suite *mergeCheckerTestSuite) TestStorageClass() {
+func (suite *mergeCheckerTestSuite) TestMergeIgnoresIAStatistics() {
 	re := suite.Require()
 	suite.cluster.SetSplitMergeInterval(0)
 	for _, sourceIA := range []uint64{0, 1, 1024 * 1024} {
@@ -960,15 +960,11 @@ func (suite *mergeCheckerTestSuite) TestStorageClass() {
 			}, 1)
 			suite.cluster.PutRegion(source)
 			suite.cluster.PutRegion(target)
-			allowed := (sourceIA > 0) == (targetIA > 0)
-			re.Equal(allowed, AllowMerge(suite.cluster, source, target))
-			re.Equal(allowed, AllowMerge(suite.cluster, target, source))
+			// IA byte counts do not identify the configured storage-class policy.
+			re.True(AllowMerge(suite.cluster, source, target))
+			re.True(AllowMerge(suite.cluster, target, source))
 			ops := suite.mc.Check(source)
-			if allowed {
-				re.Len(ops, 2)
-			} else {
-				re.Empty(ops)
-			}
+			re.Len(ops, 2)
 		}
 	}
 }

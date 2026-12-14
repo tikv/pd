@@ -65,7 +65,7 @@ func checkRandomMergeSchedule(re *require.Assertions, enablePlacementRules bool)
 	re.False(mb.IsScheduleAllowed(tc))
 }
 
-func TestRandomMergeStorageClassAndCooldown(t *testing.T) {
+func TestRandomMergeTimeoutCooldown(t *testing.T) {
 	re := require.New(t)
 	cancel, _, tc, oc := prepareSchedulersTest(true)
 	defer cancel()
@@ -80,9 +80,7 @@ func TestRandomMergeStorageClassAndCooldown(t *testing.T) {
 	scheduler.(*randomMergeScheduler).conf.Ranges = []keyutil.KeyRange{{StartKey: []byte("a"), EndKey: []byte("b")}}
 	tc.PutRegion(tc.GetRegion(1).Clone(core.SetApproximateIAKvSize(1)))
 	ops, _ := scheduler.Schedule(tc, false)
-	re.Empty(ops)
-	tc.PutRegion(tc.GetRegion(2).Clone(core.SetApproximateIAKvSize(1)))
-	ops, _ = scheduler.Schedule(tc, false)
+	// IA statistics do not change merge eligibility.
 	re.Len(ops, 2)
 	re.Equal(2, oc.AddWaitingOperator(ops...))
 	ops[0].SetStatusReachTime(operator.STARTED, time.Now().Add(-time.Minute-time.Second))

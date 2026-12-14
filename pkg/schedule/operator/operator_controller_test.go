@@ -1481,3 +1481,83 @@ func TestMergeTimeoutCooldown(t *testing.T) {
 		re.False(oc.IsMergeInCooldown(target.GetID()))
 	})
 }
+
+func TestMergeTimeoutAfterAdmission(t *testing.T) {
+	for _, sourceInCooldown := range []bool{true, false} {
+		t.Run(fmt.Sprintf("source-in-cooldown=%t", sourceInCooldown), func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+			cluster.AddRegionStore(1, 3)
+			streams := hbstream.NewTestHeartbeatStreams(ctx, cluster, false)
+			defer streams.Close()
+			oc := NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), streams)
+			peer := &metapb.Peer{Id: 1, StoreId: 1}
+			source := core.NewRegionInfo(&metapb.Region{Id: 1, StartKey: []byte("a"), EndKey: []byte("b"),
+				RegionEpoch: &metapb.RegionEpoch{}, Peers: []*metapb.Peer{peer}}, peer)
+			target := source.Clone(core.WithNewRegionID(2), core.WithStartKey([]byte("b")), core.WithEndKey([]byte("c")))
+			other := source.Clone(core.WithNewRegionID(3), core.WithStartKey([]byte("c")), core.WithEndKey([]byte("d")))
+			for _, region := range []*core.RegionInfo{source, target, other} {
+				cluster.PutRegion(region)
+			}
+			retrySource := source
+			if !sourceInCooldown {
+				retrySource = other
+			}
+			retry, err := CreateMergeRegionOperator("delayed-merge", cluster, retrySource, target, OpMerge)
+			re.NoError(err)
+			allowed, reason := oc.checkAddOperator(false, retry...)
+			re.True(allowed)
+			re.Empty(reason)
+
+			// Another merge times out after the retry passes preliminary admission.
+			merge, err := CreateMergeRegionOperator("merge-region", cluster, source, target, OpMerge)
+			re.NoError(err)
+			re.True(oc.AddOperator(merge...))
+			merge[0].SetStatusReachTime(STARTED, time.Now().Add(-time.Minute-time.Second))
+			oc.Dispatch(source, DispatchFromNotifierQueue, func(uint64) {})
+			re.True(oc.IsMergeInCooldown(source.GetID()))
+			re.True(oc.IsMergeInCooldown(target.GetID()))
+
+			// Neither a cooled source nor a cooled target may reach command dispatch.
+			re.False(oc.addOperatorInner(retry[0]))
+			re.Equal(CANCELED, retry[0].Status())
+			re.Empty(oc.GetOperators())
+			re.Zero(oc.OperatorCount(OpMerge))
+		})
+	}
+}
+
+func TestMergeTimeoutReplacementCooldown(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+	cluster.AddRegionStore(1, 2)
+	cluster.AddRegionStore(2, 2)
+	streams := hbstream.NewTestHeartbeatStreams(ctx, cluster, false)
+	defer streams.Close()
+	oc := NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), streams)
+	peers := []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}}
+	source := core.NewRegionInfo(&metapb.Region{Id: 1, StartKey: []byte("a"), EndKey: []byte("b"),
+		RegionEpoch: &metapb.RegionEpoch{}, Peers: peers}, peers[0])
+	target := source.Clone(core.WithNewRegionID(2), core.WithStartKey([]byte("b")), core.WithEndKey([]byte("c")))
+	cluster.PutRegion(source)
+	cluster.PutRegion(target)
+	merge, err := CreateMergeRegionOperator("merge-region", cluster, source, target, OpMerge)
+	re.NoError(err)
+	re.True(oc.AddOperator(merge...))
+	merge[0].SetStatusReachTime(STARTED, time.Now().Add(-time.Minute-time.Second))
+	oc.GetOpInfluence(cluster.GetBasicCluster())
+	re.Equal(TIMEOUT, merge[0].Status())
+	re.False(oc.IsMergeInCooldown(source.GetID()))
+
+	// Replacement must preserve the timeout cooldown even without notifier cleanup.
+	urgent := NewTestOperator(source.GetID(), source.GetRegionEpoch(), OpAdmin,
+		TransferLeader{FromStore: 1, ToStore: 2})
+	oc.AddOperator(urgent)
+	re.True(oc.IsMergeInCooldown(source.GetID()))
+	re.True(oc.IsMergeInCooldown(target.GetID()))
+	retry, err := CreateMergeRegionOperator("retry-merge", cluster, source, target, OpMerge)
+	re.NoError(err)
+	re.False(oc.AddOperator(retry...))
+}
