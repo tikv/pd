@@ -172,5 +172,3 @@ pd-ctl gc state keyspace 42
 ```
 
 Check both safe points over subsequent GC cycles. Other barriers or active transactions may still limit progress. Renew the temporary barrier before it expires if protection is still needed.
-
-On older PD versions that cannot return global barriers through `GetGCState`, global `show` and previews report an error. Explicit `--global --execute` operations call the write RPC directly and can still succeed if PD supports it.
