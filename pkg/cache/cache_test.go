@@ -433,6 +433,10 @@ func TestPriorityQueueSamePriority(t *testing.T) {
 	for id := uint64(6); id < 100; id++ {
 		re.False(pq.Put(-1, PriorityQueueItemTest(id)))
 	}
+	// This includes an entry whose ID sorts before the tail entry.
+	re.False(pq.Put(-1, PriorityQueueItemTest(0)))
+	re.Nil(pq.Get(0))
+	re.Equal([]uint64{5, 1, 2, 3, 4}, elemIDs(pq))
 	re.Equal(5, pq.Len())
 	re.Len(pq.items, 5)
 
