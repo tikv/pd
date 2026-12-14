@@ -231,6 +231,7 @@ func TestHotRegionAffinityBucketSplit(t *testing.T) {
 					}
 					re.True(tc.CheckAsync(buckets.NewCheckPeerTask(bucket)))
 					time.Sleep(10 * time.Millisecond)
+					synctest.Wait()
 				}
 				mgr := tc.GetAffinityManager()
 				re.NoError(mgr.CreateAffinityGroups([]affinity.GroupKeyRanges{{

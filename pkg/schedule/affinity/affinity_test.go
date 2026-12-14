@@ -16,9 +16,9 @@ package affinity
 
 import (
 	"fmt"
-	"maps"
 	"testing"
 
+	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -32,18 +32,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Pooled timers cannot cross synctest bubble boundaries.
+	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
-}
-
-func getGroupForTest(re *require.Assertions, m *Manager, id string) *runtimeGroupInfo {
-	m.RLock()
-	defer m.RUnlock()
-	group, ok := m.groups[id]
-	re.True(ok)
-	// Return a cloned runtimeGroupInfo to ensure lock safety.
-	newGroup := *group
-	newGroup.Regions = maps.Clone(group.Regions)
-	return &newGroup
 }
 
 func createGroupForTest(re *require.Assertions, m *Manager, id string, rangeCount int) []keyutil.KeyRange {
@@ -66,14 +57,6 @@ func keyForTest(raw []byte) []byte {
 		return codec.EncodeBytes(append(codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, 1), raw...))
 	}
 	return raw
-}
-
-func testCacheStale(re *require.Assertions, m *Manager, region *core.RegionInfo) {
-	m.RLock()
-	defer m.RUnlock()
-	if cache, ok := m.regions[region.GetID()]; ok {
-		re.NotEqual(cache.affinityVer, cache.groupInfo.AffinityVer)
-	}
 }
 
 // generateRegionForTest generates a test Region from the given information,
