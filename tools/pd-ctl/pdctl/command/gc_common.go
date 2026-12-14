@@ -31,9 +31,30 @@ import (
 )
 
 const (
-	gcStateTimeoutFlag    = "timeout"
-	defaultGCStateTimeout = 30 * time.Second
+	gcTimeoutFlag    = "timeout"
+	defaultGCTimeout = 30 * time.Second
 )
+
+// NewGCCommand groups GC state inspection and barrier management.
+func NewGCCommand() *cobra.Command {
+	return buildGCCommand(newPDGCStateReader, pd.NewClientWithContext)
+}
+
+func buildGCCommand(stateFactory gcStateReaderFactory, barrierFactory pdClientFactory) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:          "gc",
+		Short:        "inspect GC state and manage GC barriers",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		Annotations:  map[string]string{ErrorsToStderrAnnotation: "true"},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return cmd.Help()
+		},
+	}
+	cmd.PersistentFlags().Duration(gcTimeoutFlag, defaultGCTimeout, "timeout for each GC RPC")
+	cmd.AddCommand(buildGCStateCommand(stateFactory), buildGCBarrierCommand(barrierFactory))
+	return cmd
+}
 
 type pdClientFactory func(
 	ctx context.Context,
@@ -81,7 +102,7 @@ func newGCPDClient(cmd *cobra.Command, clientFactory pdClientFactory) (pd.Client
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	timeout, err := getGCStateTimeout(cmd)
+	timeout, err := getGCTimeout(cmd)
 	if err != nil {
 		return nil, err
 	}
@@ -98,8 +119,8 @@ func newGCPDClient(cmd *cobra.Command, clientFactory pdClientFactory) (pd.Client
 	)
 }
 
-func getGCStateTimeout(cmd *cobra.Command) (time.Duration, error) {
-	timeout, err := cmd.Flags().GetDuration(gcStateTimeoutFlag)
+func getGCTimeout(cmd *cobra.Command) (time.Duration, error) {
+	timeout, err := cmd.Flags().GetDuration(gcTimeoutFlag)
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}

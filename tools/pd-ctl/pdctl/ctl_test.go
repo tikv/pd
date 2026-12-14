@@ -26,21 +26,61 @@ import (
 	"github.com/tikv/pd/tools/pd-ctl/pdctl/command"
 )
 
-func TestGCBarrierErrorOutput(t *testing.T) {
-	for _, args := range [][]string{
-		{"gc-barrier", "show", "backup"},
-		{"gc-barrier", "set", "backup", "--global", "--ts", "0"},
-		{"gc-barrier", "delete", "backup", "--unified", "--unknown"},
-	} {
-		t.Run(args[1], func(t *testing.T) {
+func TestGCCommandHelp(t *testing.T) {
+	for _, args := range [][]string{{"gc"}, {"gc", "--help"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			root := GetRootCmd()
 			var stdout, stderr bytes.Buffer
 			root.SetOut(&stdout)
 			root.SetErr(&stderr)
 			root.SetArgs(args)
+			require.True(t, executeCommand(root))
+			require.Empty(t, stderr.String())
+			require.Contains(t, stdout.String(), "pd-ctl gc")
+			require.Contains(t, stdout.String(), "\n  state ")
+			require.Contains(t, stdout.String(), "\n  barrier ")
+			require.Contains(t, stdout.String(), "--timeout")
+			require.NotContains(t, stdout.String(), "--include-expired")
+			require.NotContains(t, stdout.String(), "--execute")
+		})
+	}
+}
+
+func TestGCBarrierHelp(t *testing.T) {
+	root := GetRootCmd()
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetArgs([]string{"gc", "barrier", "--help"})
+	require.NoError(t, root.Execute())
+	require.Contains(t, out.String(), "gc state keyspace <id>")
+	require.Contains(t, out.String(), "gc state all")
+}
+
+func TestGCCommandErrorOutput(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"gc", "unknown"}, "unknown command"},
+		{[]string{"gc", "state", "unknown"}, "unknown command"},
+		{[]string{"gc", "barrier", "unknown"}, "unknown command"},
+		{[]string{"gc", "--timeout", "0s", "state", "all"}, "timeout must be a positive duration"},
+		{[]string{"gc", "state", "keyspace", "invalid"}, "invalid keyspace ID"},
+		{[]string{"gc", "state", "all", "--execute"}, "unknown flag"},
+		{[]string{"gc", "barrier", "show", "backup"}, "specify exactly one"},
+		{[]string{"gc", "barrier", "set", "backup", "--global", "--ts", "0"}, "set requires both"},
+		{[]string{"gc", "barrier", "delete", "backup", "--unified", "--unknown"}, "unknown flag"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			root := GetRootCmd()
+			var stdout, stderr bytes.Buffer
+			root.SetOut(&stdout)
+			root.SetErr(&stderr)
+			root.SetArgs(tc.args)
 			require.False(t, executeCommand(root))
 			require.Empty(t, stdout.String())
-			require.NotEmpty(t, stderr.String())
+			require.Contains(t, stderr.String(), tc.want)
+			require.NotContains(t, stderr.String(), "Usage:")
 		})
 	}
 }

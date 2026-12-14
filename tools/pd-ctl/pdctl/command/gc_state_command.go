@@ -206,7 +206,7 @@ func newKeyspaceGCStateOutput(
 	if includeGlobalGCBarriers {
 		if !state.HasGlobalGCBarriers() {
 			return keyspaceGCStateOutput{}, errors.Errorf(
-				"gc-state keyspace requires a PD server whose GetGCState " +
+				"gc state keyspace requires a PD server whose GetGCState " +
 					"supports global GC barriers; retry with " +
 					"--exclude-global-barriers",
 			)
@@ -280,7 +280,7 @@ func newAllGCStatesOutput(
 	if includeGlobalGCBarriers {
 		if !clusterState.HasGlobalGCBarriers() {
 			return allGCStatesOutput{}, errors.New(
-				"gc-state all response does not include global GC barriers; " +
+				"gc state all response does not include global GC barriers; " +
 					"retry with --exclude-global-barriers",
 			)
 		}
@@ -318,21 +318,17 @@ func getGCStateIncludeGlobalGCBarriers(
 	return !excludeGlobalGCBarriers, nil
 }
 
-// NewGCStateCommand returns the read-only GC state command.
-func NewGCStateCommand() *cobra.Command {
-	return buildGCStateCommand(newPDGCStateReader)
-}
-
 func buildGCStateCommand(factory gcStateReaderFactory) *cobra.Command {
 	command := &cobra.Command{
-		Use:   "gc-state",
+		Use:   "state",
 		Short: "show keyspace and cluster-wide GC state",
 		Long: "Show effective per-keyspace GC safe points and local and global " +
 			"barriers. Expired barriers awaiting lazy deletion are hidden by " +
 			"default; use --include-expired to include zero-TTL barriers returned " +
 			"by PD. Use keyspace for one effective GC scope or all for every " +
 			"effective GC scope.",
-		Args: cobra.NoArgs,
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return cmd.Help()
 		},
@@ -346,11 +342,6 @@ func buildGCStateCommand(factory gcStateReaderFactory) *cobra.Command {
 		gcStateExcludeGlobalBarriersFlag,
 		false,
 		"exclude global GC barriers from the PD request and JSON output",
-	)
-	command.PersistentFlags().Duration(
-		gcStateTimeoutFlag,
-		defaultGCStateTimeout,
-		"timeout for GC state RPCs",
 	)
 	command.AddCommand(
 		newGCStateKeyspaceCommand(factory),
@@ -366,17 +357,18 @@ func newGCStateKeyspaceCommand(factory gcStateReaderFactory) *cobra.Command {
 		Short: "show one keyspace's effective GC state",
 		Long: "Show one keyspace's effective GC safe points and local and global barriers. " +
 			"Use --exclude-global-barriers to omit cluster-wide barriers. " +
-			"Use gc-state all to inspect every effective GC scope. " +
+			"Use gc state all to inspect every effective GC scope. " +
 			"The decimal NullKeyspace ID is " + nullKeyspaceID + ".",
-		Example: "  pd-ctl gc-state keyspace 42\n" +
-			"  pd-ctl gc-state keyspace " + nullKeyspaceID,
-		Args: cobra.ExactArgs(1),
+		Example: "  pd-ctl gc state keyspace 42\n" +
+			"  pd-ctl gc state keyspace " + nullKeyspaceID,
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			keyspaceID, err := parseGCStateKeyspaceID(args[0])
 			if err != nil {
 				return err
 			}
-			timeout, err := getGCStateTimeout(cmd)
+			timeout, err := getGCTimeout(cmd)
 			if err != nil {
 				return err
 			}
@@ -403,12 +395,12 @@ func newGCStateKeyspaceCommand(factory gcStateReaderFactory) *cobra.Command {
 				switch status.Code(err) {
 				case codes.DeadlineExceeded:
 					return errors.Annotatef(err,
-						"gc-state keyspace timed out after %s; "+
+						"gc state keyspace timed out after %s; "+
 							"retry with a longer --%s",
-						timeout, gcStateTimeoutFlag)
+						timeout, gcTimeoutFlag)
 				case codes.Unimplemented:
 					return errors.Annotate(err,
-						"gc-state requires a PD server that supports GetGCState")
+						"gc state requires a PD server that supports GetGCState")
 				}
 				return errors.Annotatef(err,
 					"failed to get GC state for keyspace %d", keyspaceID)
@@ -434,11 +426,12 @@ func newGCStateAllCommand(factory gcStateReaderFactory) *cobra.Command {
 		Long: "Show all effective GC scopes and local barriers, with global " +
 			"barriers once at the top level. Use --exclude-global-barriers to " +
 			"omit cluster-wide barriers.",
-		Example: "  pd-ctl gc-state all\n" +
-			"  pd-ctl gc-state all --timeout 2m",
-		Args: cobra.NoArgs,
+		Example: "  pd-ctl gc state all\n" +
+			"  pd-ctl gc state all --timeout 2m",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			timeout, err := getGCStateTimeout(cmd)
+			timeout, err := getGCTimeout(cmd)
 			if err != nil {
 				return err
 			}
@@ -464,12 +457,12 @@ func newGCStateAllCommand(factory gcStateReaderFactory) *cobra.Command {
 				switch status.Code(err) {
 				case codes.DeadlineExceeded:
 					return errors.Annotatef(err,
-						"gc-state all timed out after %s; "+
+						"gc state all timed out after %s; "+
 							"retry with a longer --%s",
-						timeout, gcStateTimeoutFlag)
+						timeout, gcTimeoutFlag)
 				case codes.Unimplemented:
 					return errors.Annotate(err,
-						"gc-state all requires a PD server that supports "+
+						"gc state all requires a PD server that supports "+
 							"GetAllKeyspacesGCStates")
 				}
 				return errors.Annotate(err, "failed to get all keyspaces GC states")
