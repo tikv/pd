@@ -885,6 +885,6 @@ func TestGCStateCommandReturnsOutputError(t *testing.T) {
 	err := runGCState(failingWriter{}, func(*cobra.Command) (gcStateReader, error) {
 		return reader, nil
 	}, "keyspace", "42")
-	require.ErrorContains(t, err, "failed to write GC state JSON")
+	require.ErrorContains(t, err, "failed to write JSON output")
 	require.True(t, reader.closed)
 }
