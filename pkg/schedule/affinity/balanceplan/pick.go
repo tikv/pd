@@ -369,7 +369,8 @@ func (pk *picker) finish(res *[2][]choice) {
 // domains are handled one after another.
 func (p *planner) partition(r *Rule, stores []int, level int) [][]int {
 	sc := &p.parts[level]
-	sorted := append(sc.sorted[:0], stores...)
+	sorted := sc.sorted[:0]
+	sorted = append(sorted, stores...)
 	if level == r.level && r.domainOf != nil && len(stores) > r.domains {
 		start := slices.Grow(sc.start[:0], r.domains+1)[:r.domains+1]
 		clear(start)

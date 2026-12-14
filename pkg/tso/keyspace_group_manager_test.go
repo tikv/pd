@@ -1561,7 +1561,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoint
 				resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI("/1/split")
 				re.NoError(err)
 				re.NotNil(resp)
-				re.NoError(resp.Body.Close())
+				defer func() { re.NoError(resp.Body.Close()) }()
 			},
 			wantURLs: []string{
 				"http://127.0.0.1:2379" + keyspaceGroupsAPIPrefix + "/1/split",
@@ -1583,8 +1583,8 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoint
 				resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI("/1/split")
 				re.NoError(err)
 				re.NotNil(resp)
+				defer func() { re.NoError(resp.Body.Close()) }()
 				re.Equal(http.StatusOK, resp.StatusCode)
-				re.NoError(resp.Body.Close())
 			},
 			wantURLs: []string{
 				"http://127.0.0.1:2379" + keyspaceGroupsAPIPrefix + "/1/split",
@@ -1606,8 +1606,8 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoint
 				resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI("/1/split")
 				re.NoError(err)
 				re.NotNil(resp)
+				defer func() { re.NoError(resp.Body.Close()) }()
 				re.Equal(http.StatusServiceUnavailable, resp.StatusCode)
-				re.NoError(resp.Body.Close())
 			},
 			wantURLs: []string{
 				"http://127.0.0.1:2379" + keyspaceGroupsAPIPrefix + "/1/split",
@@ -1794,7 +1794,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoint
 				resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI("/1/split")
 				re.NoError(err)
 				re.NotNil(resp)
-				re.NoError(resp.Body.Close())
+				defer func() { re.NoError(resp.Body.Close()) }()
 			},
 			wantURLs: []string{
 				"http://127.0.0.1:2379" + keyspaceGroupsAPIPrefix + "/1/split",

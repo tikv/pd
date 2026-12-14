@@ -26,6 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/coreos/go-semver/semver"
 	"github.com/docker/go-units"
 	"github.com/gogo/protobuf/proto"
@@ -375,24 +377,26 @@ func TestConcurrencyGetPutConfig(t *testing.T) {
 	re.Len(region.GetPeers(), 1)
 	peer := region.GetPeers()[0]
 
-	wg := &sync.WaitGroup{}
+	var workers errgroup.Group
 	for i := range 10 {
-		wg.Go(func() {
+		workers.Go(func() error {
 			for j := range 100 {
 				storeID := peer.GetStoreId()
 				client, conn, err := testutil.NewGRPCClient(ctx, leaderServer.GetAddr())
-				if !as.NoError(err) {
-					return
+				if err != nil {
+					return err
 				}
 				defer conn.Close()
 				resp, err := client.GetStore(context.Background(), &pdpb.GetStoreRequest{
 					Header:  testutil.NewRequestHeader(clusterID),
 					StoreId: storeID,
 				})
-				if !as.NoError(err) ||
-					!as.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType()) ||
+				if err != nil {
+					return err
+				}
+				if !as.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType()) ||
 					!as.Equal(storeID, resp.GetStore().GetId()) {
-					return
+					return nil
 				}
 				store := resp.GetStore()
 				store.Address = "mock://tikv-1:1"
@@ -403,13 +407,14 @@ func TestConcurrencyGetPutConfig(t *testing.T) {
 					},
 				}
 				_, err = putStore(grpcPDClient, clusterID, store)
-				if !as.NoError(err) {
-					return
+				if err != nil {
+					return err
 				}
 			}
+			return nil
 		})
 	}
-	wg.Wait()
+	re.NoError(workers.Wait())
 }
 
 func TestGetPutConfig(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1113,10 +1114,11 @@ func (suite *scheduleTestSuite) checkBalanceRangeAPI(cluster *tests.TestCluster)
 }
 
 func testLeaderSchedulerStoreConfig(re *require.Assertions, leaderAddr, name string, initialStore, addedStore uint64) {
+	initialKey, addedKey := strconv.FormatUint(initialStore, 10), strconv.FormatUint(addedStore, 10)
 	resp := make(map[string]any)
 	listURL := fmt.Sprintf("%s%s/%s/list", leaderAddr, server.SchedulerConfigHandlerPath, name)
 	expectedMap := make(map[string]any)
-	expectedMap[fmt.Sprint(initialStore)] = []any{map[string]any{"end-key": "", "start-key": ""}}
+	expectedMap[initialKey] = []any{map[string]any{"end-key": "", "start-key": ""}}
 	testutil.Eventually(re, func() bool {
 		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
 		return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
@@ -1128,16 +1130,16 @@ func testLeaderSchedulerStoreConfig(re *require.Assertions, leaderAddr, name str
 	body, err := json.Marshal(input)
 	re.NoError(err)
 	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, updateURL, body, testutil.StatusOK(re)))
-	expectedMap[fmt.Sprint(addedStore)] = []any{map[string]any{"end-key": "", "start-key": ""}}
+	expectedMap[addedKey] = []any{map[string]any{"end-key": "", "start-key": ""}}
 	resp = make(map[string]any)
 	testutil.Eventually(re, func() bool {
 		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
 		return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
 	})
-	deleteURL := fmt.Sprintf("%s%s/%s/delete/%s", leaderAddr, server.SchedulerConfigHandlerPath, name, fmt.Sprint(addedStore))
+	deleteURL := fmt.Sprintf("%s%s/%s/delete/%s", leaderAddr, server.SchedulerConfigHandlerPath, name, addedKey)
 	err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.StatusOK(re))
 	re.NoError(err)
-	delete(expectedMap, fmt.Sprint(addedStore))
+	delete(expectedMap, addedKey)
 	resp = make(map[string]any)
 	testutil.Eventually(re, func() bool {
 		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))

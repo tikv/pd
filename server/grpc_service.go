@@ -1812,7 +1812,7 @@ func (s *GrpcServer) AskBatchSplit(ctx context.Context, request *pdpb.AskBatchSp
 
 // ReportSplit implements gRPC PDServer.
 func (s *GrpcServer) ReportSplit(ctx context.Context, req *pdpb.ReportSplitRequest) (*pdpb.ReportSplitResponse, error) {
-	return handleSplitReport(s, ctx, req, func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+	return handleSplitReport(ctx, s, req, func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(conn).ReportSplit(ctx, req)
 	}, func(rc *cluster.RaftCluster) error {
 		_, err := rc.HandleReportSplit(req)
@@ -1824,7 +1824,7 @@ func (s *GrpcServer) ReportSplit(ctx context.Context, req *pdpb.ReportSplitReque
 
 // ReportBatchSplit implements gRPC PDServer.
 func (s *GrpcServer) ReportBatchSplit(ctx context.Context, req *pdpb.ReportBatchSplitRequest) (*pdpb.ReportBatchSplitResponse, error) {
-	return handleSplitReport(s, ctx, req, func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+	return handleSplitReport(ctx, s, req, func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(conn).ReportBatchSplit(ctx, req)
 	}, func(rc *cluster.RaftCluster) error {
 		_, err := rc.HandleBatchReportSplit(req)
@@ -1834,7 +1834,7 @@ func (s *GrpcServer) ReportBatchSplit(ctx context.Context, req *pdpb.ReportBatch
 	})
 }
 
-func handleSplitReport[T any](s *GrpcServer, ctx context.Context, req request, forward forwardFn, report func(*cluster.RaftCluster) error, response func(*pdpb.ResponseHeader) *T) (*T, error) {
+func handleSplitReport[T any](ctx context.Context, s *GrpcServer, req request, forward forwardFn, report func(*cluster.RaftCluster) error, response func(*pdpb.ResponseHeader) *T) (*T, error) {
 	done, err := s.rateLimitCheck()
 	if err != nil {
 		return nil, err
