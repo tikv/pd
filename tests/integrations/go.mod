@@ -1,10 +1,6 @@
 module github.com/tikv/pd/tests/integrations
 
-<<<<<<< HEAD
-go 1.25.12
-=======
 go 1.27.3
->>>>>>> 6f57b959b1 (*: upgrade Go to 1.27.3 (#11363))
 
 replace (
 	github.com/tikv/pd => ../../
@@ -170,11 +166,7 @@ require (
 	github.com/pingcap/errcode v0.3.0 // indirect
 	github.com/pingcap/metering_sdk v0.0.0-20260814062708-9e3b68cd9adf // indirect
 	github.com/pingcap/sysutil v1.0.1-0.20230407040306-fb007c5aff21 // indirect
-<<<<<<< HEAD
-	github.com/pingcap/tidb-dashboard v0.0.0-20260316045729-aa6178a60657 // indirect
-=======
 	github.com/pingcap/tidb-dashboard v0.0.0-20261026035210-a2c7919bad2a // indirect
->>>>>>> 6f57b959b1 (*: upgrade Go to 1.27.3 (#11363))
 	github.com/pingcap/tipb v0.0.0-20220718022156-3e2483c20a9e // indirect
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c // indirect
 	github.com/pkg/errors v0.9.1 // indirect
@@ -241,19 +233,11 @@ require (
 	golang.org/x/mod v0.42.0 // indirect
 	golang.org/x/net v0.61.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
-<<<<<<< HEAD
-	golang.org/x/sync v0.21.0 // indirect
-	golang.org/x/sys v0.46.0 // indirect
-	golang.org/x/text v0.39.0 // indirect
-	golang.org/x/time v0.5.0 // indirect
-	golang.org/x/tools v0.47.0 // indirect
-=======
 	golang.org/x/sync v0.24.0 // indirect
 	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
-	golang.org/x/time v0.12.0 // indirect
+	golang.org/x/time v0.5.0 // indirect
 	golang.org/x/tools v0.52.0 // indirect
->>>>>>> 6f57b959b1 (*: upgrade Go to 1.27.3 (#11363))
 	google.golang.org/genproto v0.0.0-20240401170217-c3f982113cda // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260414002931-afd174a4e478 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
