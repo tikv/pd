@@ -16,12 +16,14 @@ package realcluster
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,10 +50,10 @@ func TestRelativeTiUPHome(t *testing.T) {
 	// TiUP gets the same path although it runs in another directory.
 	originTiUPBin, originLogDir := tiupBin, playgroundLogDir
 	defer func() { tiupBin, playgroundLogDir = originTiUPBin, originLogDir }()
-	script := filepath.Join(logDir, "tiup.sh")
-	re.NoError(os.WriteFile(script, []byte(`printf %s "$TIUP_HOME"`), 0600))
-	tiupBin, playgroundLogDir = "sh "+script, logDir
-	c.runPlayground(t.TempDir(), nil)
+	// Relative paths keep the shell command valid when TMPDIR contains spaces.
+	re.NoError(os.WriteFile(filepath.Join(logDir, "tiup.sh"), []byte(`printf %s "$TIUP_HOME"`), 0600))
+	tiupBin, playgroundLogDir = "sh ./tiup.sh", "."
+	c.runPlayground(logDir, nil)
 	re.Eventually(func() bool {
 		received, err := os.ReadFile(filepath.Join(logDir, c.tag+".log"))
 		return err == nil && string(received) == home
@@ -70,10 +72,22 @@ func TestCheckReady(t *testing.T) {
 		re.NoError(err)
 		re.NoError(os.WriteFile(c.portFile(), []byte(port), 0600))
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	var status atomic.Int32
+	status.Store(http.StatusOK)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ CommandType string }
+		if r.Method != http.MethodPost || r.URL.Path != "/command" ||
+			json.NewDecoder(r.Body).Decode(&body) != nil || body.CommandType != "display" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(int(status.Load()))
+	}))
 	defer server.Close()
 	writePort(server.Listener.Addr())
 	re.NoError(c.checkReady(context.Background()))
+	status.Store(http.StatusInternalServerError)
+	re.Error(c.checkReady(context.Background()))
 
 	// The server accepts the connection but never responds.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
