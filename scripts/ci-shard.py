@@ -195,6 +195,8 @@ class NativeJSONCapture:
         self.limit = limit
         self.stream = None
         self.size = 0
+        # Buffered-write cap accounting is not the final on-disk artifact size.
+        self.file_size = None
         self.error = None
         self.test_exit = None
         self.interrupted = None
@@ -214,7 +216,7 @@ class NativeJSONCapture:
         status = {
             "version": 1, "module": self.module,
             "state": "complete" if self.test_exit is not None and self.test_exit >= 0 and not self.error and not self.interrupted else "incomplete",
-            "test_exit": self.test_exit, "bytes": self.size,
+            "test_exit": self.test_exit, "bytes": self.file_size,
             "error": self.error or ("interrupted by signal " + str(self.interrupted) if self.interrupted else None),
         }
         temporary = None
@@ -240,15 +242,15 @@ class NativeJSONCapture:
             try:
                 Path(self.directory).mkdir(parents=True, exist_ok=True)
                 self.stream = open(Path(self.directory) / (self.module + ".jsonl"), "xb")
+                self.file_size = 0
             except OSError as error:
                 self.fail("capture open failed: " + str(error))
             self.status()
         return self
 
-    def write(self, line):
+    def write(self, raw):
         if self.stream is None or self.error:
             return
-        raw = line.encode("utf-8")
         try:
             if self.size + len(raw) > self.limit:
                 raise OSError("per-module capture limit exceeded")
@@ -263,6 +265,11 @@ class NativeJSONCapture:
                 self.stream.close()
             except OSError as error:
                 self.fail("capture close failed: " + str(error))
+            try:
+                self.file_size = (Path(self.directory) / (self.module + ".jsonl")).stat().st_size
+            except OSError as error:
+                self.file_size = None
+                self.fail("capture size unavailable: " + str(error))
         self.status()
 
 
@@ -292,42 +299,44 @@ def run_native_tests(command, directory, environment):
         try:
             for signum in handlers:
                 signal.signal(signum, forward_signal)
-            with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE, encoding="utf-8") as process:
+            with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE) as process:
                 if pending_signal is not None:
                     forward_signal(pending_signal, None)
                     pending_signal = None
-                for line in process.stdout:
-                    capture.write(line)
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        print(line, end="", flush=True)
-                        continue
-                    package, test = event.get("Package", ""), event.get("Test", "")
-                    key = (package, test.split("/", 1)[0])
-                    message = event.get("Output", "")
-                    if message:
-                        if test and not streaming:
-                            if buffered + len(message.encode("utf-8")) > OUTPUT_LIMIT:
-                                for messages in output.values():
-                                    print("".join(messages), end="", flush=True)
-                                output.clear()
-                                buffered = 0
-                                streaming = True
-                            else:
-                                output[key].append(message)
-                                buffered += len(message.encode("utf-8"))
-                        if not test and "(cached)" in message:
-                            cached.add(package)
-                        if not test or streaming:
-                            print(message, end="", flush=True)
-                    if test and "/" not in test and event.get("Action") in ("pass", "fail", "skip"):
-                        messages = output.pop(key, [])
-                        buffered -= sum(len(message.encode("utf-8")) for message in messages)
-                        if event["Action"] == "fail":
-                            print("".join(messages), end="", flush=True)
-                        if event["Action"] == "pass":
-                            timings.append((event.get("Elapsed", 0), package, test))
+                for raw in process.stdout:
+                    capture.write(raw)
+                    # Preserve original bytes while retaining universal-newline text behavior.
+                    for line in io.StringIO(raw.decode("utf-8"), newline=None):
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            print(line, end="", flush=True)
+                            continue
+                        package, test = event.get("Package", ""), event.get("Test", "")
+                        key = (package, test.split("/", 1)[0])
+                        message = event.get("Output", "")
+                        if message:
+                            if test and not streaming:
+                                if buffered + len(message.encode("utf-8")) > OUTPUT_LIMIT:
+                                    for messages in output.values():
+                                        print("".join(messages), end="", flush=True)
+                                    output.clear()
+                                    buffered = 0
+                                    streaming = True
+                                else:
+                                    output[key].append(message)
+                                    buffered += len(message.encode("utf-8"))
+                            if not test and "(cached)" in message:
+                                cached.add(package)
+                            if not test or streaming:
+                                print(message, end="", flush=True)
+                        if test and "/" not in test and event.get("Action") in ("pass", "fail", "skip"):
+                            messages = output.pop(key, [])
+                            buffered -= sum(len(message.encode("utf-8")) for message in messages)
+                            if event["Action"] == "fail":
+                                print("".join(messages), end="", flush=True)
+                            if event["Action"] == "pass":
+                                timings.append((event.get("Elapsed", 0), package, test))
                 returncode = process.wait()
                 capture.test_exit = returncode
         finally:
@@ -507,5 +516,5 @@ def main():
 
 if __name__ == "__main__":
     # Native Go output and profile descriptions must not depend on the locale.
-    sys.stdout = io.TextIOWrapper(sys.stdout.detach(), encoding="utf-8")
+    sys.stdout = io.TextIOWrapper(sys.stdout.detach(), encoding="utf-8", errors="backslashreplace")
     raise SystemExit(main())
