@@ -45,7 +45,7 @@ import (
 const maxPendingListLen = 100000
 
 // errWaitForPendingPeer tells fixRulePeer that a learner is not promoted
-// until a pending peer catches up. See pickOrphanToSwap.
+// until a pending peer catches up. See orphansToSwap.
 var errWaitForPendingPeer = errors.New("wait for the pending peer to replace the orphan peer")
 
 var errNoJointStep = errors.New("the swap has no joint consensus step")
@@ -308,28 +308,17 @@ func (c *RuleChecker) addRulePeerWithOptions(region *core.RegionInfo, fit *place
 // See https://github.com/tikv/pd/issues/11790.
 //
 // It returns nil, and the caller falls back to adding the peer, when
-// pickOrphanToSwap finds no orphan voter to swap. When wait is true the caller
-// adds nothing yet and the swap is retried on a later check.
+// orphansToSwap finds no orphan voter to swap or no swap can be built. When
+// wait is true the caller adds nothing yet and the swap is retried on a later
+// check.
 func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, newPeer *metapb.Peer) (op *operator.Operator, wait bool) {
 	if !core.IsVoter(newPeer) || core.IsWitness(newPeer) {
 		return nil, false
 	}
-	orphan, wait := c.pickOrphanToSwap(region, fit, rf, newPeer.GetStoreId())
-	if orphan == nil {
-		return nil, wait
-	}
-	op, err := operator.CreateMovePeerOperator("replace-orphan-rule-peer", c.cluster, region, operator.OpReplica, orphan.GetStoreId(), newPeer)
-	if err == nil && !hasJointStep(op) {
-		err = errNoJointStep
-	}
-	if err != nil {
-		log.Debug("fail to replace orphan peer with rule peer, fall back to add rule peer",
-			zap.Uint64("region-id", region.GetID()), zap.Uint64("orphan-store-id", orphan.GetStoreId()),
-			zap.Uint64("target-store-id", newPeer.GetStoreId()), errs.ZapError(err))
-		return nil, false
-	}
-	op.SetPriorityLevel(constant.High)
-	return op, false
+	orphans, wait := c.orphansToSwap(region, fit, rf, newPeer.GetStoreId())
+	return buildSwap(region, orphans, newPeer.GetStoreId(), func(orphan *metapb.Peer) (*operator.Operator, error) {
+		return operator.CreateMovePeerOperator("replace-orphan-rule-peer", c.cluster, region, operator.OpReplica, orphan.GetStoreId(), newPeer)
+	}), wait
 }
 
 // promoteLearnerReplacingOrphan promotes learner, which rf wants as a voter,
@@ -337,32 +326,67 @@ func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *pl
 // replace-orphan-rule-peer operator that was lost after its learner caught up,
 // for example when the scheduling leader restarts: promoting the learner on
 // its own would add the extra voter that the swap avoids. It returns nil, and
-// the caller falls back to promoting the learner, when pickOrphanToSwap finds
-// no orphan voter to swap. When wait is true the caller does not promote the
-// learner yet and the swap is retried on a later check.
+// the caller falls back to promoting the learner, when orphansToSwap finds no
+// orphan voter to swap or no swap can be built. When wait is true the caller
+// does not promote the learner yet and the swap is retried on a later check.
 func (c *RuleChecker) promoteLearnerReplacingOrphan(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, learner *metapb.Peer) (op *operator.Operator, wait bool) {
 	if core.IsWitness(learner) {
 		return nil, false
 	}
-	orphan, wait := c.pickOrphanToSwap(region, fit, rf, learner.GetStoreId())
-	if orphan == nil {
-		return nil, wait
+	orphans, wait := c.orphansToSwap(region, fit, rf, learner.GetStoreId())
+	return buildSwap(region, orphans, learner.GetStoreId(), func(orphan *metapb.Peer) (*operator.Operator, error) {
+		return operator.NewBuilder("replace-orphan-with-learner", c.cluster, region).
+			PromoteLearner(learner.GetStoreId()).
+			RemovePeer(orphan.GetStoreId()).
+			Build(operator.OpReplica)
+	}), wait
+}
+
+// resumeOrphanSwap returns the joint change that promotes a learner, which a
+// rule wants as a voter, and removes an orphan voter, if there is one. It runs
+// before fixOrphanPeers removes a healthy orphan: when a replace-orphan-rule-peer
+// operator is lost after its learner caught up, the learner counts as an extra
+// peer, and removing one orphan first would leave the region with fewer voters
+// than the swap keeps. wait reports that such a swap waits for a pending peer.
+func (c *RuleChecker) resumeOrphanSwap(region *core.RegionInfo, fit *placement.RegionFit) (op *operator.Operator, wait bool) {
+	for _, rf := range fit.RuleFits {
+		if rf.Rule.Role == placement.Learner {
+			continue
+		}
+		for _, p := range rf.PeersWithDifferentRole {
+			if !core.IsLearner(p) {
+				continue
+			}
+			op, w := c.promoteLearnerReplacingOrphan(region, fit, rf, p)
+			if op != nil {
+				return op, false
+			}
+			wait = wait || w
+		}
 	}
-	op, err := operator.NewBuilder("replace-orphan-with-learner", c.cluster, region).
-		PromoteLearner(learner.GetStoreId()).
-		RemovePeer(orphan.GetStoreId()).
-		Build(operator.OpReplica)
-	if err == nil && !hasJointStep(op) {
-		err = errNoJointStep
+	return nil, wait
+}
+
+// buildSwap builds a swap with each orphan in turn and returns the first one
+// that has a joint consensus step. The builder can reject a swap for one orphan
+// but not another, for example when the orphan is the leader and no other peer
+// can take the leadership.
+func buildSwap(region *core.RegionInfo, orphans []*metapb.Peer, targetStoreID uint64, build func(orphan *metapb.Peer) (*operator.Operator, error)) *operator.Operator {
+	for _, orphan := range orphans {
+		op, err := build(orphan)
+		if err == nil && !hasJointStep(op) {
+			err = errNoJointStep
+		}
+		if err != nil {
+			log.Debug("fail to swap orphan peer",
+				zap.Uint64("region-id", region.GetID()), zap.Uint64("orphan-store-id", orphan.GetStoreId()),
+				zap.Uint64("target-store-id", targetStoreID), errs.ZapError(err))
+			continue
+		}
+		op.SetPriorityLevel(constant.High)
+		return op
 	}
-	if err != nil {
-		log.Debug("fail to replace orphan peer with learner, fall back to promote learner",
-			zap.Uint64("region-id", region.GetID()), zap.Uint64("orphan-store-id", orphan.GetStoreId()),
-			zap.Uint64("learner-store-id", learner.GetStoreId()), errs.ZapError(err))
-		return nil, false
-	}
-	op.SetPriorityLevel(constant.High)
-	return op, false
+	return nil
 }
 
 // hasJointStep reports whether op makes its changes in a joint consensus step.
@@ -378,29 +402,29 @@ func hasJointStep(op *operator.Operator) bool {
 	return false
 }
 
-// pickOrphanToSwap returns the orphan voter to remove in the same joint change
-// that makes targetStoreID a voter for rf, or nil to make it a voter on its
-// own. targetStoreID is either a store without a peer of the region or the
-// store of a learner of rf.
+// orphansToSwap returns the orphan voters that can be removed in the same
+// joint change that makes targetStoreID a voter for rf, best first, or nil to
+// make it a voter on its own. targetStoreID is either a store without a peer
+// of the region or the store of a learner of rf.
 //
 // It only picks an orphan that fixOrphanPeers would remove anyway once rf is
-// satisfied: every other rule must already be satisfied, and no peer of the
-// region may be down, pending or on a disconnected store. Otherwise orphan
-// peers are kept as extra replicas (see fixOrphanPeers). It also returns nil
-// when the region is short of peers and the extra voter keeps fault
-// tolerance, so the region grows first, when joint consensus is unavailable,
-// because without it no order of single changes avoids both the extra voter
-// and a two-voter configuration, or when no orphan voter can be swapped
-// without weakening fault tolerance.
+// satisfied: every other rule must already be satisfied, no peer of the
+// region may be down or on a disconnected store, and no voter and not the
+// target may be pending. Otherwise orphan peers are kept as extra replicas
+// (see fixOrphanPeers). It also returns nil when the region is short of peers
+// and the extra voter keeps fault tolerance, so the region grows first, when
+// joint consensus is unavailable, because without it no order of single
+// changes avoids both the extra voter and a two-voter configuration, or when
+// no orphan voter can be swapped without weakening fault tolerance.
 //
-// wait reports that the swap is only blocked by a pending peer, and that
-// making the target a voter on its own would weaken fault tolerance. The
-// caller then does nothing, and a later check swaps once the peer catches up,
-// instead of adding the extra voter that the swap avoids. A down peer or a
+// wait reports that the swap is only blocked by a pending voter or target,
+// and that making the target a voter on its own would weaken fault tolerance.
+// The caller then does nothing, and a later check swaps once the peer catches
+// up, instead of adding the extra voter that the swap avoids. A down peer or a
 // disconnected store may never recover, and fixOrphanPeers does not remove a
 // sole down orphan while rf is unsatisfied, so the caller does not wait for
 // them and makes the target a voter on its own.
-func (c *RuleChecker) pickOrphanToSwap(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, targetStoreID uint64) (orphan *metapb.Peer, wait bool) {
+func (c *RuleChecker) orphansToSwap(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, targetStoreID uint64) (orphans []*metapb.Peer, wait bool) {
 	if len(fit.OrphanPeers) == 0 {
 		return nil, false
 	}
@@ -473,23 +497,31 @@ func (c *RuleChecker) pickOrphanToSwap(region *core.RegionInfo, fit *placement.R
 	if len(candidates) == 0 {
 		return nil, false
 	}
-	if len(region.GetPendingPeers()) > 0 {
-		return nil, !extraVoterKeepsFaultTolerance
+	// A pending learner of another rule does not take part in the quorum, so
+	// only a pending voter or a pending target blocks the swap.
+	for _, p := range region.GetPendingPeers() {
+		if core.IsVoter(p) || p.GetStoreId() == targetStoreID {
+			return nil, !extraVoterKeepsFaultTolerance
+		}
 	}
 	slices.SortStableFunc(candidates, func(a, b candidate) int { return b.shared - a.shared })
 	// The operator controller rejects the whole swap, before it sends the
 	// snapshot, while the orphan's store is out of remove-peer budget. Use
-	// another safe orphan instead, or make the target a voter on its own if
-	// that keeps fault tolerance, so the region does not wait for that store.
+	// the other safe orphans instead, or make the target a voter on its own
+	// if that keeps fault tolerance, so the region does not wait for that
+	// store.
 	for _, cand := range candidates {
 		if removePeerWithinStoreLimit(region, stores[cand.peer.GetStoreId()]) {
-			return cand.peer, false
+			orphans = append(orphans, cand.peer)
 		}
 	}
-	if extraVoterKeepsFaultTolerance {
-		return nil, false
+	if len(orphans) > 0 || extraVoterKeepsFaultTolerance {
+		return orphans, false
 	}
-	return candidates[0].peer, false
+	for _, cand := range candidates {
+		orphans = append(orphans, cand.peer)
+	}
+	return orphans, false
 }
 
 // removePeerWithinStoreLimit reports whether s has the remove-peer budget to
@@ -879,6 +911,15 @@ func (c *RuleChecker) fixOrphanPeers(region *core.RegionInfo, fit *placement.Reg
 			}
 			// The healthy orphan peer can be removed to keep the high availability only if the peer count is greater than the rule requirement.
 			if hasHealthPeer && extra > 0 {
+				// A caught-up learner that replaces an orphan voter can
+				// count as the extra peer. Promote it in a joint change
+				// instead, so the region keeps its voters.
+				if op, wait := c.resumeOrphanSwap(region, fit); op != nil || wait {
+					if op != nil {
+						ruleCheckerReplaceOrphanWithRulePeerCounter.Inc()
+					}
+					return op, nil
+				}
 				// there already exists a healthy orphan peer, so we can remove other orphan Peers.
 				ruleCheckerRemoveOrphanPeerCounter.Inc()
 				// if there exists a disconnected orphan peer, we will pick it to remove firstly.
