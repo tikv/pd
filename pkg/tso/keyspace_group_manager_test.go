@@ -1341,10 +1341,6 @@ func (suite *keyspaceGroupManagerTestSuite) TestPrimaryPriorityChange() {
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	checkTSO(ctx, re, &wg, mgr1, ids)
-	defer func() {
-		cancel()
-		wg.Wait()
-	}()
 
 	// Create the Second TSO server.
 	cfg2.Name = "tso2"
@@ -1357,10 +1353,9 @@ func (suite *keyspaceGroupManagerTestSuite) TestPrimaryPriorityChange() {
 	// All primaries should eventually move to the second TSO server because of the higher priority.
 	waitForPrimariesServing(re, []*KeyspaceGroupManager{mgr2, mgr2, mgr2}, ids)
 
-	// Withdraw before releasing primaries so the priority checker cannot move
-	// them back to the closing server.
-	re.NoError(suite.deregisterTSOServer(svcAddr2))
+	// Shutdown the second TSO server.
 	mgr2.Close()
+	re.NoError(suite.deregisterTSOServer(svcAddr2))
 	// The primaries should move back to the first TSO server.
 	waitForPrimariesServing(re, []*KeyspaceGroupManager{mgr1, mgr1, mgr1}, ids)
 
@@ -1389,6 +1384,9 @@ func (suite *keyspaceGroupManagerTestSuite) TestPrimaryPriorityChange() {
 		mgrs[i] = mgr1
 		waitForPrimariesServing(re, mgrs, ids)
 	}
+
+	cancel()
+	wg.Wait()
 }
 
 // TestKeyspaceListLengthMetric tests that tso_keyspace_group_keyspace_list_length can be set

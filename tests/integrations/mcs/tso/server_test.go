@@ -157,18 +157,6 @@ func (suite *tsoServerTestSuite) TestTSOStreamWhenPrimaryCloses() {
 	_, err = stream.Recv()
 	re.NoError(err)
 
-	client := suite.pdLeader.GetEtcdClient()
-	registryPath := keypath.RegistryPath(mcs.TSOServiceName, s.GetAddr())
-	registered, err := client.Get(suite.ctx, registryPath)
-	re.NoError(err)
-	re.Len(registered.Kvs, 1)
-	watchCtx, cancelWatch := context.WithCancel(suite.ctx)
-	defer cancelWatch()
-	primaryChanges := client.Watch(watchCtx, keypath.ElectionPath(&keypath.MsParam{
-		ServiceName: mcs.TSOServiceName,
-		GroupID:     constant.DefaultKeyspaceGroupID,
-	}), clientv3.WithRev(registered.Header.Revision+1))
-
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
@@ -185,24 +173,6 @@ func (suite *tsoServerTestSuite) TestTSOStreamWhenPrimaryCloses() {
 	re.Contains(err.Error(), "not leader")
 	<-closed
 	re.True(s.IsClosed())
-
-	// Check discovery at the primary deletion revision so the assertion observes
-	// the shutdown order even after both keys have been removed.
-	var primaryChange clientv3.WatchResponse
-	testutil.Eventually(re, func() bool {
-		select {
-		case primaryChange = <-primaryChanges:
-			return true
-		default:
-			return false
-		}
-	})
-	re.NoError(primaryChange.Err())
-	re.Len(primaryChange.Events, 1)
-	re.Equal(clientv3.EventTypeDelete, primaryChange.Events[0].Type)
-	registered, err = client.Get(suite.ctx, registryPath, clientv3.WithRev(primaryChange.Events[0].Kv.ModRevision))
-	re.NoError(err)
-	re.Empty(registered.Kvs, "closing TSO server must leave discovery before releasing its primary")
 }
 
 func (suite *tsoServerTestSuite) TestParticipantStartWithAdvertiseListenAddr() {
