@@ -292,6 +292,7 @@ func (s *RegionSyncer) sync(ctx context.Context, leaderAddr string) {
 				return
 			case <-time.After(retryInterval):
 			}
+			s.triggerMembershipCheck()
 			continue
 		}
 		log.Info("server starts to synchronize with leader", zap.String("server", s.name), zap.String("leader", leaderAddr), zap.Uint64("request-index", s.nextSyncIndex))
@@ -302,6 +303,9 @@ func (s *RegionSyncer) sync(ctx context.Context, leaderAddr string) {
 			})
 			if err == io.EOF {
 				log.Info("region sync with leader meets EOF, stop syncing", zap.String("server", s.name))
+				if s.serverCtx.Err() == nil {
+					s.triggerMembershipCheck()
+				}
 				return
 			}
 			if err != nil {
@@ -316,6 +320,7 @@ func (s *RegionSyncer) sync(ctx context.Context, leaderAddr string) {
 					return
 				case <-time.After(retryInterval):
 				}
+				s.triggerMembershipCheck()
 				break
 			}
 			// pd leader expired and needs to reconnect.

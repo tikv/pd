@@ -28,6 +28,8 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
@@ -71,6 +73,7 @@ func TestRegionSyncerCanceledRetryDoesNotEnqueue(t *testing.T) {
 	syncer.cancelFunc()
 	syncer.startSyncWithLeader()
 	re.Empty(syncer.reconnectCh)
+	re.Empty(syncer.checkMembershipCh)
 }
 
 func TestRegionSyncerRetryWithoutLeader(t *testing.T) {
@@ -180,10 +183,105 @@ func TestRegionSyncerRetriesAfterEOFWithPendingRetry(t *testing.T) {
 	<-remote.started
 	re.False(syncer.IsRunning(), "the exiting stream must clear its state before retry notification")
 	re.Len(syncer.reconnectCh, 1)
+	re.Len(syncer.checkMembershipCh, 1)
 
 	syncer.wg.Add(1)
 	go syncer.syncLoop()
 	testutil.Eventually(re, func() bool { return syncer.IsRunning() && len(remote.started) == 1 })
 	syncer.Stop()
 	re.False(syncer.IsRunning())
+}
+
+// unavailableRegionSyncServer accepts the client request, then fails Recv with Unavailable.
+type unavailableRegionSyncServer struct {
+	pdpb.UnimplementedPDServer
+	started chan struct{}
+}
+
+func (s *unavailableRegionSyncServer) SyncRegions(stream pdpb.PD_SyncRegionsServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	return status.Error(codes.Unavailable, "leader unavailable")
+}
+
+func TestRegionSyncerRecvErrorTriggersMembershipCheck(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	re := require.New(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	re.NoError(err)
+	remote := &unavailableRegionSyncServer{started: make(chan struct{}, 1)}
+	grpcServer := grpc.NewServer()
+	pdpb.RegisterPDServer(grpcServer, remote)
+	served := make(chan error, 1)
+	go func() { served <- grpcServer.Serve(listener) }()
+	defer func() {
+		grpcServer.Stop()
+		re.NoError(<-served)
+	}()
+
+	syncer := NewRegionSyncer(t.Context(), nil, nil, &grpcutil.TLSConfig{}, "test", "")
+	syncer.pdLeaderAddr.Store("http://" + listener.Addr().String())
+	defer syncer.Stop()
+	syncer.startSyncWithLeader()
+	select {
+	case <-remote.started:
+	case <-time.After(5 * retryInterval):
+		t.Fatal("region sync stream did not reach the server")
+	}
+	select {
+	case <-syncer.checkMembershipCh:
+	case <-time.After(5 * retryInterval):
+		t.Fatal("membership check was not triggered within 5s after a non-canceled receive error")
+	}
+}
+
+type holdRegionSyncServer struct {
+	pdpb.UnimplementedPDServer
+	started chan struct{}
+}
+
+func (s *holdRegionSyncServer) SyncRegions(stream pdpb.PD_SyncRegionsServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	<-stream.Context().Done()
+	return status.Error(codes.Canceled, "client canceled")
+}
+
+func TestRegionSyncerLocalCancelDoesNotTriggerMembershipCheck(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	re := require.New(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	re.NoError(err)
+	remote := &holdRegionSyncServer{started: make(chan struct{}, 1)}
+	grpcServer := grpc.NewServer()
+	pdpb.RegisterPDServer(grpcServer, remote)
+	served := make(chan error, 1)
+	go func() { served <- grpcServer.Serve(listener) }()
+	defer func() {
+		grpcServer.Stop()
+		re.NoError(<-served)
+	}()
+
+	syncer := NewRegionSyncer(t.Context(), nil, nil, &grpcutil.TLSConfig{}, "test", "")
+	syncer.pdLeaderAddr.Store("http://" + listener.Addr().String())
+	defer syncer.Stop()
+	syncer.startSyncWithLeader()
+	select {
+	case <-remote.started:
+	case <-time.After(5 * retryInterval):
+		t.Fatal("region sync stream did not reach the server")
+	}
+	syncer.Stop()
+	re.Empty(syncer.checkMembershipCh)
+	re.Empty(syncer.reconnectCh)
 }
