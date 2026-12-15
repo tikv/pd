@@ -36,6 +36,7 @@ type task[TResult any] struct {
 const sealedFlag int64 = 1 << 62
 
 func newTask[TResult any]() *task[TResult] {
+	// #nosec G118 -- The task owns cancel; finish, seal, and cancelOne release it.
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &task[TResult]{
 		finishCh:   make(chan struct{}, 1),

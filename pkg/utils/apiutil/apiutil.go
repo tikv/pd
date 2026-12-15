@@ -485,6 +485,7 @@ func (p *customReverseProxies) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		r.URL.Host = url.Host
 		r.URL.Scheme = url.Scheme
 
+		// #nosec G704 -- The scheme and host above come from configured upstream URLs.
 		resp, err := p.client.Do(r)
 		if err != nil {
 			log.Warn("request failed", errs.ZapError(errs.ErrSendRequest, err))

@@ -84,10 +84,12 @@ func getFromUT() string {
 		return ""
 	}
 
+	// #nosec G704 -- allocURLFromUT points to the test runner's URL allocator.
 	req, err := http.NewRequest(http.MethodGet, addr, nil)
 	if err != nil {
 		return ""
 	}
+	// #nosec G704 -- This request goes to the test runner's configured URL allocator.
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		return ""

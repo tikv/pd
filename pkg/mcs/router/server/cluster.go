@@ -32,6 +32,7 @@ func NewCluster(
 	parentCtx context.Context,
 	basicCluster *core.BasicCluster,
 ) *Cluster {
+	// #nosec G118 -- The returned cluster retains cancel and shares its parent's lifetime.
 	ctx, cancel := context.WithCancel(parentCtx)
 	return &Cluster{
 		ctx:          ctx,
