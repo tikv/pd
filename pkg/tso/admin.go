@@ -15,6 +15,7 @@
 package tso
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -27,7 +28,7 @@ import (
 
 // Handler defines the common behaviors of a basic tso handler.
 type Handler interface {
-	ResetTS(ts uint64, ignoreSmaller, skipUpperBoundCheck bool, keyspaceGroupID uint32) error
+	ResetTS(ctx context.Context, ts uint64, ignoreSmaller, skipUpperBoundCheck bool, keyspaceGroupID uint32) error
 }
 
 // AdminHandler wrap the basic tso handler to provide http service.
@@ -96,7 +97,7 @@ func (h *AdminHandler) ResetTS(w http.ResponseWriter, r *http.Request) {
 		ignoreSmaller, skipUpperBoundCheck = true, true
 	}
 
-	if err = handler.ResetTS(ts, ignoreSmaller, skipUpperBoundCheck, 0); err != nil {
+	if err = handler.ResetTS(r.Context(), ts, ignoreSmaller, skipUpperBoundCheck, 0); err != nil {
 		switch err {
 		case errs.ErrServerNotStarted:
 			h.rd.JSON(w, http.StatusInternalServerError, err.Error())

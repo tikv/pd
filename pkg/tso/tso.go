@@ -163,7 +163,7 @@ func (t *timestampOracle) getLastSavedTime() time.Time {
 	return last.(time.Time)
 }
 
-func (t *timestampOracle) syncTimestamp() error {
+func (t *timestampOracle) syncTimestamp(ctx context.Context) error {
 	log.Info("start to sync timestamp", logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0))
 	t.metrics.syncEvent.Inc()
 
@@ -216,7 +216,7 @@ func (t *timestampOracle) syncTimestamp() error {
 	})
 	save := next.Add(t.saveInterval)
 	start := time.Now()
-	if err = t.saveTimestamp(context.Background(), save); err != nil {
+	if err = t.saveTimestamp(ctx, save); err != nil {
 		t.metrics.errSaveSyncTSEvent.Inc()
 		return err
 	}
@@ -341,7 +341,7 @@ const (
 //
 // NOTICE: this function should be called after the TSO in memory has been initialized
 // and should not be called when the TSO in memory has been reset anymore.
-func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
+func (t *timestampOracle) updateTimestamp(ctx context.Context, purpose updatePurpose) (bool, error) {
 	if !t.isInitialized() {
 		return false, errs.ErrUpdateTimestamp.FastGenByArgs("timestamp in memory has not been initialized")
 	}
@@ -405,7 +405,7 @@ func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
 		}
 		save := next.Add(t.saveInterval)
 		start := time.Now()
-		if err := t.saveTimestamp(context.Background(), save); err != nil {
+		if err := t.saveTimestamp(ctx, save); err != nil {
 			log.Warn("save timestamp failed",
 				logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
 				zap.Error(err))
@@ -461,7 +461,7 @@ func (t *timestampOracle) getTS(ctx context.Context, count uint32) (pdpb.Timesta
 				zap.Reflect("response", resp),
 				zap.Int("retry-count", i), errs.ZapError(errs.ErrLogicOverflow))
 			t.metrics.logicalOverflowEvent.Inc()
-			if overflowed, err := t.updateTimestamp(overflowUpdate); err != nil {
+			if overflowed, err := t.updateTimestamp(ctx, overflowUpdate); err != nil {
 				log.Warn("update timestamp failed",
 					logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
 					zap.Bool("overflowed", overflowed),

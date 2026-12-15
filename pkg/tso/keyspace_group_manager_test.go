@@ -1318,7 +1318,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSDuringSplitFinish() {
 			// Keep both physical clocks ahead of wall time so background updates cannot
 			// hide the gap created while the finish request is blocked.
 			sourceTS := pdpb.Timestamp{Physical: time.Now().Add(time.Hour).UnixMilli()}
-			re.NoError(source.SetTSO(tsoutil.GenerateTS(&sourceTS), false, true))
+			re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
 			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
 				ID: targetID, Members: members, Keyspaces: []uint32{100},
 				SplitState: &endpoint.SplitState{SplitSource: tc.sourceID},
@@ -1331,7 +1331,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSDuringSplitFinish() {
 			var splitErr error
 			go func() {
 				defer close(finished)
-				splitErr = mgr.checkTSOSplit(targetID)
+				splitErr = mgr.checkTSOSplit(suite.ctx, targetID)
 			}()
 			defer func() {
 				release()
@@ -1346,7 +1346,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSDuringSplitFinish() {
 			// Advance the source after the split's one-time synchronization, then
 			// read the minimum before the target leaves the split state.
 			sourceTS.Physical += time.Second.Milliseconds()
-			re.NoError(source.SetTSO(tsoutil.GenerateTS(&sourceTS), false, true))
+			re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
 			before, asked, total, err := mgr.GetMinTS(suite.ctx)
 			re.NoError(err)
 			re.Equal(uint32(2), asked)
@@ -1401,9 +1401,9 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSReusesSourceSample() {
 			re.NoError(err)
 			testutil.Eventually(re, func() bool { return target.isServing() && target.IsInitialize() })
 			sourceTS := pdpb.Timestamp{Physical: time.Now().Add(time.Hour).UnixMilli()}
-			re.NoError(source.SetTSO(tsoutil.GenerateTS(&sourceTS), false, true))
+			re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
 			targetTS := pdpb.Timestamp{Physical: sourceTS.Physical + time.Second.Milliseconds()}
-			re.NoError(target.SetTSO(tsoutil.GenerateTS(&targetTS), false, true))
+			re.NoError(target.SetTSO(suite.ctx, tsoutil.GenerateTS(&targetTS), false, true))
 
 			var samples atomic.Int32
 			fp := "github.com/tikv/pd/pkg/tso/afterGetMinTSSample"
@@ -1520,9 +1520,9 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked
 			_, _, err = mgr.HandleTSORequest(suite.ctx, 103, 3, 1)
 			re.NoError(err)
 			sourceTS := pdpb.Timestamp{Physical: time.Now().Add(time.Minute).UnixMilli()}
-			re.NoError(source.SetTSO(tsoutil.GenerateTS(&sourceTS), false, true))
+			re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
 			unrelatedTS := pdpb.Timestamp{Physical: sourceTS.Physical + time.Minute.Milliseconds()}
-			re.NoError(unrelated.SetTSO(tsoutil.GenerateTS(&unrelatedTS), false, true))
+			re.NoError(unrelated.SetTSO(suite.ctx, tsoutil.GenerateTS(&unrelatedTS), false, true))
 
 			releaseSave := make(chan struct{})
 			release := sync.OnceFunc(func() { close(releaseSave) })

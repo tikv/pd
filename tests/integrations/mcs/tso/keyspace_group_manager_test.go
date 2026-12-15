@@ -604,7 +604,7 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestTSOKeyspaceGroupSplit() {
 	})
 	ts.Physical += time.Hour.Milliseconds()
 	// Set the TSO of the keyspace group `oldID` to a large value.
-	err = suite.tsoCluster.GetPrimaryServer(222, oldID).ResetTS(tsoutil.GenerateTS(&ts), false, true, oldID)
+	err = suite.tsoCluster.GetPrimaryServer(222, oldID).ResetTS(suite.ctx, tsoutil.GenerateTS(&ts), false, true, oldID)
 	re.NoError(err)
 	// Split the keyspace group `oldID` to `newID`.
 	newID := suite.allocID()
@@ -966,7 +966,7 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestTSOKeyspaceGroupMerge() {
 	})
 	ts.Physical += time.Hour.Milliseconds()
 	// Set the TSO of the keyspace group `firstID` to a large value.
-	err = suite.tsoCluster.GetPrimaryServer(2222, firstID).ResetTS(tsoutil.GenerateTS(&ts), false, true, firstID)
+	err = suite.tsoCluster.GetPrimaryServer(2222, firstID).ResetTS(suite.ctx, tsoutil.GenerateTS(&ts), false, true, firstID)
 	re.NoError(err)
 	readKeyspaceTS := func() pdpb.Timestamp {
 		client := utils.SetupClientWithKeyspaceID(suite.ctx, re, 2222, []string{suite.pdLeaderServer.GetAddr()})

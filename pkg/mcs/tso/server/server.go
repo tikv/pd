@@ -323,7 +323,7 @@ func (*Server) SetExternalTS(uint64) error {
 }
 
 // ResetTS resets the TSO with the specified one.
-func (s *Server) ResetTS(ts uint64, ignoreSmaller, skipUpperBoundCheck bool, keyspaceGroupID uint32) error {
+func (s *Server) ResetTS(ctx context.Context, ts uint64, ignoreSmaller, skipUpperBoundCheck bool, keyspaceGroupID uint32) error {
 	log.Info("reset-ts",
 		zap.Uint64("new-ts", ts),
 		zap.Bool("ignore-smaller", ignoreSmaller),
@@ -337,7 +337,7 @@ func (s *Server) ResetTS(ts uint64, ignoreSmaller, skipUpperBoundCheck bool, key
 	if tsoAllocator == nil {
 		return errs.ErrServerNotStarted
 	}
-	return tsoAllocator.SetTSO(ts, ignoreSmaller, skipUpperBoundCheck)
+	return tsoAllocator.SetTSO(ctx, ts, ignoreSmaller, skipUpperBoundCheck)
 }
 
 // GetConfig gets the config.

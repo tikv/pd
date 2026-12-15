@@ -165,7 +165,7 @@ func TestAllocatorSerializesInitializationAndCatchUp(t *testing.T) {
 	resetStarted, resetDone := make(chan struct{}), make(chan struct{})
 	wg.Go(func() {
 		close(resetStarted)
-		resetErr = allocator.setTSOWithContext(t.Context(), tsoutil.GenerateTS(catchUp), true, true)
+		resetErr = allocator.SetTSO(t.Context(), tsoutil.GenerateTS(catchUp), true, true)
 		close(resetDone)
 	})
 	<-resetStarted

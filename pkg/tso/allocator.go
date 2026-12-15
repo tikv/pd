@@ -187,7 +187,7 @@ func (a *Allocator) initializeLocked() error {
 		return a.notLeaderErr()
 	}
 	a.tsoAllocatorRoleGauge.Set(1)
-	if err := a.timestampOracle.syncTimestamp(); err != nil {
+	if err := a.timestampOracle.syncTimestamp(a.ctx); err != nil {
 		return err
 	}
 	a.timestampStateID++
@@ -203,7 +203,7 @@ func (a *Allocator) IsInitialize() bool {
 func (a *Allocator) UpdateTSO() (err error) {
 	var overflowed bool
 	for i := range maxUpdateTSORetryCount {
-		overflowed, err = a.timestampOracle.updateTimestamp(intervalUpdate)
+		overflowed, err = a.timestampOracle.updateTimestamp(a.ctx, intervalUpdate)
 		if err == nil {
 			return nil
 		}
@@ -242,11 +242,7 @@ func (a *Allocator) handleTSOUpdateFailure(stateIDBeforeUpdate uint64, err error
 }
 
 // SetTSO sets the physical part with given TSO.
-func (a *Allocator) SetTSO(tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
-	return a.setTSOWithContext(context.Background(), tso, ignoreSmaller, skipUpperBoundCheck)
-}
-
-func (a *Allocator) setTSOWithContext(ctx context.Context, tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
+func (a *Allocator) SetTSO(ctx context.Context, tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
 	a.timestampStateMu.Lock()
 	defer a.timestampStateMu.Unlock()
 	return a.timestampOracle.resetUserTimestamp(ctx, tso, ignoreSmaller, skipUpperBoundCheck)

@@ -1190,7 +1190,7 @@ func (kgm *KeyspaceGroupManager) HandleTSORequest(
 		}
 		return pdpb.Timestamp{}, curKeyspaceGroupID, err
 	}
-	err = kgm.checkTSOSplit(curKeyspaceGroupID)
+	err = kgm.checkTSOSplit(ctx, curKeyspaceGroupID)
 	if err != nil {
 		return pdpb.Timestamp{}, curKeyspaceGroupID, err
 	}
@@ -1326,7 +1326,7 @@ func getMinTS(ctx context.Context, allocators []*Allocator, groups []*endpoint.K
 				sourceSamples[int(sourceID)] = sourceTS
 			}
 			if tsoutil.CompareTimestamp(&sourceTS, &ts) > 0 {
-				if err := allocator.setTSOWithContext(ctx, tsoutil.GenerateTS(&sourceTS), true, true); err != nil {
+				if err := allocator.SetTSO(ctx, tsoutil.GenerateTS(&sourceTS), true, true); err != nil {
 					return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
 				}
 				ts, err = allocator.GenerateTSO(ctx, 1)
@@ -1360,17 +1360,17 @@ func genNotServedErr(perr *perrors.Error, keyspaceGroupID uint32) error {
 // checkTSOSplit checks if the given keyspace group is in split state, and if so, it will make sure the
 // newly split TSO keep consistent with the original one.
 func (kgm *KeyspaceGroupManager) checkTSOSplit(
-	keyspaceGroupID uint32,
+	ctx context.Context, keyspaceGroupID uint32,
 ) error {
 	splitTargetAllocator, splitSourceAllocator, err := kgm.checkGroupSplit(keyspaceGroupID)
 	if err != nil || splitTargetAllocator == nil {
 		return err
 	}
-	splitTargetTSO, err := splitTargetAllocator.GenerateTSO(context.Background(), 1)
+	splitTargetTSO, err := splitTargetAllocator.GenerateTSO(ctx, 1)
 	if err != nil {
 		return err
 	}
-	splitSourceTSO, err := splitSourceAllocator.GenerateTSO(context.Background(), 1)
+	splitSourceTSO, err := splitSourceAllocator.GenerateTSO(ctx, 1)
 	if err != nil {
 		return err
 	}
@@ -1387,7 +1387,7 @@ func (kgm *KeyspaceGroupManager) checkTSOSplit(
 	// If the split source TSO is greater than the newly split TSO, we need to update the split
 	// TSO to make sure the following TSO will be greater than the split keyspaces ever had
 	// in the past.
-	err = splitTargetAllocator.SetTSO(tsoutil.GenerateTS(&pdpb.Timestamp{
+	err = splitTargetAllocator.SetTSO(ctx, tsoutil.GenerateTS(&pdpb.Timestamp{
 		Physical: splitSourceTSO.Physical + 1,
 		Logical:  splitSourceTSO.Logical,
 	}), true, true)
@@ -1672,7 +1672,7 @@ mergeLoop:
 				zap.Uint32s("merge-list", mergeList),
 				zap.Time("merged-ts", mergedTS))
 			err = allocator.SetTSO(
-				tsoutil.GenerateTS(tsoutil.GenerateTimestamp(mergedTS, 1)),
+				ctx, tsoutil.GenerateTS(tsoutil.GenerateTimestamp(mergedTS, 1)),
 				true, true)
 			if err != nil {
 				log.Error("failed to update the newly merged TSO",
