@@ -1948,6 +1948,41 @@ func (suite *keyspaceGroupTestSuite) TestKeyspaceGroupMerge() {
 	re.ErrorIs(err, errs.ErrModifyDefaultKeyspaceGroup)
 }
 
+func (suite *keyspaceGroupTestSuite) TestMergeAllIntoDefaultCanceled() {
+	re := suite.Require()
+	// Leave at least one group for the next transaction batch.
+	groups := make([]*endpoint.KeyspaceGroup, etcdutil.MaxEtcdTxnOps/2)
+	for i := range groups {
+		id := uint32(i + 1)
+		groups[i] = &endpoint.KeyspaceGroup{
+			ID:        id,
+			UserKind:  endpoint.Basic.String(),
+			Keyspaces: []uint32{id},
+		}
+	}
+	re.NoError(suite.kgm.CreateKeyspaceGroups(groups))
+	result := make(chan error, 1)
+	go func() { result <- suite.kgm.MergeAllIntoDefaultKeyspaceGroup() }()
+	// Cancel only after the first batch has committed and is awaiting TSO
+	// synchronization. No TSO service finishes the merge in this fixture.
+	testutil.Eventually(re, func() bool {
+		group, err := suite.kgm.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
+		re.NoError(err)
+		return group.IsMergeTarget()
+	})
+	suite.cancel()
+	select {
+	case err := <-result:
+		re.ErrorIs(err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("merge did not return after cancellation")
+	}
+	remaining, err := suite.kgm.GetKeyspaceGroups(0, 0)
+	re.NoError(err)
+	re.Len(remaining, 2)
+	re.True(remaining[0].IsMergeTarget())
+}
+
 func TestBuildSplitKeyspaces(t *testing.T) {
 	re := require.New(t)
 	testCases := []struct {
