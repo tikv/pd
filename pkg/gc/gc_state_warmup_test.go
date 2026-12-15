@@ -361,7 +361,7 @@ func TestGCStateWarmupConcurrencyAndForeground(t *testing.T) {
 			}()
 			gcWarmupWait(t, bookkeeping)
 			foreground := make(chan error, 1)
-			go func() { _, err := m.GetGCState(2, true); foreground <- err }()
+			go func() { _, err := m.GetGCState(context.Background(), 2, true); foreground <- err }()
 			select {
 			case err := <-foreground:
 				require.NoError(t, err)
@@ -693,7 +693,7 @@ func TestGCStateWarmupDisabled(t *testing.T) {
 
 	require.Zero(t, metadataReads.Load())
 	require.Zero(t, safePointReads.Load())
-	unified, err := m.GetGCState(constant.NullKeyspaceID, true)
+	unified, err := m.GetGCState(ctx, constant.NullKeyspaceID, true)
 	require.NoError(t, err)
 	require.Equal(t, GCState{KeyspaceID: constant.NullKeyspaceID, TxnSafePoint: 90, GCSafePoint: 70}, unified)
 	require.EqualValues(t, 1, safePointReads.Load())

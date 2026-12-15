@@ -127,7 +127,7 @@ func (s *raftClusterTestSuite) TestAskBatchSplitCountAdmission() {
 				re.Nil(target.GetRaftCluster())
 				requestCtx = grpcutil.BuildForwardContext(requestCtx, leader.GetAddr())
 			}
-			client, conn := testutil.MustNewGrpcClient(re, target.GetAddr())
+			client, conn := testutil.MustNewGRPCClient(s.T().Context(), re, target.GetAddr())
 			defer conn.Close()
 			request := &pdpb.AskBatchSplitRequest{
 				Header: testutil.NewRequestHeader(leader.GetClusterID()),
