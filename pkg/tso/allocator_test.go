@@ -20,17 +20,181 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/tsopb"
 
 	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/keyspace/constant"
+	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/member"
+	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
+
+const testPrimaryAddr = "http://127.0.0.1:1234"
+
+func newTestTSOParticipant(client *clientv3.Client, groupID uint32, id uint64, addr string) *member.Participant {
+	participant := member.NewParticipant(client, keypath.MsParam{ServiceName: mcs.TSOServiceName, GroupID: groupID})
+	participant.InitInfo(&tsopb.Participant{Id: id, ListenUrls: []string{addr}}, keyspaceGroupPrimaryElectionPurpose(groupID))
+	return participant
+}
+
+func newTestElectionAllocator(t *testing.T, client *clientv3.Client, groupID uint32, revision, id uint64, store endpoint.TSOStorage) (*Allocator, *member.Participant) {
+	participant := newTestTSOParticipant(client, groupID, id, testPrimaryAddr)
+	cfg := &TestServiceConfig{LeaderLease: mcs.DefaultLease, TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: 50 * time.Millisecond}
+	allocator := newAllocatorWithCreateRevision(t.Context(), groupID, revision, participant, store, cfg)
+	t.Cleanup(allocator.Close)
+	return allocator, participant
+}
+
+func newCampaignTestClient(t *testing.T, conflicts *atomic.Int32) *clientv3.Client {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, &etcdutil.TestEtcdClusterOptions{
+		ClientCfgModifier: func(cfg *clientv3.Config) {
+			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(
+				func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+					err := invoke(ctx, method, req, reply, cc, opts...)
+					if response, ok := reply.(*etcdserverpb.TxnResponse); err == nil && ok && !response.Succeeded {
+						conflicts.Add(1)
+					}
+					return err
+				}))
+		},
+	})
+	t.Cleanup(clean)
+	return client
+}
+
+func TestAllocatorCampaignRequiresGroupMembership(t *testing.T) {
+	var conflicts atomic.Int32
+	client := newCampaignTestClient(t, &conflicts)
+	store := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	for id, name := range []string{
+		"default group before bootstrap",
+		"deleted group with transfer",
+		"recreated group before campaign",
+		"recreated group while serving",
+	} {
+		t.Run(name, func(t *testing.T) {
+			re, ctx, groupID := require.New(t), t.Context(), uint32(id)
+			group := &endpoint.KeyspaceGroup{ID: groupID}
+			if id != 0 {
+				putGroupWithCreateRevision(ctx, re, client, group)
+			}
+			revision := group.CreateRevision
+			allocator, participant := newTestElectionAllocator(t, client, groupID, revision, 1, store)
+			replaceMembership := func() {
+				re.NoError(deleteKeyspaceGroupInEtcd(ctx, client, groupID))
+				if id != 1 {
+					putGroupWithCreateRevision(ctx, re, client, group)
+					re.Greater(group.CreateRevision, revision)
+				}
+			}
+			previousWindow := time.Now().Add(-time.Hour).UnixNano()
+			re.NoError(store.Save(keypath.TimestampPath(groupID), string(typeutil.Uint64ToBytes(uint64(previousWindow)))))
+			if id == 1 || id == 2 {
+				replaceMembership()
+				expectedKey := keypath.ExpectedPrimaryPath(&keypath.MsParam{ServiceName: mcs.TSOServiceName, GroupID: groupID})
+				var expected string
+				if id == 1 {
+					expected = testPrimaryAddr
+					re.NoError(store.Save(expectedKey, expected))
+				}
+				before := conflicts.Load()
+				re.False(allocator.campaignPrimary(expected))
+				re.Equal(before+1, conflicts.Load())
+				primary, err := etcdutil.GetValue(client, participant.GetElectionPath())
+				re.NoError(err)
+				re.Empty(primary)
+				window, err := store.LoadTimestamp(groupID)
+				re.NoError(err)
+				re.Equal(previousWindow, window.UnixNano())
+				if id == 1 {
+					flag, err := store.Load(expectedKey)
+					re.NoError(err)
+					re.Equal(expected, flag)
+					allocator.startPrimaryElectionLoop()
+					testutil.Eventually(re, func() bool { return conflicts.Load() > before+1 }, testutil.WithTickInterval(time.Millisecond))
+					time.Sleep(250 * time.Millisecond)
+					re.LessOrEqual(conflicts.Load()-(before+1), int32(3))
+				}
+				return
+			}
+			allocator.wg.Go(func() { allocator.campaignPrimary("") })
+			testutil.Eventually(re, participant.IsServing)
+			window, err := store.LoadTimestamp(groupID)
+			re.NoError(err)
+			re.Greater(window.UnixNano(), previousWindow)
+			if id == 3 {
+				replaceMembership()
+				before := conflicts.Load()
+				const fp = "github.com/tikv/pd/pkg/tso/fallBackUpdate"
+				re.NoError(failpoint.Enable(fp, "return(true)"))
+				defer func() { re.NoError(failpoint.Disable(fp)) }()
+				testutil.Eventually(re, func() bool { return !participant.IsServing() && !allocator.IsInitialize() })
+				re.Greater(conflicts.Load(), before)
+				persisted, err := store.LoadTimestamp(groupID)
+				re.NoError(err)
+				re.Equal(window, persisted)
+			}
+		})
+	}
+}
+
+func TestCampaignPrimaryWatchesWinnerWithoutBackoff(t *testing.T) {
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(clean)
+	const groupID = constant.DefaultKeyspaceGroupID
+	const winnerAddr = "http://127.0.0.1:1235"
+	winner := newTestTSOParticipant(client, groupID, 1, winnerAddr)
+	t.Cleanup(winner.Resign)
+	allocator, follower := newTestElectionAllocator(t, client, groupID, 0, 2, nil)
+	won := make(chan error, 1)
+	follower.SetCampaignChecker(func(*election.Leadership) bool {
+		follower.SetCampaignChecker(nil)
+		err := winner.Campaign(t.Context(), mcs.DefaultLease)
+		won <- err
+		return err == nil
+	})
+	allocator.startPrimaryElectionLoop()
+	re.Eventually(func() bool { return len(won) > 0 }, 5*time.Second, time.Millisecond)
+	re.NoError(<-won)
+	re.Eventually(follower.IsPrimaryElected, primaryCampaignRetryInterval/2, time.Millisecond)
+	re.Equal(winnerAddr, allocator.GetPrimaryAddr())
+}
+
+func TestWaitPrimaryCampaignRetryCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		allocator := &Allocator{ctx: ctx}
+		retryDone := make(chan struct{})
+		go func() {
+			allocator.waitPrimaryCampaignRetry()
+			close(retryDone)
+		}()
+		synctest.Wait()
+		require.False(t, isSignaled(retryDone))
+
+		start := time.Now()
+		cancel()
+		<-retryDone
+		require.Zero(t, time.Since(start), "cancellation must end the retry wait without waiting for the timer")
+	})
+}
 
 type staleUpdateElection struct {
 	mockElection
@@ -59,7 +223,7 @@ func (*staleUpdateStorage) LoadTimestamp(uint32) (time.Time, error) {
 	return typeutil.ZeroTime, nil
 }
 
-func (s *staleUpdateStorage) SaveTimestamp(context.Context, uint32, time.Time, *election.Leadership) error {
+func (s *staleUpdateStorage) SaveTimestamp(context.Context, uint32, uint64, time.Time, *election.Leadership) error {
 	if !s.failing.Load() {
 		s.mu.Lock()
 		nextSuccessfulSave := s.nextSuccessfulSave
