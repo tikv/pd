@@ -190,7 +190,7 @@ func (krgm *keyspaceResourceGroupManager) setRawStatesIntoResourceGroup(name str
 	}
 	krgm.Lock()
 	if group, ok := krgm.groups[name]; ok {
-		group.applyStates(tokens, krgm.writeRole.AllowsStateWrite())
+		group.SetStatesIntoResourceGroup(tokens)
 	}
 	krgm.Unlock()
 	return nil

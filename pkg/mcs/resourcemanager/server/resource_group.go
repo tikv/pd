@@ -376,17 +376,11 @@ func (rg *ResourceGroup) GetGroupStates() *GroupStates {
 
 // SetStatesIntoResourceGroup restores token state and merges cumulative consumption snapshots.
 func (rg *ResourceGroup) SetStatesIntoResourceGroup(states *GroupStates) {
-	rg.applyStates(states, false)
-}
-
-func (rg *ResourceGroup) applyStates(states *GroupStates, preserveInitializedTokens bool) {
 	rg.Lock()
 	defer rg.Unlock()
 	switch rg.Mode {
 	case rmpb.GroupMode_RUMode:
-		// A state writer only restores tokens before its bucket is initialized.
-		// Replaying its own persisted snapshots must not undo subsequent grants.
-		if state := states.RU; state != nil && (!preserveInitializedTokens || !rg.RUSettings.RU.Initialized) {
+		if state := states.RU; state != nil {
 			rg.RUSettings.RU.setState(state)
 			log.Debug("update group token bucket state", zap.String("name", rg.Name), zap.Any("state", state))
 		}

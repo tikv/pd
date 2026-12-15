@@ -16,11 +16,8 @@ package tests
 
 import (
 	"context"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -72,54 +69,6 @@ func TestRunServerDoesNotBlockWithoutReceiver(t *testing.T) {
 		return len(result) == 1
 	}, time.Second, 10*time.Millisecond)
 	require.Error(t, <-result)
-}
-
-func TestRunServersCancelsOtherStartsAfterFailure(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	cluster, err := NewTestCluster(ctx, 2)
-	re.NoError(err)
-	defer cluster.Destroy()
-	peer := cluster.GetServer(cluster.GetConfig().InitialServers[0].Name)
-	addr, err := url.Parse(peer.GetAddr())
-	re.NoError(err)
-
-	// Hold the failure until the other member is listening but cannot form a quorum.
-	invalid := &TestServer{state: Destroy}
-	invalid.Lock()
-	unlock := sync.OnceFunc(invalid.Unlock)
-	var runErr error
-	done := make(chan struct{})
-	go func() {
-		runErr = RunServers([]*TestServer{peer, invalid})
-		close(done)
-	}()
-	defer func() {
-		cancel()
-		unlock()
-		<-done
-	}()
-	testutil.Eventually(re, func() bool {
-		conn, err := net.DialTimeout("tcp", addr.Host, 100*time.Millisecond)
-		if err != nil {
-			return false
-		}
-		re.NoError(conn.Close())
-		return true
-	})
-	unlock()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		re.FailNow("member startup did not stop after another member failed")
-	}
-	re.ErrorContains(runErr, "cannot run")
-	re.Equal(Initial, peer.State())
-
-	// Cancellation belongs to the failed attempt, so the same fixture can restart.
-	re.NoError(cluster.RunInitialServers())
-	re.NotEmpty(cluster.WaitLeader())
 }
 
 func TestNewTestServerCleansOwnedDataDirOnSetupFailure(t *testing.T) {

@@ -362,12 +362,14 @@ func (s *Server) startEtcd(ctx context.Context) (retErr error) {
 	}
 	cleanup := func() {
 		s.serverLoopCancel()
-		// Stop first so serving goroutines waiting for readiness can exit, then
-		// join listener cleanup before a retry can reuse the member's ports.
+		// NOTE: `embed.Etcd.Close()` can block for a long time in some failure paths
+		// (e.g. when starting a removed member that can never become ready). Avoid
+		// blocking the caller (tests may wait for the start error) by stopping the
+		// server synchronously and closing the embedded etcd asynchronously.
 		if etcd.Server != nil {
 			etcd.Server.Stop()
 		}
-		etcd.Close()
+		go etcd.Close()
 		s.closeEtcdClients()
 	}
 	defer func() {
@@ -714,21 +716,7 @@ func (s *Server) IsClosed() bool {
 }
 
 // Run runs the pd server.
-func (s *Server) Run() error {
-	return s.runServer(s.ctx)
-}
-
-// RunWithStartupContext runs the server with an additional cancellation context
-// for etcd startup. Canceling ctx after startup does not stop the running server.
-func (s *Server) RunWithStartupContext(ctx context.Context) error {
-	startupCtx, cancel := context.WithCancel(s.ctx)
-	defer cancel()
-	stop := context.AfterFunc(ctx, cancel)
-	defer stop()
-	return s.runServer(startupCtx)
-}
-
-func (s *Server) runServer(startupCtx context.Context) (retErr error) {
+func (s *Server) Run() (retErr error) {
 	// Renew the loop context on restart, before etcd starts serving watches.
 	s.serverLoopCtx, s.serverLoopCancel = context.WithCancel(s.ctx)
 	defer func() {
@@ -736,7 +724,7 @@ func (s *Server) runServer(startupCtx context.Context) (retErr error) {
 			s.serverLoopCancel()
 		}
 	}()
-	if err := s.startEtcd(startupCtx); err != nil {
+	if err := s.startEtcd(s.ctx); err != nil {
 		return err
 	}
 

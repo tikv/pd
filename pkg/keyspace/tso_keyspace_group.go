@@ -2235,7 +2235,7 @@ func (m *GroupManager) MergeAllIntoDefaultKeyspaceGroup() error {
 						zap.Int("unmerged-group-num", unmergedGroupNum))
 					cancel()
 					ticker.Stop()
-					return ctx.Err()
+					return nil
 				case <-ticker.C:
 					kg, err := m.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
 					if err != nil {

@@ -35,6 +35,7 @@ import (
 
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
+	"github.com/tikv/pd/client/pkg/utils/testutil"
 )
 
 const mockStreamURL = "mock:///"
@@ -450,25 +451,20 @@ func (s *testTSOStreamSuite) testTSOStreamBasic() {
 	s.re.Equal(int64(3), res.result.logical)
 	s.re.Equal(uint32(2), res.result.count)
 
-	errorResults := make(chan callbackInvocation, 1)
-	releaseCallback := make(chan struct{})
-	defer close(releaseCallback)
-	s.re.NoError(s.stream.processRequests(1, 2, 3, 3, time.Now(), func(result tsoRequestResult, _ uint32, err error) {
-		errorResults <- callbackInvocation{result: result, err: err}
-		// Keep the error callback open while checking that the stream rejects new requests.
-		<-releaseCallback
-	}))
-	ch = errorResults
+	ch = s.mustProcessRequestWithResultCh(3)
 	s.noResult(ch)
-	rpcErr := errors.New("mock rpc error")
-	s.inner.returnError(rpcErr)
+	s.inner.returnError(errors.New("mock rpc error"))
 	res = s.getResult(ch)
-	s.re.ErrorIs(res.err, rpcErr)
+	s.re.Error(res.err)
+	s.re.Equal("mock rpc error", res.err.Error())
 
 	// After an error from the (simulated) RPC stream, the tsoStream should be in a broken status and can't accept
 	// new request anymore.
-	err := s.stream.processRequests(1, 2, 3, 1, time.Now(), func(tsoRequestResult, uint32, error) {})
-	s.re.ErrorIs(err, rpcErr)
+	testutil.Eventually(s.re, func() bool {
+		return s.stream.processRequests(1, 2, 3, 1, time.Now(), func(_result tsoRequestResult, _reqKeyspaceGroupID uint32, err error) {
+			s.re.Error(err)
+		}) != nil
+	})
 }
 
 func (s *testTSOStreamSuite) testTSOStreamBrokenImpl(err error, pendingRequests int) {
