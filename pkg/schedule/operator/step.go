@@ -105,8 +105,6 @@ type TransferLeader struct {
 	FromStore, ToStore uint64
 	// Multi-target transfer leader.
 	ToStores []uint64
-	// SendOnce limits a stand-alone transfer to its initial best-effort send.
-	SendOnce bool
 }
 
 // ConfVerChanged returns the delta value for version increased by this step.
@@ -207,7 +205,6 @@ func (tl TransferLeader) GetCmd(region *core.RegionInfo, _ bool) *hbstream.Opera
 		peer = peers[0]
 	}
 	return &hbstream.Operation{
-		BestEffort: tl.SendOnce,
 		TransferLeader: &pdpb.TransferLeader{
 			Peer:  peer,
 			Peers: peers,

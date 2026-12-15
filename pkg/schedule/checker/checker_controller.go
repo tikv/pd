@@ -134,6 +134,8 @@ func (c *Controller) PatrolRegions() {
 	c.patrolRegionContext.init(c.ctx)
 	c.patrolRegionContext.startPatrolRegionWorkers(c)
 	defer c.splitScatter.clearPendingSplitScatter()
+	// Stop all producers before joining the asynchronous IA checks.
+	defer c.iaLeader.jobs.Wait()
 	defer c.patrolRegionContext.stop()
 	ticker := time.NewTicker(c.interval)
 	defer ticker.Stop()
@@ -250,9 +252,6 @@ func (c *Controller) setPatrolRegionsDuration(dur time.Duration) {
 }
 
 func (c *Controller) checkRegions(startKey []byte) (key []byte, regions []*core.RegionInfo) {
-	if len(startKey) == 0 {
-		c.iaLeader.patrol.Add(1)
-	}
 	regions = c.cluster.ScanRegions(startKey, nil, c.patrolRegionScanLimit)
 	if len(regions) == 0 {
 		// Resets the scan key.
@@ -411,8 +410,7 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 	}
 	ops := c.CheckRegion(region)
 	if len(ops) == 0 {
-		// A voluntary return only uses idle patrol capacity. Never queue it
-		// behind other work with a stale target or a stale hotness decision.
+		// Repairs take precedence over voluntary leader returns.
 		if c.conf.IsIAStickyLeaderEnabled() {
 			measure(c.metrics.checkRegionHistograms[iaLeaderCheckerName], func() {
 				c.iaLeader.tryReturn(c, region, time.Now())

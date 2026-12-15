@@ -195,11 +195,6 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 			if source == DispatchFromHeartBeat && oc.checkStaleOperator(op, step, region) {
 				return
 			}
-			// Still observe completion and timeout, but only addOperatorInner
-			// can send a one-shot transfer.
-			if tl, ok := step.(TransferLeader); ok && tl.SendOnce {
-				return
-			}
 			oc.SendScheduleCommand(region, step, source)
 		case SUCCESS:
 			if op.ContainNonWitnessStep() {
@@ -510,6 +505,11 @@ func (oc *Controller) checkAddOperator(isPromoting bool, ops ...*Operator) (bool
 			operatorCounter.WithLabelValues(op.Desc(), "epoch-not-match").Inc()
 			return false, EpochNotMatch
 		}
+		// An election can invalidate a queued balance without changing the epoch.
+		// Reject it before taking store tokens. Dispatch checks again for later elections.
+		if oc.staleLeaderBalance(op, op.Step(0), region) {
+			return false, StaleStatus
+		}
 		if oldi, ok := oc.operators.Load(op.RegionID()); ok && oldi.(*Operator) != nil && !isHigherPriorityOperator(op, oldi.(*Operator)) {
 			old := oldi.(*Operator)
 			log.Debug("already have operator, cancel add operator",
@@ -662,10 +662,7 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 				oc.RemoveOperator(op, StaleStatus)
 				return false
 			}
-			if tl, ok := step.(TransferLeader); !ok || !tl.SendOnce ||
-				(op.Status() == STARTED && oc.GetOperator(regionID) == op && region.GetLeader().GetStoreId() == tl.FromStore) {
-				oc.SendScheduleCommand(region, step, DispatchFromCreate)
-			}
+			oc.SendScheduleCommand(region, step, DispatchFromCreate)
 		}
 	}
 

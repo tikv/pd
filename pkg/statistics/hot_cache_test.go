@@ -525,3 +525,41 @@ func TestRegionHotStatusRequiresBothQueues(t *testing.T) {
 		})
 	}
 }
+
+func TestRegionHotStatusShedsOptionalWorkDuringBacklog(t *testing.T) {
+	for _, blocked := range []utils.RWType{utils.Read, utils.Write} {
+		t.Run(blocked.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cache := NewHotCache(t.Context(), core.NewBasicCluster())
+				add := cache.CheckReadAsync
+				if blocked == utils.Write {
+					add = cache.CheckWriteAsync
+				}
+				release := make(chan struct{})
+				require.True(t, add(func(*HotPeerCache) { <-release }))
+				synctest.Wait()
+				for range maxPendingHotTasks {
+					require.True(t, add(func(*HotPeerCache) {}))
+				}
+				synctest.Wait()
+				r := core.NewTestRegionInfo(1, 1, nil, nil)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				_, ok := cache.RegionHotStatus(ctx, r, 1)
+				// The ordinary lookup must still wait for the worker.
+				normal := make(chan bool, 1)
+				go func() { normal <- cache.IsRegionHot(r, 1) }()
+				synctest.Wait()
+				early := len(normal)
+				close(release)
+				require.Zero(t, early)
+				<-normal
+				require.False(t, ok)
+				require.NoError(t, ctx.Err(), "optional lookup waited for the stalled worker")
+				synctest.Wait()
+				_, ok = cache.RegionHotStatus(ctx, r, 1)
+				require.True(t, ok)
+			})
+		})
+	}
+}
