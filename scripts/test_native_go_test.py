@@ -273,6 +273,75 @@ raise SystemExit(result)
 
 
 class ReleaseMakefileTests(unittest.TestCase):
+    def test_launch_time_signals_reach_the_real_child_before_binding(self):
+        original_popen = subprocess.Popen
+        for phase in ("constructor", "context-entry"):
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                for code in (None, 0, 1, 7):
+                    with self.subTest(phase=phase, signal=signum, child_exit=code), tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory)
+                        (root / "client").mkdir()
+                        reader, writer = os.pipe()
+                        children, forwarded = [], []
+                        handlers = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+                        child = root / "quiet.py"
+                        action = "signal.SIG_DFL" if code is None else "lambda *args: sys.exit(" + str(code) + ")"
+                        child.write_text("import os,signal,sys,time\nsignal.signal(" + str(signum) + "," + action + ")\nos.write(" + str(writer) + ",b'1')\nos.close(" + str(writer) + ")\ntime.sleep(10)\n")
+
+                        class LaunchBoundary(original_popen):
+                            def __init__(self, *args, **kwargs):
+                                super().__init__(*args, pass_fds=(writer,), **kwargs)
+                                children.append(self)
+                                if not select.select([reader], [], [], 5)[0]:
+                                    raise AssertionError("real child did not become ready")
+                                if os.read(reader, 1) != b"1":
+                                    raise AssertionError("invalid child readiness marker")
+                                if phase == "constructor":
+                                    os.kill(os.getpid(), signum)
+
+                            def __enter__(self):
+                                if phase == "context-entry":
+                                    os.kill(os.getpid(), signum)
+                                return super().__enter__()
+
+                            def send_signal(self, number):
+                                forwarded.append(number)
+                                return super().send_signal(number)
+
+                        try:
+                            with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(root / "capture")}), patch.object(SHARD.subprocess, "Popen", LaunchBoundary):
+                                result = SHARD.run_native_tests([sys.executable, str(child)], root / "client", dict(os.environ))
+                            expected = -signum if code is None else code
+                            self.assertEqual(result, expected)
+                            self.assertEqual(forwarded, [signum], "launch signal was lost or forwarded twice")
+                            self.assertEqual(len(children), 1)
+                            self.assertEqual(children[0].poll(), expected, "helper returned with a live child")
+                            status = json.loads((root / "capture/client.status.json").read_text())
+                            self.assertEqual((status["state"], status["test_exit"]), ("incomplete", expected))
+                            self.assertIn("signal " + str(signum), status["error"])
+                            self.assertEqual({number: signal.getsignal(number) for number in handlers}, handlers)
+                        finally:
+                            os.close(reader)
+                            os.close(writer)
+                            for process in children:
+                                if process.poll() is None:
+                                    process.kill()
+                                process.wait(timeout=5)
+                                process.stdout.close()
+
+    def test_pending_signal_and_launch_error_restore_handlers(self):
+        handlers = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+        def launch_error(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            raise OSError("cannot launch child")
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": directory}), patch.object(SHARD.subprocess, "Popen", side_effect=launch_error):
+            with self.assertRaises(OSError):
+                SHARD.run_native_tests(["go", "test"], Path(directory), dict(os.environ))
+            status = json.loads((Path(directory) / (Path(directory).name + ".status.json")).read_text())
+            self.assertEqual((status["state"], status["test_exit"]), ("incomplete", None))
+            self.assertIn("signal 15", status["error"])
+        self.assertEqual({number: signal.getsignal(number) for number in handlers}, handlers)
+
     def test_handled_signals_still_mark_positive_child_exits_incomplete(self):
         for signum, code in ((signal.SIGINT, 1), (signal.SIGTERM, 7), (signal.SIGINT, 0)):
             with self.subTest(signal=signum, test_exit=code), tempfile.TemporaryDirectory() as directory:

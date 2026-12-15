@@ -126,11 +126,14 @@ def run_native_tests(command, directory, environment):
     command = [*command[:2], "-json", *command[2:]]
     with NativeJSONCapture(directory.name) as capture:
         process = None
+        pending_signal = None
 
         def forward_signal(signum, _frame):
+            nonlocal pending_signal
             capture.interrupted = signum
             if process is None:
-                raise SystemExit(128 + signum)
+                pending_signal = signum
+                return
             try:
                 process.send_signal(signum)
             except ProcessLookupError:
@@ -141,6 +144,8 @@ def run_native_tests(command, directory, environment):
             for signum in handlers:
                 signal.signal(signum, forward_signal)
             with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE, encoding="utf-8") as process:
+                if pending_signal is not None:
+                    forward_signal(pending_signal, None)
                 for line in process.stdout:
                     capture.write(line)
                     try:
