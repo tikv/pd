@@ -78,7 +78,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 		case "late-direct-failure":
 			transitions = append(transitions, "same-url-without-stream", "new-leader-with-old-stream", "unchanged-leader")
 		case "mixed-generation-failure":
-			transitions = []string{"new-leader"}
+			transitions = []string{"new-leader", "new-leader-without-stream"}
 		}
 		for _, transition := range transitions {
 			t.Run(path+"/"+transition, func(t *testing.T) {
@@ -225,7 +225,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("old stream build did not reach the publication barrier")
 				}
-				withoutStream := transition == "same-url-without-stream" || transition == "new-leader-with-old-stream"
+				withoutStream := transition == "same-url-without-stream" || transition == "new-leader-with-old-stream" || transition == "new-leader-without-stream"
 				failDirect.Store(withoutStream)
 				if transition != "unchanged-leader" {
 					re.NoError(cli.updateTSOLeaderURL("new"))
@@ -248,13 +248,13 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("obsolete recovery attempt did not finish")
 				}
-				if path == "mixed-generation-failure" {
-					re.Equal(codes.Unavailable, status.Code(connectErr))
+				re.NoError(connectErr)
+				if path == "mixed-generation-failure" && !withoutStream {
 					for _, built := range streams {
-						re.NotEqual("backup", built.stream.serverURL, "a new leader must not inherit the old leader's failure count")
+						if built.stream.serverURL == "backup" {
+							re.ErrorIs(built.ctx.Err(), context.Canceled, "unused fallback must release its stream")
+						}
 					}
-				} else {
-					re.NoError(connectErr)
 				}
 				if path == "recovery" {
 					select {

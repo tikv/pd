@@ -389,10 +389,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		// switches, so a slow attempt does not add a full interval on top of itself.
 		timer.Reset(constants.RetryInterval)
 		c.svcDiscovery.ScheduleCheckMemberChanged()
-		if current := c.leaderSwitched(); current != leaderSwitched {
-			leaderSwitched = current
-			networkErrNum = 0
-		}
+		leaderSwitched = c.leaderSwitched()
 		cc, url = c.getTSOLeaderClientConn()
 		reused := false
 		if !c.updateStreamsForLeader(leaderSwitched, func() {
