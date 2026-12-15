@@ -400,13 +400,86 @@ func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorRemoveConnOnCallee
 		context.Background(),
 		bo,
 		cctx.NewManager[*tsoStream](),
-		mockStreamURL,
+		&cctx.ConnectionCtx[*tsoStream]{StreamURL: mockStreamURL},
 		fmt.Errorf("%s", errs.MismatchCalleeIDErr),
 	)
 
 	s.re.True(ok)
 	s.re.Equal(int32(1), svcDiscovery.removeCount.Load())
 	s.re.Zero(svcDiscovery.scheduleCount.Load())
+}
+
+type cleanupContext struct {
+	context.Context
+	beforeDone func()
+}
+
+func (c *cleanupContext) Done() <-chan struct{} {
+	c.beforeDone()
+	return c.Context.Done()
+}
+
+func TestDispatcherCleanupPreservesReplacement(t *testing.T) {
+	for _, path := range []string{"canceled", "error"} {
+		t.Run(path, func(t *testing.T) {
+			re := require.New(t)
+			option := opt.NewOption()
+			option.Timeout = time.Second
+			provider := newMockTSOServiceProvider(option, nil)
+			provider.refresh = func(context.Context) bool { return false }
+			manager := provider.conCtxMgr
+			oldCtx, oldCancel := context.WithCancel(t.Context())
+			oldInner := newMockTSOStreamImpl(oldCtx, resultModeGenerated)
+			oldStream := newTSOStream(oldCtx, mockStreamURL, oldInner)
+			newCtx, newCancel := context.WithCancel(t.Context())
+			newInner := newMockTSOStreamImpl(newCtx, resultModeGenerated)
+			newStream := newTSOStream(newCtx, mockStreamURL, newInner)
+			var replacement *cctx.ConnectionCtx[*tsoStream]
+			replace := sync.OnceFunc(func() {
+				manager.Store(newCtx, newCancel, mockStreamURL, newStream, true)
+				replacement = manager.GetConnectionCtx(mockStreamURL)
+			})
+			registeredCtx := oldCtx
+			if path == "canceled" {
+				// Replace the selected connection before the dispatcher checks cancellation.
+				registeredCtx = &cleanupContext{Context: oldCtx, beforeDone: replace}
+			}
+			re.True(manager.Store(registeredCtx, oldCancel, mockStreamURL, oldStream))
+			selected := manager.GetConnectionCtx(mockStreamURL)
+			dispatcher := newTSODispatcher(t.Context(), provider)
+			var wg sync.WaitGroup
+			t.Cleanup(func() {
+				dispatcher.close()
+				wg.Wait()
+				manager.ReleaseAll()
+				oldCancel()
+				newCancel()
+				oldInner.stop()
+				newInner.stop()
+				oldStream.WaitForClosed()
+				newStream.WaitForClosed()
+			})
+			if path == "error" {
+				replace()
+				bo := retry.InitialBackoffer(time.Millisecond, time.Millisecond, time.Millisecond)
+				re.True(dispatcher.handleProcessRequestError(t.Context(), bo, manager, selected, context.DeadlineExceeded))
+				re.Same(replacement, manager.GetConnectionCtx(mockStreamURL))
+			}
+			wg.Add(1)
+			go dispatcher.handleDispatcher(&wg)
+			request := &Request{requestCtx: t.Context(), clientCtx: t.Context(), done: make(chan error, 1)}
+			dispatcher.push(request)
+			select {
+			case err := <-request.done:
+				re.Same(replacement, manager.GetConnectionCtx(mockStreamURL))
+				re.NoError(newCtx.Err())
+				re.NoError(err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("replacement stream did not serve the request")
+			}
+			re.ErrorIs(oldCtx.Err(), context.Canceled)
+		})
+	}
 }
 
 func (s *testTSODispatcherSuite) checkIdleTokenCount(expectedTotal int) {

@@ -154,6 +154,16 @@ func (c *Manager[T]) Release(url string) {
 	c.releaseLocked(url)
 }
 
+// ReleaseIfCurrent releases the connection only if it is still registered at its URL.
+// It does not call onEvict, matching Release.
+func (c *Manager[T]) ReleaseIfCurrent(connectionCtx *ConnectionCtx[T]) {
+	c.Lock()
+	defer c.Unlock()
+	if c.connectionCtxs[connectionCtx.StreamURL] == connectionCtx {
+		c.releaseLocked(connectionCtx.StreamURL)
+	}
+}
+
 // releaseLocked cancels and deletes a connection context without calling onEvict.
 func (c *Manager[T]) releaseLocked(url string) {
 	cc, ok := c.connectionCtxs[url]
