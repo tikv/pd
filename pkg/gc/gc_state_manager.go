@@ -1338,15 +1338,7 @@ func (m *GCStateManager) getGCStateForScan(ctx context.Context, g *gcStateGenera
 
 // LoadAllGlobalGCBarriers returns global GC barriers.
 func (m *GCStateManager) LoadAllGlobalGCBarriers(ctx context.Context) ([]*endpoint.GlobalGCBarrier, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	// A single prefix read gives a consistent snapshot without holding m.mu across storage I/O.
 	barriers, err := m.gcMetaStorage.LoadAllGlobalGCBarriersWithContext(ctx)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr

@@ -1612,6 +1612,27 @@ func (s *gcStateManagerTestSuite) TestGCBarriers() {
 	re.Empty(res.BlockerDescription)
 }
 
+func (s *gcStateManagerTestSuite) TestLoadAllGlobalGCBarriersWhileManagerLocked() {
+	barrier := endpoint.NewGlobalGCBarrier("backup", 100, nil)
+	s.Require().NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+		return wb.SetGlobalGCBarrier(barrier)
+	}))
+
+	m, ctx := s.manager, s.T().Context()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var barriers []*endpoint.GlobalGCBarrier
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		barriers, err = m.LoadAllGlobalGCBarriers(ctx)
+		done <- err
+	}()
+	requireGCStateReadResult(s.T(), "global GC barrier reader", done, nil)
+	s.Require().Equal([]*endpoint.GlobalGCBarrier{barrier}, barriers)
+}
+
 func (s *gcStateManagerTestSuite) TestGlobalGCBarrierAdmission() {
 	re := s.Require()
 	ctx := context.Background()

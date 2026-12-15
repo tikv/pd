@@ -76,7 +76,11 @@ type gcScanPageStorage struct {
 }
 
 func (s *gcScanPageStorage) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
-	s.entered <- ctx
+	select {
+	case s.entered <- ctx:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
