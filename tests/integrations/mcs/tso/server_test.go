@@ -451,20 +451,21 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 	defer tc.Destroy()
 	tc.WaitForDefaultPrimaryServing(re)
 
-	keyspaceID := keyspace.GetBootstrapKeyspaceID()
-	client := utils.SetupClientWithKeyspaceID(ctx, re, keyspaceID, []string{pdLeader.GetAddr()})
+	client := utils.SetupClientWithKeyspaceID(ctx, re, constant.DefaultKeyspaceID, []string{pdLeader.GetAddr()})
 	defer client.Close()
 	utils.WaitForTSOServiceAvailable(ctx, re, client)
 
-	checkRecovery := func(changePrimary func(), observeAfterDeadline bool) {
-		// Stop between calls instead of canceling an in-flight GetTS, whose request
-		// may be put back to the pool while the dispatcher still holds it.
-		var stopped atomic.Bool
-		var recovery struct {
-			sync.Mutex
-			readyAt, succeededAt time.Time
-		}
-		successes := make(chan struct{}, 1)
+	// Measure the longest gap between two successful GetTS calls across the primary change.
+	checkMaxGap := func(changePrimary func()) {
+		var (
+			maxGap      time.Duration
+			lastSuccess time.Time
+			stoppedAt   time.Time
+			// Stop between calls instead of canceling an in-flight GetTS, whose request
+			// may be put back to the pool while the dispatcher still holds it.
+			stopped atomic.Bool
+		)
+		started := make(chan struct{})
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -472,87 +473,45 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 				if _, _, err := client.GetTS(ctx); err != nil {
 					continue
 				}
-				succeededAt := time.Now()
-				recovery.Lock()
-				if !recovery.readyAt.IsZero() && !succeededAt.Before(recovery.readyAt) && recovery.succeededAt.IsZero() {
-					recovery.succeededAt = succeededAt
+				now := time.Now()
+				if lastSuccess.IsZero() {
+					close(started)
+				} else {
+					maxGap = max(maxGap, now.Sub(lastSuccess))
 				}
-				recovery.Unlock()
-				select {
-				case successes <- struct{}{}:
-				default:
-				}
+				lastSuccess = now
 			}
+			stoppedAt = time.Now()
 		}()
-		stop := func() {
+		defer func() {
 			stopped.Store(true)
 			<-done
-		}
-		defer stop()
+		}()
 		select {
-		case <-successes:
+		case <-started:
 		case <-time.After(10 * time.Second):
 			re.FailNow("GetTS does not succeed before the primary change")
 		}
+		changedAt := time.Now()
 		changePrimary()
-		// The first request on each server synchronizes the timestamp again, even
-		// after election. Check both readiness conditions in one tight poll so the
-		// polling delay cannot consume the old 500ms client retry interval.
-		testutil.Eventually(re, func() bool {
-			primary := tc.GetPrimaryServer(keyspaceID, constant.DefaultKeyspaceGroupID)
-			if primary == nil {
-				return false
-			}
-			_, _, err := primary.GetKeyspaceGroupManager().HandleTSORequest(ctx, keyspaceID, constant.DefaultKeyspaceGroupID, 1)
-			if err != nil {
-				return false
-			}
-			recovery.Lock()
-			recovery.readyAt = time.Now()
-			recovery.Unlock()
-			return true
-		}, testutil.WithWaitFor(30*time.Second), testutil.WithTickInterval(time.Millisecond))
-		recovery.Lock()
-		readyAt := recovery.readyAt
-		recovery.Unlock()
-		timer := time.NewTimer(time.Until(readyAt.Add(400 * time.Millisecond)))
-		defer timer.Stop()
-		if observeAfterDeadline {
-			// Exercise delayed observation while keeping the worker's 400ms bound.
-			<-timer.C
-			timer.Reset(0)
-		}
-		for {
-			timedOut := false
-			select {
-			case <-successes:
-			case <-timer.C:
-				// Join a request that may have finished before the observer resumed.
-				stop()
-				timedOut = true
-			}
-			recovery.Lock()
-			succeededAt := recovery.succeededAt
-			recovery.Unlock()
-			if !succeededAt.IsZero() {
-				re.Less(succeededAt.Sub(readyAt), 400*time.Millisecond)
-				return
-			}
-			if timedOut {
-				re.FailNow("GetTS does not recover within 400ms after the new primary is serving")
-			}
-		}
+		tc.WaitForDefaultPrimaryServing(re)
+		time.Sleep(time.Second)
+		stopped.Store(true)
+		<-done
+		// End the open gap in the worker so observer scheduling after it exits is excluded.
+		re.True(lastSuccess.After(changedAt))
+		re.Less(max(maxGap, stoppedAt.Sub(lastSuccess)), 400*time.Millisecond)
 	}
-	for i := range 3 {
-		checkRecovery(func() {
-			re.NoError(tc.ResignPrimary(keyspaceID, constant.DefaultKeyspaceGroupID))
-		}, i == 0)
+	for range 3 {
+		checkMaxGap(func() {
+			re.NoError(tc.ResignPrimary(constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID))
+		})
 	}
 	// Shut down the primary as a rolling upgrade does, leaving the last server as the primary.
 	for range 2 {
-		checkRecovery(func() {
-			tc.DestroyServer(tc.GetPrimaryServer(keyspaceID, constant.DefaultKeyspaceGroupID).GetAddr())
-		}, false)
+		checkMaxGap(func() {
+			tc.DestroyServer(tc.GetPrimaryServer(constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID).GetAddr())
+		})
 	}
 }
 
