@@ -15,8 +15,10 @@
 package realcluster
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -102,10 +104,12 @@ func TestCheckReady(t *testing.T) {
 func TestStopOnlyOwnProcesses(t *testing.T) {
 	re := require.New(t)
 	c := newTestCluster(t)
-	start := func(args ...string) chan struct{} {
+	start := func(args ...string) (chan struct{}, io.Reader) {
 		cmd := &exec.Cmd{Path: "/bin/sh", Args: args}
 		// Block the shell until the pipe is closed or it is killed.
 		stdin, err := cmd.StdinPipe()
+		re.NoError(err)
+		stdout, err := cmd.StdoutPipe()
 		re.NoError(err)
 		re.NoError(cmd.Start())
 		exited := make(chan struct{})
@@ -117,17 +121,27 @@ func TestStopOnlyOwnProcesses(t *testing.T) {
 			stdin.Close()
 			<-exited
 		})
-		return exited
+		return exited, stdout
 	}
 	dir := c.dataDir()
-	playground := start("/bin/tiup-playground nightly", "-c", "read _", "--tag", c.tag, "--without-monitor")
-	server := start("/bin/tikv-server", "-c", "trap '' TERM; read _", "--data-dir="+filepath.Join(dir, "tikv-0"))
-	otherServer := start("/bin/tikv-server", "-c", "read _", "--data-dir="+dir+"0/tikv-0")
-	display := start("/bin/tiup-playground", "-c", "read _", "--tag", c.tag, "display")
-	logReader := start("tail", "-c", "read _", filepath.Join(dir, "tikv-0", "tikv.log"))
+	playground, _ := start("/bin/tiup-playground nightly", "-c", "read _", "--tag", c.tag, "--without-monitor")
+	server, serverOut := start("/bin/tikv-server", "-c", "trap '' TERM; echo ready; read _", "--data-dir="+filepath.Join(dir, "tikv-0"))
+	otherServer, _ := start("/bin/tikv-server", "-c", "read _", "--data-dir="+dir+"0/tikv-0")
+	display, _ := start("/bin/tiup-playground", "-c", "read _", "--tag", c.tag, "display")
+	logReader, _ := start("tail", "-c", "read _", filepath.Join(dir, "tikv-0", "tikv.log"))
 
-	// Wait until the server ignores SIGTERM.
-	time.Sleep(100 * time.Millisecond)
+	// Wait until the server ignores SIGTERM, so that stop has to send SIGKILL.
+	ready := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(serverOut).ReadString('\n')
+		ready <- line
+	}()
+	select {
+	case line := <-ready:
+		re.Equal("ready\n", line)
+	case <-time.After(10 * time.Second):
+		re.FailNow("the server does not ignore SIGTERM in time")
+	}
 	c.stop()
 	<-playground
 	<-server
