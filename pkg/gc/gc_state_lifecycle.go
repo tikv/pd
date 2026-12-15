@@ -16,6 +16,7 @@ package gc
 
 import (
 	"context"
+	"sync"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
@@ -35,6 +36,9 @@ type gcStateGeneration struct {
 	mu      syncutil.Mutex
 	done    chan struct{}
 	flights map[uint32]*gcStateLoadFlight
+
+	// Foreground callers can join a load without waiting for batch assembly under mu.
+	foregroundLoads sync.Map // map[uint32]*gcStateLoadFlight
 
 	// Lifecycle ownership is established before publishing this generation.
 	ctx      context.Context
