@@ -93,35 +93,23 @@ func (suite *createOperatorTestSuite) TestCreateSplitRegionOperator() {
 	}
 	testCases := []testCase{
 		{
-			startKey: []byte("a"),
-			endKey:   []byte("b"),
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			startKey:      []byte("a"),
+			endKey:        []byte("b"),
+			originPeers:   testVoterPeers(1, 2, 3),
 			policy:        pdpb.CheckPolicy_APPROXIMATE,
 			expectedError: false,
 		},
 		{
-			startKey: []byte("c"),
-			endKey:   []byte("d"),
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			startKey:      []byte("c"),
+			endKey:        []byte("d"),
+			originPeers:   testVoterPeers(1, 2, 3),
 			policy:        pdpb.CheckPolicy_SCAN,
 			expectedError: false,
 		},
 		{
-			startKey: []byte("e"),
-			endKey:   []byte("h"),
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			startKey:      []byte("e"),
+			endKey:        []byte("h"),
+			originPeers:   testVoterPeers(1, 2, 3),
 			policy:        pdpb.CheckPolicy_USEKEY,
 			keys:          [][]byte{[]byte("f"), []byte("g")},
 			expectedError: false,
@@ -408,29 +396,17 @@ func (suite *createOperatorTestSuite) TestCreateTransferLeaderOperator() {
 	}
 	testCases := []testCase{
 		{
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			originPeers:         testVoterPeers(1, 2, 3),
 			targetLeaderStoreID: 3,
 			isErr:               false,
 		},
 		{
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			originPeers:         testVoterPeers(1, 2, 3),
 			targetLeaderStoreID: 1,
 			isErr:               true,
 		},
 		{
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			originPeers:         testVoterPeers(1, 2, 3),
 			targetLeaderStoreID: 4,
 			isErr:               true,
 		},
@@ -737,12 +713,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 	}
 	testCases := []testCase{
 		{
-			name: "move region partially with incoming voter, demote existed voter",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming voter, demote existed voter",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Leader,
 				3: placement.Learner,
@@ -770,12 +742,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with incoming leader",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming leader",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Voter,
 				3: placement.Voter,
@@ -797,12 +765,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with incoming voter",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming voter",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Voter,
 				3: placement.Voter,
@@ -857,12 +821,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move entirely with incoming voter",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move entirely with incoming voter",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				4: placement.Leader,
 				5: placement.Voter,
@@ -904,12 +864,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with incoming and old voter, leader step down",
-			originPeers: []*metapb.Peer{
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming and old voter, leader step down",
+			originPeers: testVoterPeers(4, 3, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Voter,
 				3: placement.Voter,
@@ -939,12 +895,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with incoming voter and follower, leader step down",
-			originPeers: []*metapb.Peer{
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming voter and follower, leader step down",
+			originPeers: testVoterPeers(4, 3, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				1: placement.Follower,
 				2: placement.Voter,
@@ -980,12 +932,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with all incoming follower, leader step down",
-			originPeers: []*metapb.Peer{
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with all incoming follower, leader step down",
+			originPeers: testVoterPeers(4, 3, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				1: placement.Follower,
 				2: placement.Follower,
@@ -1145,12 +1093,8 @@ func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 	}
 	testCases := []testCase{
 		{
-			name: "move region partially with incoming voter, demote existed voter",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming voter, demote existed voter",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Leader,
 				3: placement.Learner,
@@ -1166,12 +1110,8 @@ func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 			},
 		},
 		{
-			name: "move region partially with incoming leader",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming leader",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Voter,
 				3: placement.Voter,
@@ -1206,12 +1146,8 @@ func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 			},
 		},
 		{
-			name: "move region partially with all incoming follower, leader step down",
-			originPeers: []*metapb.Peer{
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with all incoming follower, leader step down",
+			originPeers: testVoterPeers(4, 3, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				1: placement.Follower,
 				2: placement.Follower,
@@ -1441,4 +1377,12 @@ func (suite *createOperatorTestSuite) TestCreateNonWitnessPeerOperator() {
 			}
 		}
 	}
+}
+
+func testVoterPeers(ids ...uint64) []*metapb.Peer {
+	peers := make([]*metapb.Peer, 0, len(ids))
+	for _, id := range ids {
+		peers = append(peers, &metapb.Peer{Id: id, StoreId: id, Role: metapb.PeerRole_Voter})
+	}
+	return peers
 }
