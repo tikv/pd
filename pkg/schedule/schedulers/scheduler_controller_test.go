@@ -16,13 +16,18 @@ package schedulers
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
+
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/mock/mockcluster"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
@@ -146,4 +151,87 @@ func TestRemoveSchedulerWaitsForLoopAndCleanup(t *testing.T) {
 		t.Fatal("timed out waiting for scheduler removal")
 	}
 	re.Nil(c.GetScheduler(name))
+}
+
+type evictionTest struct {
+	*require.Assertions
+	cluster *mockcluster.Cluster
+	c       *Controller
+}
+
+func newEvictionTest(t *testing.T, stores int) *evictionTest {
+	t.Helper()
+	clean, _, cluster, oc := prepareSchedulersTest()
+	t.Cleanup(clean)
+	for id := 1; id <= stores; id++ {
+		cluster.AddLeaderStore(uint64(id), 0)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	store := cluster.GetStorage()
+	c := NewController(ctx, cluster, store, oc)
+	t.Cleanup(func() {
+		cancel()
+		c.Wait()
+	})
+	return &evictionTest{require.New(t), cluster, c}
+}
+
+func (f *evictionTest) scheduler(typ types.CheckerSchedulerType, config string) Scheduler {
+	s, err := CreateScheduler(typ, f.c.opController, f.cluster.GetStorage(), ConfigJSONDecoderForRestore([]byte(config)))
+	f.NoError(err)
+	return s
+}
+
+func (f *evictionTest) saved(name string) string {
+	value, err := f.cluster.GetStorage().LoadSchedulerConfig(name)
+	f.NoError(err)
+	return value
+}
+
+func TestSchedulerControllerEvictionCleanupDuringSchedule(t *testing.T) {
+	for _, handler := range []bool{false, true} {
+		t.Run(fmt.Sprintf("handler=%t", handler), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEvictionTest(t, 1)
+				setStoreSlowScore(f.cluster, 1, 100)
+				s := f.scheduler(types.EvictSlowStoreScheduler, "{}")
+				const hook = "github.com/tikv/pd/pkg/schedule/schedulers/beforeAddEvictedStores"
+				entered, resume := make(chan struct{}), make(chan struct{})
+				defer close(resume)
+				f.NoError(failpoint.EnableCall(hook, func() {
+					close(entered)
+					<-resume
+				}))
+				t.Cleanup(func() { f.NoError(failpoint.Disable(hook)) })
+				remove := f.c.RemoveScheduler
+				if handler {
+					f.NoError(f.c.AddSchedulerHandler(s))
+					remove = f.c.RemoveSchedulerHandler
+					go s.Schedule(f.cluster, false)
+				} else {
+					f.NoError(f.c.AddScheduler(s))
+				}
+				<-entered
+				name := s.GetName()
+				if !handler {
+					f.cluster.AddLeaderStore(2, 0)
+					f.NoError(f.cluster.GetStorage().SaveSchedulerConfig(name, []byte(`{"evict-stores":[2]}`)))
+					f.NoError(f.c.ReloadSchedulerConfig(name))
+					f.True(f.cluster.GetStore(2).EvictedAsSlowStore())
+				}
+				removed := make(chan error, 1)
+				go func() { removed <- remove(name) }()
+				synctest.Wait()
+				f.Empty(f.saved(name))
+				resume <- struct{}{}
+				f.NoError(<-removed)
+				synctest.Wait()
+				f.Empty(f.saved(name))
+				requireSlowMarkCleared(f.Assertions, f.cluster, 1)
+				if !handler {
+					requireSlowMarkCleared(f.Assertions, f.cluster, 2)
+				}
+			})
+		})
+	}
 }

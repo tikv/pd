@@ -15,6 +15,8 @@
 package schedulers
 
 import (
+	"sync"
+
 	"go.uber.org/zap"
 
 	"github.com/pingcap/errors"
@@ -49,6 +51,9 @@ func (b *baseSchedulerConfig) init(name string, storage endpoint.ConfigStorage, 
 }
 
 func (b *baseSchedulerConfig) save() error {
+	if conf, ok := b.data.(lockedEvictionConfig); ok && conf.evictionState().closing {
+		return errSchedulerShuttingDown
+	}
 	data, err := EncodeConfig(b.data)
 	failpoint.Inject("persistFail", func() {
 		err = errors.New("fail to persist")
@@ -104,4 +109,28 @@ func (b *baseDefaultSchedulerConfig) setDisable(disabled bool) error {
 	b.Disabled = disabled
 	log.Debug("set scheduler disable", zap.Bool("disabled", disabled))
 	return b.save()
+}
+
+var errSchedulerShuttingDown = errors.New("scheduler is shutting down")
+
+// evictionConfigState is protected by the enclosing config lock.
+type evictionConfigState struct {
+	closing bool
+	cleaned bool
+}
+
+type lockedEvictionConfig interface {
+	sync.Locker
+	evictionState() *evictionConfigState
+}
+
+func (s *evictionConfigState) evictionState() *evictionConfigState { return s }
+
+func (s *evictionConfigState) startCleanup() bool {
+	if s.cleaned {
+		return false
+	}
+	s.closing = true
+	s.cleaned = true
+	return true
 }

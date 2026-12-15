@@ -47,7 +47,10 @@ type Scheduler interface {
 	GetMinInterval() time.Duration
 	GetNextInterval(interval time.Duration) time.Duration
 	PrepareConfig(cluster sche.SchedulerCluster) error
+	// CleanConfig releases local state without writing scheduler config to storage.
 	CleanConfig(cluster sche.SchedulerCluster)
+	// removeConfig removes persisted config before the scheduler releases its runtime state.
+	removeConfig(remove func() error) error
 	Schedule(cluster sche.SchedulerCluster, dryRun bool) ([]*operator.Operator, []plan.Plan)
 	IsScheduleAllowed(cluster sche.SchedulerCluster) bool
 	// IsDisable returns if the scheduler is disabled, it only works for default schedulers.

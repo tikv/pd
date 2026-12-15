@@ -120,6 +120,9 @@ func (suite *evictStoppingStoreTestSuite) TestEvictStoppingStoreRecovery() {
 	// Balance leader scheduler should work normally
 	ops, _ = suite.bs.Schedule(suite.tc, false)
 	re.NotEmpty(ops)
+	var persisted evictStoppingStoreSchedulerConfig
+	re.NoError(suite.es.(*evictStoppingStoreScheduler).conf.load(&persisted))
+	re.Empty(persisted.EvictedStores)
 }
 
 func (suite *evictStoppingStoreTestSuite) TestRemovedStoppingStore() {
@@ -205,7 +208,7 @@ func (suite *evictStoppingStoreTestSuite) TestEvictionCleanupDoesNotRepublishAft
 				deleteRecord:     state == "deleted",
 			}
 
-			es.cleanupEvictLeader(racingCluster)
+			es.cleanupEvictLeader(racingCluster, storeID)
 
 			re.True(racingCluster.buried)
 			re.Zero(promtestutil.CollectAndCount(gauge))
