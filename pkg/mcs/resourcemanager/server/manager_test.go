@@ -37,6 +37,7 @@ import (
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
 	bs "github.com/tikv/pd/pkg/basicserver"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	mcsserver "github.com/tikv/pd/pkg/mcs/server"
 	"github.com/tikv/pd/pkg/metering"
@@ -462,7 +463,7 @@ func checkBackgroundMetricsFlush(ctx context.Context, re *require.Assertions, ma
 		},
 		KeyspaceId: keyspaceIDValue,
 	}
-	err = manager.dispatchConsumption(1, req)
+	err = manager.dispatchConsumption(1, req.GetResourceGroupName(), req)
 	re.NoError(err)
 
 	keyspaceID := ExtractKeyspaceID(req.GetKeyspaceId())
@@ -507,7 +508,7 @@ func TestBackgroundMetricsFlushLeavesQueueAfterCancel(t *testing.T) {
 	re := require.New(t)
 	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
 	for range 100 {
-		re.NoError(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{ResourceGroupName: DefaultResourceGroupName}))
+		re.NoError(m.dispatchConsumption(1, DefaultResourceGroupName, &rmpb.TokenBucketRequest{}))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -538,7 +539,7 @@ func TestInitDoesNotWaitForPreviousTerm(t *testing.T) {
 	}
 	// A goroutine waiting for a mutex is not durably blocked, so synctest
 	// cannot tell when the new flusher is waiting; give it real time instead.
-	re.NoError(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{ResourceGroupName: DefaultResourceGroupName}))
+	re.NoError(m.dispatchConsumption(1, DefaultResourceGroupName, &rmpb.TokenBucketRequest{}))
 	re.Never(func() bool { return len(m.consumptionDispatcher) == 0 }, 100*time.Millisecond, 10*time.Millisecond,
 		"the flusher took a report before the previous one exited")
 	m.flushMu.Unlock()
@@ -560,13 +561,13 @@ func TestDispatchConsumptionIncludesOnlyConsumption(t *testing.T) {
 		KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 42}},
 	}
 
-	err := m.dispatchConsumption(7, req)
+	err := m.dispatchConsumption(7, DefaultResourceGroupName, req)
 	re.NoError(err)
 
 	item := <-m.consumptionDispatcher
 	re.Equal(uint64(7), item.clientUniqueID)
 	re.Equal(uint32(42), item.keyspaceID)
-	re.Equal(req.GetResourceGroupName(), item.resourceGroupName)
+	re.Equal(DefaultResourceGroupName, item.resourceGroupName)
 	re.Equal(req.GetConsumptionSinceLastRequest(), item.Consumption)
 }
 
@@ -634,6 +635,88 @@ func checkAddAndModifyResourceGroup(re *require.Assertions, manager *Manager, ke
 		return rg.Priority == group.Priority &&
 			rg.RUSettings.RU.getBurstLimitSetting() == group.RUSettings.RU.Settings.BurstLimit
 	})
+}
+
+func TestResolveCSEGroup(t *testing.T) {
+	re := require.New(t)
+	m := prepareManager()
+	m.srv = &testBasicServer{}
+	legacyGroup := &rmpb.ResourceGroup{
+		Name:     "100",
+		Mode:     rmpb.GroupMode_RUMode,
+		Priority: 5,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 100}, Tokens: 17},
+		},
+	}
+	svc := &Service{manager: m}
+	keyspaceID := &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 100}}
+	req := &rmpb.GetResourceGroupRequest{ResourceGroupName: "100", KeyspaceId: keyspaceID}
+	_, err := svc.GetResourceGroup(t.Context(), req)
+	re.ErrorIs(err, errs.ErrResourceGroupNotExists)
+
+	krgm := m.getOrCreateKeyspaceResourceGroupManager(100, false)
+	krgm.ensureReservedDefaultGroupInCache()
+	re.Nil(krgm.getTokenResourceGroup(keyspaceID, "100"))
+
+	re.NoError(m.storage.SaveResourceGroupSetting(constant.NullKeyspaceID, legacyGroup.Name, legacyGroup))
+	legacyKey := keypath.KeyspaceResourceGroupSettingPath(constant.NullKeyspaceID, "100")
+	defaultKey := keypath.KeyspaceResourceGroupSettingPath(100, DefaultResourceGroupName)
+	nativeKey := keypath.KeyspaceResourceGroupSettingPath(100, "100")
+	var migrated *rmpb.ResourceGroup
+	re.NoError(m.storage.RunInTxn(t.Context(), func(txn kv.Txn) error {
+		raw, err := txn.Load(defaultKey)
+		re.NoError(err)
+		re.Empty(raw)
+		return nil
+	}))
+
+	resp, err := svc.GetResourceGroup(t.Context(), req)
+	re.NoError(err)
+	re.Equal("100", resp.GetGroup().GetName())
+	re.Equal(uint32(100), resp.GetGroup().GetKeyspaceId().GetValue())
+	re.Equal(uint32(5), resp.GetGroup().GetPriority())
+	re.Zero(resp.GetGroup().GetRUSettings().GetRU().GetTokens())
+	group := krgm.getTokenResourceGroup(keyspaceID, "100")
+	re.Same(krgm.getMutableResourceGroup(DefaultResourceGroupName), group)
+	re.Equal(float64(100), group.getFillRate())
+	re.NoError(m.storage.RunInTxn(t.Context(), func(txn kv.Txn) error {
+		raw, err := txn.Load(defaultKey)
+		if err != nil {
+			return err
+		}
+		migrated = &rmpb.ResourceGroup{}
+		if err := proto.Unmarshal([]byte(raw), migrated); err != nil {
+			return err
+		}
+		raw, err = txn.Load(legacyKey)
+		if err != nil {
+			return err
+		}
+		re.NotEmpty(raw)
+		raw, err = txn.Load(nativeKey)
+		re.Empty(raw)
+		return err
+	}))
+	re.Equal(DefaultResourceGroupName, migrated.GetName())
+	re.Equal(resp.GetGroup().GetRUSettings(), migrated.GetRUSettings())
+
+	// An existing default takes precedence over subsequent legacy changes.
+	legacyGroup.Priority = 9
+	re.NoError(m.storage.SaveResourceGroupSetting(constant.NullKeyspaceID, legacyGroup.Name, legacyGroup))
+	resp, err = svc.GetResourceGroup(t.Context(), req)
+	re.NoError(err)
+	re.Equal(uint32(5), resp.GetGroup().GetPriority())
+
+	// An exact scoped name takes precedence over the default.
+	nativeGroup := resp.GetGroup()
+	nativeGroup.Priority = 10
+	re.NoError(m.AddResourceGroup(nativeGroup))
+	resp, err = svc.GetResourceGroup(t.Context(), req)
+	re.NoError(err)
+	re.Equal("100", resp.GetGroup().GetName())
+	re.Equal(uint32(10), resp.GetGroup().GetPriority())
+	re.Equal("100", krgm.getTokenResourceGroup(keyspaceID, "100").Name)
 }
 
 func TestCleanUpTicker(t *testing.T) {

@@ -15,6 +15,8 @@
 package server
 
 import (
+	"strconv"
+
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -26,4 +28,13 @@ func ExtractKeyspaceID(keyspaceIDValue *rmpb.KeyspaceIDValue) uint32 {
 		return constant.NullKeyspaceID
 	}
 	return keyspaceIDValue.GetValue()
+}
+
+// isCSEGroupName reports whether a request uses the numeric keyspace ID as its group name.
+func isCSEGroupName(keyspace *rmpb.KeyspaceIDValue, name string) bool {
+	if _, ok := keyspace.GetKeyspace().(*rmpb.KeyspaceIDValue_KeyspaceIdentity); ok {
+		return false
+	}
+	keyspaceID := ExtractKeyspaceID(keyspace)
+	return keyspaceID != constant.NullKeyspaceID && name == strconv.FormatUint(uint64(keyspaceID), 10)
 }

@@ -103,19 +103,27 @@ func (s *Service) checkServing() error {
 }
 
 // GetResourceGroup implements ResourceManagerServer.GetResourceGroup.
-func (s *Service) GetResourceGroup(_ context.Context, req *rmpb.GetResourceGroupRequest) (*rmpb.GetResourceGroupResponse, error) {
+func (s *Service) GetResourceGroup(ctx context.Context, req *rmpb.GetResourceGroupRequest) (*rmpb.GetResourceGroupResponse, error) {
 	if err := s.checkServing(); err != nil {
 		return nil, err
 	}
+	var rg *ResourceGroup
+	var err error
 	keyspaceID := ExtractKeyspaceID(req.GetKeyspaceId())
-	rg, err := s.manager.GetResourceGroup(keyspaceID, req.ResourceGroupName, req.WithRuStats)
+	name := req.GetResourceGroupName()
+	if s.manager.writeRole.AllowsMetadataWrite() && isCSEGroupName(req.GetKeyspaceId(), name) {
+		rg, err = s.manager.resolveCSEGroup(ctx, keyspaceID, name, req.GetWithRuStats())
+	} else {
+		rg, err = s.manager.GetResourceGroup(keyspaceID, name, req.GetWithRuStats())
+	}
 	if err != nil {
 		return nil, err
 	}
 	if rg == nil {
-		return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(req.ResourceGroupName)
+		return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(name)
 	}
 	resp := rg.IntoProtoResourceGroup(keyspaceID)
+	resp.Name = name
 	return &rmpb.GetResourceGroupResponse{
 		Group: resp,
 	}, nil
@@ -238,13 +246,13 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 				continue
 			}
 			// Get the resource group from manager to acquire token buckets.
-			rg, err := s.manager.GetMutableResourceGroup(keyspaceID, resourceGroupName)
+			rg := krgm.getTokenResourceGroup(req.GetKeyspaceId(), resourceGroupName)
 			if rg == nil {
-				log.Warn("resource group not found", append(requestFields, zap.Error(err))...)
+				log.Warn("resource group not found", requestFields...)
 				continue
 			}
 			// Send the consumption to update the metrics.
-			err = s.manager.dispatchConsumption(clientUniqueID, req)
+			err = s.manager.dispatchConsumption(clientUniqueID, rg.Name, req)
 			if err != nil {
 				return err
 			}
@@ -253,7 +261,7 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 			}
 			now := time.Now()
 			resp := &rmpb.TokenBucketResponse{
-				ResourceGroupName: rg.Name,
+				ResourceGroupName: resourceGroupName,
 				KeyspaceId:        &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}},
 			}
 			switch rg.Mode {
