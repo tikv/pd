@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -50,6 +51,47 @@ type evictSlowTrendTestSuite struct {
 
 func TestEvictSlowTrendTestSuite(t *testing.T) {
 	suite.Run(t, new(evictSlowTrendTestSuite))
+}
+
+func TestEvictSlowTrendRestoredRecoveryTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newEvictionTest(t, 3)
+		for id := uint64(1); id <= 3; id++ {
+			stats := &pdpb.StoreStats{SlowTrend: &pdpb.SlowTrend{CauseValue: 1}}
+			f.cluster.PutStore(f.cluster.GetStore(id).Clone(core.SetStoreStats(stats)))
+		}
+		const initial = `{"evict-by-trend-stores":[1,2],"recovery-duration":60}`
+		const updated = `{"evict-by-trend-stores":[1,2],"recovery-duration":90}`
+		s := f.scheduler(types.EvictSlowTrendScheduler, initial)
+		name := s.GetName()
+		f.NoError(f.c.AddScheduler(s))
+		time.Sleep(59 * time.Second)
+		synctest.Wait()
+		f.True(f.cluster.GetStore(1).IsEvictedAsSlowTrend())
+		f.JSONEq(initial, f.saved(name))
+
+		f.NoError(f.cluster.GetStorage().SaveSchedulerConfig(name, []byte(updated)))
+		f.NoError(f.c.ReloadSchedulerConfig(name))
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		f.True(f.cluster.GetStore(1).IsEvictedAsSlowTrend())
+		f.JSONEq(updated, f.saved(name))
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		f.False(f.cluster.GetStore(1).IsEvictedAsSlowTrend())
+		f.JSONEq(`{"evict-by-trend-stores":[2],"recovery-duration":90}`, f.saved(name))
+		time.Sleep(89 * time.Second)
+		synctest.Wait()
+		f.True(f.cluster.GetStore(2).IsEvictedAsSlowTrend())
+		for _, id := range []uint64{1, 2} {
+			next := fmt.Appendf(nil, `{"evict-by-trend-stores":[%d],"recovery-duration":90}`, id)
+			f.NoError(f.cluster.GetStorage().SaveSchedulerConfig(name, next))
+			f.NoError(f.c.ReloadSchedulerConfig(name))
+		}
+		f.False(f.cluster.GetStore(1).IsEvictedAsSlowTrend())
+		f.True(f.cluster.GetStore(2).IsEvictedAsSlowTrend())
+	})
 }
 
 func (suite *evictSlowTrendTestSuite) SetupTest() {
@@ -101,9 +143,9 @@ func (suite *evictSlowTrendTestSuite) TestEvictSlowTrendBasicFuncs() {
 	store := suite.tc.GetStore(1)
 	es2.conf.captureCandidate(store.GetID())
 	lastCapturedCandidate := es2.conf.lastCapturedCandidate()
-	re.Equal(*lastCapturedCandidate, es2.conf.evictCandidate)
+	re.Equal(lastCapturedCandidate, es2.conf.evictCandidate)
 	re.Zero(es2.conf.candidateCapturedSecs())
-	re.Zero(es2.conf.lastCandidateCapturedSecs())
+	re.Zero(DurationSinceAsSecs(lastCapturedCandidate.captureTS))
 	re.False(es2.conf.readyForRecovery())
 	recoverTS := lastCapturedCandidate.recoverTS
 	re.True(recoverTS.After(lastCapturedCandidate.captureTS))
@@ -111,7 +153,7 @@ func (suite *evictSlowTrendTestSuite) TestEvictSlowTrendBasicFuncs() {
 	re.Eventually(func() bool { return time.Now().After(recoverTS) }, 50*time.Millisecond, time.Millisecond)
 	re.Equal(es2.conf.popCandidate(true), store.GetID())
 	re.Equal(slowCandidate{}, es2.conf.evictCandidate)
-	es2.conf.markCandidateRecovered()
+	es2.conf.markCandidateRecoveredLocked()
 	lastCapturedCandidate = es2.conf.lastCapturedCandidate()
 	re.Positive(lastCapturedCandidate.recoverTS.Compare(recoverTS))
 	re.Equal(lastCapturedCandidate.storeID, store.GetID())
@@ -226,7 +268,7 @@ func (suite *evictSlowTrendTestSuite) TestEvictSlowTrendV2() {
 	re.Empty(ops)
 	re.Zero(es2.conf.evictedStore())
 	re.Equal(uint64(1), es2.conf.candidate())
-	re.Zero(es2.conf.lastCandidateCapturedSecs())
+	re.Zero(DurationSinceAsSecs(es2.conf.lastCapturedCandidate().captureTS))
 	// Rescheduling to make it filtered by the related faster judgement.
 	ops, _ = suite.es.Schedule(suite.tc, false)
 	re.Empty(ops)
@@ -248,7 +290,7 @@ func (suite *evictSlowTrendTestSuite) TestEvictSlowTrendV2() {
 	ops, _ = suite.es.Schedule(suite.tc, false)
 	re.Empty(ops)
 	re.Zero(es2.conf.evictedStore())
-	re.Zero(es2.conf.lastCandidateCapturedSecs())
+	re.Zero(DurationSinceAsSecs(es2.conf.lastCapturedCandidate().captureTS))
 
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/mockRaftKV2"))
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap"))
@@ -305,7 +347,7 @@ func (suite *evictSlowTrendTestSuite) TestEvictSlowTrendPrepare() {
 	err := suite.es.PrepareConfig(suite.tc)
 	re.NoError(err)
 
-	err = es2.conf.setStoreAndPersist(1)
+	err = es2.conf.persistEvictedStoresLocked([]uint64{1})
 	re.NoError(err)
 	re.Equal(uint64(1), es2.conf.evictedStore())
 	// prepare with evict store.
@@ -379,12 +421,13 @@ func (suite *evictSlowTrendTestSuite) TestEvictedStoreMetricsCleanup() {
 			gauge.Reset()
 			suite.T().Cleanup(gauge.Reset)
 			suite.tc.AddLeaderStore(storeID, 0)
+
 			re.NoError(es.prepareEvictLeader(suite.tc, storeID))
 			store := suite.tc.GetStore(storeID)
 			gauge.WithLabelValues(store.GetAddress(), "5").Set(1)
 			switch state {
 			case "recovered":
-				es.cleanupEvictLeader(suite.tc)
+				es.cleanupEvictLeader(suite.tc, storeID)
 				expected := fmt.Sprintf(recoveredSlowTrendMetric, store.GetAddress(), storeID)
 				re.NoError(promtestutil.CollectAndCompare(gauge, strings.NewReader(expected)))
 			case "tombstone":
@@ -439,6 +482,7 @@ func (suite *evictSlowTrendTestSuite) TestEvictionDoesNotPublishMetricsForRemove
 			gauge.Reset()
 			suite.T().Cleanup(gauge.Reset)
 			suite.tc.AddLeaderStore(storeID, 0)
+
 			re.NoError(es.prepareEvictLeader(suite.tc, storeID))
 			re.Empty(es.scheduleEvictLeader(suite.tc))
 			re.Equal(1, promtestutil.CollectAndCount(gauge))
@@ -472,6 +516,7 @@ func (suite *evictSlowTrendTestSuite) TestEvictionCleanupDoesNotRepublishAfterBu
 			gauge.Reset()
 			suite.T().Cleanup(gauge.Reset)
 			suite.tc.AddLeaderStore(storeID, 0)
+
 			re.NoError(es.prepareEvictLeader(suite.tc, storeID))
 			re.Empty(es.scheduleEvictLeader(suite.tc))
 			racingCluster := &buryAfterEvictionStoreLookupCluster{
@@ -480,7 +525,7 @@ func (suite *evictSlowTrendTestSuite) TestEvictionCleanupDoesNotRepublishAfterBu
 				deleteRecord:     state == "deleted",
 			}
 
-			es.cleanupEvictLeader(racingCluster)
+			es.cleanupEvictLeader(racingCluster, storeID)
 
 			re.True(racingCluster.buried)
 			re.Zero(promtestutil.CollectAndCount(gauge))
@@ -499,13 +544,14 @@ func (suite *evictSlowTrendTestSuite) TestEvictionCleanupAfterStoreAddressChange
 	suite.tc.AddLeaderStore(storeID, 0)
 	store := suite.tc.GetStore(storeID)
 	suite.tc.PutStore(store.Clone(core.SetStoreAddress("old-address", "", "")))
+
 	re.NoError(es.prepareEvictLeader(suite.tc, storeID))
 	re.Empty(es.scheduleEvictLeader(suite.tc))
 	re.Equal(1, promtestutil.CollectAndCount(gauge))
 	store = suite.tc.GetStore(storeID)
 	suite.tc.PutStore(store.Clone(core.SetStoreAddress("new-address", "", "")))
 
-	es.cleanupEvictLeader(suite.tc)
+	es.cleanupEvictLeader(suite.tc, storeID)
 
 	expected := fmt.Sprintf(recoveredSlowTrendMetric, "new-address", storeID)
 	re.NoError(promtestutil.CollectAndCompare(gauge, strings.NewReader(expected)))

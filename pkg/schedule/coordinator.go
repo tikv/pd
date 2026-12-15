@@ -397,6 +397,9 @@ func (c *Coordinator) InitSchedulers(needRun bool) {
 		}
 	}
 
+	if c.ctx.Err() != nil {
+		return
+	}
 	// Removes the invalid scheduler config and persist.
 	scheduleCfg.Schedulers = scheduleCfg.Schedulers[:k]
 	validSchedulers := slices.Clone(scheduleCfg.Schedulers)
@@ -471,6 +474,7 @@ func (c *Coordinator) waitPluginUnload(pluginPath, schedulerName string, ch chan
 // Stop stops the coordinator.
 func (c *Coordinator) Stop() {
 	c.cancel()
+	c.schedulers.CleanSchedulerHandlers()
 }
 
 // GetHotRegionsByType gets hot regions' statistics by RWType.
