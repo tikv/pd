@@ -189,6 +189,7 @@ func checkRules(t *testing.T, rules []*Rule, expect [][2]string) {
 	re := require.New(t)
 	re.Len(rules, len(expect))
 	for i := range rules {
+		// #nosec G602 -- The require.Len assertion above guarantees matching lengths.
 		re.Equal(expect[i], rules[i].Key())
 	}
 }

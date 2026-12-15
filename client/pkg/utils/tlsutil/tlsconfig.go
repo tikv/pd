@@ -123,8 +123,8 @@ func (info tlsInfo) baseConfig() (*tls.Config, error) {
 	}
 
 	if len(info.allowedCNs) > 0 {
-		cfg.VerifyPeerCertificate = func(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
-			for _, chains := range verifiedChains {
+		cfg.VerifyConnection = func(state tls.ConnectionState) error {
+			for _, chains := range state.VerifiedChains {
 				if len(chains) != 0 {
 					for _, allowedCN := range info.allowedCNs {
 						if allowedCN == chains[0].Subject.CommonName {

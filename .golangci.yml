@@ -82,6 +82,11 @@ linters:
         - G115
     perfsprint:
       string-format: false
+    recvcheck:
+      # Preserve the existing JSON/TOML method sets for values and pointers.
+      exclusions:
+        - RedactInfoLogType.UnmarshalTOML
+        - Duration.MarshalJSON
     revive:
       confidence: 0.8
       severity: error

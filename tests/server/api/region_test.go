@@ -522,7 +522,9 @@ func (suite *regionTestSuite) checkStoreRegions(cluster *tests.TestCluster) {
 	err = testutil.ReadGetJSON(re, tests.TestDialClient, url, r5)
 	re.NoError(err)
 	re.Len(regionIDs, r5.Count)
+	re.Len(r5.Regions, len(regionIDs))
 	for i, r := range r5.Regions {
+		// #nosec G602 -- The require.Len assertion above guarantees matching lengths.
 		re.Equal(regionIDs[i], r.ID)
 	}
 

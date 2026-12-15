@@ -103,7 +103,6 @@ func main() {
 
 type benchmarkSuite struct {
 	ctx       context.Context
-	cancel    context.CancelFunc
 	clusterID uint64
 	regions   *utils.Regions
 	wg        sync.WaitGroup
@@ -112,9 +111,9 @@ type benchmarkSuite struct {
 
 func newBenchmarkSuite(ctx context.Context) *benchmarkSuite {
 	suite := &benchmarkSuite{
+		ctx:       ctx,
 		pdClients: make([]pd.Client, *clientNumber),
 	}
-	suite.ctx, suite.cancel = context.WithCancel(ctx)
 	// Initialize all clients.
 	log.Info("create pd clients", zap.Int("number", *clientNumber))
 	for idx := range suite.pdClients {

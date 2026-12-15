@@ -74,8 +74,8 @@ func (h *Redirector) SetAddress(addr string) {
 	target, _ := url.Parse(addr) // error has been handled
 	h.proxy = httputil.NewSingleHostReverseProxy(target)
 
-	defaultDirector := h.proxy.Director
-	h.proxy.Director = func(r *http.Request) {
+	defaultDirector := h.proxy.Director        //nolint:staticcheck // Preserve Director's forwarding and query behavior.
+	h.proxy.Director = func(r *http.Request) { //nolint:staticcheck // Preserve Director's forwarding and query behavior.
 		defaultDirector(r)
 		r.Header.Add(proxyHeader, h.name)
 	}
@@ -108,6 +108,7 @@ func (h *Redirector) TemporaryRedirect(w http.ResponseWriter, r *http.Request) {
 		apiserver.StoppedHandler.ServeHTTP(w, r)
 		return
 	}
+	// #nosec G710 -- The redirect host comes from the configured dashboard address.
 	http.Redirect(w, r, addr+r.RequestURI, http.StatusTemporaryRedirect)
 }
 

@@ -243,6 +243,7 @@ func cmdList(args ...string) bool {
 
 		err := buildTestBinary(pkg)
 		if err != nil {
+			// #nosec G706 -- Package names and compiler diagnostics are local test-runner output.
 			log.Println("build package error", pkg, err)
 			return false
 		}
@@ -341,6 +342,7 @@ func cmdRun(args ...string) bool {
 		pkg := args[0]
 		err := buildTestBinary(pkg)
 		if err != nil {
+			// #nosec G706 -- Package names and compiler diagnostics are local test-runner output.
 			log.Println("build package error", pkg, err)
 			return false
 		}
@@ -851,6 +853,7 @@ func testFileFullPath(pkg string) string {
 func listNewTestCases(pkg string) []string {
 	exe := strings.Join([]string{".", testFileName(pkg)}, string(filepath.Separator))
 	// core.test -test.list Test
+	// #nosec G702 -- Execute the test binary built by this runner.
 	cmd := exec.Command(exe, "-test.list", "Test")
 	cmd.Dir = filepath.Join(workDir, pkg)
 	var buf bytes.Buffer
@@ -881,6 +884,7 @@ func cmdToLines(cmd *exec.Cmd) ([]string, error) {
 // Keep child go commands on the same toolchain as pd-ut itself to avoid
 // mixing PATH's go binary with an auto-downloaded newer toolchain in CI.
 func goCommand(args ...string) *exec.Cmd {
+	// #nosec G702 -- Go subcommands and arguments are constructed by the test runner.
 	cmd := exec.Command("go", args...)
 	if toolchain := pdUTToolchain(); toolchain != "" {
 		cmd.Env = append(os.Environ(), "GOTOOLCHAIN="+toolchain)

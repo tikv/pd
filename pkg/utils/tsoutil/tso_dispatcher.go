@@ -144,6 +144,7 @@ func (s *TSODispatcher) dispatch(
 			pendingTSOReqCount := len(tsoQueue.requestCh) + 1
 			requests[0] = first
 			for i := 1; i < pendingTSOReqCount; i++ {
+				// #nosec G602 -- requests has capacity for the entire channel plus the first request.
 				requests[i] = <-tsoQueue.requestCh
 			}
 			done := make(chan struct{})
