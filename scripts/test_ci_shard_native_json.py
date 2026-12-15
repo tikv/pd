@@ -33,6 +33,23 @@ SHARD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SHARD)
 
 
+def replay_pipe(chunks):
+    class RawChunks(io.RawIOBase):
+        def __init__(self):
+            super().__init__()
+            self.chunks = iter(chunks)
+            self.pending = b""
+        def readable(self):
+            return True
+        def readinto(self, buffer):
+            if not self.pending:
+                self.pending = next(self.chunks, b"")
+            size = min(len(buffer), len(self.pending))
+            buffer[:size], self.pending = self.pending[:size], self.pending[size:]
+            return size
+    return io.BufferedReader(RawChunks())
+
+
 class NativeCaptureTests(unittest.TestCase):
     def test_retains_durable_module_json_and_original_result(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -265,6 +282,76 @@ for event in [{'Action':'pass','Package':package,'Test':'TestPass','Elapsed':1},
             profile = SHARD.update_profile(SHARD.empty_profile(), [root / "junitfile"])
             self.assertEqual(profile["tests"], {"github.com/tikv/pd/client/a.TestPass": 1, "github.com/tikv/pd/tools/a.TestPass": 1})
 
+    def test_live_cr_banner_is_visible_before_child_exit(self):
+        driver = '''import importlib.util,os,pathlib,sys
+spec=importlib.util.spec_from_file_location("shard",sys.argv[1])
+shard=importlib.util.module_from_spec(spec);spec.loader.exec_module(shard)
+code,_=shard.run_native_tests([sys.executable,sys.argv[2]],pathlib.Path.cwd(),dict(os.environ))
+raise SystemExit(code)
+'''
+        for prefix in (b"banner\rx", b"banner\nx"):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "client").mkdir()
+                child = root / "live.py"
+                child.write_text("import sys\nsys.stdout.buffer.write(" + repr(prefix) + ")\nsys.stdout.buffer.flush()\nsys.stdin.buffer.readline()\nsys.stdout.buffer.write(b'\\ntail\\n')\nsys.stdout.buffer.flush()\n")
+                environment = dict(os.environ, PD_NATIVE_JSON_DIR=str(root / "capture"))
+                with subprocess.Popen([sys.executable, "-c", driver, str(Path(SHARD.__file__)), str(child)], cwd=root / "client", env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                    try:
+                        visible = bool(select.select([process.stdout], [], [], 3)[0])
+                        first = os.read(process.stdout.fileno(), len(b"banner\n")) if visible else b""
+                        still_running = process.poll() is None
+                        rest, error = process.communicate(input=b"continue\n", timeout=5)
+                        self.assertEqual(process.returncode, 0, error)
+                        self.assertTrue(visible, "CR banner waited for LF/EOF instead of being displayed live")
+                        self.assertEqual(first, b"banner\n")
+                        self.assertTrue(still_running)
+                        self.assertEqual(first + rest, b"banner\nx\ntail\n")
+                        self.assertEqual((root / "capture/client.jsonl").read_bytes(), prefix + b"\ntail\n")
+                    finally:
+                        if process.poll() is None:
+                            if not process.stdin.closed:
+                                with contextlib.suppress(OSError):
+                                    process.stdin.write(b"continue\n")
+                                    process.stdin.close()
+                            try:
+                                process.communicate(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.communicate(timeout=5)
+
+    def test_capture_reads_bounded_chunks_before_decoding(self):
+        sizes = []
+        original_capture = SHARD.NativeJSONCapture
+        class Capture(original_capture):
+            def write(self, raw):
+                sizes.append(len(raw))
+                return super().write(raw)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "client").mkdir()
+            raw = b"x" * (3 * io.DEFAULT_BUFFER_SIZE) + b"\n"
+            replay = root / "replay.py"
+            replay.write_text("import sys\nsys.stdout.buffer.write(" + repr(raw) + ")\n")
+            with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(root / "capture")}), patch.object(SHARD, "NativeJSONCapture", Capture), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(SHARD.run_native_tests([sys.executable, str(replay)], root / "client", dict(os.environ)), (0, []))
+            self.assertGreater(len(sizes), 1)
+            self.assertLessEqual(max(sizes), io.DEFAULT_BUFFER_SIZE)
+            self.assertEqual((root / "capture/client.jsonl").read_bytes(), raw)
+
+    def test_utf8_and_crlf_decode_across_raw_chunks(self):
+        raw = b"banner\r" + json.dumps({"Action": "output", "Package": "example/client", "Output": "caf\u00e9\n"}, ensure_ascii=False).encode("utf-8") + b"\r\n"
+        accent = raw.index(b"\xc3\xa9")
+        cuts = [0, len(b"banner\r"), accent + 1, len(raw) - 1, len(raw)]
+        chunks = [raw[start:end] for start, end in zip(cuts, cuts[1:])]
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": directory}), patch.object(SHARD.subprocess, "Popen") as popen, contextlib.redirect_stdout(io.StringIO()) as output:
+            process = popen.return_value.__enter__.return_value
+            process.stdout = replay_pipe(chunks)
+            process.wait.return_value = 0
+            self.assertEqual(SHARD.run_native_tests(["go", "test"], Path(directory) / "client", dict(os.environ)), (0, []))
+            self.assertEqual(output.getvalue(), "banner\ncaf\u00e9\n")
+            self.assertEqual((Path(directory) / "client.jsonl").read_bytes(), raw)
+
     def test_capture_preserves_raw_line_endings_before_text_normalization(self):
         message = "assertion caf\u00e9\u0085detail\n"
         events = [
@@ -307,6 +394,32 @@ raise SystemExit(code)
             self.assertEqual(result.stdout.decode("utf-8"), "caf\u00e9 \u4e2d\u6587\n")
             self.assertEqual((root / "capture/client.jsonl").read_bytes(), raw)
 
+    def test_cli_help_documents_native_capture_and_status(self):
+        result = subprocess.run([sys.executable, str(Path(SHARD.__file__)), "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        help_text = result.stdout.decode("utf-8")
+        for value in ("PD_NATIVE_JSON_DIR", "fresh", "per invocation", "client.jsonl", "client.status.json", "tools.jsonl", "tools.status.json", "bytes: null", "test_exit", "130", "143"):
+            self.assertIn(value, help_text)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX byte argv")
+    def test_surrogate_fixture_is_safe_before_ascii_filesystem_encoding(self):
+        original_popen = subprocess.Popen
+        def ascii_argv(command, *args, **kwargs):
+            # Model this literal argv value, not filesystem paths decoded by this UTF-8 parent.
+            command = list(command)
+            if "--source" in command:
+                index = command.index("--source") + 1
+                if isinstance(command[index], str):
+                    command[index] = command[index].encode("ascii", "surrogateescape")
+            return original_popen(command, *args, **kwargs)
+        result = unittest.TestResult()
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / os.fsdecode(b"caf\xc3\xa9-shard.py")
+            script.write_bytes(Path(SHARD.__file__).read_bytes())
+            with patch.object(SHARD, "__file__", str(script)), patch.object(subprocess, "Popen", ascii_argv):
+                self.__class__("test_update_source_with_surrogate_round_trips_through_prepare").run(result)
+        self.assertTrue(result.wasSuccessful(), result.errors)
+
     @unittest.skipUnless(os.name == "posix", "requires surrogate-escaped argv")
     def test_update_source_with_surrogate_round_trips_through_prepare(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -316,7 +429,7 @@ raise SystemExit(code)
             report.write_text('<testsuite><testcase classname="example/pkg" name="TestPass" time="1"/></testsuite>')
             source = "caf\u00e9-\udcff"
             environment = dict(os.environ, LC_ALL="C", PYTHONUTF8="1")
-            updated = subprocess.run([sys.executable, str(Path(SHARD.__file__)), "update", str(report), "--durations", str(history), "--source", source], env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+            updated = subprocess.run([sys.executable, str(Path(SHARD.__file__)), "update", str(report), "--durations", str(history), "--source", b"caf\xc3\xa9-\xff"], env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
             self.assertEqual(updated.returncode, 0, updated.stderr)
             prepared = subprocess.run([sys.executable, str(Path(SHARD.__file__)), "prepare", "--history", str(history), "--output", str(root / "prepared.json")], env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
@@ -358,7 +471,7 @@ raise SystemExit(code)
                         yield (json.dumps({"Action": "fail", "Package": "example/client", "Test": "Test" + str(index)}) + "\n").encode("utf-8")
                 with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(capture_dir)}), patch.object(SHARD, "NativeJSONCapture", side_effect=capture), patch.object(SHARD, "OUTPUT_LIMIT", 64 << 10, create=True), patch.object(SHARD.subprocess, "Popen") as popen, contextlib.redirect_stdout(Sink()):
                     process = popen.return_value.__enter__.return_value
-                    process.stdout = lines()
+                    process.stdout = replay_pipe(lines())
                     process.wait.return_value = 7
                     tracemalloc.start()
                     try:
@@ -384,7 +497,7 @@ raise SystemExit(code)
             yield (json.dumps({"Action": "pass", "Package": "example/b", "Test": "TestB", "Elapsed": 3}) + "\n").encode("utf-8")
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True), patch.object(SHARD, "OUTPUT_LIMIT", 20, create=True), patch.object(SHARD.subprocess, "Popen") as popen, contextlib.redirect_stdout(output):
             process = popen.return_value.__enter__.return_value
-            process.stdout = lines()
+            process.stdout = replay_pipe(lines())
             process.wait.return_value = 7
             self.assertEqual(SHARD.run_native_tests(["go", "test"], Path(directory), dict(os.environ)), (7, [(3, "example/b", "TestB")]))
         self.assertEqual(output.getvalue(), "first diagnostic\nsecond diagnostic\nthird diagnostic\n")
@@ -459,9 +572,17 @@ raise SystemExit(code)
                         class ReadBoundary:
                             def __init__(self, stream):
                                 self.stream = stream
+                                self.signalled = False
+                            def interrupt_once(self):
+                                if not self.signalled:
+                                    self.signalled = True
+                                    os.kill(os.getpid(), signum)
                             def __iter__(self):
-                                os.kill(os.getpid(), signum)
+                                self.interrupt_once()
                                 return iter(self.stream)
+                            def read1(self, size):
+                                self.interrupt_once()
+                                return self.stream.read1(size)
                             def close(self):
                                 self.stream.close()
 
@@ -499,7 +620,7 @@ raise SystemExit(code)
         for failure in ("none", "read", "launch"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True), patch.object(SHARD.subprocess, "Popen") as popen:
                 process = popen.return_value.__enter__.return_value
-                process.stdout = iter(())
+                process.stdout = replay_pipe(())
                 process.wait.return_value = 7
                 if failure == "launch":
                     popen.side_effect = OSError("cannot launch test")
@@ -507,7 +628,7 @@ raise SystemExit(code)
                     def broken_output():
                         raise OSError("cannot read test output")
                         yield
-                    process.stdout = broken_output()
+                    process.stdout = replay_pipe(broken_output())
                 if failure == "none":
                     self.assertEqual(SHARD.run_native_tests(["go", "test"], Path(directory), {}), (7, []))
                 else:
@@ -550,6 +671,69 @@ time.sleep(10)
                 self.assertIs(signal.getsignal(signal.SIGINT), unhandled)
             finally:
                 signal.signal(signal.SIGINT, original)
+
+    def test_finalization_signals_keep_child_exit_timings_and_incomplete_status(self):
+        original_stat, original_dump, original_replace = Path.stat, json.dump, os.replace
+        original_signal = signal.signal
+        for phase in ("stat", "serialize", "replace", "after-replace", "handoff"):
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(phase=phase, signal=signum), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    for name in ("client", "tools", "fake-bin"):
+                        (root / name).mkdir()
+                    executable = root / "fake-bin/go"
+                    executable.write_text("#!" + sys.executable + "\n" + '''import json,pathlib
+module=pathlib.Path.cwd().name
+pathlib.Path('../'+module+'.ran').write_text('1')
+package='github.com/tikv/pd/'+module+'/a'
+for event in [{'Action':'pass','Package':package,'Test':'TestPass','Elapsed':2}, {'Action':'pass','Package':package}]: print(json.dumps(event))
+''')
+                    executable.chmod(0o700)
+                    previous = signal.getsignal(signum)
+                    def unhandled(number, frame):
+                        raise AssertionError("cancellation handler ended before capture finalization")
+                    signal.signal(signum, unhandled)
+                    triggered = []
+                    def interrupt():
+                        if not triggered:
+                            triggered.append(True)
+                            os.kill(os.getpid(), signum)
+                    def stat(path, *args, **kwargs):
+                        if phase == "stat" and path.name == "client.jsonl":
+                            interrupt()
+                        return original_stat(path, *args, **kwargs)
+                    def dump(value, stream, *args, **kwargs):
+                        if phase == "serialize" and value.get("module") == "client" and value.get("test_exit") == 0:
+                            interrupt()
+                        return original_dump(value, stream, *args, **kwargs)
+                    def replace(source, destination):
+                        if phase in ("replace", "after-replace") and Path(destination).name == "client.status.json" and json.loads(Path(source).read_text()).get("test_exit") == 0:
+                            if phase == "replace":
+                                interrupt()
+                            result = original_replace(source, destination)
+                            if phase == "after-replace":
+                                interrupt()
+                            return result
+                        return original_replace(source, destination)
+                    def install(number, handler):
+                        if phase == "handoff" and number == signum and handler is unhandled:
+                            interrupt()
+                        return original_signal(number, handler)
+                    environment = {"PATH": str(root / "fake-bin") + os.pathsep + os.environ["PATH"], "PD_NATIVE_JSON_DIR": str(root / "capture")}
+                    try:
+                        with patch.dict(os.environ, environment), patch.object(Path, "stat", stat), patch.object(SHARD.json, "dump", dump), patch.object(SHARD.os, "replace", replace), patch.object(SHARD.signal, "signal", install), contextlib.redirect_stdout(io.StringIO()):
+                            code = SHARD.run_shard(root, [SHARD.Package("client", "a", 4, 4), SHARD.Package("tools", "a", 1, 1)], None, 1)
+                        self.assertEqual(triggered, [True])
+                        self.assertEqual(code, 128 + signum)
+                        status = json.loads((root / "capture/client.status.json").read_text())
+                        self.assertEqual((status["state"], status["test_exit"]), ("incomplete", 0))
+                        self.assertEqual(status["bytes"], (root / "capture/client.jsonl").stat().st_size)
+                        self.assertIn("signal " + str(signum), status["error"])
+                        self.assertEqual(list(SHARD.successful_test_timings(root / "junitfile")), [(2, "github.com/tikv/pd/client/a", "TestPass")])
+                        self.assertFalse((root / "tools.ran").exists())
+                        self.assertIs(signal.getsignal(signum), unhandled)
+                    finally:
+                        signal.signal(signum, previous)
 
     def test_pending_signal_and_launch_failure_stay_incomplete(self):
         original = signal.getsignal(signal.SIGTERM)

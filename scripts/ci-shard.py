@@ -17,6 +17,7 @@
 
 import argparse
 import collections
+import contextlib
 import io
 import json
 import math
@@ -273,6 +274,28 @@ class NativeJSONCapture:
         self.status()
 
 
+class NativeOutputReader(io.RawIOBase):
+    """Capture bounded pipe chunks before stdlib UTF-8/newline decoding.
+
+    The subprocess context, not this wrapper, owns the underlying pipe.
+    """
+
+    def __init__(self, pipe, capture):
+        super().__init__()
+        self.pipe = pipe
+        self.capture = capture
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        raw = self.pipe.read1(min(len(buffer), io.DEFAULT_BUFFER_SIZE))
+        if raw:
+            self.capture.write(raw)
+            buffer[:len(raw)] = raw
+        return len(raw)
+
+
 def run_native_tests(command, directory, environment):
     timings = []
     cached = set()
@@ -280,7 +303,8 @@ def run_native_tests(command, directory, environment):
     buffered = 0
     streaming = False
     command = [*command[:2], "-json", *command[2:]]
-    with NativeJSONCapture(directory.name) as capture:
+    with contextlib.ExitStack() as cleanup:
+        capture = NativeJSONCapture(directory.name)
         process = None
         pending_signal = None
 
@@ -296,17 +320,16 @@ def run_native_tests(command, directory, environment):
                 pass
 
         handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
-        try:
-            for signum in handlers:
-                signal.signal(signum, forward_signal)
+        for signum, handler in handlers.items():
+            cleanup.callback(signal.signal, signum, handler)
+            signal.signal(signum, forward_signal)
+        with capture:
             with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE) as process:
                 if pending_signal is not None:
                     forward_signal(pending_signal, None)
                     pending_signal = None
-                for raw in process.stdout:
-                    capture.write(raw)
-                    # Preserve original bytes while retaining universal-newline text behavior.
-                    for line in io.StringIO(raw.decode("utf-8"), newline=None):
+                with io.TextIOWrapper(io.BufferedReader(NativeOutputReader(process.stdout, capture)), encoding="utf-8") as decoded:
+                    for line in decoded:
                         try:
                             event = json.loads(line)
                         except ValueError:
@@ -339,10 +362,9 @@ def run_native_tests(command, directory, environment):
                                 timings.append((event.get("Elapsed", 0), package, test))
                 returncode = process.wait()
                 capture.test_exit = returncode
-        finally:
-            for signum, handler in handlers.items():
-                signal.signal(signum, handler)
     if capture.interrupted:
+        # All handlers are restored: reconcile signals recorded even during their handoff.
+        capture.status()
         # Cancellation still fails the runner even if the child handles it with exit 0.
         returncode = 128 + capture.interrupted
     if returncode:
@@ -459,7 +481,22 @@ def available_parallelism():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Optional native JSON capture (run only):
+  Set PD_NATIVE_JSON_DIR to a fresh, empty directory per invocation, for example:
+    PD_NATIVE_JSON_DIR=/fresh/path python3 scripts/ci-shard.py run --index 1
+  Only modules actually run produce client.jsonl/client.status.json or
+  tools.jsonl/tools.status.json. Existing module JSONL files are not overwritten.
+  Sidecars expose state, test_exit, bytes and error. Incomplete or unfinished
+  captures may contain bytes: null when the artifact size is unknown.
+  test_exit records the actual native child's result (null before it is reaped).
+  Runner cancellation returns 130 (SIGINT) or 143 (SIGTERM), even if the child
+  handles the signal with exit 0; the capture remains incomplete.
+  Signals are forwarded only to the direct child, so active Go tests may finish
+  before cancellation completes; process-group/grandchild cleanup is not promised.
+""",
+    )
     parser.add_argument("action", choices=("plan", "run", "update", "prepare"))
     parser.add_argument("--count", type=int)
     parser.add_argument("--layout", default="standard", choices=("standard", "nextgen"))
