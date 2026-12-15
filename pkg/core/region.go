@@ -1157,10 +1157,6 @@ type RegionsInfo struct {
 	pendingPeers map[uint64]*regionTree // storeID -> sub regionTree
 	// This tree is used to check the overlaps among all the subtrees.
 	overlapTree *regionTree
-	// sizeTree is enabled only by the primary PD service. It never holds the
-	// root-tree or subtree lock while updating the size index.
-	sizeTreeMu syncutil.Mutex
-	sizeTree   atomic.Pointer[regionSizeTree]
 }
 
 // NewRegionsInfo creates RegionsInfo with tree, regions, leaders and followers
@@ -1176,64 +1172,6 @@ func NewRegionsInfo() *RegionsInfo {
 		pendingPeers: make(map[uint64]*regionTree),
 		overlapTree:  newRegionTreeWithCountRef(),
 	}
-}
-
-// StartRegionSizeTree starts the eventually consistent range-size index.
-func (r *RegionsInfo) StartRegionSizeTree(ctx context.Context) {
-	if r.sizeTree.Load() != nil {
-		return
-	}
-	r.sizeTreeMu.Lock()
-	defer r.sizeTreeMu.Unlock()
-	if r.sizeTree.Load() != nil {
-		return
-	}
-	sizeTree := newRegionSizeTree(ctx, r)
-	r.sizeTree.Store(sizeTree)
-	sizeTree.start()
-}
-
-// StopRegionSizeTree stops the range-size index and waits for its worker.
-func (r *RegionsInfo) StopRegionSizeTree() {
-	if r.sizeTree.Load() == nil {
-		return
-	}
-	r.sizeTreeMu.Lock()
-	defer r.sizeTreeMu.Unlock()
-	if sizeTree := r.sizeTree.Load(); sizeTree != nil {
-		sizeTree.stop()
-		resetRegionSizeTreeMetrics()
-		r.sizeTree.Store(nil)
-	}
-}
-
-func (r *RegionsInfo) notifyRegionSizeTreeIfChanged(
-	origin, region *RegionInfo,
-	overlaps []*RegionInfo,
-	rangeChanged bool,
-) {
-	sizeTree := r.sizeTree.Load()
-	if sizeTree == nil {
-		return
-	}
-	sizeChanged := origin == nil || rangeChanged ||
-		origin.GetApproximateSize() != region.GetApproximateSize()
-	if len(overlaps) == 0 {
-		if sizeChanged {
-			sizeTree.notify(region.GetID())
-		}
-		return
-	}
-	regionIDs := make([]uint64, 0, len(overlaps)+1)
-	if sizeChanged {
-		regionIDs = append(regionIDs, region.GetID())
-	}
-	for _, overlap := range overlaps {
-		if overlap.GetID() != region.GetID() {
-			regionIDs = append(regionIDs, overlap.GetID())
-		}
-	}
-	sizeTree.notify(regionIDs...)
 }
 
 // GetRegion returns the RegionInfo with regionID
@@ -1268,7 +1206,6 @@ func (r *RegionsInfo) CheckAndPutRegion(region *RegionInfo) []*RegionInfo {
 	}
 	origin, overlaps, rangeChanged := r.setRegionLocked(region, true, ols...)
 	r.t.Unlock()
-	r.notifyRegionSizeTreeIfChanged(origin, region, overlaps, rangeChanged)
 	r.UpdateSubTree(region, origin, overlaps, rangeChanged)
 	return overlaps
 }
@@ -1307,7 +1244,6 @@ func (r *RegionsInfo) AtomicCheckAndPutRegion(ctx *MetaProcessContext, region *R
 	origin, overlaps, rangeChanged := r.setRegionLocked(region, true, ols...)
 	r.t.Unlock()
 	tracer.OnSetRegionFinished()
-	r.notifyRegionSizeTreeIfChanged(origin, region, overlaps, rangeChanged)
 	r.UpdateSubTree(region, origin, overlaps, rangeChanged)
 	tracer.OnUpdateSubTreeFinished()
 	return overlaps, nil
@@ -1331,10 +1267,9 @@ func (r *RegionsInfo) CheckAndPutRootTree(ctx *MetaProcessContext, region *Regio
 		return nil, err
 	}
 	tracer.OnValidateRegionFinished()
-	origin, overlaps, rangeChanged := r.setRegionLocked(region, true, ols...)
+	_, overlaps, _ := r.setRegionLocked(region, true, ols...)
 	r.t.Unlock()
 	tracer.OnSetRegionFinished()
-	r.notifyRegionSizeTreeIfChanged(origin, region, overlaps, rangeChanged)
 	return overlaps, nil
 }
 
@@ -1505,10 +1440,8 @@ func check(region, origin *RegionInfo, overlaps []*RegionInfo) error {
 // SetRegion sets the RegionInfo to regionTree and regionMap and return the update info of subtree.
 func (r *RegionsInfo) SetRegion(region *RegionInfo) (*RegionInfo, []*RegionInfo, bool) {
 	r.t.Lock()
-	origin, overlaps, rangeChanged := r.setRegionLocked(region, false)
-	r.t.Unlock()
-	r.notifyRegionSizeTreeIfChanged(origin, region, overlaps, rangeChanged)
-	return origin, overlaps, rangeChanged
+	defer r.t.Unlock()
+	return r.setRegionLocked(region, false)
 }
 
 func (r *RegionsInfo) setRegionLocked(region *RegionInfo, withOverlaps bool, ol ...*RegionInfo) (*RegionInfo, []*RegionInfo, bool) {
@@ -1617,27 +1550,13 @@ func (r *RegionsInfo) GetOverlaps(region *RegionInfo) []*RegionInfo {
 	return r.tree.overlaps(&regionItem{RegionInfo: region})
 }
 
-// RemoveRegion removes RegionInfo from regionTree and regionMap.
+// RemoveRegion removes RegionInfo from regionTree and regionMap
 func (r *RegionsInfo) RemoveRegion(region *RegionInfo) {
-	if region == nil {
-		return
-	}
-	r.removeRegionByID(region.GetMeta().GetId())
-}
-
-func (r *RegionsInfo) removeRegionByID(id uint64) {
 	r.t.Lock()
-	current := r.getRegionLocked(id)
-	if current == nil {
-		r.t.Unlock()
-		return
-	}
-	r.tree.remove(current)
-	delete(r.regions, id)
-	r.t.Unlock()
-	if sizeTree := r.sizeTree.Load(); sizeTree != nil {
-		sizeTree.notify(id)
-	}
+	defer r.t.Unlock()
+	// Remove from tree and regions.
+	r.tree.remove(region)
+	delete(r.regions, region.GetID())
 }
 
 // ResetRegionCache resets the regions info.
@@ -1648,9 +1567,6 @@ func (r *RegionsInfo) ResetRegionCache() {
 	defer r.st.Unlock()
 	r.tree = newRegionTreeWithCountRef()
 	r.regions = make(map[uint64]*regionItem)
-	if sizeTree := r.sizeTree.Load(); sizeTree != nil {
-		sizeTree.requestReset()
-	}
 	failpoint.InjectCall("afterResetRegionRoot")
 	r.subRegions = make(map[uint64]*regionItem)
 	r.leaders = make(map[uint64]*regionTree)
@@ -1661,20 +1577,12 @@ func (r *RegionsInfo) ResetRegionCache() {
 	r.overlapTree = newRegionTreeWithCountRef()
 }
 
-// RemoveRegionFromSubTree removes RegionInfo from regionSubTrees.
+// RemoveRegionFromSubTree removes RegionInfo from regionSubTrees
 func (r *RegionsInfo) RemoveRegionFromSubTree(region *RegionInfo) {
-	if region == nil {
-		return
-	}
-	r.removeRegionFromSubTreeByID(region.GetMeta().GetId())
-}
-
-func (r *RegionsInfo) removeRegionFromSubTreeByID(id uint64) {
 	r.st.Lock()
 	defer r.st.Unlock()
-	if item := r.subRegions[id]; item != nil {
-		r.removeRegionFromSubTreeLocked(item.RegionInfo)
-	}
+	// Remove from leaders and followers.
+	r.removeRegionFromSubTreeLocked(region)
 }
 
 // removeRegionFromSubTreeLocked removes RegionInfo from regionSubTrees
@@ -1693,8 +1601,10 @@ func (r *RegionsInfo) removeRegionFromSubTreeLocked(region *RegionInfo) {
 
 // RemoveRegionIfExist removes RegionInfo from regionTree and regionMap if exists.
 func (r *RegionsInfo) RemoveRegionIfExist(id uint64) {
-	r.removeRegionByID(id)
-	r.removeRegionFromSubTreeByID(id)
+	if region := r.GetRegion(id); region != nil {
+		r.RemoveRegion(region)
+		r.RemoveRegionFromSubTree(region)
+	}
 }
 
 type peerSlice []*metapb.Peer
@@ -2466,31 +2376,90 @@ func (r *RegionsInfo) GetRegionSizeByRange(startKey, endKey []byte) int64 {
 	return size
 }
 
-// GetRegionSizeByRangeFromSizeTree returns the approximate total size of
-// Regions intersecting [startKey, endKey) and whether the eventually
-// consistent index is ready.
-func (r *RegionsInfo) GetRegionSizeByRangeFromSizeTree(startKey, endKey []byte) (int64, bool) {
-	if sizeTree := r.sizeTree.Load(); sizeTree != nil {
-		return sizeTree.getRegionSizeByRange(startKey, endKey)
+// GetRegionSizesBySplitKeys scans regions intersecting [startKey, endKey) in a single
+// pass and returns the approximate size of each sub-range split by splitKeys.
+// Like GetRegionSizeByRange, it releases the read lock every ScanRegionLimit regions
+// to let region heartbeats proceed between batches.
+func (r *RegionsInfo) GetRegionSizesBySplitKeys(startKey, endKey []byte, splitKeys [][]byte) []int64 {
+	if len(splitKeys) == 0 {
+		return []int64{r.GetRegionSizeByRange(startKey, endKey)}
 	}
-	return 0, false
+	sizes := make([]int64, len(splitKeys)+1)
+	segStart := func(i int) []byte {
+		if i == 0 {
+			return startKey
+		}
+		return splitKeys[i-1]
+	}
+	segEnd := func(i int) []byte {
+		if i == len(splitKeys) {
+			return endKey
+		}
+		return splitKeys[i]
+	}
+
+	cursor := startKey
+	segIdx := 0
+	resumed := false
+	for {
+		r.t.RLock()
+		var cnt int
+		done := false
+		r.tree.scanRange(cursor, func(region *RegionInfo) bool {
+			rStart := region.GetStartKey()
+			if len(endKey) > 0 && bytes.Compare(rStart, endKey) >= 0 {
+				done = true
+				return false
+			}
+			if cnt >= ScanRegionLimit {
+				return false
+			}
+			cnt++
+
+			// A merge between batches may extend this region behind the scan cursor.
+			effStart := rStart
+			if resumed && bytes.Compare(effStart, cursor) < 0 {
+				effStart = cursor
+			}
+			cursor = region.GetEndKey()
+
+			for segIdx < len(sizes) {
+				se := segEnd(segIdx)
+				if len(se) == 0 || bytes.Compare(effStart, se) < 0 {
+					break
+				}
+				segIdx++
+			}
+
+			rSize := region.GetApproximateSize()
+			rEnd := region.GetEndKey()
+			for j := segIdx; j < len(sizes); j++ {
+				if len(rEnd) > 0 && bytes.Compare(rEnd, segStart(j)) <= 0 {
+					break
+				}
+				sizes[j] += rSize
+				se := segEnd(j)
+				if len(rEnd) > 0 && (len(se) == 0 || bytes.Compare(rEnd, se) <= 0) {
+					break
+				}
+				if j > segIdx {
+					segIdx = j
+				}
+			}
+			return true
+		})
+		r.t.RUnlock()
+		resumed = true
+		if done || cnt == 0 || len(cursor) == 0 {
+			break
+		}
+		failpoint.InjectCall("afterRegionSizeScanBatch")
+	}
+	return sizes
 }
 
 // metrics default poll interval
 const defaultPollInterval = 15 * time.Second
-
-// CollectRegionSizeTreeMetrics collects the Region size tree metrics.
-func (r *RegionsInfo) CollectRegionSizeTreeMetrics() {
-	if r.sizeTree.Load() == nil {
-		return
-	}
-	// Serialize metrics publication with the reset in StopRegionSizeTree.
-	r.sizeTreeMu.Lock()
-	defer r.sizeTreeMu.Unlock()
-	if sizeTree := r.sizeTree.Load(); sizeTree != nil {
-		sizeTree.collectMetrics()
-	}
-}
 
 // CollectWaitLockMetrics collects the metrics of waiting time for lock
 func (r *RegionsInfo) CollectWaitLockMetrics() {

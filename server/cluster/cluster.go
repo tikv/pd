@@ -1166,7 +1166,6 @@ func (c *RaftCluster) Stop() {
 	}
 
 	c.wg.Wait()
-	c.StopRegionSizeTree()
 	log.Info("raft cluster is stopped")
 }
 
@@ -2208,78 +2207,88 @@ type regionSizeCacheKey struct {
 	endKey   string
 }
 
-type regionSizeCacheValue struct {
-	size      int64
-	available bool
-}
-
 // regionSizeCache is scoped to one checkStores round and is refreshed on the next round.
 type regionSizeCache struct {
-	loader func(startKey, endKey []byte) regionSizeCacheValue
-	sizes  map[regionSizeCacheKey]regionSizeCacheValue
+	loader func(startKey, endKey []byte) int64
+	sizes  map[regionSizeCacheKey]int64
 }
 
-func newRegionSizeCacheWithResult(
-	loader func(startKey, endKey []byte) regionSizeCacheValue,
-) regionSizeCache {
+func newRegionSizeCache(loader func(startKey, endKey []byte) int64) regionSizeCache {
 	return regionSizeCache{
 		loader: loader,
-		sizes:  make(map[regionSizeCacheKey]regionSizeCacheValue),
+		sizes:  make(map[regionSizeCacheKey]int64),
 	}
 }
 
-func (c regionSizeCache) getRegionSize(startKey, endKey []byte) regionSizeCacheValue {
+func (c regionSizeCache) getRegionSize(startKey, endKey []byte) int64 {
 	key := regionSizeCacheKey{
 		startKey: string(startKey),
 		endKey:   string(endKey),
 	}
-	result, ok := c.sizes[key]
-	if !ok {
-		result = c.loader(startKey, endKey)
-		c.sizes[key] = result
+	if size, ok := c.sizes[key]; ok {
+		return size
 	}
-	return result
+
+	size := c.loader(startKey, endKey)
+	c.sizes[key] = size
+	return size
 }
 
-func (c *RaftCluster) getPreparingRegionSize(startKey, endKey []byte) regionSizeCacheValue {
-	if len(startKey) == 0 && len(endKey) == 0 {
-		// The root tree already maintains the full-range total in O(1).
-		return regionSizeCacheValue{
-			size:      c.GetRegionSizeByRange(startKey, endKey),
-			available: true,
+func (c regionSizeCache) preloadSplitKeys(
+	startKey, endKey []byte,
+	splitKeys [][]byte,
+	batchLoader func(startKey, endKey []byte, splitKeys [][]byte) []int64,
+) {
+	if len(splitKeys) == 0 {
+		return
+	}
+	// Skip scanning if all sub-ranges are already cached from an earlier store in this round.
+	allCached := true
+	segStart := startKey
+	for _, key := range splitKeys {
+		if _, ok := c.sizes[regionSizeCacheKey{startKey: string(segStart), endKey: string(key)}]; !ok {
+			allCached = false
+			break
+		}
+		segStart = key
+	}
+	if allCached {
+		if _, ok := c.sizes[regionSizeCacheKey{startKey: string(segStart), endKey: string(endKey)}]; ok {
+			return
 		}
 	}
-	c.StartRegionSizeTree(c.ctx)
-	if size, ready := c.GetRegionSizeByRangeFromSizeTree(startKey, endKey); ready {
-		return regionSizeCacheValue{size: size, available: true}
+	sizes := batchLoader(startKey, endKey, splitKeys)
+	segStart = startKey
+	for i := range len(splitKeys) + 1 {
+		segEnd := endKey
+		if i < len(splitKeys) {
+			segEnd = splitKeys[i]
+		}
+		key := regionSizeCacheKey{startKey: string(segStart), endKey: string(segEnd)}
+		if _, ok := c.sizes[key]; !ok {
+			c.sizes[key] = sizes[i]
+		}
+		segStart = segEnd
 	}
-	// Avoid reading a partially built index. Preparing can safely defer this
-	// state transition until the independently maintained index is ready.
-	return regionSizeCacheValue{}
 }
 
 func (c *RaftCluster) checkStores() {
 	var (
 		offlineStores []*metapb.Store
 		upStoreCount  int
-		keepSizeTree  bool
 		stores        = c.GetStores()
+		regionSizes   = newRegionSizeCache(c.GetRegionSizeByRange)
 	)
-	regionSizes := newRegionSizeCacheWithResult(c.getPreparingRegionSize)
 
 	for _, store := range stores {
 		storeID := store.GetID()
-		isInUp, isInOffline, needPreparingThreshold := c.checkStore(storeID, regionSizes)
-		keepSizeTree = keepSizeTree || needPreparingThreshold
+		isInUp, isInOffline := c.checkStore(storeID, regionSizes)
 		if isInUp {
 			upStoreCount++
 		}
 		if isInOffline {
 			offlineStores = append(offlineStores, store.GetMeta())
 		}
-	}
-	if !keepSizeTree || !c.opt.IsPlacementRulesEnabled() || len(c.ruleManager.GetSplitKeys(nil, nil)) == 0 {
-		c.StopRegionSizeTree()
 	}
 
 	// When placement rules feature is enabled. It is hard to determine required replica count precisely.
@@ -2290,42 +2299,31 @@ func (c *RaftCluster) checkStores() {
 	}
 }
 
-func (c *RaftCluster) checkStore(
-	storeID uint64,
-	regionSizes regionSizeCache,
-) (isInUp, isInOffline, needPreparingThreshold bool) {
+func (c *RaftCluster) checkStore(storeID uint64, regionSizes regionSizeCache) (isInUp, isInOffline bool) {
 	c.storeStateLock.Lock(uint32(storeID))
 	defer c.storeStateLock.Unlock(uint32(storeID))
 
 	store := c.GetStore(storeID)
 	if store == nil {
 		log.Warn("store not found when checking, may be deleted", zap.Uint64("store-id", storeID))
-		return false, false, false
+		return false, false
 	}
 
 	var (
-		regionSize         = float64(store.GetRegionSize())
-		threshold          float64
-		thresholdAvailable = true
+		regionSize = float64(store.GetRegionSize())
+		threshold  float64
 	)
 	switch store.GetNodeState() {
 	case metapb.NodeState_Preparing:
-		skipThreshold := store.GetUptime() >= c.opt.GetMaxStorePreparingTime() ||
+		readyToServe := store.GetUptime() >= c.opt.GetMaxStorePreparingTime() ||
 			c.GetTotalRegionCount() < core.InitClusterRegionThreshold
-		readyToServe := skipThreshold
-		if !skipThreshold {
-			needPreparingThreshold = true
-			if c.areStoresPrepared() || (c.IsServiceIndependent(constant.SchedulingServiceName) && c.isStorePrepared()) {
-				kr := keyutil.NewKeyRange("", "")
-				stores := c.GetStores()
-				threshold, thresholdAvailable = c.getThreshold(stores, store, &kr, regionSizes)
-				if thresholdAvailable {
-					log.Debug("store preparing threshold", zap.Uint64("store-id", storeID),
-						zap.Float64("threshold", threshold),
-						zap.Float64("region-size", regionSize))
-					readyToServe = regionSize >= threshold
-				}
-			}
+		if !readyToServe && (c.areStoresPrepared() || (c.IsServiceIndependent(constant.SchedulingServiceName) && c.isStorePrepared())) {
+			kr := keyutil.NewKeyRange("", "")
+			threshold = c.getThreshold(c.GetStores(), store, &kr, regionSizes)
+			log.Debug("store preparing threshold", zap.Uint64("store-id", storeID),
+				zap.Float64("threshold", threshold),
+				zap.Float64("region-size", regionSize))
+			readyToServe = regionSize >= threshold
 		}
 		if readyToServe {
 			if err := c.ReadyToServeLocked(storeID); err != nil {
@@ -2333,8 +2331,6 @@ func (c *RaftCluster) checkStore(
 					zap.Stringer("store", store.GetMeta()),
 					zap.Int("region-count", c.GetTotalRegionCount()),
 					errs.ZapError(err))
-			} else {
-				needPreparingThreshold = false
 			}
 		}
 	case metapb.NodeState_Serving:
@@ -2370,14 +2366,12 @@ func (c *RaftCluster) checkStore(
 			log.Info("auto gc the tombstone store success", zap.Stringer("store", store.GetMeta()), zap.Duration("down-time", store.DownTime()))
 		}
 	}
-	if thresholdAvailable {
-		c.progressManager.UpdateProgress(store, regionSize, threshold)
-	}
+	c.progressManager.UpdateProgress(store, regionSize, threshold)
 	// When store is preparing or serving, we think it is in up.
 	// `checkStore` only may change store state from preparing to serving.
 	// So we don't need to get store again.
 	isInUp = store.IsUp() && !store.IsLowSpace(c.opt.GetLowSpaceRatio())
-	return isInUp, isInOffline, needPreparingThreshold
+	return isInUp, isInOffline
 }
 
 func (c *RaftCluster) getThreshold(
@@ -2385,39 +2379,31 @@ func (c *RaftCluster) getThreshold(
 	store *core.StoreInfo,
 	kr *keyutil.KeyRange,
 	regionSizes regionSizeCache,
-) (float64, bool) {
+) float64 {
 	start := time.Now()
 	if !c.opt.IsPlacementRulesEnabled() {
-		result := regionSizes.getRegionSize(kr.StartKey, kr.EndKey)
-		if !result.available {
-			return 0, false
-		}
-		regionSize := result.size * int64(c.opt.GetMaxReplicas())
+		regionSize := regionSizes.getRegionSize(kr.StartKey, kr.EndKey) * int64(c.opt.GetMaxReplicas())
 		weight := core.GetStoreTopoWeight(store, stores, c.opt.GetLocationLabels(), c.opt.GetMaxReplicas())
-		return float64(regionSize) * weight * 0.9, true
+		return float64(regionSize) * weight * 0.9
 	}
 
 	keys := c.ruleManager.GetSplitKeys(kr.StartKey, kr.EndKey)
+	if len(keys) == 0 {
+		return c.calculateRange(stores, store, kr.StartKey, kr.EndKey, regionSizes) * 0.9
+	}
+	regionSizes.preloadSplitKeys(kr.StartKey, kr.EndKey, keys, c.GetRegionSizesBySplitKeys)
+
 	storeSize := 0.0
 	startKey := kr.StartKey
 	for _, key := range keys {
-		rangeSize, available := c.calculateRange(stores, store, startKey, key, regionSizes)
-		if !available {
-			return 0, false
-		}
-		storeSize += rangeSize
-		startKey = key
+		endKey := key
+		storeSize += c.calculateRange(stores, store, startKey, endKey, regionSizes)
+		startKey = endKey
 	}
-	// Calculate the remaining range after processing any split keys.
-	rangeSize, available := c.calculateRange(stores, store, startKey, kr.EndKey, regionSizes)
-	if !available {
-		return 0, false
-	}
-	storeSize += rangeSize
-	if len(keys) > 0 {
-		log.Debug("threshold calculation time", zap.Duration("cost", time.Since(start)))
-	}
-	return storeSize * 0.9, true
+	// the range from the last split key to the last key
+	storeSize += c.calculateRange(stores, store, startKey, kr.EndKey, regionSizes)
+	log.Debug("threshold calculation time", zap.Duration("cost", time.Since(start)))
+	return storeSize * 0.9
 }
 
 func (c *RaftCluster) calculateRange(
@@ -2425,7 +2411,7 @@ func (c *RaftCluster) calculateRange(
 	store *core.StoreInfo,
 	startKey, endKey []byte,
 	regionSizes regionSizeCache,
-) (float64, bool) {
+) float64 {
 	rules := c.ruleManager.GetRulesForApplyRange(startKey, endKey)
 	var (
 		regionSize       int64
@@ -2437,11 +2423,7 @@ func (c *RaftCluster) calculateRange(
 			continue
 		}
 		if !regionSizeLoaded {
-			result := regionSizes.getRegionSize(startKey, endKey)
-			if !result.available {
-				return 0, false
-			}
-			regionSize = result.size
+			regionSize = regionSizes.getRegionSize(startKey, endKey)
 			regionSizeLoaded = true
 		}
 
@@ -2467,7 +2449,7 @@ func (c *RaftCluster) calculateRange(
 			zap.Float64("store-size", storeSize),
 		)
 	}
-	return storeSize, true
+	return storeSize
 }
 
 // RemoveTombStoneRecords removes the tombStone Records.
@@ -2560,7 +2542,6 @@ func (c *RaftCluster) deleteStore(store *core.StoreInfo) error {
 }
 
 func (c *RaftCluster) collectMetrics() {
-	c.CollectRegionSizeTreeMetrics()
 	c.collectHealthStatus()
 }
 

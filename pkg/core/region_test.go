@@ -2058,3 +2058,81 @@ func TestValidateBatchSplitRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestGetRegionSizesBySplitKeys(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+
+	// Cross-split region [a, d) size=10, [d, g) size=20, [g, z) size=30
+	regions.SetRegion(NewTestRegionInfo(1, 1, []byte("a"), []byte("d"), SetApproximateSize(10)))
+	regions.SetRegion(NewTestRegionInfo(2, 1, []byte("d"), []byte("g"), SetApproximateSize(20)))
+	regions.SetRegion(NewTestRegionInfo(3, 1, []byte("g"), []byte("z"), SetApproximateSize(30)))
+
+	splits := [][]byte{[]byte("b"), []byte("d"), []byte("f"), []byte("m")}
+	got := regions.GetRegionSizesBySplitKeys(nil, nil, splits)
+	expected := make([]int64, len(splits)+1)
+	for i := range expected {
+		var s, e []byte
+		if i > 0 && i-1 < len(splits) {
+			s = splits[i-1]
+		}
+		if i < len(splits) {
+			e = splits[i]
+		}
+		expected[i] = regions.GetRegionSizeByRange(s, e)
+	}
+	re.Equal(expected, got)
+	re.Equal([]int64{60}, regions.GetRegionSizesBySplitKeys(nil, nil, nil))
+	start, end := []byte("e"), []byte("g")
+	re.Equal([]int64{
+		regions.GetRegionSizeByRange(start, splits[2]),
+		regions.GetRegionSizeByRange(splits[2], end),
+	}, regions.GetRegionSizesBySplitKeys(start, end, splits[2:3]))
+
+	// Batch boundary + random differential check (> ScanRegionLimit regions).
+	large := NewRegionsInfo()
+	rng := mrand.New(mrand.NewPCG(42, 1))
+	total := ScanRegionLimit*2 + 37
+	var allKeys [][]byte
+	for i := range total {
+		s := []byte(fmt.Sprintf("k%06d", i*2))
+		e := []byte(fmt.Sprintf("k%06d", (i+1)*2))
+		if i == 0 {
+			s = nil
+		}
+		if i == total-1 {
+			e = nil
+		}
+		large.SetRegion(NewTestRegionInfo(uint64(i+1), 1, s, e, SetApproximateSize(int64(1+rng.IntN(100)))))
+		if i > 0 && rng.IntN(50) == 0 {
+			allKeys = append(allKeys, []byte(fmt.Sprintf("k%06d", i*2-rng.IntN(2))))
+		}
+	}
+	gotLarge := large.GetRegionSizesBySplitKeys(nil, nil, allKeys)
+	re.Len(gotLarge, len(allKeys)+1)
+	for i := range gotLarge {
+		var s, e []byte
+		if i > 0 && i-1 < len(allKeys) {
+			s = allKeys[i-1]
+		}
+		if i < len(allKeys) {
+			e = allKeys[i]
+		}
+		re.Equal(large.GetRegionSizeByRange(s, e), gotLarge[i], "segment %d", i)
+	}
+
+	// Merge the last region in the first batch with the first region in the next batch.
+	left := large.GetRegion(ScanRegionLimit)
+	right := large.GetRegion(ScanRegionLimit + 1)
+	split := left.GetEndKey()
+	wantLeft := large.GetRegionSizeByRange(nil, split)
+	wantRight := large.GetRegionSizeByRange(split, nil) + left.GetApproximateSize()
+	merged := right.Clone(WithStartKey(left.GetStartKey()),
+		SetApproximateSize(left.GetApproximateSize()+right.GetApproximateSize()))
+	const afterBatch = "github.com/tikv/pd/pkg/core/afterRegionSizeScanBatch"
+	re.NoError(failpoint.EnableCall(afterBatch, sync.OnceFunc(func() {
+		large.SetRegion(merged)
+	})))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(afterBatch)) })
+	re.Equal([]int64{wantLeft, wantRight}, large.GetRegionSizesBySplitKeys(nil, nil, [][]byte{split}))
+}

@@ -32,9 +32,6 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
-	"github.com/prometheus/client_golang/prometheus"
-	prometheus_testutil "github.com/prometheus/client_golang/prometheus/testutil"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2833,23 +2830,13 @@ func TestCalculateStoreSize1(t *testing.T) {
 	kr := keyutil.NewKeyRange("", "")
 	regionSizes := newRegionSizeCache(cluster.GetRegionSizeByRange)
 	// 100 * 100 * 2 (placement rule) / 4 (host) * 0.9 = 4500
-	threshold, available := cluster.getThreshold(stores, store, &kr, regionSizes)
-	re.True(available)
-	re.Equal(4500.0, threshold)
+	re.Equal(4500.0, cluster.getThreshold(stores, store, &kr, regionSizes))
 
 	cluster.opt.SetPlacementRuleEnabled(false)
 	cluster.opt.SetLocationLabels([]string{"zone", "rack", "host"})
 	regionSizes = newRegionSizeCache(cluster.GetRegionSizeByRange)
 	// 30000 (total region size) / 3 (zone) / 4 (host) * 0.9 = 2250
-	threshold, available = cluster.getThreshold(stores, store, &kr, regionSizes)
-	re.True(available)
-	re.Equal(2250.0, threshold)
-}
-
-func newRegionSizeCache(loader func(startKey, endKey []byte) int64) regionSizeCache {
-	return newRegionSizeCacheWithResult(func(startKey, endKey []byte) regionSizeCacheValue {
-		return regionSizeCacheValue{size: loader(startKey, endKey), available: true}
-	})
+	re.Equal(2250.0, cluster.getThreshold(stores, store, &kr, regionSizes))
 }
 
 func TestRegionSizeCacheAcrossStoresAndRules(t *testing.T) {
@@ -2893,25 +2880,19 @@ func TestRegionSizeCacheAcrossStoresAndRules(t *testing.T) {
 	regionSizes := newRegionSizeCache(loader)
 
 	stores := cluster.GetStores()
-	threshold1, available := cluster.getThreshold(stores, cluster.GetStore(1), &kr, regionSizes)
-	re.True(available)
-	threshold2, available := cluster.getThreshold(stores, cluster.GetStore(2), &kr, regionSizes)
-	re.True(available)
+	threshold1 := cluster.getThreshold(stores, cluster.GetStore(1), &kr, regionSizes)
+	threshold2 := cluster.getThreshold(stores, cluster.GetStore(2), &kr, regionSizes)
 	// (100 * 3 replicas / 2 stores + 100 * 1 learner / 2 stores) * 0.9 = 180.
 	re.Equal(180.0, threshold1)
 	re.Equal(180.0, threshold2)
 	re.Equal(1, loadCounts[regionSizeCacheKey{startKey: "a", endKey: "m"}])
 
 	// A different range is loaded separately, then shared by all rules.
-	threshold, available := cluster.getThreshold(stores, cluster.GetStore(1), &otherKR, regionSizes)
-	re.True(available)
-	re.Equal(360.0, threshold)
+	re.Equal(360.0, cluster.getThreshold(stores, cluster.GetStore(1), &otherKR, regionSizes))
 	re.Equal(1, loadCounts[regionSizeCacheKey{startKey: "m", endKey: "z"}])
 
 	nextRoundRegionSizes := newRegionSizeCache(loader)
-	threshold, available = cluster.getThreshold(stores, cluster.GetStore(1), &kr, nextRoundRegionSizes)
-	re.True(available)
-	re.Equal(threshold1, threshold)
+	re.Equal(threshold1, cluster.getThreshold(stores, cluster.GetStore(1), &kr, nextRoundRegionSizes))
 	re.Equal(2, loadCounts[regionSizeCacheKey{startKey: "a", endKey: "m"}])
 }
 
@@ -2951,10 +2932,7 @@ func TestCalculateRangeLogRedact(t *testing.T) {
 				re.NoError(logutil.SetupLogger(&log.Config{}, &lg, &props, logutil.RedactInfoLogOFF))
 			})
 			// Use a subrange so unredacted rule boundaries cannot hide behind range fields.
-			size, available := cluster.calculateRange(
-				[]*core.StoreInfo{store}, store, []byte("ab"), []byte("zy"), regionSizes)
-			re.True(available)
-			re.Equal(100.0, size)
+			re.Equal(100.0, cluster.calculateRange([]*core.StoreInfo{store}, store, []byte("ab"), []byte("zy"), regionSizes))
 
 			output, err := os.ReadFile(fname)
 			re.NoError(err)
@@ -2974,213 +2952,6 @@ func TestCalculateRangeLogRedact(t *testing.T) {
 			re.Equal("7a7a", rule.EndKeyHex)
 		})
 	}
-}
-
-func TestPreparingRegionSizeUsesRegionSizeTree(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-	_, opt, err := newTestScheduleConfig()
-	re.NoError(err)
-	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
-	cluster.SetServiceIndependent(mcsconstant.SchedulingServiceName)
-	t.Cleanup(cluster.StopRegionSizeTree)
-	startKey, endKey := []byte("a"), []byte("z")
-	region := core.NewTestRegionInfo(1, 1, startKey, endKey, core.SetApproximateSize(10))
-	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-	result := cluster.getPreparingRegionSize(nil, nil)
-	re.Equal(int64(10), result.size)
-	re.True(result.available)
-	_, ready := cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
-	re.False(ready)
-
-	re.Eventually(func() bool {
-		result := cluster.getPreparingRegionSize(startKey, endKey)
-		return result.size == 10 && result.available
-	}, 5*time.Second, 10*time.Millisecond)
-
-	updated := region.Clone(core.SetApproximateSize(40))
-	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), updated))
-	re.Equal(int64(40), cluster.GetRegionSizeByRange(nil, nil))
-	result = cluster.getPreparingRegionSize(nil, nil)
-	re.Equal(int64(40), result.size)
-	re.True(result.available)
-	re.Eventually(func() bool {
-		result := cluster.getPreparingRegionSize(startKey, endKey)
-		return result.size == 40 && result.available
-	}, 5*time.Second, 10*time.Millisecond)
-
-	cluster.checkStores()
-	_, ready = cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
-	re.False(ready)
-}
-
-func TestCheckStoresDefersPreparingWhenRegionSizeTreeIsUnavailable(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	_, opt, err := newTestScheduleConfig()
-	re.NoError(err)
-	opt.SetPlacementRuleEnabled(true)
-	opt.SetMaxReplicas(1)
-	storeStorage := storage.NewStorageWithMemoryBackend()
-	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storeStorage)
-	boundedRule := &placement.Rule{
-		GroupID:     placement.DefaultGroupID,
-		ID:          "bounded",
-		StartKeyHex: "00",
-		EndKeyHex:   "ff",
-		Role:        placement.Voter,
-		Count:       1,
-	}
-	re.NoError(cluster.ruleManager.SetRule(boundedRule))
-	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
-	cluster.SetPrepared()
-	cluster.progressManager = progress.NewManager(cluster.GetCoordinator().GetCheckerController(),
-		nodeStateCheckJobInterval)
-
-	now := time.Now()
-	stores := newTestStores(2, "8.5.0")
-	preparingStoreID := stores[0].GetID()
-	for i, store := range stores {
-		if i == 0 {
-			store = store.Clone(
-				core.SetNodeState(metapb.NodeState_Preparing),
-				core.SetStoreStartTime(now.Unix()),
-			)
-		}
-		re.NoError(cluster.PutMetaStore(store.GetMeta()))
-		cluster.PutStore(cluster.GetStore(store.GetID()).Clone(
-			core.SetLastHeartbeatTS(now),
-			core.SetRegionCount(10),
-			core.SetRegionSize(15),
-		))
-	}
-
-	regionStoreID := stores[len(stores)-1].GetID()
-	for i := range core.InitClusterRegionThreshold {
-		startKey, endKey := fmt.Sprintf("%04d", i), fmt.Sprintf("%04d", i+1)
-		cluster.PutRegion(core.NewTestRegionInfo(
-			uint64(i+1), regionStoreID, []byte(startKey), []byte(endKey), core.SetApproximateSize(3),
-		))
-	}
-
-	indexCtx, stopIndex := context.WithCancel(ctx)
-	stopIndex()
-	cluster.StartRegionSizeTree(indexCtx)
-	t.Cleanup(cluster.StopRegionSizeTree)
-
-	// The unavailable bounded index neither falls back to a root range scan nor
-	// treats the unknown threshold as zero.
-	cluster.checkStores()
-	re.True(cluster.GetStore(preparingStoreID).IsPreparing())
-	re.Nil(cluster.progressManager.GetProgressByStoreID(preparingStoreID))
-	cluster.StopRegionSizeTree()
-
-	startKey, endKey := []byte{0}, []byte{0xff}
-	startSizeTree := func() {
-		t.Helper()
-		cluster.checkStores()
-		re.Eventually(func() bool {
-			_, ready := cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
-			return ready
-		}, 5*time.Second, 10*time.Millisecond)
-		re.True(cluster.GetStore(preparingStoreID).IsPreparing())
-		cluster.CollectRegionSizeTreeMetrics()
-	}
-	gatherMetric := func(name string) *dto.Metric {
-		t.Helper()
-		families, err := prometheus.DefaultGatherer.Gather()
-		re.NoError(err)
-		for _, family := range families {
-			if family.GetName() == name {
-				return family.GetMetric()[0]
-			}
-		}
-		t.Fatalf("missing metric %s", name)
-		return nil
-	}
-	checkSizeTreeStopsAndStaysIdle := func() {
-		t.Helper()
-		cluster.checkStores()
-		_, ready := cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
-		re.False(ready)
-		re.Zero(gatherMetric("pd_core_region_size_tree_ready").GetGauge().GetValue())
-		re.True(cluster.GetStore(preparingStoreID).IsPreparing())
-
-		const rebuildHistogram = "pd_core_region_size_tree_rebuild_duration_seconds"
-		before := gatherMetric(rebuildHistogram).GetHistogram().GetSampleCount()
-		cluster.checkStores()
-		cluster.StopRegionSizeTree()
-		re.Equal(before, gatherMetric(rebuildHistogram).GetHistogram().GetSampleCount())
-		re.True(cluster.GetStore(preparingStoreID).IsPreparing())
-	}
-
-	startSizeTree()
-	re.NoError(cluster.ruleManager.DeleteRule(boundedRule.GroupID, boundedRule.ID))
-	checkSizeTreeStopsAndStaysIdle()
-
-	re.NoError(cluster.ruleManager.SetRule(boundedRule))
-	startSizeTree()
-	failingStorage := &failingSaveStoreMetaStorage{Storage: storeStorage}
-	cluster.storage = failingStorage
-	preparingStore := cluster.GetStore(preparingStoreID)
-	re.Less(preparingStore.GetUptime(), opt.GetMaxStorePreparingTime())
-	cluster.PutStore(preparingStore.Clone(core.SetRegionSize(cluster.GetRegionSizeByRange(nil, nil))))
-	for range 2 {
-		before := failingStorage.saveAttempts
-		cluster.checkStores()
-		re.Greater(failingStorage.saveAttempts, before)
-		re.True(cluster.GetStore(preparingStoreID).IsPreparing())
-		_, ready := cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
-		re.True(ready)
-	}
-
-	failingStorage.saveAttempts = 0
-	cfg := opt.GetScheduleConfig().Clone()
-	cfg.MaxStorePreparingTime.Duration = 0
-	opt.SetScheduleConfig(cfg)
-	checkSizeTreeStopsAndStaysIdle()
-	re.Positive(failingStorage.saveAttempts)
-
-	cluster.storage = storeStorage
-	cluster.checkStores()
-	re.True(cluster.GetStore(preparingStoreID).IsServing())
-}
-
-type failingSaveStoreMetaStorage struct {
-	storage.Storage
-	saveAttempts int
-}
-
-func (s *failingSaveStoreMetaStorage) SaveStoreMeta(*metapb.Store) error {
-	s.saveAttempts++
-	return errors.New("save store meta failed")
-}
-
-func TestClusterMetricsCollectRegionSizeTreeInIndependentSchedulingMode(t *testing.T) {
-	cluster := &RaftCluster{BasicCluster: core.NewBasicCluster()}
-	cluster.PutRegion(core.NewRegionInfo(&metapb.Region{
-		Id:       1,
-		StartKey: []byte("a"),
-		EndKey:   []byte("z"),
-	}, nil, core.SetApproximateSize(10)))
-	cluster.StartRegionSizeTree(t.Context())
-	t.Cleanup(cluster.StopRegionSizeTree)
-	require.Eventually(t, func() bool {
-		_, ready := cluster.GetRegionSizeByRangeFromSizeTree([]byte("a"), []byte("z"))
-		return ready
-	}, 5*time.Second, 10*time.Millisecond)
-
-	cluster.SetServiceIndependent(mcsconstant.SchedulingServiceName)
-	cluster.collectMetrics()
-	require.NoError(t, prometheus_testutil.GatherAndCompare(
-		prometheus.DefaultGatherer,
-		strings.NewReader(`# HELP pd_core_region_size_tree_ready Whether the eventually consistent Region size tree is ready for queries.
-# TYPE pd_core_region_size_tree_ready gauge
-pd_core_region_size_tree_ready 1
-`),
-		"pd_core_region_size_tree_ready",
-	))
 }
 
 func TestStatsRegions(t *testing.T) {
@@ -3289,9 +3060,7 @@ func TestCalculateStoreSize2(t *testing.T) {
 	kr := keyutil.NewKeyRange("", "")
 	regionSizes := newRegionSizeCache(cluster.GetRegionSizeByRange)
 	// 100 * 100 * 4 (total region size) / 2 (dc) / 2 (logic) / 3 (host) * 0.9 = 3000
-	threshold, available := cluster.getThreshold(stores, store, &kr, regionSizes)
-	re.True(available)
-	re.Equal(3000.0, threshold)
+	re.Equal(3000.0, cluster.getThreshold(stores, store, &kr, regionSizes))
 }
 
 func TestStores(t *testing.T) {
@@ -6588,7 +6357,7 @@ func TestCheckStoresUpCountWithLowSpace(t *testing.T) {
 	upStoreCount := 0
 	regionSizes := newRegionSizeCache(cluster.GetRegionSizeByRange)
 	for _, s := range cluster.GetStores() {
-		isUp, _, _ := cluster.checkStore(s.GetID(), regionSizes)
+		isUp, _ := cluster.checkStore(s.GetID(), regionSizes)
 		if isUp {
 			upStoreCount++
 		}
@@ -6609,7 +6378,7 @@ func TestCheckStoresUpCountWithLowSpace(t *testing.T) {
 	}
 	regionSizes = newRegionSizeCache(cluster.GetRegionSizeByRange)
 	for _, s := range cluster.GetStores() {
-		isUp, _, _ := cluster.checkStore(s.GetID(), regionSizes)
+		isUp, _ := cluster.checkStore(s.GetID(), regionSizes)
 		if isUp {
 			upStoreCount++
 		}
@@ -6945,4 +6714,52 @@ func BenchmarkHandleRegionHeartbeat(b *testing.B) {
 		err := c.HandleRegionHeartbeat(region)
 		re.NoError(err)
 	}
+}
+
+func TestGetThresholdPreloadsSplitKeysInSingleBatch(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.opt.SetPlacementRuleEnabled(true)
+	re.NoError(cluster.ruleManager.SetRules([]*placement.Rule{
+		{GroupID: "g1", ID: "r1", Role: placement.Follower, Count: 3, StartKeyHex: "61", EndKeyHex: "6d"},
+		{GroupID: "g1", ID: "r2", Role: placement.Follower, Count: 1, StartKeyHex: "6d", EndKeyHex: "7a"},
+	}))
+	cluster.GetBasicCluster().PutRegion(core.NewTestRegionInfo(1, 1, []byte("a"), []byte("m"), core.SetApproximateSize(100)))
+	cluster.GetBasicCluster().PutRegion(core.NewTestRegionInfo(2, 1, []byte("m"), []byte("z"), core.SetApproximateSize(200)))
+	for _, store := range newTestStores(2, "6.0.0") {
+		re.NoError(cluster.PutMetaStore(store.GetMeta()))
+	}
+
+	regionSizes := newRegionSizeCache(func(_, _ []byte) int64 {
+		t.Fatal("single-range loader should not be called when split keys are preloaded")
+		return 0
+	})
+	kr := keyutil.NewKeyRange("", "")
+	stores := cluster.GetStores()
+	t1 := cluster.getThreshold(stores, cluster.GetStore(1), &kr, regionSizes)
+	t2 := cluster.getThreshold(stores, cluster.GetStore(2), &kr, regionSizes)
+	re.InDelta(630.0, t1, 1e-6)
+	re.InDelta(630.0, t2, 1e-6)
+
+	// Count batch loads through the cache's loader argument.
+	countingCache := newRegionSizeCache(regionSizes.loader)
+	batchLoads := 0
+	batchLoader := func(_, _ []byte, keys [][]byte) []int64 {
+		batchLoads++
+		sizes := make([]int64, len(keys)+1)
+		sizes[len(keys)] = int64(batchLoads)
+		return sizes
+	}
+	splits := cluster.ruleManager.GetSplitKeys(kr.StartKey, kr.EndKey)
+	for range stores {
+		countingCache.preloadSplitKeys(kr.StartKey, kr.EndKey, splits, batchLoader)
+	}
+	re.Equal(1, batchLoads)
+	addedSplit := append([][]byte{splits[0], []byte("g")}, splits[1:]...)
+	countingCache.preloadSplitKeys(kr.StartKey, kr.EndKey, addedSplit, batchLoader)
+	re.Equal(2, batchLoads)
+	re.Equal(int64(1), countingCache.getRegionSize(splits[len(splits)-1], kr.EndKey))
 }
