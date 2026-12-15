@@ -16,6 +16,7 @@ package scheduling
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -45,6 +46,7 @@ import (
 	scheduling "github.com/tikv/pd/pkg/mcs/scheduling/server"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/schedule/affinity"
+	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -1147,6 +1149,105 @@ func (suite *multipleServerTestSuite) TearDownSuite() {
 	suite.cluster.Destroy()
 	suite.cancel()
 	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs"))
+}
+
+func (suite *multipleServerTestSuite) TestAutomaticEvictionSync() {
+	re := suite.Require()
+	pd := suite.cluster.GetLeaderServer()
+	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 2, suite.cluster)
+	re.NoError(err)
+	defer tc.Destroy()
+	primary := tc.WaitForPrimaryServing(re)
+	primary.GetCluster().SetPrepared()
+
+	heartbeat := func(score uint64) {
+		grpc := &server.GrpcServer{Server: pd.GetServer()}
+		resp, err := grpc.StoreHeartbeat(suite.ctx, &pdpb.StoreHeartbeatRequest{
+			Header: &pdpb.RequestHeader{ClusterId: pd.GetClusterID()},
+			Stats:  &pdpb.StoreStats{StoreId: 1, SlowScore: score},
+		})
+		re.NoError(err)
+		re.Nil(resp.GetHeader().GetError())
+	}
+	name := types.EvictSlowStoreScheduler.String()
+	key := keypath.SchedulerConfigPath(name)
+	check := func(evicted bool, batch int, recovery uint64) {
+		testutil.Eventually(re, func() bool {
+			cluster := primary.GetCluster()
+			store := cluster.GetStore(1)
+			if store == nil || store.EvictedAsSlowStore() != evicted {
+				return false
+			}
+			resp, err := pd.GetEtcdClient().Get(suite.ctx, key)
+			if err != nil || len(resp.Kvs) != 1 {
+				return false
+			}
+			type evictionConfig struct {
+				Stores   []uint64 `json:"evict-stores"`
+				Batch    int      `json:"batch"`
+				Recovery uint64   `json:"recovery-duration"`
+			}
+			want := []uint64{}
+			if evicted {
+				want = []uint64{1}
+			}
+			matches := func(data []byte) bool {
+				var cfg evictionConfig
+				re.NoError(json.Unmarshal(data, &cfg))
+				return slices.Equal(want, cfg.Stores) && cfg.Batch == batch && cfg.Recovery == recovery && cfg.Stores != nil
+			}
+			local, err := cluster.GetStorage().LoadSchedulerConfig(name)
+			re.NoError(err)
+			return local != "" && matches([]byte(local)) && matches(resp.Kvs[0].Value)
+		})
+	}
+	post := func(batch int, recovery uint64) {
+		tests.MustCallSchedulerConfigAPI(re, http.MethodPost, pd.GetAddr(), name, []string{"config"},
+			map[string]any{"batch": batch, "recovery-duration": recovery})
+	}
+
+	post(4, 1800)
+	check(false, 4, 1800)
+	heartbeat(100)
+	check(true, 4, 1800)
+	post(5, 1800)
+	check(true, 5, 1800)
+	_, err = pd.GetEtcdClient().Put(suite.ctx, key, `{"evict-stores":[],"batch":5,"recovery-duration":1800}`)
+	re.NoError(err)
+	check(true, 5, 1800)
+
+	trend := types.EvictSlowTrendScheduler.String()
+	re.NoError(primary.GetCluster().GetStorage().SaveSchedulerConfig(trend, []byte(`{"evict-by-trend-stores":[1],"recovery-duration":900}`)))
+	created, err := pd.GetEtcdClient().Get(suite.ctx, keypath.SchedulerConfigPath(trend))
+	re.NoError(err)
+	re.Len(created.Kvs, 1)
+	primary.Close()
+	primary = tc.WaitForPrimaryServing(re)
+	primary.GetCluster().SetPrepared()
+	check(true, 5, 1800)
+	primary.GetPersistConfig().SetStoreConfig(&sc.StoreConfig{Engine: sc.RaftstoreV2})
+	testutil.Eventually(re, func() bool {
+		return primary.GetCluster().GetStore(1).IsEvictedAsSlowTrend()
+	}, testutil.WithWaitFor(75*time.Second))
+
+	oldLeader := suite.cluster.GetLeader()
+	re.NoError(suite.cluster.ResignLeader())
+	newLeader := suite.cluster.WaitLeaderChange(oldLeader)
+	re.NotEmpty(newLeader)
+	suite.pdLeader = suite.cluster.GetServer(newLeader)
+	pd = suite.pdLeader
+	primary = tc.WaitForPrimaryServing(re)
+	check(true, 5, 1800)
+
+	heartbeat(0)
+	post(6, 0)
+	check(false, 6, 0)
+	post(7, 1)
+	check(false, 7, 1)
+	// Deliver the stale payload that a POST racing with recovery can write.
+	_, err = pd.GetEtcdClient().Put(suite.ctx, key, `{"evict-stores":[1],"batch":8,"recovery-duration":1}`)
+	re.NoError(err)
+	check(false, 8, 1)
 }
 
 func (suite *multipleServerTestSuite) TestReElectLeader() {
