@@ -54,8 +54,9 @@ import (
 	"github.com/tikv/pd/pkg/versioninfo"
 )
 
-// DefaultGRPCMaxRecvMsgSize matches the default request size limit of PD's embedded etcd server.
-const DefaultGRPCMaxRecvMsgSize = 150 * units.MiB
+// DefaultGRPCMaxRecvMsgSize matches the gRPC receive limit of PD's embedded etcd
+// with the default MaxRequestBytes plus 512 KiB of gRPC overhead.
+const DefaultGRPCMaxRecvMsgSize = 150*units.MiB + 512*units.KiB
 
 // PromHandler is a handler to get prometheus metrics.
 func PromHandler() gin.HandlerFunc {

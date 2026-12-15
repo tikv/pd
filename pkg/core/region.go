@@ -309,14 +309,6 @@ type RegionHeartbeatRequest interface {
 	GetCpuStats() *pdpb.CPUStats
 }
 
-type regionHeartbeatExtraFields interface {
-	GetCpuUsage() uint64
-	GetApproximateKvSize() uint64
-	GetApproximateIaKvSize() uint64
-	GetApproximateColumnarKvSize() uint64
-	GetReplicationStatus() *replication_modepb.RegionReplicationStatus
-}
-
 // RegionFromHeartbeat constructs a Region from region heartbeat.
 func RegionFromHeartbeat(heartbeat RegionHeartbeatRequest, flowRoundDivisor uint64) *RegionInfo {
 	// Convert unit to MB.
@@ -348,8 +340,8 @@ func RegionFromHeartbeat(heartbeat RegionHeartbeatRequest, flowRoundDivisor uint
 	}
 
 	// Only PD heartbeats carry legacy CPU usage, storage accounting, and replication status.
-	if h, ok := heartbeat.(regionHeartbeatExtraFields); ok {
-		region.cpuUsage = h.GetCpuUsage()
+	if h, _ := heartbeat.(*pdpb.RegionHeartbeatRequest); h != nil {
+		region.cpuUsage = h.CpuUsage
 		region.approximateKvSize = int64(h.GetApproximateKvSize() / units.MiB)
 		region.approximateIAKvSize = int64(h.GetApproximateIaKvSize() / units.MiB)
 		region.approximateColumnarKvSize = int64(h.GetApproximateColumnarKvSize() / units.MiB)

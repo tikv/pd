@@ -34,13 +34,11 @@ func TestMain(m *testing.M) {
 
 func TestMarshalRegionsInfoJSONBucketVersion(t *testing.T) {
 	re := require.New(t)
-	regions := []*core.RegionInfo{
+	data, err := MarshalRegionsInfoJSON(t.Context(), []*core.RegionInfo{
 		core.NewRegionInfo(&metapb.Region{Id: 1}, nil, core.SetBuckets(&metapb.Buckets{RegionId: 1, Version: 7})),
 		core.NewRegionInfo(&metapb.Region{Id: 2}, nil),
-	}
-	data, err := MarshalRegionsInfoJSON(t.Context(), regions)
+	})
 	re.NoError(err)
-
 	var result struct {
 		Regions []map[string]json.RawMessage `json:"regions"`
 	}
