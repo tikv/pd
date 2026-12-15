@@ -68,6 +68,10 @@ func GetRootCmd() *cobra.Command {
 		command.NewLogCommand(),
 		command.NewPluginCommand(),
 		command.NewServiceGCSafepointCommand(),
+<<<<<<< HEAD
+=======
+		command.NewGCCommand(),
+>>>>>>> fd1360d25d (pd-ctl: support inspecting, setting, and deleting GC barriers (#11884))
 		command.NewMinResolvedTSCommand(),
 		command.NewCompletionCommand(),
 		command.NewUnsafeCommand(),
@@ -104,10 +108,25 @@ func MainStart(args []string) {
 	rootCmd.SetOut(os.Stdout)
 	rootCmd.SetErr(os.Stderr)
 
-	if err := rootCmd.Execute(); err != nil {
-		rootCmd.Println(err)
+	if !executeCommand(rootCmd) {
 		os.Exit(1)
 	}
+}
+
+func executeCommand(root *cobra.Command) bool {
+	cmd, err := root.ExecuteC()
+	if err == nil {
+		return true
+	}
+	for c := cmd; c != nil; c = c.Parent() {
+		if c.Annotations[command.ErrorsToStderrAnnotation] == "true" {
+			root.PrintErrln(err)
+			return false
+		}
+	}
+	// Preserve the output of commands that historically printed errors to stdout.
+	root.Println(err)
+	return false
 }
 
 func loop(persistentFlags *pflag.FlagSet, readlineCompleter readline.AutoCompleter) {
@@ -160,10 +179,15 @@ func loop(persistentFlags *pflag.FlagSet, readlineCompleter readline.AutoComplet
 
 		rootCmd := getREPLCmd()
 		rootCmd.SetArgs(args)
+<<<<<<< HEAD
 		rootCmd.ParseFlags(args)
 		if err := rootCmd.Execute(); err != nil {
 			rootCmd.Println(err)
 		}
+=======
+		_ = rootCmd.ParseFlags(args)
+		executeCommand(rootCmd)
+>>>>>>> fd1360d25d (pd-ctl: support inspecting, setting, and deleting GC barriers (#11884))
 	}
 }
 
