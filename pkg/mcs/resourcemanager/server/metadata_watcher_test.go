@@ -30,6 +30,8 @@ import (
 
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
@@ -160,6 +162,41 @@ func TestParseResourceGroupWatchPath(t *testing.T) {
 }
 
 func TestMetadataWatcherHandlePut(t *testing.T) {
+	t.Run("zero_fill_rate_replay_preserves_runtime_default", func(t *testing.T) {
+		re := require.New(t)
+		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
+		group := newMetadataWatcherResourceGroup("test_group", 5, 0, 20000000)
+		group.RUSettings.RU.Tokens = 200000
+		key := "resource_group/keyspace/settings/10/test_group"
+		settings := mustMarshalResourceGroup(t, group)
+		re.NoError(applyMetadataWatchPut(m, key, settings))
+		krgm := m.getKeyspaceResourceGroupManager(10)
+		live := krgm.getMutableResourceGroup(group.Name)
+		now := time.Now()
+		request := func(tokens float64) float64 {
+			grant := live.RequestRU(now, tokens, 10000, 1, krgm.getOrCreateGroupRUTracker(group.Name), krgm.serviceLimiter)
+			re.NotNil(grant)
+			return grant.GrantedTokens.Tokens
+		}
+		re.Equal(10000., request(10000))
+		re.NoError(applyMetadataWatchPut(m, key, settings))
+		re.Equal(10000., request(10000), "replaying the configured zero must retain the initialized default")
+		re.Equal(float64(defaultRefillRate), live.getFillRate())
+		re.Equal(181000., request(181000))
+		balance := live.getRUToken()
+		re.Negative(balance)
+		group.RUSettings.RU.Settings.FillRate = defaultRefillRate
+		re.NoError(applyMetadataWatchPut(m, key, mustMarshalResourceGroup(t, group)))
+		re.Equal(balance-request(1), live.getRUToken(), "persisting normalized limits must not forgive the loan")
+
+		// A real configured change still applies, including a later change back to zero.
+		group.RUSettings.RU.Settings.FillRate = 2000
+		re.NoError(applyMetadataWatchPut(m, key, mustMarshalResourceGroup(t, group)))
+		re.Equal(2000., live.getFillRate())
+		group.RUSettings.RU.Settings.FillRate = 0
+		re.NoError(applyMetadataWatchPut(m, key, mustMarshalResourceGroup(t, group)))
+		re.Zero(live.getFillRate())
+	})
 	t.Run("unchanged_settings_preserve_outstanding_loan", func(t *testing.T) {
 		re := require.New(t)
 		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
@@ -449,6 +486,119 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 	})
 }
 
+func TestMetadataWatcherLocalGroupGeneration(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	store := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	for _, name := range []string{"unobserved_creation", "observed_creation"} {
+		t.Run(name, func(t *testing.T) {
+			re := require.New(t)
+			m := &Manager{storage: store, krgms: make(map[uint32]*keyspaceResourceGroupManager), controllerConfig: &ControllerConfig{}}
+			group := newMetadataWatcherResourceGroup(name, 5, 2000, 20000000)
+			group.RUSettings.RU.Tokens = 200000
+			re.NoError(m.AddResourceGroup(group))
+			krgm := m.getKeyspaceResourceGroupManager(10)
+			original := krgm.getMutableResourceGroup(group.Name)
+			tracker := krgm.getOrCreateGroupRUTracker(group.Name)
+			now := time.Now()
+			re.NotNil(original.RequestRU(now, 10000, 10000, 1, tracker, krgm.serviceLimiter))
+			balance := original.getRUToken()
+			key := keypath.KeyspaceResourceGroupSettingPath(10, group.Name)
+			resp, err := client.Get(t.Context(), key)
+			re.NoError(err)
+			re.Len(resp.Kvs, 1)
+			if name == "observed_creation" {
+				re.NoError(m.handleMetadataWatchPut(resp.Kvs[0]))
+				re.Same(original, krgm.getMutableResourceGroup(group.Name))
+				re.Equal(balance, original.getRUToken())
+			}
+			_, err = client.Delete(t.Context(), key)
+			re.NoError(err)
+			_, err = client.Put(t.Context(), key, mustMarshalResourceGroup(t, group))
+			re.NoError(err)
+			resp, err = client.Get(t.Context(), key)
+			re.NoError(err)
+			re.Len(resp.Kvs, 1)
+			re.NoError(m.handleMetadataWatchPut(resp.Kvs[0]))
+			re.NotSame(original, krgm.getMutableResourceGroup(group.Name))
+			re.NotSame(tracker, krgm.getOrCreateGroupRUTracker(group.Name))
+		})
+	}
+}
+
+func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
+	for _, scenario := range []string{"local_deletion", "replacement_state"} {
+		t.Run(scenario, func(t *testing.T) {
+			re := require.New(t)
+			m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
+			m.srv = &testBasicServer{}
+			watcher := &fakeMetadataLoopWatcher{}
+			var put func(*mvccpb.KeyValue) error
+			var post func([]*clientv3.Event) error
+			originalFactory := newMetadataLoopWatcher
+			t.Cleanup(func() { newMetadataLoopWatcher = originalFactory })
+			newMetadataLoopWatcher = func(_ context.Context, _ *sync.WaitGroup, _ *clientv3.Client, _, _ string,
+				_ func([]*clientv3.Event) error, putFn, _ func(*mvccpb.KeyValue) error,
+				postFn func([]*clientv3.Event) error, _ bool) metadataLoopWatcher {
+				put, post = putFn, postFn
+				return watcher
+			}
+			re.NoError(m.initializeMetadataWatcher(t.Context()))
+			begin := func() {
+				if watcher.beforeLoadFn != nil {
+					watcher.beforeLoadFn()
+				}
+			}
+			finish := func() {
+				if watcher.afterLoadFn != nil {
+					watcher.afterLoadFn(true)
+				}
+				re.NoError(post(nil))
+			}
+			group := newMetadataWatcherResourceGroup("test_group", 5, 2000, 20000000)
+			group.RUSettings.RU.Tokens = 200000
+			key := keypath.KeyspaceResourceGroupSettingPath(10, group.Name)
+			if scenario == "local_deletion" {
+				re.NoError(m.AddResourceGroup(group))
+				krgm := m.getKeyspaceResourceGroupManager(10)
+				krgm.getOrCreateGroupRUTracker(group.Name)
+				begin()
+				// Local insertions wait for snapshot publication, then remain visible.
+				late := newMetadataWatcherResourceGroup("late_group", 5, 2000, 20000000)
+				added := make(chan error, 1)
+				go func() { added <- m.AddResourceGroup(late) }()
+				finish()
+				re.NoError(<-added)
+				re.Nil(krgm.getMutableResourceGroup(group.Name))
+				re.Nil(krgm.getGroupRUTracker(group.Name))
+				re.NotNil(krgm.getMutableResourceGroup(late.Name))
+				return
+			}
+			settings := &mvccpb.KeyValue{Key: []byte(key), Value: []byte(mustMarshalResourceGroup(t, group)), CreateRevision: 10}
+			re.NoError(put(settings))
+			krgm := m.getKeyspaceResourceGroupManager(10)
+			original := krgm.getMutableResourceGroup(group.Name)
+			begin()
+			settings.CreateRevision = 20
+			re.NoError(put(settings))
+			duringLoad := krgm.getMutableResourceGroup(group.Name)
+			now := time.Now()
+			re.NotNil(duringLoad.RequestRU(now, 10000, 10000, 1, krgm.getOrCreateGroupRUTracker(group.Name), krgm.serviceLimiter))
+			state, err := json.Marshal(&GroupStates{RU: &GroupTokenBucketState{Tokens: 40000, LastUpdate: &now, Initialized: true}})
+			re.NoError(err)
+			re.NoError(put(&mvccpb.KeyValue{Key: []byte(keypath.KeyspaceResourceGroupStatePath(10, group.Name)), Value: state}))
+			finish()
+			recreated := krgm.getMutableResourceGroup(group.Name)
+			re.NotSame(original, recreated)
+			re.Equal(40000., recreated.getRUToken())
+			grant := recreated.RequestRU(now, 10000, 10000, 1, krgm.getOrCreateGroupRUTracker(group.Name), krgm.serviceLimiter)
+			re.NotNil(grant)
+			re.Equal(10000., grant.GrantedTokens.Tokens)
+			re.Equal(30000., recreated.getRUToken())
+		})
+	}
+}
+
 func TestMetadataWatcherRejectsCorruptInitialSettings(t *testing.T) {
 	re := require.New(t)
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
@@ -458,16 +608,10 @@ func TestMetadataWatcherRejectsCorruptInitialSettings(t *testing.T) {
 	re.NoError(err)
 	load := func() (*Manager, error) {
 		ctx, cancel := context.WithCancel(t.Context())
-		var wg sync.WaitGroup
-		defer func() { cancel(); wg.Wait() }()
 		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
-		noEvents := func([]*clientv3.Event) error { return nil }
-		watcher := newMetadataLoopWatcher(ctx, &wg, client, "resource-manager-corrupt-settings", resourceGroupWatchPrefix,
-			noEvents, m.handleMetadataWatchPut, func(kv *mvccpb.KeyValue) error {
-				return m.handleMetadataWatchDelete(string(kv.Key))
-			}, noEvents, true)
-		watcher.StartWatchLoop()
-		return m, watcher.WaitLoad()
+		defer func() { cancel(); m.wg.Wait() }()
+		m.srv = &testBasicServer{client: client}
+		return m, m.initializeMetadataWatcher(ctx)
 	}
 	_, err = load()
 	re.Error(err, "a malformed quota must not be accepted as a complete snapshot")

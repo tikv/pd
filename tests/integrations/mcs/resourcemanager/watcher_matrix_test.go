@@ -16,6 +16,7 @@ package resourcemanager_test
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -179,6 +180,21 @@ func (suite *resourceManagerWatcherMatrixTestSuite) TestWatcherRecoversAfterComp
 
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock", "return(true)"))
 
+	// This group is cached through RM's HTTP path while its watcher is paused,
+	// so LoopWatcher's loadedKeys never records its settings key.
+	localGroup := newWatcherMatrixResourceGroup("compaction_local_group", 5, 500, &suite.keyspaceID)
+	suite.putResourceGroup(re, pdClient, localGroup)
+	_, status := sendRequest(re, primary.GetAddr(), http.MethodPost, "/config/group", nil, localGroup)
+	re.Equal(http.StatusOK, status)
+	suite.waitForGroup(re, rmClient, &rmpb.GetResourceGroupRequest{
+		ResourceGroupName: localGroup.GetName(), KeyspaceId: req.KeyspaceId,
+	}, 5, 500)
+	deletedLocal, err := pdClient.DeleteResourceGroup(suite.ctx, &rmpb.DeleteResourceGroupRequest{
+		ResourceGroupName: localGroup.GetName(), KeyspaceId: req.KeyspaceId,
+	})
+	re.NoError(err)
+	re.Nil(deletedLocal.GetError())
+
 	group.Priority = 6
 	group.RUSettings.RU.Settings.FillRate = 600
 	suite.putResourceGroup(re, pdClient, group)
@@ -211,7 +227,7 @@ func (suite *resourceManagerWatcherMatrixTestSuite) TestWatcherRecoversAfterComp
 			return false
 		}
 		for _, group := range groups.GetGroups() {
-			if group.GetName() == removedGroup.GetName() {
+			if group.GetName() == removedGroup.GetName() || group.GetName() == localGroup.GetName() {
 				return false
 			}
 		}

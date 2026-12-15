@@ -91,7 +91,8 @@ type Manager struct {
 	syncutil.RWMutex
 	cancel                context.CancelFunc
 	wg                    sync.WaitGroup
-	flushMu               syncutil.Mutex // held by the running metrics flusher
+	flushMu               syncutil.Mutex   // held by the running metrics flusher
+	metadataSnapshotMu    syncutil.RWMutex // excludes local insertions during snapshot recovery
 	srv                   bs.Server
 	writeRole             ResourceGroupWriteRole
 	enableMetadataWatcher bool
@@ -564,6 +565,8 @@ func (m *Manager) GetControllerConfig() *ControllerConfig {
 // NOTE: AddResourceGroup should also be idempotent because tidb depends
 // on this retry mechanism.
 func (m *Manager) AddResourceGroup(grouppb *rmpb.ResourceGroup) error {
+	m.metadataSnapshotMu.RLock()
+	defer m.metadataSnapshotMu.RUnlock()
 	if !m.writeRole.AllowsMetadataWrite() {
 		return errMetadataWriteDisabled
 	}

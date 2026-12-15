@@ -152,15 +152,26 @@ func (krgm *keyspaceResourceGroupManager) upsertResourceGroupFromRaw(name string
 	if err := validateResourceGroupProto(group); err != nil {
 		return err
 	}
+	return krgm.upsertResourceGroup(group, createRevision, nil)
+}
 
+func (krgm *keyspaceResourceGroupManager) upsertResourceGroup(group *rmpb.ResourceGroup, createRevision int64, states *GroupStates) error {
 	krgm.Lock()
 	existing := krgm.groups[group.Name]
+	// A local insertion may already belong to a generation newer than this snapshot.
+	if existing != nil && createRevision != 0 && existing.settingsCreateRevision > createRevision {
+		krgm.Unlock()
+		return nil
+	}
 	if existing != nil && (createRevision == 0 || existing.settingsCreateRevision == 0 || existing.settingsCreateRevision == createRevision) {
 		if err := existing.ApplySettings(group); err != nil {
 			krgm.Unlock()
 			log.Error("failed to apply the keyspace resource group settings from raw value",
-				zap.Uint32("keyspace-id", krgm.keyspaceID), zap.String("name", name), zap.String("raw-value", rawValue), zap.Error(err))
+				zap.Uint32("keyspace-id", krgm.keyspaceID), zap.String("name", group.Name), zap.Error(err))
 			return err
+		}
+		if states != nil {
+			existing.applyStates(states, krgm.writeRole.AllowsStateWrite())
 		}
 		if createRevision != 0 {
 			existing.settingsCreateRevision = createRevision
@@ -172,11 +183,37 @@ func (krgm *keyspaceResourceGroupManager) upsertResourceGroupFromRaw(name string
 
 	resourceGroup := FromProtoResourceGroup(group)
 	resourceGroup.settingsCreateRevision = createRevision
+	if states != nil {
+		resourceGroup.SetStatesIntoResourceGroup(states)
+	}
 	krgm.groups[group.Name] = resourceGroup
 	delete(krgm.groupRUTrackers, group.Name)
 	krgm.Unlock()
 	krgm.syncBurstabilityWithServiceLimit(resourceGroup)
 	return nil
+}
+
+func (krgm *keyspaceResourceGroupManager) reconcileResourceGroups(previous map[string]*ResourceGroup, present map[string]struct{}) {
+	krgm.Lock()
+	var reserved *ResourceGroup
+	for name, group := range previous {
+		if _, ok := present[name]; ok || krgm.groups[name] != group {
+			continue
+		}
+		if name == DefaultResourceGroupName {
+			if group.settingsCreateRevision != 0 {
+				reserved = newDefaultResourceGroup()
+				krgm.groups[name] = reserved
+			}
+			continue
+		}
+		delete(krgm.groups, name)
+		delete(krgm.groupRUTrackers, name)
+	}
+	krgm.Unlock()
+	if reserved != nil {
+		krgm.syncBurstabilityWithServiceLimit(reserved)
+	}
 }
 
 func (krgm *keyspaceResourceGroupManager) deleteResourceGroupFromCache(name string) {
@@ -263,7 +300,15 @@ func (krgm *keyspaceResourceGroupManager) addResourceGroup(grouppb *rmpb.Resourc
 	}
 	group := FromProtoResourceGroup(grouppb)
 	if krgm.writeRole.AllowsMetadataWrite() {
-		if err := group.persistSettings(krgm.keyspaceID, krgm.storage); err != nil {
+		var err error
+		if versioned, ok := krgm.storage.(interface {
+			SaveResourceGroupSettingWithCreateRevision(uint32, string, proto.Message) (int64, error)
+		}); ok {
+			group.settingsCreateRevision, err = versioned.SaveResourceGroupSettingWithCreateRevision(krgm.keyspaceID, group.Name, group.IntoProtoResourceGroup(krgm.keyspaceID))
+		} else {
+			err = group.persistSettings(krgm.keyspaceID, krgm.storage)
+		}
+		if err != nil {
 			return err
 		}
 	}

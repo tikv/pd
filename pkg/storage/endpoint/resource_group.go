@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
@@ -47,6 +48,21 @@ var _ ResourceGroupStorage = (*StorageEndpoint)(nil)
 // SaveResourceGroupSetting stores a resource group to storage.
 func (se *StorageEndpoint) SaveResourceGroupSetting(keyspaceID uint32, name string, msg proto.Message) error {
 	return se.saveProto(keypath.KeyspaceResourceGroupSettingPath(keyspaceID, name), msg)
+}
+
+// SaveResourceGroupSettingWithCreateRevision saves settings together with their
+// generation identity. Backends without revisions return zero.
+func (se *StorageEndpoint) SaveResourceGroupSettingWithCreateRevision(keyspaceID uint32, name string, msg proto.Message) (int64, error) {
+	if versioned, ok := se.Base.(interface {
+		SaveWithCreateRevision(string, string) (int64, error)
+	}); ok {
+		value, err := proto.Marshal(msg)
+		if err != nil {
+			return 0, errs.ErrProtoMarshal.Wrap(err).GenWithStackByCause()
+		}
+		return versioned.SaveWithCreateRevision(keypath.KeyspaceResourceGroupSettingPath(keyspaceID, name), string(value))
+	}
+	return 0, se.SaveResourceGroupSetting(keyspaceID, name, msg)
 }
 
 // DeleteResourceGroupSetting removes a resource group from storage.
