@@ -318,6 +318,8 @@ type StoreStateFilter struct {
 	ActionScope string
 	// Set true if the schedule involves any transfer leader operation.
 	TransferLeader bool
+	// Skip only the PD transfer budget for hints paced by TiKV.
+	SkipTransferLeaderInLimit bool
 	// Set true if the schedule involves any move region operation.
 	MoveRegion bool
 	// Set true if the scatter move the region
@@ -464,7 +466,7 @@ func (f *StoreStateFilter) exceedTransferLeaderInLimit(_ config.SharedConfigProv
 	// including when this filter is used by Builder. Controller admission retains its
 	// existing Urgent exemption; passing this filter does not reserve tokens.
 	// TODO: Reconcile leader-transfer priorities with store-limit admission semantics.
-	if !f.AllowTemporaryStates && !store.IsAvailable(storelimit.TransferLeaderIn, f.OperatorLevel) {
+	if !f.AllowTemporaryStates && !f.SkipTransferLeaderInLimit && !store.IsAvailable(storelimit.TransferLeaderIn, f.OperatorLevel) {
 		f.Reason = storeStateExceedTransferLeaderInLimit
 		return statusStoreTransferLeaderInLimit
 	}

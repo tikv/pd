@@ -848,7 +848,11 @@ func TestBalanceLeaderRechecksIAAfterElection(t *testing.T) {
 			r = core.RegionFromHeartbeat(hb, 0)
 			tc.PutRegion(r)
 			if source == operator.DispatchFromCreate {
+				// Reject the obsolete plan before charging its only inbound token.
+				tc.SetStoreLimit(3, storelimit.TransferLeaderIn, 1)
+				tc.ResetStoreLimit(3, storelimit.TransferLeaderIn, 1.0/60)
 				oc.AddWaitingOperator(ops...)
+				require.True(t, tc.GetStore(3).IsAvailable(storelimit.TransferLeaderIn, constant.High))
 			} else {
 				oc.Dispatch(r, source, nil)
 			}

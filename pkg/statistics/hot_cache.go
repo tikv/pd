@@ -26,7 +26,10 @@ import (
 	"github.com/tikv/pd/pkg/utils/logutil"
 )
 
-const chanMaxLength = 6000000
+const (
+	chanMaxLength      = 6000000
+	maxPendingHotTasks = 128
+)
 
 // HotCache is a cache hold hot regions.
 type HotCache struct {
@@ -197,12 +200,21 @@ func (w *HotCache) GetHotPeerStats(kind utils.RWType, minHotDegree int) map[uint
 
 // IsRegionHot checks if the region is hot.
 func (w *HotCache) IsRegionHot(region *core.RegionInfo, minHotDegree int) bool {
-	hot, _ := w.RegionHotStatus(w.ctx, region, minHotDegree)
+	hot, _ := w.queryRegionHotStatus(w.ctx, region, minHotDegree)
 	return hot
 }
 
-// RegionHotStatus returns the hot decision and whether the read and write caches could serve the lookup.
+// RegionHotStatus is a best-effort lookup for voluntary leader returns.
+// Timed-out tasks stay in the worker queues. Yield to statistics updates and
+// ordinary IsRegionHot calls when either queue already has a batch pending.
 func (w *HotCache) RegionHotStatus(ctx context.Context, region *core.RegionInfo, minHotDegree int) (hot, available bool) {
+	if ctx.Err() != nil || w.readCache.taskQueue.Len() >= maxPendingHotTasks || w.writeCache.taskQueue.Len() >= maxPendingHotTasks {
+		return false, false
+	}
+	return w.queryRegionHotStatus(ctx, region, minHotDegree)
+}
+
+func (w *HotCache) queryRegionHotStatus(ctx context.Context, region *core.RegionInfo, minHotDegree int) (hot, available bool) {
 	// Buffer both replies so a worker can finish after an early return.
 	results := make(chan bool, 2)
 	check := func(cache *HotPeerCache) { results <- cache.isRegionHotWithAnyPeers(region, minHotDegree) }

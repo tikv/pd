@@ -17,150 +17,133 @@ package checker
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/tikv/pd/pkg/cache"
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/utils/logutil"
 )
 
 const (
 	iaLeaderQuietPeriod = time.Minute
 	iaHotQueryTimeout   = 50 * time.Millisecond
-	iaReturnTimeout     = 2 * time.Second
+	iaMaxHotQueries     = 128
 )
+
+var iaSpecialUseFilter = filter.NewSpecialUseFilter("return-ia-leader")
 
 type iaElection struct {
 	term, from, home, version, confVer uint64
 }
 
 type iaObservation struct {
-	election   iaElection
-	since      time.Time
-	retryRound uint64
-}
-
-type iaReturnState struct {
-	lastReturn      time.Time
-	round           uint64
-	nextRoundPatrol uint64
+	election iaElection
+	since    time.Time
 }
 
 type iaLeaderChecker struct {
-	patrol       atomic.Uint64
+	jobs         sync.WaitGroup
+	mu           sync.Mutex
 	observations *cache.TTLUint64
-	admission    sync.Mutex
-	byStore      map[uint64]iaReturnState
-	resumeAt     time.Time
+	checking     map[uint64]struct{}
 }
 
 func newIALeaderChecker(ctx context.Context) *iaLeaderChecker {
 	return &iaLeaderChecker{
 		observations: cache.NewIDTTL(ctx, time.Minute, time.Hour),
-		byStore:      make(map[uint64]iaReturnState),
+		checking:     make(map[uint64]struct{}),
 	}
 }
 
 // Track leadership stability independently of temporary heat and eviction.
-// A failed transfer can be tried again only after another observation period.
+// Never wait for hot statistics on a patrol worker. If the cache is busy,
+// later patrols can pick up any skipped Regions without a new quiet period.
 func (s *iaLeaderChecker) tryReturn(c *Controller, r *core.RegionInfo, now time.Time) {
 	id, epoch := r.GetID(), r.GetRegionEpoch()
 	home, from := r.PreferredIALeaderStore(), r.GetLeader().GetStoreId()
-	if home == 0 || from == 0 || home == from {
+	if home == 0 || from == 0 || home == from || c.conf.GetLeaderScheduleLimit() == 0 {
 		return
 	}
 	election := iaElection{r.GetTerm(), from, home, epoch.GetVersion(), epoch.GetConfVer()}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, busy := s.checking[id]; busy {
+		return
+	}
 	prev, _ := s.observations.Get(id)
 	obs, _ := prev.(iaObservation)
 	if obs.election != election {
-		obs = iaObservation{election: election}
-	}
-	if obs.since.IsZero() {
-		obs.since = now
-		s.observations.Put(id, obs)
+		s.observations.Put(id, iaObservation{election: election, since: now})
 		return
 	}
-	// Serialize voluntary admissions across patrol workers. Busy workers
-	// skip this opportunity rather than waiting behind a hot-cache query.
-	if now.Sub(obs.since) < iaLeaderQuietPeriod || !s.admission.TryLock() {
+	if now.Sub(obs.since) < iaLeaderQuietPeriod || len(s.checking) >= iaMaxHotQueries {
 		return
 	}
-	defer s.admission.Unlock()
-	state := s.byStore[home]
-	if now.Before(s.resumeAt) || now.Sub(state.lastReturn) < time.Second/32 ||
-		!canAdmitIAReturn(c) || !filter.IsRegionHealthy(r) || core.IsInJointState(r.GetPeers()...) {
-		return
-	}
-	// Serve each Region once per destination round. When a retry could
-	// take a free slot, give unserved Regions one full patrol to use it
-	// first. A successful admission restarts that wait.
-	if obs.retryRound > state.round {
-		patrol := s.patrol.Load()
-		if state.nextRoundPatrol == 0 {
-			state.nextRoundPatrol = patrol + 2 // Finish this partial patrol, then a full one.
-			s.byStore[home] = state
+	s.checking[id] = struct{}{}
+	s.jobs.Go(func() {
+		defer logutil.LogPanic()
+		defer func() {
+			s.mu.Lock()
+			delete(s.checking, id)
+			s.mu.Unlock()
+		}()
+		if election.sendHint(c, r) {
+			s.observations.Put(id, iaObservation{election: election, since: now})
 		}
-		if patrol < state.nextRoundPatrol {
-			return
-		}
-		state.round++
+	})
+}
+
+func (e iaElection) sendHint(c *Controller, r *core.RegionInfo) bool {
+	if !filter.IsRegionHealthy(r) || core.IsInJointState(r.GetPeers()...) || !e.storesReady(c, r) {
+		return false
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, iaHotQueryTimeout)
 	defer cancel()
 	hot, available := c.cluster.RegionHotStatus(ctx, r)
-	if !available || ctx.Err() != nil {
-		// Avoid a timeout per Region when a hot-cache worker is stalled.
-		s.resumeAt = now.Add(time.Second)
-		return
+	if !available || hot || ctx.Err() != nil {
+		return false
 	}
-	// Re-read volatile state after the only asynchronous check. Patrol
-	// and GetRegion share the same immutable Region snapshot.
-	if hot || !canAdmitIAReturn(c) || c.cluster.GetRegion(id) != r ||
-		!c.conf.IsIAStickyLeaderEnabled() || c.cluster.IsSchedulingHalted() ||
+	// Reuse the ordinary wire command without creating or tracking an operator.
+	step := operator.TransferLeader{FromStore: e.from, ToStore: e.home}
+	cmd := step.GetCmd(r, false)
+	if cmd == nil || !e.placementAllowed(c, r) {
+		return false
+	}
+	// Recheck policy and the patrol snapshot after the asynchronous lookup.
+	// Yield if another scheduler has already started work on this Region.
+	if !c.conf.IsIAStickyLeaderEnabled() || c.conf.GetLeaderScheduleLimit() == 0 || c.cluster.IsSchedulingHalted() ||
+		c.cluster.GetKeyRangeManager().Intersects(r.GetStartKey(), r.GetEndKey()) ||
 		c.cluster.GetRegionLabeler().ScheduleDisabled(r) || !filter.NewAffinityFilter(c.cluster).Select(r).IsOK() ||
-		!election.allowed(c, r) {
-		return
+		!e.storesReady(c, r) || c.cluster.GetRegion(r.GetID()) != r || ctx.Err() != nil ||
+		c.opController.GetOperator(r.GetID()) != nil {
+		return false
 	}
-	step := operator.TransferLeader{FromStore: from, ToStore: home, SendOnce: true}
-	op := operator.NewOperator("return-ia-leader", "return to the preferred IA voter", id, epoch, operator.OpLeader, r.GetApproximateSize(), step)
-	op.SetPriorityLevel(constant.Low)
-	op.LimitTimeout(iaReturnTimeout)
-	if c.opController.AddOperator(op) {
-		s.observations.Put(id, iaObservation{election: election, retryRound: state.round + 1})
-		s.byStore[home] = iaReturnState{lastReturn: now, round: state.round}
-		if c.conf.GetLeaderScheduleLimit() == 1 {
-			// With only one slot, leave a scheduling window after this attempt.
-			s.resumeAt = now.Add(2 * iaReturnTimeout)
-		}
-	}
+	return c.opController.GetHBStreams().TrySendHint(r, cmd)
 }
 
-// Reserve the last shared slot for other schedulers whenever possible.
-func canAdmitIAReturn(c *Controller) bool {
-	limit := c.conf.GetLeaderScheduleLimit()
-	if limit > 1 {
-		limit--
-	}
-	return c.opController.OperatorCount(operator.OpLeader) < limit
-}
-
-func (e iaElection) allowed(c *Controller, r *core.RegionInfo) bool {
-	state := filter.StoreStateFilter{ActionScope: "return-ia-leader", TransferLeader: true, OperatorLevel: constant.Low}
+func (e iaElection) storesReady(c *Controller, r *core.RegionInfo) bool {
+	state := filter.StoreStateFilter{ActionScope: "return-ia-leader", TransferLeader: true, SkipTransferLeaderInLimit: true}
 	for _, peer := range r.GetPeers() {
 		store := c.cluster.GetStore(peer.GetStoreId())
 		// Store removal can precede a down-peer report.
 		if store == nil || !store.IsUp() || store.IsDisconnected() {
 			return false
 		}
-		if store.GetID() == e.from && !state.Source(c.conf, store).IsOK() ||
-			store.GetID() == e.home && !state.Target(c.conf, store).IsOK() {
+		if store.GetID() == e.from && (!state.Source(c.conf, store).IsOK() || !iaSpecialUseFilter.Source(c.conf, store).IsOK()) {
+			return false
+		}
+		if store.GetID() == e.home && (store.IsStopping() || !state.Target(c.conf, store).IsOK() ||
+			!iaSpecialUseFilter.Target(c.conf, store).IsOK()) {
 			return false
 		}
 	}
+	return true
+}
+
+func (e iaElection) placementAllowed(c *Controller, r *core.RegionInfo) bool {
 	if !c.conf.IsPlacementRulesEnabled() {
 		return filter.IsRegionReplicated(c.cluster, r)
 	}

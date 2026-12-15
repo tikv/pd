@@ -49,6 +49,20 @@ func TestCodecKeyRange(t *testing.T) {
 	}
 }
 
+func TestKeyRangesIntersectHalfOpenIntervals(t *testing.T) {
+	ranges := NewKeyRanges([]KeyRange{NewKeyRange("b", "d"), NewKeyRange("e", "e"), NewKeyRange("f", "")})
+	for _, tc := range []struct {
+		start, end string
+		overlap    bool
+	}{
+		{"", "b", false}, {"d", "f", false}, {"d", "e", false}, {"c", "c", false},
+		{"", "", true}, {"", "c", true}, {"c", "e", true},
+		{"b", "d", true}, {"e", "g", true}, {"g", "", true},
+	} {
+		require.Equal(t, tc.overlap, ranges.Intersects([]byte(tc.start), []byte(tc.end)), "[%s, %s)", tc.start, tc.end)
+	}
+}
+
 func TestOverLap(t *testing.T) {
 	re := require.New(t)
 	for _, tc := range []struct {
