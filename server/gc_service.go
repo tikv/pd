@@ -35,8 +35,8 @@ import (
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
-	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
 const (
@@ -156,9 +156,10 @@ func (s *GrpcServer) GetGCSafePoint(ctx context.Context, request *pdpb.GetGCSafe
 	}, nil
 }
 
-// UpdateServiceGCSafePoint update the safepoint for specific service
+// UpdateServiceGCSafePoint updates the safe point for a service.
 //
-// Deprecated: Use SetGCBarrier instead.
+// Deprecated: Use SetGlobalGCBarrier and DeleteGlobalGCBarrier for cluster-wide "native_br" protection.
+// Use SetGCBarrier and DeleteGCBarrier for protection within a single GC scope.
 //
 //nolint:staticcheck
 func (s *GrpcServer) UpdateServiceGCSafePoint(ctx context.Context, request *pdpb.UpdateServiceGCSafePointRequest) (resp *pdpb.UpdateServiceGCSafePointResponse, errRet error) {
@@ -204,26 +205,21 @@ func (s *GrpcServer) UpdateServiceGCSafePoint(ctx context.Context, request *pdpb
 	if rc == nil {
 		return &pdpb.UpdateServiceGCSafePointResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
-	nowTSO, err := s.getGlobalTSO(ctx)
-	if err != nil {
-		return nil, err
-	}
-	now, _ := tsoutil.ParseTimestamp(nowTSO)
 	serviceID := string(request.ServiceId)
-	min, updated, err := s.gcStateManager.CompatibleUpdateServiceGCSafePoint(constant.NullKeyspaceID, serviceID, request.GetSafePoint(), request.GetTTL(), now)
+	min, updated, err := s.gcStateManager.UpdateServiceSafePointV1(ctx, serviceID, request.GetSafePoint(), request.GetTTL(), time.Time{})
 	if err != nil {
 		return nil, err
 	}
 	if updated {
 		log.Info("update service GC safe point",
 			zap.String("service-id", serviceID),
-			zap.Int64("expire-at", now.Unix()+request.GetTTL()),
-			zap.Uint64("safepoint", request.GetSafePoint()))
+			zap.Int64("ttl", request.GetTTL()),
+			zap.Uint64("requested-safepoint", request.GetSafePoint()))
 	}
 	return &pdpb.UpdateServiceGCSafePointResponse{
 		Header:       grpcutil.WrapHeader(),
 		ServiceId:    []byte(min.ServiceID),
-		TTL:          min.ExpiredAt - now.Unix(),
+		TTL:          min.ExpiredAt - time.Now().Unix(),
 		MinSafePoint: min.SafePoint,
 	}, nil
 }
@@ -390,22 +386,15 @@ func (s *GrpcServer) UpdateServiceSafePointV2(ctx context.Context, request *pdpb
 		return &pdpb.UpdateServiceSafePointV2Response{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	nowTSO, err := s.getGlobalTSO(ctx)
-	if err != nil {
-		return nil, err
-	}
-	now, _ := tsoutil.ParseTimestamp(nowTSO)
-
 	serviceID := string(request.ServiceId)
-	min, _, err := s.gcStateManager.CompatibleUpdateServiceGCSafePoint(request.GetKeyspaceId(), serviceID, request.GetSafePoint(), request.GetTtl(), now)
-
+	min, _, err := s.gcStateManager.CompatibleUpdateServiceGCSafePoint(request.GetKeyspaceId(), serviceID, request.GetSafePoint(), request.GetTtl(), time.Time{})
 	if err != nil {
 		return nil, err
 	}
 	return &pdpb.UpdateServiceSafePointV2Response{
 		Header:       grpcutil.WrapHeader(),
 		ServiceId:    []byte(min.ServiceID),
-		Ttl:          min.ExpiredAt - now.Unix(),
+		Ttl:          min.ExpiredAt - time.Now().Unix(),
 		MinSafePoint: min.SafePoint,
 	}, nil
 }
@@ -458,6 +447,9 @@ func (s *GrpcServer) GetAllGCSafePointV2(ctx context.Context, request *pdpb.GetA
 
 	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx, true)
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.GetAllGCSafePointV2Response{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -605,6 +597,8 @@ func watchGCStatesErrorToStatus(err error) error {
 		return status.Error(codes.ResourceExhausted, err.Error())
 	case errors.Is(err, errs.ErrNotLeader):
 		return errs.ErrNotLeader
+	case errors.Is(err, errs.ErrGCStateInitialLoadDisabled):
+		return errs.ErrGCStateInitialLoadDisabled
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return status.FromContextError(err).Err()
 	default:
@@ -718,6 +712,9 @@ func (s *GrpcServer) AdvanceGCSafePoint(ctx context.Context, request *pdpb.Advan
 	}
 	oldGCSafePoint, newGCSafePoint, err := s.gcStateManager.AdvanceGCSafePoint(getKeyspaceID(request.GetKeyspaceScope()), request.GetTarget())
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.AdvanceGCSafePointResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -755,6 +752,9 @@ func (s *GrpcServer) AdvanceTxnSafePoint(ctx context.Context, request *pdpb.Adva
 
 	res, err := s.gcStateManager.AdvanceTxnSafePoint(getKeyspaceID(request.GetKeyspaceScope()), request.GetTarget(), time.Now())
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.AdvanceTxnSafePointResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -798,6 +798,9 @@ func (s *GrpcServer) SetGCBarrier(ctx context.Context, request *pdpb.SetGCBarrie
 	ttl := typeutil.SaturatingStdDurationFromSeconds(request.GetTtlSeconds())
 	newBarrier, err := s.gcStateManager.SetGCBarrier(keyspaceID, barrierID, barrierTS, ttl, now)
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.SetGCBarrierResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -887,6 +890,9 @@ func (s *GrpcServer) GetGCState(ctx context.Context, request *pdpb.GetGCStateReq
 		)
 	}
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.GetGCStateResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -936,6 +942,9 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 
 	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx, request.GetExcludeGcBarriers())
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.GetAllKeyspacesGCStatesResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -967,8 +976,12 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 	}, nil
 }
 
-// WatchGCStates streams effective GC state changes from this PD server.
+// WatchGCStates streams effective GC state changes on NextGen.
+// Loading initial states requires warmup to be enabled for the current leader term.
 func (s *GrpcServer) WatchGCStates(request *pdpb.WatchGCStatesRequest, stream pdpb.PD_WatchGCStatesServer) error {
+	if !kerneltype.IsNextGen() {
+		return status.Error(codes.Unimplemented, "watch gc states requires nextgen")
+	}
 	done, err := s.rateLimitCheck()
 	if err != nil {
 		return err
@@ -1023,20 +1036,28 @@ func (s *GrpcServer) SetGlobalGCBarrier(ctx context.Context, request *pdpb.SetGl
 		return &pdpb.SetGlobalGCBarrierResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	now := time.Now()
 	barrierID := request.GetBarrierId()
 	barrierTS := request.GetBarrierTs()
 	ttl := typeutil.SaturatingStdDurationFromSeconds(request.GetTtlSeconds())
-	newBarrier, err := s.gcStateManager.SetGlobalGCBarrier(ctx, barrierID, barrierTS, ttl, now)
+	newBarrier, err := s.gcStateManager.SetGlobalGCBarrier(ctx, barrierID, barrierTS, ttl, time.Time{})
 	if err != nil {
 		return &pdpb.SetGlobalGCBarrierResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
 	}
 
+	// Set returns the applied TTL. Reads and deletes report the remaining TTL.
+	ttlSeconds := request.GetTtlSeconds()
+	if newBarrier.ExpirationTime.Time == nil {
+		ttlSeconds = math.MaxInt64
+	}
 	return &pdpb.SetGlobalGCBarrierResponse{
-		Header:         grpcutil.WrapHeader(),
-		NewBarrierInfo: globalGCBarrierToProto(newBarrier, now),
+		Header: grpcutil.WrapHeader(),
+		NewBarrierInfo: &pdpb.GlobalGCBarrierInfo{
+			BarrierId:  newBarrier.BarrierID,
+			BarrierTs:  newBarrier.BarrierTS,
+			TtlSeconds: ttlSeconds,
+		},
 	}, nil
 }
 

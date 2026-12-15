@@ -33,6 +33,7 @@ import (
 
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
+	"github.com/tikv/pd/client/pkg/batch"
 	cctx "github.com/tikv/pd/client/pkg/connectionctx"
 	"github.com/tikv/pd/client/pkg/retry"
 	sd "github.com/tikv/pd/client/servicediscovery"
@@ -220,6 +221,153 @@ func TestTSODispatcherTestSuite(t *testing.T) {
 	suite.Run(t, new(testTSODispatcherSuite))
 }
 
+func TestTSOBatchSkipsCanceledRequests(t *testing.T) {
+	re := require.New(t)
+	td := newTSODispatcher(context.Background(), nil)
+	defer td.close()
+	bc := td.batchBufferPool.Get().(*batch.Controller[*Request])
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	requestCh := make(chan *Request, defaultMaxTSOBatchSize*2+1)
+	requests := make([]*Request, 0, cap(requestCh)-1)
+	for i := range cap(requestCh) - 1 {
+		req := &Request{
+			requestCtx: context.Background(),
+			clientCtx:  context.Background(),
+			done:       make(chan error, 1),
+		}
+		switch i % 3 {
+		case 0:
+			req.requestCtx = canceledCtx
+		case 1:
+			req.clientCtx = canceledCtx
+		case 2:
+			req.requestCtx = expiredCtx
+		}
+		requests = append(requests, req)
+		requestCh <- req
+	}
+	active := &Request{requestCtx: context.Background(), clientCtx: context.Background(), done: make(chan error, 1)}
+	requestCh <- active
+
+	re.NoError(bc.FetchPendingRequests(context.Background(), requestCh, nil, 0))
+	re.Equal(1, bc.GetCollectedRequestCount())
+	re.Equal([]*Request{active}, bc.GetCollectedRequests())
+	re.Empty(requestCh)
+	for i, req := range requests {
+		re.Len(req.done, 1)
+		expected := context.Canceled
+		if i%3 == 2 {
+			expected = context.DeadlineExceeded
+		}
+		re.ErrorIs(<-req.done, expected)
+	}
+}
+
+func TestTSOBatchFiltersRequestsBeforeSend(t *testing.T) {
+	for _, allCanceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allCanceled=%t", allCanceled), func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			requestCtx, cancelRequest := context.WithCancel(ctx)
+			defer cancelRequest()
+			var stream *tsoStream
+			provider := newMockTSOServiceProvider(opt.NewOption(), func(ctx context.Context) *tsoStream {
+				// Cancel after collection, while the dispatcher is selecting its stream.
+				cancelRequest()
+				stream = newTSOStream(ctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+				return stream
+			})
+			td := newTSODispatcher(ctx, provider)
+			active := &Request{requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1)}
+			collected, release := make(chan struct{}, 1), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			newController := td.batchBufferPool.New
+			td.batchBufferPool.New = func() any {
+				bc := newController().(*batch.Controller[*Request])
+				bc.SetRequestFilter(func(req *Request) bool {
+					if req == active {
+						select {
+						case collected <- struct{}{}:
+						default:
+						}
+						<-release
+					}
+					return filterCanceledTSORequest(req)
+				})
+				return bc
+			}
+			var wg sync.WaitGroup
+			defer func() {
+				unblock()
+				td.close()
+				wg.Wait()
+				if stream != nil {
+					stream.WaitForClosed()
+				}
+				re.Len(td.tokenCh, 1)
+			}()
+
+			// Hold the watcher so any batch deadline stays observable in its queue.
+			watcherDone := td.deadlineWatcher.Start(ctx, time.Hour, func() {})
+			defer close(watcherDone)
+			re.Eventually(func() bool { return len(td.deadlineWatcher.Ch) == 0 }, time.Second, time.Millisecond)
+			requests := make([]*Request, 3)
+			for i := range requests {
+				requests[i] = &Request{requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1)}
+				if allCanceled || i == 1 {
+					requests[i].requestCtx = requestCtx
+				}
+				td.push(requests[i])
+			}
+			wg.Add(1)
+			go td.handleDispatcher(&wg)
+			var logical int64
+			for i, req := range requests {
+				select {
+				case err := <-req.done:
+					if allCanceled || i == 1 {
+						re.ErrorIs(err, context.Canceled)
+					} else {
+						re.NoError(err)
+						logical++
+						re.Equal(logical, req.logical)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("request was not finished")
+				}
+			}
+			// Stop the next batch after collection to observe the previous batch's deadline registration.
+			td.push(active)
+			select {
+			case <-collected:
+			case <-time.After(time.Second):
+				t.Fatal("next request was not collected")
+			}
+			if allCanceled {
+				re.Empty(td.deadlineWatcher.Ch)
+				re.Nil(td.latestTSOInfo.Load())
+			} else {
+				re.Len(td.deadlineWatcher.Ch, 1)
+				re.Equal(int64(2), td.latestTSOInfo.Load().logical)
+			}
+			unblock()
+			select {
+			case err := <-active.done:
+				re.NoError(err)
+			case <-time.After(time.Second):
+				t.Fatal("next request was not finished")
+			}
+			re.Equal(logical+1, active.logical)
+			re.NoError(stream.GetRecvError())
+		})
+	}
+}
+
 type countingServiceDiscovery struct {
 	removeCount   atomic.Int32
 	scheduleCount atomic.Int32
@@ -262,6 +410,137 @@ func (s *testTSODispatcherSuite) TestBasic() {
 	s.streamInner.generateNext()
 	req = s.sendReq(ctx)
 	s.reqMustNotReady(req)
+}
+
+func (s *testTSODispatcherSuite) TestDispatchRequestCancellationAfterEnqueue() {
+	for _, target := range []string{"request", "client", "tso-client"} {
+		s.Run(target, func() {
+			re := require.New(s.T())
+			// Hold the RPC token so cancellation happens before the next batch is sent.
+			blockingReq := s.sendReq(context.Background())
+			re.Eventually(func() bool { return len(s.stream.pendingRequests) == 1 }, time.Second, time.Millisecond)
+			requestCtx, cancelRequest := context.WithCancel(context.Background())
+			defer cancelRequest()
+			clientCtx, cancelClient := context.WithCancel(context.Background())
+			defer cancelClient()
+			tsoCtx, cancelTSO := context.WithCancel(context.Background())
+			defer cancelTSO()
+			cancel := map[string]context.CancelFunc{
+				"request": cancelRequest, "client": cancelClient, "tso-client": cancelTSO,
+			}[target]
+			canceledAfterEnqueue := false
+			re.NoError(failpoint.EnableCall("github.com/tikv/pd/client/clients/tso/afterPushTSORequest", func() {
+				cancel()
+				canceledAfterEnqueue = true
+			}))
+			defer func() {
+				re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/tso/afterPushTSORequest"))
+			}()
+
+			cli := &Cli{ctx: tsoCtx}
+			cli.dispatcher.Store(s.dispatcher)
+			req := s.getReq(requestCtx)
+			req.clientCtx = clientCtx
+			retryable, err := cli.DispatchRequest(req)
+			re.True(canceledAfterEnqueue, "cancellation must happen after the request is enqueued")
+			re.False(retryable)
+			// An enqueue must not report an error that makes innerClient finish it again.
+			re.NoError(err)
+
+			s.streamInner.generateNext()
+			s.reqMustReady(blockingReq)
+			if target == "tso-client" {
+				// This test cancels the CLI context without closing its dispatcher.
+				s.streamInner.generateNext()
+			}
+			select {
+			case err = <-req.done:
+				if target == "tso-client" {
+					re.NoError(err)
+					re.Positive(req.physical)
+					re.Positive(req.logical)
+				} else {
+					re.ErrorIs(err, context.Canceled)
+					re.Zero(req.physical)
+					re.Zero(req.logical)
+				}
+			case <-time.After(time.Second):
+				s.T().Fatal("dispatcher did not complete the enqueued request")
+			}
+		})
+	}
+}
+
+func TestPushToClosedDispatcher(t *testing.T) {
+	for _, target := range []string{"before-enqueue", "after-enqueue"} {
+		t.Run(target, func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			td := &tsoDispatcher{ctx: ctx, cancel: cancel, tsoRequestCh: make(chan *Request, 1)}
+			t.Cleanup(td.close)
+			if target == "before-enqueue" {
+				td.close()
+			} else {
+				re.NoError(failpoint.EnableCall("github.com/tikv/pd/client/clients/tso/afterPushTSORequest", func() {
+					// Cancel without draining so push must complete the enqueued request.
+					td.cancel()
+				}))
+				t.Cleanup(func() {
+					re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/tso/afterPushTSORequest"))
+				})
+			}
+			req := &Request{requestCtx: context.Background(), clientCtx: context.Background(), done: make(chan error, 1)}
+			td.push(req)
+			select {
+			case err := <-req.done:
+				re.ErrorIs(err, context.Canceled)
+			default:
+				t.Fatal("request sent to a closed dispatcher was not completed")
+			}
+			re.Empty(td.tsoRequestCh)
+		})
+	}
+}
+
+func TestPushCancellationWithFullQueue(t *testing.T) {
+	for _, target := range []string{"request", "client", "dispatcher"} {
+		t.Run(target, func(t *testing.T) {
+			re := require.New(t)
+			requestCtx, cancelRequest := context.WithCancel(context.Background())
+			defer cancelRequest()
+			clientCtx, cancelClient := context.WithCancel(context.Background())
+			defer cancelClient()
+			ctx, cancelDispatcher := context.WithCancel(context.Background())
+			td := &tsoDispatcher{ctx: ctx, cancel: cancelDispatcher, tsoRequestCh: make(chan *Request, 1)}
+			// No consumer can free this slot before cleanup.
+			td.tsoRequestCh <- &Request{done: make(chan error, 1)}
+			req := &Request{requestCtx: requestCtx, clientCtx: clientCtx, done: make(chan error, 1)}
+			pushed := make(chan struct{})
+			go func() {
+				td.push(req)
+				close(pushed)
+			}()
+			t.Cleanup(func() {
+				td.close()
+				<-pushed
+			})
+			cancel := map[string]context.CancelFunc{
+				"request": cancelRequest, "client": cancelClient, "dispatcher": cancelDispatcher,
+			}[target]
+			cancel()
+			select {
+			case <-pushed:
+			case <-time.After(time.Second):
+				t.Fatal("enqueue did not stop after cancellation")
+			}
+			select {
+			case err := <-req.done:
+				re.ErrorIs(err, context.Canceled)
+			default:
+				t.Fatal("canceled request was not completed")
+			}
+		})
+	}
 }
 
 func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorRemoveConnOnCalleeMismatch() {

@@ -331,7 +331,6 @@ func TestForwardTSORelated(t *testing.T) {
 	cfg.EnableTSODynamicSwitching = false
 	err := leaderServer.SetMicroserviceConfig(*cfg)
 	re.NoError(err)
-	// Unable to use the tso-related interface without tso server
 	suite.checkUnavailableTSO(re)
 	tc, err := tests.NewTestTSOCluster(suite.ctx, 1, suite.backendEndpoints)
 	re.NoError(err)
@@ -357,9 +356,12 @@ func TestForwardTSOWhenPrimaryChanged(t *testing.T) {
 
 	// can use the tso-related interface with new primary
 	tc.DestroyServer(oldPrimary)
-	time.Sleep(time.Duration(mcs.DefaultLease) * time.Second) // wait for leader lease timeout
 	tc.WaitForDefaultPrimaryServing(re)
-	primary, exist := suite.pdLeader.GetServer().GetServicePrimaryAddr(suite.ctx, mcs.TSOServiceName)
+	var primary string
+	testutil.Eventually(re, func() bool {
+		primary, exist = suite.pdLeader.GetServer().GetServicePrimaryAddr(suite.ctx, mcs.TSOServiceName)
+		return exist && primary != oldPrimary
+	})
 	re.True(exist)
 	re.NotEqual(oldPrimary, primary)
 	suite.checkAvailableTSO(re)
@@ -374,8 +376,10 @@ func TestForwardTSOWhenPrimaryChanged(t *testing.T) {
 		}
 	}
 	tc.WaitForDefaultPrimaryServing(re)
-	time.Sleep(time.Duration(mcs.DefaultLease) * time.Second) // wait for leader lease timeout
-	primary, exist = suite.pdLeader.GetServer().GetServicePrimaryAddr(suite.ctx, mcs.TSOServiceName)
+	testutil.Eventually(re, func() bool {
+		primary, exist = suite.pdLeader.GetServer().GetServicePrimaryAddr(suite.ctx, mcs.TSOServiceName)
+		return exist && primary == oldPrimary
+	})
 	re.True(exist)
 	re.Equal(oldPrimary, primary)
 	suite.checkAvailableTSO(re)
@@ -568,10 +572,14 @@ func TestForwardTSOUnexpectedToFollower3(t *testing.T) {
 	suite := NewPDServiceForward(re)
 	defer suite.ShutDown()
 	suite.checkForwardTSOUnexpectedToFollower(func() {
-		// Replace GetTS with GetTSAsync to avoid retry
-		resp := suite.pdClient.GetTSAsync(suite.ctx)
-		_, _, err := resp.Wait()
-		re.Error(err)
+		ctx, cancel := context.WithTimeout(suite.ctx, 5*time.Second)
+		defer cancel()
+		// The same future should recover after the follower rejects the forwarded request.
+		resp := suite.pdClient.GetTSAsync(ctx)
+		physical, logical, err := resp.Wait()
+		re.NoError(err)
+		re.Positive(physical)
+		re.Positive(logical)
 	})
 }
 
@@ -630,9 +638,10 @@ func (suite *PDServiceForward) addRegions() {
 func (suite *PDServiceForward) checkUnavailableTSO(re *require.Assertions) {
 	_, _, err := suite.pdClient.GetTS(suite.ctx)
 	re.Error(err)
-	// try to update gc safe point
-	_, err = suite.pdClient.UpdateServiceGCSafePoint(suite.ctx, "a", 1000, 1) //nolint:staticcheck
-	re.Error(err)
+	// PD uses its wall clock for the service GC safe point TTL, so the update succeeds without TSO.
+	min, err := suite.pdClient.UpdateServiceGCSafePoint(suite.ctx, "a", 1000, 1) //nolint:staticcheck
+	re.NoError(err)
+	re.Equal(uint64(0), min)
 	// try to set external ts
 	err = suite.pdClient.SetExternalTimestamp(suite.ctx, 1000)
 	re.Error(err)
@@ -914,8 +923,11 @@ func TestTSOServiceSwitch(t *testing.T) {
 	err = pdLeader.GetServer().SetMicroserviceConfig(*cfg)
 	re.NoError(err)
 
-	// Wait for PD to detect the change
-	time.Sleep(300 * time.Millisecond)
+	// Wait for PD to initialize its allocator after the configuration change.
+	testutil.Eventually(re, func() bool {
+		return pdLeader.GetServer().GetTSOAllocator().IsInitialize()
+	})
+	utils.WaitForTSOServiceAvailable(ctx, re, pdClient)
 
 	// Verify PD is now providing TSO service and timestamps are monotonically increasing
 	re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))

@@ -198,9 +198,11 @@ func TestRUTimelineConcurrentRecording(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	wg.Wait()
-	// Wait for the second of the last record to close.
-	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second + 10*time.Millisecond)))
-	drain()
+	// Wait until the final bucket is closed and every recorded RU is reported.
+	re.Eventually(func() bool {
+		drain()
+		return reported == float64(recorded.Load())
+	}, time.Second+10*time.Millisecond, time.Millisecond)
 	re.Equal(float64(recorded.Load()), reported)
 }
 
@@ -343,13 +345,13 @@ func TestTombstoneDoesNotReportRUTimeline(t *testing.T) {
 	re.NoError(err)
 	settings := &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000000}}}
 	for _, name := range []string{defaultResourceGroupName, "test-group"} {
-		provider.On("GetResourceGroup", mock.Anything, name, mock.Anything).Return(&rmpb.ResourceGroup{Name: name, Mode: rmpb.GroupMode_RUMode, RUSettings: settings}, nil)
+		provider.On("Get", mock.Anything, resourceGroupMetaKey(c.keyspaceID, name), mock.Anything).Return(resourceGroupMetaResponse(t, &rmpb.ResourceGroup{Name: name, Mode: rmpb.GroupMode_RUMode, RUSettings: settings}, 10), nil)
 	}
 	defaultGC, err := c.tryGetResourceGroupController(ctx, defaultResourceGroupName, false)
 	re.NoError(err)
 	_, err = c.tryGetResourceGroupController(ctx, "test-group", false)
 	re.NoError(err)
-	c.tombstoneGroupCostController("test-group")
+	c.tombstoneGroupCostController("test-group", 0)
 	tombstone, _ := c.loadGroupController("test-group")
 
 	// A tombstone requests tokens as the default group, but its RU is not

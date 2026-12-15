@@ -320,12 +320,14 @@ func (m *GCStateManager) registerGCStateWatcher(
 	skipLoadingInitial bool,
 	cfg gcStateWatchConfig,
 ) (*GCStateWatcher, error) {
-	watcher := newGCStateWatcher(ctx, cfg, skipLoadingInitial)
 	generation := m.activeGeneration.Load()
 	if generation == nil {
-		watcher.cancel(errs.ErrNotLeader)
 		return nil, errs.ErrNotLeader
 	}
+	if !skipLoadingInitial && m.etcdClient != nil && generation.index == nil {
+		return nil, errs.ErrGCStateInitialLoadDisabled
+	}
+	watcher := newGCStateWatcher(ctx, cfg, skipLoadingInitial)
 	if !skipLoadingInitial {
 		if index := generation.index; index != nil {
 			failpoint.InjectCall("watchGCStatesBeforeCacheReady")
@@ -456,10 +458,15 @@ func (m *GCStateManager) iterateEnabledKeyspacesGCStates(
 			continue
 		}
 		state, err := m.getGCStateImpl(ctx, entry.id, true)
-		if err != nil {
+		if err == nil {
+			cb(state)
+			continue
+		}
+		if !canSkipKeyspaceGCState(entry.id, err) {
 			return err
 		}
-		cb(state)
+		log.Error("skipping keyspace during GC watch initialization",
+			zap.Uint32("keyspace-id", entry.id), zap.Error(err))
 	}
 	return nil
 }
@@ -480,6 +487,19 @@ func (m *GCStateManager) terminateGCStateWatcher(
 	m.terminateGCStateWatcherLocked(watcher, cause, reason)
 }
 
+// Metadata changes only publish removals; live upserts come from successful
+// safe-point updates.
+func (m *GCStateManager) publishGCStateRemovals(generation *gcStateGeneration, ids []uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeGeneration.Load() != generation {
+		return
+	}
+	for _, id := range ids {
+		m.publishGCStateChangeLocked(NewGCStateRemoved(id))
+	}
+}
+
 // TODO: Reconcile missed updates after uncertain etcd commits; see
 // https://github.com/tikv/pd/issues/11360. A timed-out write may commit after
 // cache invalidation or refill, and cache reloads do not publish updates.
@@ -498,7 +518,6 @@ func (m *GCStateManager) publishGCStateChangeLocked(change GCStateChange) {
 			m.terminateGCStateWatcherLocked(watcher, errs.ErrGCStateWatcherSlowConsumer, watcherTerminationSlowConsumer)
 		}
 	}
-	// TODO: Publish keyspace metadata upserts and removals through this same serialized path when an authoritative GC-leader-owned lifecycle hook exists.
 }
 
 func (m *GCStateManager) terminateGCStateWatcherLocked(

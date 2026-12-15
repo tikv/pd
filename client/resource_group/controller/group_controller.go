@@ -40,6 +40,8 @@ type groupCostController struct {
 	// meta info
 	meta     *rmpb.ResourceGroup
 	metaLock sync.RWMutex
+	// Initialized before cache publication, then owned by the controller event loop.
+	metaRevision int64
 
 	// following fields are used for token limiter.
 	calculators []ResourceCalculator
@@ -111,7 +113,6 @@ type groupMetricsCollection struct {
 	tokenRequestCounter               prometheus.Counter
 	runningKVRequestCounter           prometheus.Gauge
 	consumeTokenHistogram             prometheus.Observer
-	sourceState                       *requestSourceMetricsState
 
 	// Paging pre-charge observers, cached per-RG to avoid WithLabelValues
 	// on the hot path.
@@ -122,57 +123,7 @@ type groupMetricsCollection struct {
 	noPrechargeCounter      prometheus.Counter
 }
 
-const (
-	requestSourceRUTypeRRU = "rru"
-	requestSourceRUTypeWRU = "wru"
-
-	requestSourceDirectionConsume = "consume"
-	requestSourceDirectionRefund  = "refund"
-)
-
-type requestSourceMetricKey struct {
-	requestSource string
-	ruType        string
-	direction     string
-}
-
-type requestSourceMetricsState struct {
-	resourceGroupName string
-	mu                sync.RWMutex
-	closed            bool
-	items             map[requestSourceMetricKey]prometheus.Counter
-}
-
-func newRequestSourceMetricsState(resourceGroupName string) *requestSourceMetricsState {
-	return &requestSourceMetricsState{
-		resourceGroupName: resourceGroupName,
-		items:             make(map[requestSourceMetricKey]prometheus.Counter),
-	}
-}
-
-func (s *requestSourceMetricsState) cleanup() {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
-	// This cleanup assumes there is only one active ResourceGroupsController in the process.
-	// RequestSourceRUCounter is process-global, while this state is controller-local; with
-	// multiple controllers, deleting a shared label set here would stop the other controllers'
-	// cached counters from being exported.
-	for key := range s.items {
-		metrics.RequestSourceRUCounter.DeleteLabelValues(
-			s.resourceGroupName,
-			key.requestSource,
-			key.ruType,
-			key.direction,
-		)
-		delete(s.items, key)
-	}
-}
-
-func initMetrics(oldName, name string, sourceState *requestSourceMetricsState) *groupMetricsCollection {
+func initMetrics(oldName, name string) *groupMetricsCollection {
 	const (
 		otherType     = "others"
 		throttledType = "throttled"
@@ -186,7 +137,6 @@ func initMetrics(oldName, name string, sourceState *requestSourceMetricsState) *
 		tokenRequestCounter:               metrics.ResourceGroupTokenRequestCounter.WithLabelValues(oldName, name),
 		runningKVRequestCounter:           metrics.GroupRunningKVRequestCounter.WithLabelValues(name),
 		consumeTokenHistogram:             metrics.TokenConsumedHistogram.WithLabelValues(name),
-		sourceState:                       sourceState,
 
 		prechargeCounter:        metrics.CopReadPrechargeCounter.WithLabelValues(name),
 		prechargeBytesCounter:   metrics.PagingPrechargeBytesCounter.WithLabelValues(name),
@@ -194,67 +144,6 @@ func initMetrics(oldName, name string, sourceState *requestSourceMetricsState) *
 		predictionResidualBytes: metrics.PagingPredictionResidualBytes.WithLabelValues(name),
 
 		noPrechargeCounter: metrics.CopReadNoPrechargeCounter.WithLabelValues(name),
-	}
-}
-
-func (mc *groupMetricsCollection) getOrCreateRequestSourceMetric(key requestSourceMetricKey) prometheus.Counter {
-	if mc.sourceState == nil {
-		return nil
-	}
-	mc.sourceState.mu.RLock()
-	metric, ok := mc.sourceState.items[key]
-	closed := mc.sourceState.closed
-	mc.sourceState.mu.RUnlock()
-	if ok {
-		return metric
-	}
-	if closed {
-		return nil
-	}
-
-	mc.sourceState.mu.Lock()
-	defer mc.sourceState.mu.Unlock()
-	if mc.sourceState.closed {
-		return nil
-	}
-	metric, ok = mc.sourceState.items[key]
-	if ok {
-		return metric
-	}
-	metric = metrics.RequestSourceRUCounter.WithLabelValues(
-		mc.sourceState.resourceGroupName,
-		key.requestSource,
-		key.ruType,
-		key.direction,
-	)
-	mc.sourceState.items[key] = metric
-	return metric
-}
-
-func (mc *groupMetricsCollection) addRequestSourceRUDelta(requestSource string, consumption *rmpb.Consumption) {
-	if consumption == nil {
-		return
-	}
-	mc.addRequestSourceRUValue(requestSource, requestSourceRUTypeRRU, consumption.RRU)
-	mc.addRequestSourceRUValue(requestSource, requestSourceRUTypeWRU, consumption.WRU)
-}
-
-func (mc *groupMetricsCollection) addRequestSourceRUValue(requestSource, ruType string, value float64) {
-	if value == 0 {
-		return
-	}
-	direction := requestSourceDirectionConsume
-	if value < 0 {
-		direction = requestSourceDirectionRefund
-		value = -value
-	}
-	metric := mc.getOrCreateRequestSourceMetric(requestSourceMetricKey{
-		requestSource: requestSource,
-		ruType:        ruType,
-		direction:     direction,
-	})
-	if metric != nil {
-		metric.Add(value)
 	}
 }
 
@@ -275,23 +164,23 @@ func (*groupMetricsCollection) deletePagingLabels(name string) {
 // Callers must gate the call on pagingReadEstimate(...).ok so the metric stays
 // scoped to coprocessor reads and excludes point gets, batch gets, scans, and
 // other bounded-size reads.
-func (mc *groupMetricsCollection) observePagingRequest(bytesForEst uint64) {
+func (gmc *groupMetricsCollection) observePagingRequest(bytesForEst uint64) {
 	if bytesForEst == 0 {
-		mc.noPrechargeCounter.Inc()
+		gmc.noPrechargeCounter.Inc()
 		return
 	}
-	mc.prechargeCounter.Inc()
-	mc.prechargeBytesCounter.Add(float64(bytesForEst))
+	gmc.prechargeCounter.Inc()
+	gmc.prechargeBytesCounter.Add(float64(bytesForEst))
 }
 
 // observePagingResponse records response-boundary paging metrics for
 // precharged coprocessor RPCs.
-func (mc *groupMetricsCollection) observePagingResponse(bytesForEst, actual uint64) {
+func (gmc *groupMetricsCollection) observePagingResponse(bytesForEst, actual uint64) {
 	if bytesForEst == 0 {
 		return
 	}
-	mc.actualBytesCounter.Add(float64(actual))
-	mc.predictionResidualBytes.Observe(float64(actual) - float64(bytesForEst))
+	gmc.actualBytesCounter.Add(float64(actual))
+	gmc.predictionResidualBytes.Observe(float64(actual) - float64(bytesForEst))
 }
 
 type tokenCounter struct {
@@ -327,7 +216,6 @@ func newGroupCostController(
 	mainCfg *RUConfig,
 	lowRUNotifyChan chan notifyMsg,
 	tokenBucketUpdateChan chan *groupCostController,
-	sourceState *requestSourceMetricsState,
 ) (*groupCostController, error) {
 	switch group.Mode {
 	case rmpb.GroupMode_RUMode:
@@ -337,7 +225,7 @@ func newGroupCostController(
 	default:
 		return nil, errs.ErrClientResourceGroupConfigUnavailable.FastGenByArgs("not supports the resource type")
 	}
-	ms := initMetrics(group.Name, group.Name, sourceState)
+	ms := initMetrics(group.Name, group.Name)
 	gc := &groupCostController{
 		meta:    group,
 		name:    group.Name,
@@ -420,6 +308,7 @@ func (gc *groupCostController) applyDegradedMode() {
 		cfg.newFillRate = 99999999
 	})
 	counter.limiter.Reconfigure(gc.run.now, cfg, resetLowProcess())
+	failpoint.InjectCall("degradedModeApplied", gc.name)
 	log.Info("[resource group controller] resource token bucket enter degraded mode", zap.String("name", gc.name))
 }
 
@@ -795,7 +684,6 @@ func (gc *groupCostController) onRequestWaitImpl(
 	// So here resets it directly as failure is rare.
 	*gc.mu.storeCounter[info.StoreID()] = *gc.mu.globalCounter
 	gc.mu.Unlock()
-	gc.metrics.addRequestSourceRUDelta(requestSource(info), reportedDelta)
 	collectRUCalculation(collector, detail, delta)
 
 	return delta, penalty, waitDuration, gc.getMeta().GetPriority(), nil
@@ -833,7 +721,6 @@ func (gc *groupCostController) onResponseImpl(
 	add(gc.mu.globalCounter, count)
 	gc.mu.Unlock()
 
-	gc.metrics.addRequestSourceRUDelta(requestSource(req), reportedDelta)
 	collectRUCalculation(collector, detail, delta)
 
 	return delta, nil
@@ -896,7 +783,6 @@ func (gc *groupCostController) onResponseWaitImpl(
 	add(gc.mu.globalCounter, count)
 	gc.mu.Unlock()
 
-	gc.metrics.addRequestSourceRUDelta(requestSource(req), reportedDelta)
 	collectRUCalculation(collector, detail, delta)
 
 	return delta, waitDuration, nil

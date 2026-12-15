@@ -105,11 +105,13 @@ func newTSODispatcher(
 		deadlineWatcher: deadline.NewWatcher(dispatcherCtx, tokenChCapacity, "tso"),
 		batchBufferPool: &sync.Pool{
 			New: func() any {
-				return batch.NewController[*Request](
+				controller := batch.NewController[*Request](
 					defaultMaxTSOBatchSize*2,
 					tsoRequestFinisher(0, 0, invalidStreamID),
 					metrics.TSOBestBatchSize,
 				)
+				controller.SetRequestFilter(filterCanceledTSORequest)
+				return controller
 			},
 		},
 		tokenCh: tokenCh,
@@ -117,21 +119,49 @@ func newTSODispatcher(
 	return td
 }
 
-func (td *tsoDispatcher) revokePendingRequests(err error) {
-	for range len(td.tsoRequestCh) {
-		req := <-td.tsoRequestCh
-		req.TryDone(err)
+func (td *tsoDispatcher) revokePendingRequests() {
+	// Use the context error on shutdown, including TSO client replacement.
+	err := td.ctx.Err()
+	if err == nil {
+		err = errs.ErrClosing
+	}
+	err = errors.WithStack(err)
+	for {
+		select {
+		case req := <-td.tsoRequestCh:
+			req.TryDone(err)
+		default:
+			return
+		}
 	}
 }
 
 func (td *tsoDispatcher) close() {
 	td.cancel()
-	tsoErr := errors.WithStack(errs.ErrClosing)
-	td.revokePendingRequests(tsoErr)
+	td.revokePendingRequests()
 }
 
+// push takes ownership of completing the request, even if it cannot be enqueued.
 func (td *tsoDispatcher) push(request *Request) {
-	td.tsoRequestCh <- request
+	select {
+	case <-request.requestCtx.Done():
+		request.TryDone(request.requestCtx.Err())
+		return
+	case <-request.clientCtx.Done():
+		request.TryDone(request.clientCtx.Err())
+		return
+	case <-td.ctx.Done():
+		request.TryDone(errors.WithStack(td.ctx.Err()))
+		return
+	case td.tsoRequestCh <- request:
+	}
+	failpoint.InjectCall("afterPushTSORequest")
+	// The dispatcher may have exited and drained the queue before this send.
+	// Drain again after cancellation so that a late enqueue is also completed.
+	// Do not access request here: the consumer may already have recycled it.
+	if td.ctx.Err() != nil {
+		td.revokePendingRequests()
+	}
 }
 
 func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
@@ -154,8 +184,7 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 			// If you encounter this failure, please check the stack in the logs to see if it's a panic.
 			log.Fatal("batched tso requests not cleared when exiting the tso dispatcher loop", zap.Any("panic", recover()))
 		}
-		tsoErr := errors.WithStack(errs.ErrClosing)
-		td.revokePendingRequests(tsoErr)
+		td.revokePendingRequests()
 		wg.Done()
 	}()
 
@@ -323,6 +352,13 @@ tsoBatchLoop:
 			}
 		}
 
+		// Requests can be canceled while waiting for a token, a stream, or more requests.
+		tsoBatchController.FilterCollectedRequests()
+		if tsoBatchController.GetCollectedRequestCount() == 0 {
+			td.tokenCh <- struct{}{}
+			continue tsoBatchLoop
+		}
+
 		done := td.deadlineWatcher.Start(ctx, option.Timeout, cancel)
 		if done == nil {
 			// Finish the collected requests if the context is canceled.
@@ -333,14 +369,8 @@ tsoBatchLoop:
 		err = td.processRequests(stream, tsoBatchController, done)
 		// If error happens during tso stream handling, reset stream and run the next trial.
 		if err == nil {
-			// A nil error returned by `processRequests` indicates that the request batch is started successfully.
-			// In this case, the `tsoBatchController` will be put back to the pool when the request is finished
-			// asynchronously (either successful or not). This infers that the current `tsoBatchController` object will
-			// be asynchronously accessed after the `processRequests` call. As a result, we need to use another
-			// `tsoBatchController` for collecting the next batch. Do to this, we set the `tsoBatchController` to nil so that
-			// another one will be fetched from the pool at the beginning of the batching loop.
-			// Otherwise, the `tsoBatchController` won't be processed in other goroutines concurrently, and it can be
-			// reused in the next loop safely.
+			// processRequests has taken ownership of the controller and returns it to the pool when the RPC
+			// finishes. Get another controller for the next batch. On error, no asynchronous work was started.
 			tsoBatchController = nil
 		} else {
 			exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, streamURL, err)
@@ -475,6 +505,18 @@ func (td *tsoDispatcher) processRequests(
 		return err
 	}
 	return nil
+}
+
+func filterCanceledTSORequest(req *Request) bool {
+	err := req.requestCtx.Err()
+	if err == nil {
+		err = req.clientCtx.Err()
+	}
+	if err != nil {
+		req.TryDone(err)
+		return false
+	}
+	return true
 }
 
 func tsoRequestFinisher(physical, firstLogical int64, streamID string) batch.FinisherFunc[*Request] {
