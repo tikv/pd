@@ -1601,21 +1601,19 @@ func TestGetRegionsByIDs(t *testing.T) {
 	for i := range buffer {
 		buffer[i] = byID[1]
 	}
-	for _, size := range []int{len(ids), 3, 0, len(ids)} {
-		reused := regions.GetRegionsByIDsInto(ids[:size], buffer)
-		re.Equal(got[:size], reused)
-		if size > 0 {
-			re.Same(&buffer[0], &reused[0], "reuse the destination backing array")
+	for _, lookup := range []func([]uint64, []*RegionInfo) []*RegionInfo{
+		regions.GetRegionsByIDsInto,
+		regions.LoadRegionsByIDsInto,
+	} {
+		for _, size := range []int{len(ids), 3, 0, len(ids)} {
+			reused := lookup(ids[:size], buffer)
+			re.Equal(got[:size], reused)
+			if size > 0 {
+				re.Same(&buffer[0], &reused[0], "reuse the destination backing array")
+			}
 		}
 	}
 	re.Equal(got, regions.GetRegionsByIDsInto(ids, buffer[:1:1]), "grow an undersized destination")
-	for _, size := range []int{len(ids), 3, 0, len(ids)} {
-		loaded := regions.LoadRegionsByIDsInto(ids[:size], buffer)
-		re.Equal(got[:size], loaded)
-		if size > 0 {
-			re.Same(&buffer[0], &loaded[0])
-		}
-	}
 	re.Equal(got, regions.LoadRegionsByIDsInto(ids, nil))
 	re.Equal([]*RegionInfo{nil, nil}, new(RegionsInfo).LoadRegionsByIDsInto(ids[:2], buffer),
 		"an uninitialized cache must clear reused results")

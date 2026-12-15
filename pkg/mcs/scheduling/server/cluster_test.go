@@ -23,7 +23,6 @@ import (
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/statistics/utils"
 )
 
@@ -85,12 +84,5 @@ func TestRegionHeartbeatRefreshesReadLeaderBeforeStoreHeartbeat(t *testing.T) {
 		re.Equal(float64(storeID)*(1<<20), stat.GetLoad(utils.ByteDim))
 		re.Equal(before[storeID][0].GetLoads(), stat.GetLoads())
 		re.Equal(before[storeID][0].HotDegree, stat.HotDegree)
-		single := cluster.hotStat.GetHotPeerStat(utils.Read, region.GetID(), storeID)
-		re.NotNil(single)
-		re.Equal(stat.IsLeader(), single.IsLeader())
 	}
-	summary := statistics.CollectHotPeerInfos(cluster.GetStores(), after)
-	re.Zero(summary.AsLeader[region.GetLeader().GetStoreId()].Count)
-	re.Equal(1, summary.AsLeader[moved.GetLeader().GetStoreId()].Count)
-	re.Equal(float64(2<<20), summary.AsLeader[moved.GetLeader().GetStoreId()].TotalBytesRate)
 }

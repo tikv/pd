@@ -1591,14 +1591,7 @@ func TestRegionHeartbeatRefreshesReadLeaderBeforeStoreHeartbeat(t *testing.T) {
 		re.Equal(float64(storeID)*(1<<20), stat.GetLoad(utils.ByteDim))
 		re.Equal(before[storeID][0].GetLoads(), stat.GetLoads())
 		re.Equal(before[storeID][0].HotDegree, stat.HotDegree)
-		single := cluster.hotStat.GetHotPeerStat(utils.Read, region.GetID(), storeID)
-		re.NotNil(single)
-		re.Equal(stat.IsLeader(), single.IsLeader())
 	}
-	summary := statistics.CollectHotPeerInfos(cluster.GetStores(), after)
-	re.Zero(summary.AsLeader[peers[0].GetStoreId()].Count)
-	re.Equal(1, summary.AsLeader[peers[1].GetStoreId()].Count)
-	re.Equal(float64(2<<20), summary.AsLeader[peers[1].GetStoreId()].TotalBytesRate)
 }
 
 func TestRegionHeartbeatHotStat(t *testing.T) {

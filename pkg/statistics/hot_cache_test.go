@@ -130,16 +130,17 @@ func TestReadBatchQueueBudget(t *testing.T) {
 	})
 }
 
-func newReadProjectionTestCache(t *testing.T) (*HotCache, *core.BasicCluster, *core.RegionInfo, context.CancelFunc) {
+func newReadProjectionTestCache(t *testing.T) (*HotCache, *core.BasicCluster, *core.RegionInfo) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
 	cluster := core.NewBasicCluster()
 	region := newBenchmarkRegion(1, 3).Clone(core.WithStartKey([]byte("a")), core.WithEndKey([]byte("b")))
 	for _, peer := range region.GetPeers() {
 		cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: peer.GetStoreId()}))
 	}
 	cluster.PutRegion(region)
-	return NewHotCache(ctx, cluster), cluster, region, cancel
+	return NewHotCache(ctx, cluster), cluster, region
 }
 
 func reportReadProjectionSample(t *testing.T, cache *HotCache, region *core.RegionInfo, peer *metapb.Peer, byteRate float64) {
@@ -183,8 +184,7 @@ func TestReadHotPeerSnapshotSurvivesRemoval(t *testing.T) {
 	for _, clearAll := range []bool{false, true} {
 		t.Run(fmt.Sprintf("clear-all-%t", clearAll), func(t *testing.T) {
 			re := require.New(t)
-			cache, _, region, cancel := newReadProjectionTestCache(t)
-			defer cancel()
+			cache, _, region := newReadProjectionTestCache(t)
 			leader := region.GetLeader()
 			seedReadProjectionSamples(t, cache, region, leader)
 			snapshot := readProjectionRawPeer(t, cache, region.GetID(), leader.GetStoreId())
@@ -222,8 +222,7 @@ func TestReadHotPeerSnapshotSurvivesRemoval(t *testing.T) {
 
 func TestReadHotPeerStatsUseCurrentRegionLeader(t *testing.T) {
 	re := require.New(t)
-	cache, cluster, region, cancel := newReadProjectionTestCache(t)
-	defer cancel()
+	cache, cluster, region := newReadProjectionTestCache(t)
 	seedReadProjectionSamples(t, cache, region)
 	before := cache.GetHotPeerStats(utils.Read, 3)
 	for _, peer := range region.GetPeers() {
@@ -282,8 +281,7 @@ func TestReadHotPeerStatsUseCurrentRegionLeader(t *testing.T) {
 
 func TestReadHotPeerStatsUseLatestAcceptedMetadata(t *testing.T) {
 	re := require.New(t)
-	cache, cluster, region, cancel := newReadProjectionTestCache(t)
-	defer cancel()
+	cache, cluster, region := newReadProjectionTestCache(t)
 	seedReadProjectionSamples(t, cache, region)
 	before := cache.GetHotPeerStats(utils.Read, 3)
 
@@ -330,8 +328,7 @@ func TestReadHotPeerStatsDoNotInventSamples(t *testing.T) {
 	for _, name := range []string{"new-leader-without-sample", "unknown-leader", "removed-peer", "removed-region"} {
 		t.Run(name, func(t *testing.T) {
 			re := require.New(t)
-			cache, cluster, region, cancel := newReadProjectionTestCache(t)
-			defer cancel()
+			cache, cluster, region := newReadProjectionTestCache(t)
 			oldLeader := region.GetLeader()
 			seedReadProjectionSamples(t, cache, region, oldLeader)
 			before := cache.GetHotPeerStat(utils.Read, region.GetID(), oldLeader.GetStoreId())
@@ -376,8 +373,7 @@ func TestReadHotPeerStatsRejectReplacedPeerSamples(t *testing.T) {
 	for _, cold := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cold-%t", cold), func(t *testing.T) {
 			re := require.New(t)
-			cache, cluster, region, cancel := newReadProjectionTestCache(t)
-			defer cancel()
+			cache, cluster, region := newReadProjectionTestCache(t)
 			seedReadProjectionSamples(t, cache, region)
 			if cold {
 				re.True(cache.CheckColdPeerAsync(region.GetLeader().GetStoreId(), map[uint64]struct{}{}, utils.StoreHeartBeatReportInterval))
@@ -415,8 +411,7 @@ func TestReadHotPeerStatsRejectReplacedPeerSamples(t *testing.T) {
 func TestReadHotPeerStatsPreserveSampleCooldown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
-		cache, cluster, region, cancel := newReadProjectionTestCache(t)
-		defer cancel()
+		cache, cluster, region := newReadProjectionTestCache(t)
 		seedReadProjectionSamples(t, cache, region)
 		oldLeaderID := region.GetLeader().GetStoreId()
 		before := cache.GetHotPeerStat(utils.Read, region.GetID(), oldLeaderID)
@@ -456,8 +451,7 @@ func TestReadHotPeerStatsPreserveSampleCooldown(t *testing.T) {
 func TestReadHotPeerStatsDoNotRenewSampleTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
-		cache, cluster, region, cancel := newReadProjectionTestCache(t)
-		defer cancel()
+		cache, cluster, region := newReadProjectionTestCache(t)
 		seedReadProjectionSamples(t, cache, region)
 		before := cache.GetHotPeerStats(utils.Read, 3)
 		re.Len(before[region.GetLeader().GetStoreId()], 1)
@@ -492,8 +486,7 @@ func TestReadHotPeerStatsReconcileMetadata(t *testing.T) {
 	for _, regionCount := range []int{1, 127, 128, 129, 257} {
 		t.Run(fmt.Sprintf("regions-%d", regionCount), func(t *testing.T) {
 			re := require.New(t)
-			cache, cluster, first, cancel := newReadProjectionTestCache(t)
-			defer cancel()
+			cache, cluster, first := newReadProjectionTestCache(t)
 			regions := make([]*core.RegionInfo, 0, regionCount)
 			for i := range regionCount {
 				regionID := uint64(i + 1)
@@ -545,8 +538,7 @@ func TestReadHotPeerStatsReconcileMetadata(t *testing.T) {
 
 func TestReadMetadataDoesNotRetainRemovedRegions(t *testing.T) {
 	re := require.New(t)
-	cache, cluster, region, cancel := newReadProjectionTestCache(t)
-	defer cancel()
+	cache, cluster, region := newReadProjectionTestCache(t)
 	seedReadProjectionSamples(t, cache, region)
 	cache.GetHotPeerStats(utils.Read, 3)
 	remaining := make(chan [5]int, 1)
@@ -589,8 +581,7 @@ func TestReadHotPeerStatsRejectStaleMetadataFromQueuedSamples(t *testing.T) {
 	for _, firstAdmission := range []bool{false, true} {
 		t.Run(fmt.Sprintf("first-admission-%t", firstAdmission), func(t *testing.T) {
 			re := require.New(t)
-			cache, cluster, region, cancel := newReadProjectionTestCache(t)
-			defer cancel()
+			cache, cluster, region := newReadProjectionTestCache(t)
 			if !firstAdmission {
 				seedReadProjectionSamples(t, cache, region)
 				re.Len(cache.GetHotPeerStats(utils.Read, 3)[region.GetLeader().GetStoreId()], 1)
@@ -614,8 +605,7 @@ func TestReadHotPeerStatsRejectStaleMetadataFromQueuedSamples(t *testing.T) {
 	for _, removed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("absent-first-sample-%t", removed), func(t *testing.T) {
 			re := require.New(t)
-			cache, cluster, region, cancel := newReadProjectionTestCache(t)
-			defer cancel()
+			cache, cluster, region := newReadProjectionTestCache(t)
 			if removed {
 				cluster.RemoveRegion(region)
 			} else {
@@ -631,8 +621,7 @@ func TestReadHotPeerStatsRejectStaleMetadataFromQueuedSamples(t *testing.T) {
 
 func TestReadHotPeerStatsIgnoreUnpublishedRegionMetadata(t *testing.T) {
 	re := require.New(t)
-	cache, _, region, cancel := newReadProjectionTestCache(t)
-	defer cancel()
+	cache, _, region := newReadProjectionTestCache(t)
 	seedReadProjectionSamples(t, cache, region)
 	before := cache.GetHotPeerStat(utils.Read, region.GetID(), region.GetLeader().GetStoreId())
 	unpublished := region.Clone(core.WithRemoveStorePeer(region.GetLeader().GetStoreId()), core.WithLeader(region.GetPeers()[1]))
@@ -646,8 +635,7 @@ func TestReadInvalidPeerDoesNotRenewTTLFromColdSamples(t *testing.T) {
 		t.Run(fmt.Sprintf("other-peers-%d", extraPeers), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				re := require.New(t)
-				cache, cluster, region, cancel := newReadProjectionTestCache(t)
-				defer cancel()
+				cache, cluster, region := newReadProjectionTestCache(t)
 				seedReadProjectionSamples(t, cache, region)
 				storeID := region.GetLeader().GetStoreId()
 				before := cache.GetHotPeerStat(utils.Read, region.GetID(), storeID)
@@ -811,8 +799,7 @@ func TestReadInvalidPeerThresholdsMatchRemoval(t *testing.T) {
 
 func TestReadIsRegionHotRejectsReplacedPeer(t *testing.T) {
 	re := require.New(t)
-	cache, cluster, region, cancel := newReadProjectionTestCache(t)
-	defer cancel()
+	cache, cluster, region := newReadProjectionTestCache(t)
 	seedReadProjectionSamples(t, cache, region, region.GetLeader())
 	re.True(cache.IsRegionHot(region, 3))
 	peer := &metapb.Peer{Id: region.GetLeader().GetId() + 100, StoreId: region.GetLeader().GetStoreId()}
