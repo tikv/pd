@@ -155,6 +155,68 @@ func TestParseResourceGroupWatchPath(t *testing.T) {
 }
 
 func TestMetadataWatcherHandlePut(t *testing.T) {
+	t.Run("state_writers_preserve_grants_after_snapshot_replay", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			role ResourceGroupWriteRole
+		}{
+			{name: "legacy", role: ResourceGroupWriteRoleLegacyAll},
+			{name: "standalone", role: ResourceGroupWriteRoleRMTokenOnly},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				re := require.New(t)
+				m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
+				m.writeRole = tc.role
+				group := newMetadataWatcherResourceGroup("test_group", 5, 10000, 5000000)
+				group.RUSettings.RU.Tokens = 100000
+				settings := mustMarshalResourceGroup(t, group)
+				re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/settings/10/test_group", settings))
+				now := time.Now()
+				snapshot, err := json.Marshal(&GroupStates{RU: &GroupTokenBucketState{
+					Tokens: 100000, LastUpdate: &now, Initialized: true,
+				}})
+				re.NoError(err)
+				re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/states/10/test_group", string(snapshot)))
+				krgm := m.getKeyspaceResourceGroupManager(10)
+				live := krgm.getMutableResourceGroup("test_group")
+				re.Equal(100000., live.getRUToken(), "bootstrap must restore persisted tokens")
+				grant := live.RequestRU(now, 30000, 10000, 0, krgm.getOrCreateGroupRUTracker(group.Name), krgm.serviceLimiter)
+				re.NotNil(grant)
+				re.Equal(30000., grant.GrantedTokens.Tokens)
+				remaining := live.getRUToken()
+				re.Less(remaining, 100000.)
+				re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/states/10/test_group", string(snapshot)))
+				re.Equal(remaining, live.getRUToken(), "snapshot replay must not overwrite granted tokens")
+
+				// A new manager still restores the latest persisted balance on restart.
+				persisted, err := json.Marshal(live.GetGroupStates())
+				re.NoError(err)
+				restarted := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
+				restarted.writeRole = tc.role
+				re.NoError(restarted.handleMetadataWatchPut("resource_group/keyspace/settings/10/test_group", settings))
+				re.NoError(restarted.handleMetadataWatchPut("resource_group/keyspace/states/10/test_group", string(persisted)))
+				re.Equal(remaining, restarted.getKeyspaceResourceGroupManager(10).getResourceGroup(group.Name, false).getRUToken())
+			})
+		}
+	})
+
+	t.Run("metadata_readers_follow_initialized_snapshots", func(t *testing.T) {
+		re := require.New(t)
+		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
+		m.writeRole = ResourceGroupWriteRolePDMetaOnly
+		group := newMetadataWatcherResourceGroup("test_group", 5, 10000, 5000000)
+		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/settings/10/test_group", mustMarshalResourceGroup(t, group)))
+		now := time.Now()
+		for _, tokens := range []float64{100000, 70000} {
+			snapshot, err := json.Marshal(&GroupStates{RU: &GroupTokenBucketState{
+				Tokens: tokens, LastUpdate: &now, Initialized: true,
+			}})
+			re.NoError(err)
+			re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/states/10/test_group", string(snapshot)))
+			re.Equal(tokens, m.getKeyspaceResourceGroupManager(10).getResourceGroup(group.Name, false).getRUToken())
+		}
+	})
+
 	t.Run("loads_settings_states_controller_config_and_service_limit", func(t *testing.T) {
 		re := require.New(t)
 
