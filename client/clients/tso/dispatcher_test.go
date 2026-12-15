@@ -20,7 +20,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -396,15 +395,19 @@ func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorDiscovery() {
 		name, message, streamURL, streamLeader, serving string
 		removed, checked, scheduled                     int32
 	}{
-		{"callee-mismatch", errs.MismatchCalleeIDErr, "old", "old", "old", 1, 0, 1},
-		{"unavailable", "connection unavailable", "old", "old", "old", 0, 0, 1},
-		{"http-leader", errs.NotLeaderErr, "old", "old", "http://old", 0, 1, 0},
-		{"https-leader", errs.NotLeaderErr, "old", "old", "https://old", 0, 1, 0},
-		{"new-leader", errs.NotLeaderErr, "old", "old", "http://new", 0, 0, 0},
-		{"new-primary", errs.NotPrimaryErr, "old", "old", "http://new", 0, 0, 0},
-		{"forwarded-same-leader", errs.NotLeaderErr, "http://follower", "http://old", "http://old", 0, 1, 0},
-		{"forwarded-new-leader", errs.NotLeaderErr, "http://follower", "http://old", "http://new", 0, 0, 0},
-		{"unknown-leader", errs.NotLeaderErr, "old", "old", "", 0, 1, 0},
+		{"callee-mismatch", errs.MismatchCalleeIDErr, "old:2379", "old:2379", "old:2379", 1, 0, 1},
+		{"unavailable", "connection unavailable", "old:2379", "old:2379", "old:2379", 0, 0, 1},
+		{"http-leader", errs.NotLeaderErr, "old:2379", "old:2379", "http://old:2379", 0, 1, 0},
+		{"https-leader", errs.NotLeaderErr, "old:2379", "old:2379", "https://old:2379", 0, 1, 0},
+		{"http-leader-trailing-slash", errs.NotLeaderErr, "old:2379", "old:2379", "http://old:2379/", 0, 1, 0},
+		{"https-primary-trailing-slash", errs.NotPrimaryErr, "old:2379", "old:2379", "https://old:2379/", 0, 1, 0},
+		{"new-leader", errs.NotLeaderErr, "old:2379", "old:2379", "http://new:2379", 0, 0, 0},
+		{"new-primary", errs.NotPrimaryErr, "old:2379", "old:2379", "http://new:2379", 0, 0, 0},
+		{"new-leader-trailing-slash", errs.NotLeaderErr, "old:2379", "old:2379", "http://new:2379/", 0, 0, 0},
+		{"forwarded-same-leader", errs.NotLeaderErr, "http://follower:2379", "http://old:2379", "http://old:2379", 0, 1, 0},
+		{"forwarded-leader-trailing-slash", errs.NotLeaderErr, "http://follower:2379", "http://old:2379/", "https://old:2379", 0, 1, 0},
+		{"forwarded-new-leader", errs.NotLeaderErr, "http://follower:2379", "http://old:2379", "http://new:2379", 0, 0, 0},
+		{"unknown-leader", errs.NotLeaderErr, "old:2379", "old:2379", "", 0, 1, 0},
 	} {
 		s.Run(tc.name, func() {
 			re := require.New(s.T())
@@ -427,42 +430,40 @@ func TestCanceledStreamDiscovery(t *testing.T) {
 		scheduled     int32
 	}{
 		{"same-leader", "https://old", 1},
+		{"same-leader-trailing-slash", "https://old/", 1},
 		{"new-leader", "http://new", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				re := require.New(t)
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				streamCtx, cancelStream := context.WithCancel(ctx)
-				cancelStream()
-				conCtxMgr := cctx.NewManager[*tsoStream]()
-				re.True(conCtxMgr.Store(streamCtx, cancelStream, "http://follower", &tsoStream{leaderURL: "http://old"}))
-				discovery := &countingServiceDiscovery{}
-				discovery.serving.Store(tc.serving)
-				// Mock reconnection does not schedule discovery, so only the canceled-stream branch can refresh it.
-				provider := &mockTSOServiceProvider{option: opt.NewOption(), conCtxMgr: conCtxMgr, svcDiscovery: discovery}
-				td := newTSODispatcher(ctx, provider)
-				var wg sync.WaitGroup
-				wg.Add(1)
-				go td.handleDispatcher(&wg)
-				defer func() {
-					td.close()
-					wg.Wait()
-				}()
-				req := &Request{requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1)}
-				td.push(req)
-				synctest.Wait()
-				select {
-				case err := <-req.done:
-					re.NoError(err)
-				default:
-					t.Fatal("request did not recover after removing the canceled stream")
-				}
-				re.False(conCtxMgr.Exist("http://follower"))
-				re.Equal(tc.scheduled, discovery.scheduleCount.Load())
-				re.Zero(discovery.checkCount.Load())
-			})
+			re := require.New(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			streamCtx, cancelStream := context.WithCancel(ctx)
+			cancelStream()
+			conCtxMgr := cctx.NewManager[*tsoStream]()
+			re.True(conCtxMgr.Store(streamCtx, cancelStream, "http://follower", &tsoStream{leaderURL: "http://old"}))
+			discovery := &countingServiceDiscovery{}
+			discovery.serving.Store(tc.serving)
+			// Mock reconnection does not schedule discovery, so only the canceled-stream branch can refresh it.
+			provider := &mockTSOServiceProvider{option: opt.NewOption(), conCtxMgr: conCtxMgr, svcDiscovery: discovery}
+			td := newTSODispatcher(ctx, provider)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go td.handleDispatcher(&wg)
+			defer func() {
+				td.close()
+				wg.Wait()
+			}()
+			req := &Request{requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1)}
+			td.push(req)
+			select {
+			case err := <-req.done:
+				re.NoError(err)
+			case <-time.After(time.Second):
+				t.Fatal("request did not recover after removing the canceled stream")
+			}
+			re.False(conCtxMgr.Exist("http://follower"))
+			re.Equal(tc.scheduled, discovery.scheduleCount.Load())
+			re.Zero(discovery.checkCount.Load())
 		})
 	}
 }

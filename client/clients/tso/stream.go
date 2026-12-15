@@ -41,7 +41,6 @@ import (
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/pkg/utils/grpcutil"
-	"github.com/tikv/pd/client/pkg/utils/tlsutil"
 )
 
 // TSO Stream Builder Factory
@@ -279,8 +278,8 @@ func (s *tsoStream) getServerURL() string {
 }
 
 func (s *tsoStream) hasNewLeader(leaderURL string) bool {
-	// gRPC targets omit the scheme carried by discovery and forwarding metadata.
-	return leaderURL != "" && tlsutil.TrimHTTPPrefix(leaderURL) != tlsutil.TrimHTTPPrefix(s.leaderURL)
+	// Discovery and forwarding use URLs, while direct gRPC targets use host:port.
+	return leaderURL != "" && grpcutil.GetCalleeID(leaderURL) != grpcutil.GetCalleeID(s.leaderURL)
 }
 
 // processRequests starts an RPC to get a batch of timestamps without waiting for the result. When the result is ready,
