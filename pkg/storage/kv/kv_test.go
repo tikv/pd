@@ -228,6 +228,38 @@ func TestPrefetch(t *testing.T) {
 	value, err = base.Load("copy")
 	re.NoError(err)
 	re.Equal("bounded-commit", value)
+
+	t.Run("txn-load-range-cancellation", func(t *testing.T) {
+		re := require.New(t)
+		const key = "cancel-range"
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cancelClient, err := clientv3.New(clientv3.Config{
+			Endpoints: client.Endpoints(),
+			DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(
+				func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
+					invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+					if r, ok := req.(*etcdserverpb.RangeRequest); ok && string(r.Key) == key {
+						cancel()
+					}
+					return invoker(ctx, method, req, reply, cc, opts...)
+				},
+			)},
+		})
+		re.NoError(err)
+		defer func() { re.NoError(cancelClient.Close()) }()
+		kv := NewEtcdKVBase(cancelClient)
+		re.NoError(kv.Save(key, "value"))
+		err = kv.RunInTxn(ctx, func(txn Txn) error {
+			re.NoError(ctx.Err())
+			keys, values, err := txn.LoadRange(key, "\x00", 1)
+			re.ErrorIs(err, context.Canceled)
+			re.Nil(keys)
+			re.Nil(values)
+			return err
+		})
+		re.ErrorIs(err, context.Canceled)
+	})
 }
 
 func TestLevelDB(t *testing.T) {
@@ -543,38 +575,6 @@ func testTxnLoadRangeModRevision(t *testing.T, kv *etcdKVBase) {
 			re.Equal("A", value)
 		})
 	}
-}
-
-func TestTxnLoadRangeCancellation(t *testing.T) {
-	const key = "cancel-range"
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, &etcdutil.TestEtcdClusterOptions{
-		ClientCfgModifier: func(config *clientv3.Config) {
-			config.DialOptions = append(config.DialOptions, grpc.WithChainUnaryInterceptor(
-				func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
-					invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-					if r, ok := req.(*etcdserverpb.RangeRequest); ok && string(r.Key) == key {
-						cancel()
-					}
-					return invoker(ctx, method, req, reply, cc, opts...)
-				},
-			))
-		},
-	})
-	defer clean()
-	re := require.New(t)
-	kv := NewEtcdKVBase(client)
-	re.NoError(kv.Save(key, "value"))
-	err := kv.RunInTxn(ctx, func(txn Txn) error {
-		re.NoError(ctx.Err())
-		keys, values, err := txn.LoadRange(key, "\x00", 1)
-		re.ErrorIs(err, context.Canceled)
-		re.Nil(keys)
-		re.Nil(values)
-		return err
-	})
-	re.ErrorIs(err, context.Canceled)
 }
 
 // nolint:unparam

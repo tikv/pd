@@ -597,7 +597,9 @@ func (c *RaftCluster) runKeyspaceAssignmentPatrol(manager *keyspace.Manager) {
 		if err == nil || errorspkg.Is(err, context.Canceled) {
 			return
 		}
-		if !errorspkg.Is(err, errs.ErrKeyspaceGroupInSplit) && !errorspkg.Is(err, errs.ErrKeyspaceGroupInMerging) {
+		if !errorspkg.Is(err, errs.ErrKeyspaceGroupInSplit) &&
+			!errorspkg.Is(err, errs.ErrKeyspaceGroupInMerging) &&
+			!errorspkg.Is(err, errs.ErrEtcdTxnConflict) {
 			log.Warn("failed to patrol keyspace assignments", zap.Error(err))
 			return
 		}
