@@ -101,6 +101,66 @@ func TestInitDefaultResourceGroup(t *testing.T) {
 	re.Equal(int64(UnlimitedBurstLimit), defaultGroup.getBurstLimit())
 }
 
+type defaultInitStorage struct {
+	storage.Storage
+	afterCommit func() error
+	attempts    int
+}
+
+func (s *defaultInitStorage) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	s.attempts++
+	if err := s.Storage.RunInTxn(ctx, f); err != nil {
+		return err
+	}
+	if hook := s.afterCommit; hook != nil {
+		s.afterCommit = nil
+		return hook()
+	}
+	return nil
+}
+
+func TestInitDefaultResourceGroupConcurrentUpdate(t *testing.T) {
+	re := require.New(t)
+	store := &defaultInitStorage{Storage: storage.NewStorageWithMemoryBackend()}
+	krgm := newKeyspaceResourceGroupManager(100, store)
+	updated := newTestResourceGroup(DefaultResourceGroupName, 5, 700, 0)
+	var watched *ResourceGroup
+	store.afterCommit = func() error {
+		// The shared metrics loop can still reconcile this keyspace while the
+		// transaction response is in flight. The watcher can also win publication.
+		re.True(krgm.TryRLock(), "storage blocked reconciliation")
+		krgm.RUnlock()
+		krgm.conciliateFillRates()
+		re.NoError(store.SaveResourceGroupSetting(100, updated.Name, updated))
+		re.NoError(krgm.upsertResourceGroupFromRaw(updated.Name, mustMarshalResourceGroup(t, updated)))
+		watched = krgm.getMutableResourceGroup(updated.Name)
+		watched.UpdateRUConsumption(&rmpb.Consumption{RRU: 5})
+		return nil
+	}
+	krgm.initDefaultResourceGroup()
+	re.NotNil(watched)
+	re.Same(watched, krgm.getMutableResourceGroup(updated.Name))
+	re.Equal(700.0, watched.getFillRate())
+	re.Equal(5.0, watched.Clone(true).RUConsumption.GetRRU())
+}
+
+func TestInitDefaultResourceGroupPreservesState(t *testing.T) {
+	re := require.New(t)
+	store := storage.NewStorageWithMemoryBackend()
+	key := keypath.KeyspaceResourceGroupStatePath(100, DefaultResourceGroupName)
+	state := &GroupStates{RUConsumption: &rmpb.Consumption{RRU: 17}}
+	re.NoError(store.SaveResourceGroupStates(100, DefaultResourceGroupName, state))
+	krgm := newKeyspaceResourceGroupManager(100, store)
+	krgm.initDefaultResourceGroup()
+	re.Equal(17.0, krgm.getResourceGroup(DefaultResourceGroupName, true).RUConsumption.GetRRU())
+	krgm.persistResourceGroupRunningState()
+	raw, err := store.Load(key)
+	re.NoError(err)
+	var persisted GroupStates
+	re.NoError(json.Unmarshal([]byte(raw), &persisted))
+	re.Equal(17.0, persisted.RUConsumption.GetRRU())
+}
+
 func TestAddResourceGroup(t *testing.T) {
 	re := require.New(t)
 
@@ -527,6 +587,30 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 	})
 }
 
+func TestRequestRUAfterConfiguringEmptyBucket(t *testing.T) {
+	for _, source := range []string{"modify", "watch"} {
+		t.Run(source, func(t *testing.T) {
+			re := require.New(t)
+			krgm := newKeyspaceResourceGroupManager(100, storage.NewStorageWithMemoryBackend())
+			empty := &rmpb.ResourceGroup{Name: DefaultResourceGroupName, Mode: rmpb.GroupMode_RUMode}
+			re.NoError(krgm.addResourceGroupFromRaw(empty.Name, mustMarshalResourceGroup(t, empty)))
+			group := krgm.getMutableResourceGroup(empty.Name)
+			re.Nil(group.RequestRU(time.Now(), 10, 1000, 1, nil, nil))
+
+			updated := newTestResourceGroup(empty.Name, 5, 700, 1400)
+			if source == "modify" {
+				re.NoError(krgm.modifyResourceGroup(updated))
+			} else {
+				re.NoError(krgm.upsertResourceGroupFromRaw(updated.Name, mustMarshalResourceGroup(t, updated)))
+			}
+			granted := group.RequestRU(time.Now(), 10, 1000, 1, nil, nil)
+			re.Equal(10.0, granted.GetGrantedTokens().GetTokens())
+			re.Equal(700.0, group.getFillRate())
+			re.Equal(int64(1400), group.getBurstLimit())
+		})
+	}
+}
+
 func TestSetRawStatesIntoResourceGroup(t *testing.T) {
 	re := require.New(t)
 
@@ -782,43 +866,50 @@ func TestPersistAndReloadIntegrity(t *testing.T) {
 
 func TestGetPriorityQueues(t *testing.T) {
 	re := require.New(t)
-
 	krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
+	re.Empty(krgm.getPriorityQueues())
 
-	// Add some resource groups with different priorities.
-	groups := map[uint32]*rmpb.ResourceGroup{
-		1: {
-			Name:     "group_with_priority_1",
-			Mode:     rmpb.GroupMode_RUMode,
-			Priority: 1,
-		},
-		2: {
-			Name:     "group_with_priority_2",
-			Mode:     rmpb.GroupMode_RUMode,
-			Priority: 2,
-		},
-		3: {
-			Name:     "group_with_priority_3",
-			Mode:     rmpb.GroupMode_RUMode,
-			Priority: 3,
-		},
+	for _, group := range []*rmpb.ResourceGroup{
+		newTestResourceGroup("low", 0, 100, 0),
+		newTestResourceGroup("mid1", middlePriority, 100, 0),
+		newTestResourceGroup("mid2", middlePriority, 100, 0),
+		newTestResourceGroup("high", maxPriority, 100, 0),
+	} {
+		re.NoError(krgm.addResourceGroup(group))
 	}
-	for _, group := range groups {
-		err := krgm.addResourceGroup(group)
-		re.NoError(err)
+
+	queues := krgm.getPriorityQueues()
+	expected := [][]string{{"high"}, {"mid1", "mid2"}, {"low"}}
+	re.Len(queues, len(expected))
+	for i, queue := range queues {
+		names := make([]string, 0, len(queue))
+		for _, group := range queue {
+			names = append(names, group.Name)
+		}
+		re.ElementsMatch(expected[i], names)
 	}
-	// Verify the priority queues.
-	priorityQueues := krgm.getPriorityQueues()
-	re.Len(priorityQueues, 3)
-	// Check if the priority queues are sorted in descending order.
-	for i := range len(priorityQueues) - 1 {
-		re.Greater(priorityQueues[i][0].Priority, priorityQueues[i+1][0].Priority)
-	}
-	// Check if the priority queues are correct.
-	for _, queue := range priorityQueues {
-		group := queue[0]
-		re.Equal(groups[group.Priority].Name, group.Name)
-	}
+}
+
+func TestGetPriorityQueuesConcurrentPatch(t *testing.T) {
+	re := require.New(t)
+	krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
+	re.NoError(krgm.addResourceGroup(newTestResourceGroup("fixed", middlePriority, 100, 0)))
+	re.NoError(krgm.addResourceGroup(newTestResourceGroup("moving", 0, 100, 0)))
+	moving := krgm.getMutableResourceGroup("moving")
+
+	done := make(chan error, 1)
+	go func() {
+		done <- moving.PatchSettings(newTestResourceGroup("moving", maxPriority, 100, 0))
+	}()
+	queues := krgm.getPriorityQueues()
+	re.NoError(<-done)
+
+	// Either priority is valid for this pass, but each group must appear exactly once.
+	re.Len(queues, 2)
+	re.Len(queues[0], 1)
+	re.Len(queues[1], 1)
+	re.ElementsMatch([]string{"fixed", "moving"}, []string{queues[0][0].Name, queues[1][0].Name})
+	re.Same(moving, krgm.getPriorityQueues()[0][0])
 }
 
 func TestOverrideFillRate(t *testing.T) {

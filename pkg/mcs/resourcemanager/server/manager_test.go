@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"sync"
@@ -640,21 +641,78 @@ func checkAddAndModifyResourceGroup(re *require.Assertions, manager *Manager, ke
 	})
 }
 
+type singleTokenStream struct {
+	rmpb.ResourceManager_AcquireTokenBucketsServer
+	request  *rmpb.TokenBucketsRequest
+	response *rmpb.TokenBucketsResponse
+}
+
+func (s *singleTokenStream) Recv() (*rmpb.TokenBucketsRequest, error) {
+	if s.request == nil {
+		return nil, io.EOF
+	}
+	req := s.request
+	s.request = nil
+	return req, nil
+}
+
+func (s *singleTokenStream) Send(resp *rmpb.TokenBucketsResponse) error {
+	s.response = resp
+	return nil
+}
+
+func TestAcquireTokenBucketsRetriesDefaultInit(t *testing.T) {
+	re := require.New(t)
+	store := &defaultInitStorage{
+		Storage:     storage.NewStorageWithMemoryBackend(),
+		afterCommit: func() error { return context.DeadlineExceeded },
+	}
+	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
+	m.storage = store
+	m.srv = &testBasicServer{}
+	svc := &Service{ctx: t.Context(), manager: m}
+	id := &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 100}}
+
+	// A numeric token request must not initialize the missing default.
+	krgm := m.getOrCreateKeyspaceResourceGroupManager(100, false)
+	re.Nil(krgm.getTokenResourceGroup(id, "100"))
+	re.Zero(store.attempts)
+
+	// The first default initialization commits but its response is lost.
+	stream := &singleTokenStream{request: &rmpb.TokenBucketsRequest{
+		ClientUniqueId: 1, TargetRequestPeriodMs: 1000,
+		Requests: []*rmpb.TokenBucketRequest{{
+			KeyspaceId:                  id,
+			ResourceGroupName:           DefaultResourceGroupName,
+			ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 5},
+			Request: &rmpb.TokenBucketRequest_RuItems{RuItems: &rmpb.TokenBucketRequest_RequestRU{
+				RequestRU: []*rmpb.RequestUnitItem{{Type: rmpb.RequestUnitType_RU, Value: 10}},
+			}},
+		}},
+	}}
+	re.NoError(svc.AcquireTokenBuckets(stream))
+	re.Len(stream.response.GetResponses(), 1)
+	re.Len(stream.response.Responses[0].GrantedRUTokens, 1)
+	re.Len(m.consumptionDispatcher, 1)
+	re.Equal(5.0, (<-m.consumptionDispatcher).GetRRU())
+	re.NotNil(krgm.getTokenResourceGroup(id, "100"))
+	re.Equal(2, store.attempts)
+}
+
 func TestResolveCSEGroup(t *testing.T) {
 	re := require.New(t)
 	core, logs := observer.New(zap.InfoLevel)
 	t.Cleanup(log.ReplaceGlobals(zap.New(core), nil))
 
-	m := prepareManager()
-	m.srv = &testBasicServer{}
-	legacyGroup := &rmpb.ResourceGroup{
-		Name:     "100",
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 5,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 100}, Tokens: 17},
-		},
+	store := storage.NewStorageWithMemoryBackend()
+	load := func(key string) string {
+		raw, err := store.Load(key)
+		re.NoError(err)
+		return raw
 	}
+	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
+	m.storage = store
+	m.srv = &testBasicServer{}
 	svc := &Service{manager: m}
 	keyspaceID := &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 100}}
 	req := &rmpb.GetResourceGroupRequest{ResourceGroupName: "100", KeyspaceId: keyspaceID}
@@ -663,53 +721,47 @@ func TestResolveCSEGroup(t *testing.T) {
 
 	krgm := m.getOrCreateKeyspaceResourceGroupManager(100, false)
 	krgm.ensureReservedDefaultGroupInCache()
+	synthetic := krgm.getMutableResourceGroup(DefaultResourceGroupName)
+	synthetic.UpdateRUConsumption(&rmpb.Consumption{RRU: 5})
 	re.Nil(krgm.getTokenResourceGroup(keyspaceID, "100"))
 
-	re.NoError(m.storage.SaveResourceGroupSetting(constant.NullKeyspaceID, legacyGroup.Name, legacyGroup))
 	legacyKey := keypath.KeyspaceResourceGroupSettingPath(constant.NullKeyspaceID, "100")
 	defaultKey := keypath.KeyspaceResourceGroupSettingPath(100, DefaultResourceGroupName)
 	nativeKey := keypath.KeyspaceResourceGroupSettingPath(100, "100")
-	var migrated *rmpb.ResourceGroup
-	re.NoError(m.storage.RunInTxn(t.Context(), func(txn kv.Txn) error {
-		raw, err := txn.Load(defaultKey)
-		re.NoError(err)
-		re.Empty(raw)
-		return nil
-	}))
+	// Incomplete legacy settings must not create a default that masks a later repair.
+	for _, ru := range []*rmpb.GroupRequestUnitSettings{nil, {}, {RU: &rmpb.TokenBucket{Tokens: 17}}} {
+		invalid := &rmpb.ResourceGroup{Name: "100", Mode: rmpb.GroupMode_RUMode, RUSettings: ru}
+		re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, invalid.Name, invalid))
+		_, err := svc.GetResourceGroup(t.Context(), req)
+		re.ErrorIs(err, errs.ErrInvalidGroup)
+		re.Equal(mustMarshalResourceGroup(t, invalid), load(legacyKey))
+		re.Empty(load(defaultKey))
+		re.Nil(krgm.getTokenResourceGroup(keyspaceID, "100"))
+	}
 
+	legacyGroup := newTestResourceGroup("100", 5, 100, 0)
+	legacyGroup.RUSettings.RU.Tokens = 17
+	legacyGroup.RUStats = &rmpb.Consumption{RRU: 50}
+	re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, legacyGroup.Name, legacyGroup))
 	resp, err := svc.GetResourceGroup(t.Context(), req)
 	re.NoError(err)
-	re.Equal("100", resp.GetGroup().GetName())
-	re.Equal(uint32(100), resp.GetGroup().GetKeyspaceId().GetValue())
 	re.Equal(uint32(5), resp.GetGroup().GetPriority())
 	re.Zero(resp.GetGroup().GetRUSettings().GetRU().GetTokens())
 	group := krgm.getTokenResourceGroup(keyspaceID, "100")
-	re.Same(krgm.getMutableResourceGroup(DefaultResourceGroupName), group)
+	re.Same(synthetic, group)
 	re.Equal(float64(100), group.getFillRate())
-	re.NoError(m.storage.RunInTxn(t.Context(), func(txn kv.Txn) error {
-		raw, err := txn.Load(defaultKey)
-		if err != nil {
-			return err
-		}
-		migrated = &rmpb.ResourceGroup{}
-		if err := proto.Unmarshal([]byte(raw), migrated); err != nil {
-			return err
-		}
-		raw, err = txn.Load(legacyKey)
-		if err != nil {
-			return err
-		}
-		re.NotEmpty(raw)
-		raw, err = txn.Load(nativeKey)
-		re.Empty(raw)
-		return err
-	}))
+	re.Equal(float64(5), group.Clone(true).RUConsumption.GetRRU())
+	migrated := &rmpb.ResourceGroup{}
+	re.NoError(proto.Unmarshal([]byte(load(defaultKey)), migrated))
 	re.Equal(DefaultResourceGroupName, migrated.GetName())
 	re.Equal(resp.GetGroup().GetRUSettings(), migrated.GetRUSettings())
+	re.Nil(migrated.GetRUStats())
+	re.NotEmpty(load(legacyKey))
+	re.Empty(load(nativeKey))
 
 	// An existing default takes precedence over subsequent legacy changes.
 	legacyGroup.Priority = 9
-	re.NoError(m.storage.SaveResourceGroupSetting(constant.NullKeyspaceID, legacyGroup.Name, legacyGroup))
+	re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, legacyGroup.Name, legacyGroup))
 	resp, err = svc.GetResourceGroup(t.Context(), req)
 	re.NoError(err)
 	re.Equal(uint32(5), resp.GetGroup().GetPriority())
@@ -723,6 +775,12 @@ func TestResolveCSEGroup(t *testing.T) {
 	re.Equal("100", resp.GetGroup().GetName())
 	re.Equal(uint32(10), resp.GetGroup().GetPriority())
 	re.Equal("100", krgm.getTokenResourceGroup(keyspaceID, "100").Name)
+
+	// A lookup that began before a cache deletion must not publish the old group.
+	_, beforeDelete := krgm.groupSnapshot("100")
+	re.NoError(m.DeleteResourceGroup(100, nativeGroup.Name))
+	re.Nil(krgm.cacheResolvedGroup(FromProtoResourceGroup(nativeGroup), beforeDelete))
+	re.Same(synthetic, krgm.getTokenResourceGroup(keyspaceID, "100"))
 
 	rebuilds := logs.FilterMessage("rebuilt keyspace default resource group from legacy settings").All()
 	re.Len(rebuilds, 1)
