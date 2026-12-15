@@ -31,10 +31,13 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/log"
 
 	bs "github.com/tikv/pd/pkg/basicserver"
 	"github.com/tikv/pd/pkg/errs"
@@ -639,6 +642,9 @@ func checkAddAndModifyResourceGroup(re *require.Assertions, manager *Manager, ke
 
 func TestResolveCSEGroup(t *testing.T) {
 	re := require.New(t)
+	core, logs := observer.New(zap.InfoLevel)
+	t.Cleanup(log.ReplaceGlobals(zap.New(core), nil))
+
 	m := prepareManager()
 	m.srv = &testBasicServer{}
 	legacyGroup := &rmpb.ResourceGroup{
@@ -717,6 +723,15 @@ func TestResolveCSEGroup(t *testing.T) {
 	re.Equal("100", resp.GetGroup().GetName())
 	re.Equal(uint32(10), resp.GetGroup().GetPriority())
 	re.Equal("100", krgm.getTokenResourceGroup(keyspaceID, "100").Name)
+
+	rebuilds := logs.FilterMessage("rebuilt keyspace default resource group from legacy settings").All()
+	re.Len(rebuilds, 1)
+	re.Equal(map[string]any{
+		"keyspace-id":          uint32(100),
+		"legacy-settings-key":  legacyKey,
+		"legacy-states-key":    keypath.KeyspaceResourceGroupStatePath(constant.NullKeyspaceID, legacyGroup.Name),
+		"default-settings-key": defaultKey,
+	}, rebuilds[0].ContextMap())
 }
 
 func TestCleanUpTicker(t *testing.T) {

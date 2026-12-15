@@ -19,8 +19,10 @@ import (
 	"errors"
 
 	"github.com/gogo/protobuf/proto"
+	"go.uber.org/zap"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -56,6 +58,7 @@ func (m *Manager) resolveCSEGroupSettings(ctx context.Context, keyspaceID uint32
 
 	for {
 		var group *rmpb.ResourceGroup
+		var createdDefault bool
 		err := m.storage.RunInTxn(ctx, func(txn kv.Txn) error {
 			for _, candidate := range []struct{ name, key string }{{name, scopedKey}, {DefaultResourceGroupName, defaultKey}, {name, legacyKey}} {
 				raw, revision, err := kv.LoadWithRevision(txn, candidate.key)
@@ -85,6 +88,7 @@ func (m *Manager) resolveCSEGroupSettings(ctx context.Context, keyspaceID uint32
 				if err != nil {
 					return err
 				}
+				createdDefault = true
 				return txn.Save(defaultKey, string(rawGroup))
 			}
 			return nil
@@ -100,6 +104,13 @@ func (m *Manager) resolveCSEGroupSettings(ctx context.Context, keyspaceID uint32
 		}
 		if group == nil {
 			return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(name)
+		}
+		if createdDefault {
+			log.Info("rebuilt keyspace default resource group from legacy settings",
+				zap.Uint32("keyspace-id", keyspaceID),
+				zap.String("legacy-settings-key", legacyKey),
+				zap.String("legacy-states-key", keypath.KeyspaceResourceGroupStatePath(constant.NullKeyspaceID, name)),
+				zap.String("default-settings-key", defaultKey))
 		}
 		return group, nil
 	}
