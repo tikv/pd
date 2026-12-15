@@ -1158,27 +1158,7 @@ func (suite *ruleCheckerTestSuite) TestFixOrphanPeerWithDisconnectedStoreAndRule
 
 			// remove peer from region 1
 			for j := 1; j <= 2; j++ {
-				r1 := suite.cluster.GetRegion(1)
-				op = suite.rc.Check(suite.cluster.GetRegion(1))
-				re.NotNil(op)
-				re.Contains(op.Desc(), "orphan")
-				var removedPeerStoreID uint64
-				newLeaderStoreID := r1.GetLeader().GetStoreId()
-				for i := range op.Len() {
-					if s, ok := op.Step(i).(operator.RemovePeer); ok {
-						removedPeerStoreID = s.FromStore
-					}
-					if s, ok := op.Step(i).(operator.TransferLeader); ok {
-						newLeaderStoreID = s.ToStore
-					}
-				}
-				re.NotZero(removedPeerStoreID)
-				r1 = r1.Clone(
-					core.WithLeader(r1.GetStorePeer(newLeaderStoreID)),
-					core.WithRemoveStorePeer(removedPeerStoreID))
-				suite.cluster.PutRegion(r1)
-				r1 = suite.cluster.GetRegion(1)
-				re.Len(r1.GetPeers(), 5-j)
+				suite.removeOrphanPeer(1, 5-j)
 			}
 
 			r1 := suite.cluster.GetRegion(1)
@@ -1284,27 +1264,7 @@ func (suite *ruleCheckerTestSuite) TestFixOrphanPeerWithDisconnectedStoreAndRule
 
 				// remove peer from region 1
 				for j := 1; j <= 3; j++ {
-					r1 := suite.cluster.GetRegion(1)
-					op = suite.rc.Check(suite.cluster.GetRegion(1))
-					re.NotNil(op)
-					re.Contains(op.Desc(), "orphan")
-					var removedPeerStoreID uint64
-					newLeaderStoreID := r1.GetLeader().GetStoreId()
-					for i := range op.Len() {
-						if s, ok := op.Step(i).(operator.RemovePeer); ok {
-							removedPeerStoreID = s.FromStore
-						}
-						if s, ok := op.Step(i).(operator.TransferLeader); ok {
-							newLeaderStoreID = s.ToStore
-						}
-					}
-					re.NotZero(removedPeerStoreID)
-					r1 = r1.Clone(
-						core.WithLeader(r1.GetStorePeer(newLeaderStoreID)),
-						core.WithRemoveStorePeer(removedPeerStoreID))
-					suite.cluster.PutRegion(r1)
-					r1 = suite.cluster.GetRegion(1)
-					re.Len(r1.GetPeers(), 6-j)
+					suite.removeOrphanPeer(1, 6-j)
 				}
 
 				r1 = suite.cluster.GetRegion(1)
@@ -2887,4 +2847,27 @@ func TestRecorderRefreshLooksUpStoreIDNotCount(t *testing.T) {
 	rec.refresh(cluster)
 
 	re.Empty(rec.offlineLeaderCounter)
+}
+
+func (suite *ruleCheckerTestSuite) removeOrphanPeer(regionID uint64, remaining int) {
+	suite.T().Helper()
+	re := suite.Require()
+	region := suite.cluster.GetRegion(regionID)
+	op := suite.rc.Check(region)
+	re.NotNil(op)
+	re.Contains(op.Desc(), "orphan")
+	var removedPeerStoreID uint64
+	newLeaderStoreID := region.GetLeader().GetStoreId()
+	for i := range op.Len() {
+		if step, ok := op.Step(i).(operator.RemovePeer); ok {
+			removedPeerStoreID = step.FromStore
+		}
+		if step, ok := op.Step(i).(operator.TransferLeader); ok {
+			newLeaderStoreID = step.ToStore
+		}
+	}
+	re.NotZero(removedPeerStoreID)
+	region = region.Clone(core.WithLeader(region.GetStorePeer(newLeaderStoreID)), core.WithRemoveStorePeer(removedPeerStoreID))
+	suite.cluster.PutRegion(region)
+	re.Len(suite.cluster.GetRegion(regionID).GetPeers(), remaining)
 }
