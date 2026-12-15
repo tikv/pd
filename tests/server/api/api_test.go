@@ -207,32 +207,7 @@ func (suite *middlewareTestSuite) TestRequestInfoMiddleware() {
 }
 
 func BenchmarkDoRequestWithServiceMiddleware(b *testing.B) {
-	re := require.New(b)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cluster, err := tests.NewTestCluster(ctx, 1)
-	re.NoError(err)
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-	cluster.WaitLeader()
-	leader := cluster.GetLeaderServer()
-	input := map[string]any{
-		"enable-audit": "true",
-	}
-	data, err := json.Marshal(input)
-	re.NoError(err)
-	req, err := http.NewRequest(http.MethodPost, leader.GetAddr()+"/pd/api/v1/service-middleware/config", bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(req)
-	re.NoError(err)
-	resp.Body.Close()
-
-	for b.Loop() {
-		err = doTestRequestWithLogAudit(leader)
-		re.NoError(err)
-	}
-	cancel()
-	cluster.Destroy()
+	benchmarkServiceMiddleware(b, "true", doTestRequestWithLogAudit)
 }
 
 func (suite *middlewareTestSuite) TestRateLimitMiddleware() {
@@ -575,61 +550,11 @@ func BenchmarkDoRequestWithLocalLogAudit(b *testing.B) {
 }
 
 func BenchmarkDoRequestWithPrometheusAudit(b *testing.B) {
-	re := require.New(b)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cluster, err := tests.NewTestCluster(ctx, 1)
-	re.NoError(err)
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-	cluster.WaitLeader()
-	leader := cluster.GetLeaderServer()
-	input := map[string]any{
-		"enable-audit": "true",
-	}
-	data, err := json.Marshal(input)
-	re.NoError(err)
-	req, err := http.NewRequest(http.MethodPost, leader.GetAddr()+"/pd/api/v1/service-middleware/config", bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(req)
-	re.NoError(err)
-	resp.Body.Close()
-
-	for b.Loop() {
-		err = doTestRequestWithPrometheus(leader)
-		re.NoError(err)
-	}
-	cancel()
-	cluster.Destroy()
+	benchmarkServiceMiddleware(b, "true", doTestRequestWithPrometheus)
 }
 
 func BenchmarkDoRequestWithoutServiceMiddleware(b *testing.B) {
-	re := require.New(b)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cluster, err := tests.NewTestCluster(ctx, 1)
-	re.NoError(err)
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-	cluster.WaitLeader()
-	leader := cluster.GetLeaderServer()
-	input := map[string]any{
-		"enable-audit": "false",
-	}
-	data, err := json.Marshal(input)
-	re.NoError(err)
-	req, err := http.NewRequest(http.MethodPost, leader.GetAddr()+"/pd/api/v1/service-middleware/config", bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(req)
-	re.NoError(err)
-	resp.Body.Close()
-
-	for b.Loop() {
-		err = doTestRequestWithLogAudit(leader)
-		re.NoError(err)
-	}
-	cancel()
-	cluster.Destroy()
+	benchmarkServiceMiddleware(b, "false", doTestRequestWithLogAudit)
 }
 
 func doTestRequestWithLogAudit(srv *tests.TestServer) error {
@@ -1120,7 +1045,7 @@ func TestRemovingProgress(t *testing.T) {
 
 	re.NotEmpty(cluster.WaitLeader())
 	leader := cluster.GetLeaderServer()
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leader.GetAddr())
 	defer conn.Close()
 	clusterID := leader.GetClusterID()
 	req := &pdpb.BootstrapRequest{
@@ -1482,7 +1407,7 @@ func TestSendApiWhenRestartRaftCluster(t *testing.T) {
 	re.NotEmpty(cluster.WaitLeader())
 	leader := cluster.GetLeaderServer()
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leader.GetAddr())
 	defer conn.Close()
 	clusterID := leader.GetClusterID()
 	req := &pdpb.BootstrapRequest{
@@ -1528,7 +1453,7 @@ func TestPreparingProgress(t *testing.T) {
 
 	re.NotEmpty(cluster.WaitLeader())
 	leader := cluster.GetLeaderServer()
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leader.GetAddr())
 	defer conn.Close()
 	clusterID := leader.GetClusterID()
 	req := &pdpb.BootstrapRequest{
@@ -1744,4 +1669,34 @@ func sendRequest(re *require.Assertions, url string, method string, statusCode i
 	})
 
 	return output
+}
+
+func benchmarkServiceMiddleware(b *testing.B, audit string, request func(*tests.TestServer) error) {
+	b.Helper()
+	re := require.New(b)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cluster, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	err = cluster.RunInitialServers()
+	re.NoError(err)
+	cluster.WaitLeader()
+	leader := cluster.GetLeaderServer()
+	input := map[string]any{
+		"enable-audit": audit,
+	}
+	data, err := json.Marshal(input)
+	re.NoError(err)
+	req, err := http.NewRequest(http.MethodPost, leader.GetAddr()+"/pd/api/v1/service-middleware/config", bytes.NewBuffer(data))
+	re.NoError(err)
+	resp, err := tests.TestDialClient.Do(req)
+	re.NoError(err)
+	resp.Body.Close()
+
+	for b.Loop() {
+		err = request(leader)
+		re.NoError(err)
+	}
+	cancel()
+	cluster.Destroy()
 }

@@ -560,7 +560,8 @@ func (p GCStateProvider) RunInGCStateTransaction(f func(wb *GCStateWriteBatch) e
 	if err != nil {
 		return errors.AddStack(err)
 	}
-	conditions := append(wb.conditions, condition)
+	conditions := wb.conditions
+	conditions = append(conditions, condition)
 	result, err := txn.If(conditions...).Then(ops...).Commit()
 	if err != nil {
 		return errs.ErrEtcdTxnInternal.Wrap(err).GenWithStackByArgs()

@@ -22,6 +22,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -1091,50 +1092,10 @@ func TestJointState(t *testing.T) {
 				},
 			}),
 		}},
-		2: {PeerReports: []*pdpb.PeerReport{
-			newTestPeerReport(10, &metapb.Region{
-				Id:          1001,
-				StartKey:    []byte(""),
-				EndKey:      []byte("x"),
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-				Peers: []*metapb.Peer{
-					{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-					{Id: 12, StoreId: 4, Role: metapb.PeerRole_DemotingVoter},
-					{Id: 13, StoreId: 5, Role: metapb.PeerRole_DemotingVoter},
-					{Id: 14, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
-					{Id: 15, StoreId: 3, Role: metapb.PeerRole_IncomingVoter},
-				},
-			}),
-			newTestPeerReport(10, &metapb.Region{
-				Id:          1002,
-				StartKey:    []byte("x"),
-				EndKey:      []byte(""),
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 3, Version: 6},
-				Peers: []*metapb.Peer{
-					{Id: 21, StoreId: 1, Role: metapb.PeerRole_DemotingVoter},
-					{Id: 22, StoreId: 4},
-					{Id: 23, StoreId: 5},
-					{Id: 24, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
-				},
-			}),
-		}},
-		3: {PeerReports: []*pdpb.PeerReport{
-			newTestPeerReport(10, &metapb.Region{
-				Id:          1001,
-				StartKey:    []byte(""),
-				EndKey:      []byte("x"),
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-				Peers: []*metapb.Peer{
-					{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-					{Id: 12, StoreId: 4, Role: metapb.PeerRole_DemotingVoter},
-					{Id: 13, StoreId: 5, Role: metapb.PeerRole_DemotingVoter},
-					{Id: 14, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
-					{Id: 15, StoreId: 3, Role: metapb.PeerRole_IncomingVoter},
-				},
-			}),
-		}},
 	}
 
+	reports[2] = proto.Clone(reports[1]).(*pdpb.StoreReport)
+	reports[3] = &pdpb.StoreReport{PeerReports: []*pdpb.PeerReport{proto.Clone(reports[1].PeerReports[0]).(*pdpb.PeerReport)}}
 	advanceUntilFinished(re, recoveryController, reports)
 
 	expects := map[uint64]*pdpb.StoreReport{
@@ -1165,50 +1126,10 @@ func TestJointState(t *testing.T) {
 				},
 			}),
 		}},
-		2: {PeerReports: []*pdpb.PeerReport{
-			newTestPeerReport(10, &metapb.Region{
-				Id:          1001,
-				StartKey:    []byte(""),
-				EndKey:      []byte("x"),
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-				Peers: []*metapb.Peer{
-					{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-					{Id: 12, StoreId: 4, Role: metapb.PeerRole_Learner},
-					{Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner},
-					{Id: 14, StoreId: 2, Role: metapb.PeerRole_Voter},
-					{Id: 15, StoreId: 3, Role: metapb.PeerRole_Voter},
-				},
-			}),
-			newTestPeerReport(10, &metapb.Region{
-				Id:          1002,
-				StartKey:    []byte("x"),
-				EndKey:      []byte(""),
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
-				Peers: []*metapb.Peer{
-					{Id: 21, StoreId: 1, Role: metapb.PeerRole_Learner},
-					{Id: 22, StoreId: 4, Role: metapb.PeerRole_Learner},
-					{Id: 23, StoreId: 5, Role: metapb.PeerRole_Learner},
-					{Id: 24, StoreId: 2, Role: metapb.PeerRole_Voter},
-				},
-			}),
-		}},
-		3: {PeerReports: []*pdpb.PeerReport{
-			newTestPeerReport(10, &metapb.Region{
-				Id:          1001,
-				StartKey:    []byte(""),
-				EndKey:      []byte("x"),
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-				Peers: []*metapb.Peer{
-					{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-					{Id: 12, StoreId: 4, Role: metapb.PeerRole_Learner},
-					{Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner},
-					{Id: 14, StoreId: 2, Role: metapb.PeerRole_Voter},
-					{Id: 15, StoreId: 3, Role: metapb.PeerRole_Voter},
-				},
-			}),
-		}},
 	}
 
+	expects[2] = proto.Clone(expects[1]).(*pdpb.StoreReport)
+	expects[3] = &pdpb.StoreReport{PeerReports: []*pdpb.PeerReport{proto.Clone(expects[1].PeerReports[0]).(*pdpb.PeerReport)}}
 	for storeID, report := range reports {
 		if result, ok := expects[storeID]; ok {
 			re.Equal(result.PeerReports, report.PeerReports)
@@ -1434,24 +1355,21 @@ func TestCreateEmptyRegion(t *testing.T) {
 		3: {},
 	}, 60, false))
 
+	firstRegion := &metapb.Region{
+		Id:          1001,
+		StartKey:    []byte("a"),
+		EndKey:      []byte("b"),
+		RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+		Peers:       []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}},
+	}
+	secondRegion := proto.Clone(firstRegion).(*metapb.Region)
+	secondRegion.Id = 1002
+	secondRegion.StartKey = []byte("e")
+	secondRegion.EndKey = []byte("")
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			newTestPeerReport(10, &metapb.Region{
-				Id:          1001,
-				StartKey:    []byte("a"),
-				EndKey:      []byte("b"),
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-				Peers: []*metapb.Peer{
-					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}},
-			}),
-			newTestPeerReport(10, &metapb.Region{
-				Id:          1002,
-				StartKey:    []byte("e"),
-				EndKey:      []byte(""),
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-				Peers: []*metapb.Peer{
-					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}},
-			}),
+			newTestPeerReport(10, firstRegion),
+			newTestPeerReport(10, secondRegion),
 		}},
 	}
 

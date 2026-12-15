@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -33,18 +34,21 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/keyspace"
 	scheduling "github.com/tikv/pd/pkg/mcs/scheduling/server"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
@@ -276,10 +280,50 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 		}
 		return cluster.IsBackgroundJobsRunning()
 	})
-	tc.GetPrimaryServer().Close()
-	// Stop scheduling server. PD will execute scheduling jobs again.
+	// The recovered snapshot should still publish an unknown boundary for an unreadable value.
+	const id = 7009
+	path := keypath.KeyspaceMetaPath(id)
+	client := leaderServer.GetClient()
+	_, err = client.Put(suite.ctx, path, "\xff")
+	re.NoError(err)
+	defer func() {
+		_, err := client.Delete(suite.ctx, path)
+		re.NoError(err)
+	}()
+	pdCluster := leaderServer.GetRaftCluster()
+	idRange := &keyspace.IDRange{Start: id, End: id}
+	func() {
+		const failSnapshot = "github.com/tikv/pd/pkg/keyspace/failBoundarySnapshotLoad"
+		re.NoError(failpoint.Enable(failSnapshot, "return(true)"))
+		defer func() { re.NoError(failpoint.Disable(failSnapshot)) }()
+
+		tc.GetPrimaryServer().Close()
+		testutil.Eventually(re, func() bool {
+			return pdCluster.IsSchedulingControllerRunning()
+		})
+		_, _, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
+		re.False(ready)
+	}()
 	testutil.Eventually(re, func() bool {
-		return suite.pdLeader.GetServer().GetRaftCluster().IsSchedulingControllerRunning()
+		rawIDs, txnIDs, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
+		return ready && slices.Equal(rawIDs, []uint32{id}) && slices.Equal(txnIDs, []uint32{id})
+	})
+	rawIDs, txnIDs, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, false)
+	re.True(ready)
+	re.Empty(rawIDs)
+	re.Empty(txnIDs)
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+		Name:     "fallback-metadata",
+		Config:   map[string]string{keyspace.RegionBoundType: "raw"},
+	}
+	value, err := meta.Marshal()
+	re.NoError(err)
+	_, err = client.Put(suite.ctx, path, string(value))
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		rawIDs, txnIDs, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
+		return ready && slices.Equal(rawIDs, []uint32{id}) && len(txnIDs) == 0
 	})
 	tc1, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
@@ -287,8 +331,11 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 	tc1.WaitForPrimaryServing(re)
 	// After scheduling server is started, PD will not execute scheduling jobs.
 	testutil.Eventually(re, func() bool {
-		return !suite.pdLeader.GetServer().GetRaftCluster().IsSchedulingControllerRunning()
+		return !pdCluster.IsSchedulingControllerRunning()
 	})
+	rawIDs, _, ready = pdCluster.GetKeyspaceBoundaryIDs(idRange, nil, 1, true)
+	re.False(ready)
+	re.Empty(rawIDs)
 	// Scheduling server is responsible for executing scheduling jobs again.
 	testutil.Eventually(re, func() bool {
 		primaryServer := tc1.GetPrimaryServer()
@@ -603,7 +650,7 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 		re.Empty(resp.GetHeader().GetError())
 	}
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -688,7 +735,7 @@ func (suite *serverTestSuite) TestForwardReportBuckets() {
 		re.Empty(resp.GetHeader().GetError())
 	}
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 
 	// First create a region via region heartbeat
@@ -816,7 +863,7 @@ func (suite *serverTestSuite) TestStoreLimit() {
 	conf.MaxReplicas = 1
 	err = leaderServer.SetReplicationConfig(*conf)
 	re.NoError(err)
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	for i := uint64(1); i <= 2; i++ {
 		resp, err := grpcPDClient.PutStore(
@@ -970,7 +1017,7 @@ func (suite *serverTestSuite) TestStoreLimit() {
 
 func (suite *serverTestSuite) TestStoreLimitInitialLoad() {
 	re := suite.Require()
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.T().Context(), re, suite.pdLeader.GetAddr())
 	defer conn.Close()
 	resp, err := grpcPDClient.PutStore(suite.ctx, &pdpb.PutStoreRequest{
 		Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
@@ -1167,7 +1214,7 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 	}
 
 	// Send enough regions to satisfy the prepare checker in the initial cluster
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -1412,7 +1459,7 @@ func (suite *serverTestSuite) TestBatchSplit() {
 		re.NoError(err)
 		re.Empty(resp.GetHeader().GetError())
 	}
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -1499,7 +1546,7 @@ func (suite *serverTestSuite) TestAffinitySplitNotifications() {
 	_, err = manager.UpdateAffinityGroupPeers(groupID, 1, []uint64{1, 2, 3})
 	re.NoError(err)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.T().Context(), re, suite.pdLeader.GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -1582,7 +1629,7 @@ func (suite *serverTestSuite) TestBatchSplitCompatibility() {
 		re.NoError(err)
 		re.Empty(resp.GetHeader().GetError())
 	}
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -1729,7 +1776,7 @@ func (suite *serverTestSuite) TestConcurrentBatchSplit() {
 		re.NoError(err)
 		re.Empty(resp.GetHeader().GetError())
 	}
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -1868,7 +1915,7 @@ func (suite *serverTestSuite) TestForwardSplitRegion() {
 	}
 
 	// Create a region via region heartbeat
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
