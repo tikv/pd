@@ -852,12 +852,15 @@ func (suite *ruleCheckerTestSuite) TestBetterReplacement2() {
 	suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z2", "host": "host1"})
 	suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 2, 3)
 	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:        placement.DefaultGroupID,
-		ID:             "test",
-		Index:          100,
-		Override:       true,
-		Role:           placement.Voter,
-		Count:          3,
+		GroupID:  placement.DefaultGroupID,
+		ID:       "test",
+		Index:    100,
+		Override: true,
+		Role:     placement.Voter,
+		Count:    3,
+		LabelConstraints: []placement.LabelConstraint{
+			{Key: core.EngineKey, Op: placement.NotIn, Values: []string{core.EngineTiFlash}},
+		},
 		LocationLabels: []string{"zone", "host"},
 	})
 	re.NoError(err)
@@ -865,6 +868,15 @@ func (suite *ruleCheckerTestSuite) TestBetterReplacement2() {
 	re.NotNil(op)
 	re.Equal("move-to-better-location", op.Desc())
 	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
+
+	// The higher region score makes the explicitly labeled TiKV store the source.
+	suite.cluster.AddLabelsStore(2, 2, map[string]string{"zone": "z1", "host": "host2", core.EngineKey: core.EngineTiKV})
+	op = suite.rc.Check(suite.cluster.GetRegion(1))
+	re.NotNil(op)
+	re.Equal("move-to-better-location", op.Desc())
+	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
+	re.Equal(uint64(2), op.Step(2).(operator.RemovePeer).FromStore)
+
 	suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 3, 4)
 	op = suite.rc.Check(suite.cluster.GetRegion(1))
 	re.Nil(op)
@@ -1146,27 +1158,7 @@ func (suite *ruleCheckerTestSuite) TestFixOrphanPeerWithDisconnectedStoreAndRule
 
 			// remove peer from region 1
 			for j := 1; j <= 2; j++ {
-				r1 := suite.cluster.GetRegion(1)
-				op = suite.rc.Check(suite.cluster.GetRegion(1))
-				re.NotNil(op)
-				re.Contains(op.Desc(), "orphan")
-				var removedPeerStoreID uint64
-				newLeaderStoreID := r1.GetLeader().GetStoreId()
-				for i := range op.Len() {
-					if s, ok := op.Step(i).(operator.RemovePeer); ok {
-						removedPeerStoreID = s.FromStore
-					}
-					if s, ok := op.Step(i).(operator.TransferLeader); ok {
-						newLeaderStoreID = s.ToStore
-					}
-				}
-				re.NotZero(removedPeerStoreID)
-				r1 = r1.Clone(
-					core.WithLeader(r1.GetStorePeer(newLeaderStoreID)),
-					core.WithRemoveStorePeer(removedPeerStoreID))
-				suite.cluster.PutRegion(r1)
-				r1 = suite.cluster.GetRegion(1)
-				re.Len(r1.GetPeers(), 5-j)
+				suite.removeOrphanPeer(1, 5-j)
 			}
 
 			r1 := suite.cluster.GetRegion(1)
@@ -1272,27 +1264,7 @@ func (suite *ruleCheckerTestSuite) TestFixOrphanPeerWithDisconnectedStoreAndRule
 
 				// remove peer from region 1
 				for j := 1; j <= 3; j++ {
-					r1 := suite.cluster.GetRegion(1)
-					op = suite.rc.Check(suite.cluster.GetRegion(1))
-					re.NotNil(op)
-					re.Contains(op.Desc(), "orphan")
-					var removedPeerStoreID uint64
-					newLeaderStoreID := r1.GetLeader().GetStoreId()
-					for i := range op.Len() {
-						if s, ok := op.Step(i).(operator.RemovePeer); ok {
-							removedPeerStoreID = s.FromStore
-						}
-						if s, ok := op.Step(i).(operator.TransferLeader); ok {
-							newLeaderStoreID = s.ToStore
-						}
-					}
-					re.NotZero(removedPeerStoreID)
-					r1 = r1.Clone(
-						core.WithLeader(r1.GetStorePeer(newLeaderStoreID)),
-						core.WithRemoveStorePeer(removedPeerStoreID))
-					suite.cluster.PutRegion(r1)
-					r1 = suite.cluster.GetRegion(1)
-					re.Len(r1.GetPeers(), 6-j)
+					suite.removeOrphanPeer(1, 6-j)
 				}
 
 				r1 = suite.cluster.GetRegion(1)
@@ -2875,4 +2847,27 @@ func TestRecorderRefreshLooksUpStoreIDNotCount(t *testing.T) {
 	rec.refresh(cluster)
 
 	re.Empty(rec.offlineLeaderCounter)
+}
+
+func (suite *ruleCheckerTestSuite) removeOrphanPeer(regionID uint64, remaining int) {
+	suite.T().Helper()
+	re := suite.Require()
+	region := suite.cluster.GetRegion(regionID)
+	op := suite.rc.Check(region)
+	re.NotNil(op)
+	re.Contains(op.Desc(), "orphan")
+	var removedPeerStoreID uint64
+	newLeaderStoreID := region.GetLeader().GetStoreId()
+	for i := range op.Len() {
+		if step, ok := op.Step(i).(operator.RemovePeer); ok {
+			removedPeerStoreID = step.FromStore
+		}
+		if step, ok := op.Step(i).(operator.TransferLeader); ok {
+			newLeaderStoreID = step.ToStore
+		}
+	}
+	re.NotZero(removedPeerStoreID)
+	region = region.Clone(core.WithLeader(region.GetStorePeer(newLeaderStoreID)), core.WithRemoveStorePeer(removedPeerStoreID))
+	suite.cluster.PutRegion(region)
+	re.Len(suite.cluster.GetRegion(regionID).GetPeers(), remaining)
 }

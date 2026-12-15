@@ -107,12 +107,6 @@ func (m *Manager) CreateAffinityGroups(changes []GroupKeyRanges) error {
 	return err
 }
 
-// CreateAffinityGroupsIfNotExists adds multiple affinity groups, skipping those that already exist.
-func (m *Manager) CreateAffinityGroupsIfNotExists(changes []GroupKeyRanges) error {
-	_, err := m.createGroupsWithSkipExisting(context.Background(), changes, true, false)
-	return err
-}
-
 // CreateAffinityGroupsWithContext creates groups with key ranges and returns snapshots of
 // the created and skipped groups. New groups must have at least one key range.
 func (m *Manager) CreateAffinityGroupsWithContext(ctx context.Context, changes []GroupKeyRanges, skipExisting bool) (map[string]*GroupState, error) {
@@ -202,7 +196,7 @@ func (m *Manager) createGroupsWithSkipExisting(reqCtx context.Context, changes [
 	if multipleChunks {
 		// A group recovered in a later chunk can own a range requested in
 		// an earlier chunk. Restore all persisted candidates before any writes.
-		if err := m.reconcilePersistedGroupsLocked(reqCtx, newRanges, states); err != nil {
+		if err := m.restorePersistedGroupCreations(reqCtx, newRanges, states); err != nil {
 			return nil, err
 		}
 		remaining := 0
@@ -238,10 +232,11 @@ func (m *Manager) createGroupsWithSkipExisting(reqCtx context.Context, changes [
 		acknowledgedPlan := plan.Prefix(len(plan.CommitOps()))
 		var conflictID string
 		err := m.runAdminTxn(reqCtx, func(txn kv.Txn) error {
-			if err := kv.Prefetch(txn, groupTxnReadKeys(groupOps[start:end])); err != nil {
-				return err
+			var keys []string
+			for _, op := range groupOps[start:end] {
+				keys = append(keys, op.readKeys...)
 			}
-			if err := m.restoreGroupCreations(txn, newRanges[start:end], chunk, plan); err != nil {
+			if err := m.restoreGroupCreations(txn, keys, newRanges[start:end], chunk, plan); err != nil {
 				return err
 			}
 			for i, create := range chunk {
@@ -297,7 +292,7 @@ func (m *Manager) createGroupsWithSkipExisting(reqCtx context.Context, changes [
 	return states, nil
 }
 
-func (m *Manager) reconcilePersistedGroupsLocked(reqCtx context.Context, changes []GroupKeyRanges, states map[string]*GroupState) error {
+func (m *Manager) restorePersistedGroupCreations(reqCtx context.Context, changes []GroupKeyRanges, states map[string]*GroupState) error {
 	creations := make([]groupCreation, len(changes))
 	plan := m.regionLabeler.NewPlan()
 	for start := 0; start < len(changes); start += maxAffinityTxnOps / 2 {
@@ -307,10 +302,7 @@ func (m *Manager) reconcilePersistedGroupsLocked(reqCtx context.Context, changes
 			keys = append(keys, keypath.AffinityGroupPath(change.GroupID))
 		}
 		if err := m.runAdminTxn(reqCtx, func(txn kv.Txn) error {
-			if err := kv.Prefetch(txn, keys); err != nil {
-				return err
-			}
-			return m.restoreGroupCreations(txn, changes[start:end], creations[start:end], plan)
+			return m.restoreGroupCreations(txn, keys, changes[start:end], creations[start:end], plan)
 		}); err != nil {
 			return err
 		}
@@ -319,8 +311,11 @@ func (m *Manager) reconcilePersistedGroupsLocked(reqCtx context.Context, changes
 	return nil
 }
 
-// restoreGroupCreations reads only. Target group keys must already be prefetched.
-func (m *Manager) restoreGroupCreations(txn kv.Txn, changes []GroupKeyRanges, creations []groupCreation, plan *labeler.Plan) error {
+// restoreGroupCreations reads persisted groups and their label rules without writing.
+func (m *Manager) restoreGroupCreations(txn kv.Txn, keys []string, changes []GroupKeyRanges, creations []groupCreation, plan *labeler.Plan) error {
+	if err := kv.Prefetch(txn, keys); err != nil {
+		return err
+	}
 	var labelKeys []string
 	for i, change := range changes {
 		value, _, err := m.storage.LoadAffinityGroupInTxn(txn, change.GroupID)
@@ -419,7 +414,7 @@ func (m *Manager) publishGroupCreationsLocked(plan *labeler.Plan, creations []gr
 		if create.group != nil {
 			id := create.group.ID
 			m.initGroupLocked(create.group)
-			m.updateGroupLabelRuleLocked(id, create.rule, false)
+			m.setGroupRangeCountLocked(id, len(create.ranges.KeyRanges))
 			states[id] = newGroupState(m.groups[id])
 		}
 	}
@@ -440,7 +435,7 @@ func (m *Manager) DeleteAffinityGroups(groupIDs []string, force bool) error {
 // DeleteAffinityGroupsWithContext deletes groups and checks cancellation between transactions.
 func (m *Manager) DeleteAffinityGroupsWithContext(reqCtx context.Context, groupIDs []string, force bool) error {
 	if len(groupIDs) == 0 {
-		return errs.ErrAffinityGroupContent.FastGenByArgs("no group ids provided")
+		return errs.ErrEmptyRequest.FastGenByArgs("no group ids provided")
 	}
 	for _, groupID := range groupIDs {
 		if err := ValidateGroupID(groupID); err != nil {
@@ -564,14 +559,6 @@ func groupTxnChunkSize(ops []groupTxnOp) int {
 	return len(ops)
 }
 
-func groupTxnReadKeys(ops []groupTxnOp) []string {
-	var keys []string
-	for _, op := range ops {
-		keys = append(keys, op.readKeys...)
-	}
-	return keys
-}
-
 // runGroupOpsInTxn keeps each group's writes and comparisons in one transaction.
 // It returns the number of groups in the acknowledged prefix.
 func (m *Manager) runGroupOpsInTxn(reqCtx context.Context, groupOps []groupTxnOp) (int, error) {
@@ -579,9 +566,6 @@ func (m *Manager) runGroupOpsInTxn(reqCtx context.Context, groupOps []groupTxnOp
 		end := start + groupTxnChunkSize(groupOps[start:])
 		chunk := groupOps[start:end]
 		if err := m.runAdminTxn(reqCtx, func(txn kv.Txn) error {
-			if err := kv.Prefetch(txn, groupTxnReadKeys(chunk)); err != nil {
-				return err
-			}
 			for _, op := range chunk {
 				if err := op.apply(txn); err != nil {
 					return err
@@ -621,7 +605,10 @@ func (m *Manager) updateAffinityGroupPeersWithState(groupID string, observed *Gr
 func (m *Manager) updateGroupPeers(reqCtx context.Context, groupID string, observed *GroupState, leaderStoreID uint64, voterStoreIDs []uint64) (*GroupState, error) {
 	// Step 0: Validate the correctness of leaderStoreID and voterStoreIDs.
 	if leaderStoreID == 0 || len(voterStoreIDs) == 0 {
-		return nil, errs.ErrAffinityGroupContent.FastGenByArgs("leader store ID and voter store IDs must be provided")
+		if err := ValidateGroupID(groupID); err != nil {
+			return nil, err
+		}
+		return nil, errs.ErrAffinityGroupContent.FastGenByArgs("leader_store_id and voter_store_ids are required")
 	}
 	if err := m.AdjustGroup(&Group{
 		ID:            groupID,
@@ -673,34 +660,46 @@ func (m *Manager) updateGroupPeers(reqCtx context.Context, groupID string, obser
 				},
 				groupInfoPtr: observed.groupInfoPtr,
 				affinityVer:  observed.affinityVer,
-				persistOnly:  group.AffinitySchedulingAllowed && group.targetUnpersisted,
 			}
 			m.RLock()
 			current := m.groups[groupID]
-			if !observation.matches(current) {
+			if !observation.matches(current) || (current.IsAvailable() && current.hasTarget()) {
 				m.RUnlock()
 				return m.GetAffinityGroupState(groupID), nil
 			}
 			conditionsKnown := m.storeConditionsKnown
-			observation.target.Expected = current.storedGroup()
+			observation.target.Expected = current.Group
 			observation.target.Expected.VoterStoreIDs = slices.Clone(observation.target.Expected.VoterStoreIDs)
 			m.RUnlock()
-			if !conditionsKnown && !group.targetUnpersisted && group.LeaderStoreID != 0 && len(group.VoterStoreIDs) != 0 {
+			if !conditionsKnown && group.LeaderStoreID != 0 && len(group.VoterStoreIDs) != 0 {
 				return group, nil
 			}
-			result := observation.target.result()
-			matchesStored := sameStoredGroup(&observation.target.Expected, result)
-			if !group.AffinitySchedulingAllowed && (matchesStored || sameStoredGroup(&group.Group, result)) {
-				m.recoverLocalObservedTarget(&observation, matchesStored)
+			matchesStored := sameGroupTarget(&observation.target.Expected, observation.target.result())
+			if !group.AffinitySchedulingAllowed && matchesStored {
+				observation.localOnly = true
+				m.recoverLocalObservedTarget(&observation)
 			}
 			if !matchesStored {
 				m.sendObservedTarget(observation)
 			}
 			return m.GetAffinityGroupState(groupID), nil
 		}
+		m.RLock()
+		current := m.groups[groupID]
+		if current == nil || current != observed.groupInfoPtr || current.AffinityVer != observed.affinityVer || current.rangeConflict {
+			m.RUnlock()
+			return m.GetAffinityGroupState(groupID), nil
+		}
+		conditionsKnown := m.storeConditionsKnown
+		m.RUnlock()
+		// Before the first scan, patrol may confirm a healthy target or learn one for an empty or expired group.
+		if !conditionsKnown && !group.RegularSchedulingAllowed &&
+			(leaderStoreID != group.LeaderStoreID || !slices.Equal(voterStoreIDs, group.VoterStoreIDs)) {
+			return group, nil
+		}
 		// Recheck the persisted target and policy before a classic first-win write.
 		target := GroupTarget{Expected: group.Group, LeaderStoreID: leaderStoreID, VoterStoreIDs: voterStoreIDs}
-		if _, _, err := m.updateGroupTargetLocked(m.ctx, target, true); err != nil {
+		if _, _, _, _, err := m.updateGroupTargetLocked(m.ctx, target, observed); err != nil {
 			return nil, err
 		}
 		return m.GetAffinityGroupState(groupID), nil
@@ -721,13 +720,10 @@ func (m *Manager) updateGroupPeers(reqCtx context.Context, groupID string, obser
 	}
 
 	// Step 3: Save the information in memory.
-	m.targetWriteMutex.Lock()
-	defer m.targetWriteMutex.Unlock()
 	m.Lock()
 	defer m.Unlock()
 	groupInfo := m.groups[groupID]
-	groupInfo.lastSentWritten = false
-	delete(m.sendingTargets, groupID)
+	groupInfo.awaitingTarget = nil
 	return newGroupState(m.applyAdminGroupTargetLocked(groupInfo, &group.Group)), nil
 }
 
@@ -809,7 +805,7 @@ func (m *Manager) updateGroupPolicies(reqCtx context.Context, ids []string, poli
 // policy reads as auto in a stored group, but a request must name one, so that
 // a body without the field does not reset the policy.
 func validateRequestedBalancePolicy(policy BalancePolicy) error {
-	if policy != BalancePolicyAuto && policy != BalancePolicyFixed {
+	if policy == "" || validateBalancePolicy(policy) != nil {
 		return errs.ErrAffinityGroupContent.FastGenByArgs(
 			fmt.Sprintf("invalid balance policy %q, it must be %q or %q", policy, BalancePolicyAuto, BalancePolicyFixed))
 	}
@@ -875,9 +871,8 @@ func (m *Manager) loadAffinityGroupInTxn(txn kv.Txn, groupID string) (*Group, er
 }
 
 type plannedRangeUpdate struct {
-	ranges    GroupKeyRanges
-	labelRule *labeler.LabelRule
-	isRemove  bool
+	ranges   GroupKeyRanges
+	isRemove bool
 }
 
 // UpdateAffinityGroupKeyRanges batch modifies key ranges for multiple affinity groups.
@@ -923,12 +918,11 @@ func (m *Manager) UpdateAffinityGroupKeyRangesWithContext(reqCtx context.Context
 		if len(op.KeyRanges) == 0 {
 			continue
 		}
-		current, err := m.getCurrentRanges(op.GroupID)
+		item, err := m.planRangeUpdate(op, false)
 		if err != nil {
 			return err
 		}
-		current.KeyRanges = slices.Concat(current.KeyRanges, op.KeyRanges)
-		planned = append(planned, plannedRangeUpdate{ranges: current})
+		planned = append(planned, item)
 	}
 	if len(planned) > 0 {
 		if err := m.validateNoOverlapLocked(addOps); err != nil {
@@ -939,15 +933,11 @@ func (m *Manager) UpdateAffinityGroupKeyRangesWithContext(reqCtx context.Context
 		if len(op.KeyRanges) == 0 {
 			continue
 		}
-		current, err := m.getCurrentRanges(op.GroupID)
+		item, err := m.planRangeUpdate(op, true)
 		if err != nil {
 			return err
 		}
-		remaining, err := applyRemoveOps(current, op)
-		if err != nil {
-			return err
-		}
-		planned = append(planned, plannedRangeUpdate{ranges: remaining, isRemove: true})
+		planned = append(planned, item)
 	}
 
 	plan := m.regionLabeler.NewPlan()
@@ -957,8 +947,7 @@ func (m *Manager) UpdateAffinityGroupKeyRangesWithContext(reqCtx context.Context
 			return err
 		}
 		if len(item.ranges.KeyRanges) > 0 {
-			item.labelRule = MakeLabelRule(item.ranges)
-			if err := plan.SetLabelRule(item.labelRule); err != nil {
+			if err := plan.SetLabelRule(MakeLabelRule(item.ranges)); err != nil {
 				return err
 			}
 		} else if err := plan.DeleteLabelRule(GetLabelRuleID(item.ranges.GroupID)); err != nil {
@@ -992,12 +981,28 @@ func (m *Manager) UpdateAffinityGroupKeyRangesWithContext(reqCtx context.Context
 	m.Lock()
 	defer m.Unlock()
 	for _, item := range planned {
-		m.updateGroupLabelRuleLocked(item.ranges.GroupID, item.labelRule, item.isRemove)
+		m.setGroupRangeCountLocked(item.ranges.GroupID, len(item.ranges.KeyRanges))
+		if item.isRemove {
+			m.clearGroupCacheLocked(m.groups[item.ranges.GroupID])
+		}
 	}
 	if m.hasRangeConflicts {
 		m.reconcileRangeConflictsLocked(conflicts)
 	}
 	return err
+}
+
+func (m *Manager) planRangeUpdate(op GroupKeyRanges, remove bool) (plannedRangeUpdate, error) {
+	current, err := m.getCurrentRanges(op.GroupID)
+	if err != nil {
+		return plannedRangeUpdate{}, err
+	}
+	if remove {
+		remaining, err := applyRemoveOps(current, op)
+		return plannedRangeUpdate{ranges: remaining, isRemove: true}, err
+	}
+	current.KeyRanges = slices.Concat(current.KeyRanges, op.KeyRanges)
+	return plannedRangeUpdate{ranges: current}, nil
 }
 
 // getCurrentRanges retrieves the current key ranges for a group.
@@ -1058,49 +1063,6 @@ func applyRemoveOps(currentRanges GroupKeyRanges, removes GroupKeyRanges) (Group
 	}, nil
 }
 
-// parseKeyRangesFromData parses key ranges from []*labeler.KeyRangeRule format (from label rule).
-func parseKeyRangesFromData(data []*labeler.KeyRangeRule, groupID string) (GroupKeyRanges, error) {
-	if len(data) == 0 {
-		return GroupKeyRanges{GroupID: groupID}, nil
-	}
-
-	var keyRanges []keyutil.KeyRange
-	for _, item := range data {
-		if item == nil {
-			continue
-		}
-		startKey, err := decodeHexKey(item.StartKeyHex, groupID, "start")
-		if err != nil {
-			return GroupKeyRanges{}, err
-		}
-
-		endKey, err := decodeHexKey(item.EndKeyHex, groupID, "end")
-		if err != nil {
-			return GroupKeyRanges{}, err
-		}
-		keyRanges = append(keyRanges, keyutil.KeyRange{
-			StartKey: startKey,
-			EndKey:   endKey,
-		})
-	}
-	return GroupKeyRanges{
-		KeyRanges: keyRanges,
-		GroupID:   groupID,
-	}, nil
-}
-
-// decodeHexKey decodes a hex string and returns an error if decoding fails.
-func decodeHexKey(hexStr, groupID, keyType string) ([]byte, error) {
-	if hexStr == "" {
-		return nil, nil
-	}
-	decoded, err := hex.DecodeString(hexStr)
-	if err != nil {
-		return nil, errs.ErrInvalidKeyFormat.FastGenByArgs(keyType, hexStr, groupID)
-	}
-	return decoded, nil
-}
-
 // extractKeyRangesFromLabelRule extracts key ranges from a label rule data.
 // This function expects the rule to have already been processed by checkAndAdjust(),
 // which guarantees that rule.Data is of type []*labeler.KeyRangeRule.
@@ -1120,7 +1082,14 @@ func extractKeyRangesFromLabelRule(rule *labeler.LabelRule) (GroupKeyRanges, err
 			fmt.Sprintf("invalid label rule data type for group %s, got type %T", groupID, rule.Data))
 	}
 
-	return parseKeyRangesFromData(data, groupID)
+	ranges := GroupKeyRanges{GroupID: groupID, KeyRanges: make([]keyutil.KeyRange, 0, len(data))}
+	for _, item := range data {
+		ranges.KeyRanges = append(ranges.KeyRanges, keyutil.KeyRange{
+			StartKey: slices.Clone(item.StartKey),
+			EndKey:   slices.Clone(item.EndKey),
+		})
+	}
+	return ranges, nil
 }
 
 // checkKeyRangesOverlap checks if two key ranges overlap.
@@ -1248,7 +1217,8 @@ func (m *Manager) reconcileRangeConflictsLocked(conflicts map[string]struct{}) {
 		_, conflict := conflicts[id]
 		if group.rangeConflict != conflict {
 			group.rangeConflict = conflict
-			m.clearGroupCacheLocked(id)
+			m.resetCountLocked(group)
+			m.clearGroupCacheLocked(group)
 			if conflict {
 				conflicting = append(conflicting, id)
 			} else {
@@ -1301,7 +1271,7 @@ func (m *Manager) loadRegionLabel() {
 		}
 
 		// Associate the label rule with the group
-		m.updateGroupLabelRuleLocked(groupID, rule, false)
+		m.setGroupRangeCountLocked(groupID, len(gkr.KeyRanges))
 
 		return true
 	})

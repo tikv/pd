@@ -116,15 +116,16 @@ func calcGroupAvailability(
 	return worstCondition.groupAvailability()
 }
 
-// ObserveAvailableRegion uses a healthy region's peer distribution to update an
-// affinity target if the observed group instance, version, and revision are still current.
+// ObserveAvailableRegion uses a healthy region's peer distribution to recover
+// or update an affinity target if the observed group instance, version, and
+// revision are still current.
 func (m *Manager) ObserveAvailableRegion(region *core.RegionInfo, group *GroupState) {
 	// Use the peer distribution of the first observed available Region as the result.
 	// In the future, we may want to use a more sophisticated strategy rather than first-win.
 	if group == nil {
 		return
 	}
-	if group.AffinitySchedulingAllowed && (!group.targetUnpersisted || !group.isRegionAffinity(region)) {
+	if group.AffinitySchedulingAllowed {
 		return
 	}
 	leaderStoreID := region.GetLeader().GetStoreId()
@@ -244,7 +245,7 @@ func (m *Manager) applyStoreScan(unavailableStores map[uint64]storeCondition, ge
 		availability := groupInfo.GetAvailability()
 		if availability != groupExpired {
 			newAvailability := calcGroupAvailability(unavailableStores, groupInfo.LeaderStoreID, groupInfo.VoterStoreIDs)
-			if availability != newAvailability && (!groupInfo.lastSentWritten || newAvailability != groupAvailable) {
+			if availability != newAvailability && (groupInfo.awaitingTarget == nil || newAvailability != groupAvailable) {
 				m.updateGroupAvailabilityLocked(groupInfo.ID, newAvailability)
 				availability = newAvailability
 				groupChanged = true
@@ -281,16 +282,21 @@ func (m *Manager) checkHasUnavailableStoreLocked(leaderStoreID uint64, voterStor
 		lowSpaceRatio = m.conf.GetLowSpaceRatio()
 	}
 	for _, storeID := range voterStoreIDs {
-		store := m.storeSetInformer.GetStore(storeID)
-		condition := m.unavailableStores[storeID]
-		if store == nil {
-			condition = storeRemoved
-		} else if !m.storeConditionsKnown {
-			condition = m.checkStoreCondition(store, lowSpaceRatio)
-		}
+		condition := m.storeConditionForLocked(storeID, lowSpaceRatio)
 		if condition != storeAvailable && (!condition.affectsLeaderOnly() || storeID == leaderStoreID) {
 			return errs.ErrAffinityGroupContent.GenWithStackByArgs(fmt.Sprintf("store %d is %s", storeID, condition.String()))
 		}
 	}
 	return nil
+}
+
+func (m *Manager) storeConditionForLocked(storeID uint64, lowSpaceRatio float64) storeCondition {
+	store := m.storeSetInformer.GetStore(storeID)
+	if store == nil {
+		return storeRemoved
+	}
+	if !m.storeConditionsKnown {
+		return m.checkStoreCondition(store, lowSpaceRatio)
+	}
+	return m.unavailableStores[storeID]
 }
