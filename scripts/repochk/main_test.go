@@ -15,6 +15,9 @@
 package main
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -34,8 +37,16 @@ func TestMarkdownLinkTargets(t *testing.T) {
 		"[`option`](guide.md)",
 		"[doc][ref]",
 		"[ref]: <dir with spaces/ref.md> \"Title\"",
+		"[guide]:\r\n  missing.md",
 		"[^1]: This is a footnote with [a link](note.md).",
 		"![diagram](asset(1).svg)",
+		`\[escaped link](missing.md)`,
+		`\\[literal backslash](backslash.md)`,
+		"[![diagram](nested.svg)](nested.md)",
+		"[multiline](\r\n  multiline.md\n)",
+		"[setup\nguide](multi.md)",
+		`[x](foo\_bar.md)`,
+		"[x](foo\\`bar\\`.md)",
 		"`[inline example](missing.md)`",
 		"``[inline example](missing.md) ` ``",
 		"<!-- [comment example](missing.md) -->",
@@ -55,6 +66,50 @@ func TestMarkdownLinkTargets(t *testing.T) {
 		"[prose after code](after.md)",
 	}, "\n")
 	require.ElementsMatch(t, []string{
-		"../README.md#setup", "continuation.md", "guide.md", "dir with spaces/ref.md", "note.md", "asset(1).svg", "final.md", "after.md",
+		"../README.md#setup", "continuation.md", "guide.md", "dir with spaces/ref.md", "note.md", "asset(1).svg",
+		"backslash.md", "nested.svg", "nested.md", "multiline.md", "multi.md", "foo_bar.md", "foo`bar`.md", "final.md", "after.md", "missing.md",
 	}, markdownLinkTargets(data))
+}
+
+func TestCheckFailpointResidue(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer root.Close()
+
+	const path = "sample.go"
+	source := "package sample\n// _curpkg_(\"comment\")\nconst example = `_curpkg_(\"string\")`\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, path), []byte(source), 0o600))
+	require.NoError(t, checkFailpointResidue(root, []string{path}))
+
+	source += "//line other.go:100\nvar _ = _curpkg_(\"first\") + _curpkg_(\"second\")\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, path), []byte(source), 0o600))
+	err = checkFailpointResidue(root, []string{path})
+	require.Error(t, err)
+	require.Equal(t, 2, strings.Count(err.Error(), `sample.go:5 contains rewritten failpoint code "_curpkg_"`))
+}
+
+func TestCheckRepoRoot(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, checkRepoRoot(dir))
+	output, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	require.ErrorContains(t, checkRepoRoot(dir), "no tracked files")
+	write := func(name, content string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+	}
+	write("metrics.go", "package sample\nimport p \""+prometheusImportPath+"\"\nvar _ = p.GaugeOpts{Namespace: \"pd\", Name: \"count\"}\n")
+	write("guide.md", "[back](README.md)")
+	write("README.md", "[guide](\n guide.md\n)\n[external](https://example.com)\n")
+	output, err = exec.Command("git", "-C", dir, "add", ".").CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	require.NoError(t, checkRepoRoot(dir))
+
+	write("README.md", "<<<<<<< HEAD\ngocheck\n[broken](\n missing.md\n)\n[invalid](%zz)\n")
+	write("sample.go__failpoint_binding__.go", "package sample")
+	err = checkRepoRoot(dir)
+	for _, problem := range []string{"contains a merge marker", "contains obsolete guidance", "links to \"missing.md\"", "invalid Markdown link", "is a failpoint-ctl artifact"} {
+		require.ErrorContains(t, err, problem)
+	}
 }

@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/scanner"
+	"go/token"
 	"io/fs"
 	"net/url"
 	"os"
@@ -28,14 +30,14 @@ import (
 )
 
 func main() {
-	if err := checkRepo(); err != nil {
+	if err := checkRepoRoot("."); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func checkRepo() error {
-	root, err := os.OpenRoot(".")
+func checkRepoRoot(dir string) error {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
@@ -48,7 +50,7 @@ func checkRepo() error {
 		return err
 	}
 
-	cmd := exec.Command("git", "ls-files", "-z")
+	cmd := exec.Command("git", "-C", dir, "ls-files", "-z")
 	cmd.Stderr = os.Stderr
 	tracked, err := cmd.Output()
 	if err != nil {
@@ -127,7 +129,6 @@ func patternErrors(path string, data []byte, pattern *regexp.Regexp, message str
 }
 
 func checkFailpointResidue(root *os.Root, paths []string) error {
-	rewritten := regexp.MustCompile(`_curpkg_\("` + `|failpoint\.Eval\(` + "_curpkg_")
 	var problems []error
 	check := func(path string) error {
 		name := filepath.Base(path)
@@ -136,7 +137,20 @@ func checkFailpointResidue(root *os.Root, paths []string) error {
 		} else if strings.HasSuffix(name, ".go") {
 			data, err := root.ReadFile(path)
 			if err == nil {
-				problems = append(problems, patternErrors(path, data, rewritten, "contains rewritten failpoint code")...)
+				if bytes.Contains(data, []byte("_curpkg_")) {
+					file := token.NewFileSet().AddFile(path, -1, len(data))
+					var tokens scanner.Scanner
+					tokens.Init(file, data, nil, 0)
+					for {
+						pos, tok, lit := tokens.Scan()
+						if tok == token.EOF {
+							break
+						}
+						if tok == token.IDENT && lit == "_curpkg_" {
+							problems = append(problems, fmt.Errorf("%s:%d contains rewritten failpoint code %q", path, file.PositionFor(pos, false).Line, lit))
+						}
+					}
+				}
 			} else if !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
@@ -170,15 +184,17 @@ func checkFailpointResidue(root *os.Root, paths []string) error {
 	return errors.Join(append(problems, err)...)
 }
 
-const markdownDestination = `(?:<([^<>\n]+)>|((?:[^\s()<>\\]|\\[()\\]|\([^\s()]*\))+))`
+const markdownSpace = `[ \t]*(?:\r?\n[ \t]*)?`
+const markdownEscape = `\\[!-/:-@\x5b-\x60{-~]`
+const markdownDestination = `(?:<([^<>\n]+)>|((?:[^\s()<>\\]|` + markdownEscape + `|\([^\s()]*\))+))`
 
 var (
 	markdownFence        = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 	markdownTicks        = regexp.MustCompile("`+")
 	markdownComment      = regexp.MustCompile(`(?s)<!--.*?-->`)
-	markdownUnescape     = strings.NewReplacer(`\(`, "(", `\)`, ")", `\\`, `\`)
-	markdownInlineLink   = regexp.MustCompile(`\[[^\[\]\n]*\]\([ \t]*` + markdownDestination + `(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)`)
-	markdownReferenceDef = regexp.MustCompile(`(?m)^ {0,3}\[[^\^\[\]\n][^\[\]\n]*\]:[ \t]*` + markdownDestination + `(?:[ \t]+.*)?[ \t]*$`)
+	markdownEscapes      = regexp.MustCompile(markdownEscape)
+	markdownInlineLink   = regexp.MustCompile(`^\(` + markdownSpace + markdownDestination + `(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?` + markdownSpace + `\)`)
+	markdownReferenceDef = regexp.MustCompile(`(?m)^ {0,3}\[[^\^\[\]\n][^\[\]\n]*\]:[ \t]*(?:\r?\n[ \t]+)?` + markdownDestination + `(?:[ \t]+.*)?[ \t]*$`)
 )
 
 func markdownLinkTargets(data string) []string {
@@ -220,6 +236,16 @@ func markdownLinkTargets(data string) []string {
 		ticks := markdownTicks.FindAllStringIndex(paragraph, -1)
 		for i := 0; i < len(ticks); i++ {
 			open := ticks[i]
+			start := open[0]
+			for start > 0 && text[start-1] == '\\' {
+				start--
+			}
+			if (open[0]-start)%2 != 0 {
+				open[0]++
+				if open[0] == open[1] {
+					continue
+				}
+			}
 			for j, close := range ticks[i+1:] {
 				if close[1]-close[0] == open[1]-open[0] {
 					copy(text[open[0]:close[1]], strings.Repeat(" ", close[1]-open[0]))
@@ -228,15 +254,37 @@ func markdownLinkTargets(data string) []string {
 				}
 			}
 		}
-		for _, pattern := range []*regexp.Regexp{markdownInlineLink, markdownReferenceDef} {
-			for _, match := range pattern.FindAllSubmatch(text, -1) {
-				if len(match[1]) > 0 {
-					targets = append(targets, string(match[1]))
-				} else {
-					targets = append(targets, markdownUnescape.Replace(string(match[2])))
+		depth := 0
+		for i := 0; i < len(text); i++ {
+			switch text[i] {
+			case '\\':
+				if i+1 < len(text) && (text[i+1] == '\\' || text[i+1] == '[' || text[i+1] == ']') {
+					i++
+				}
+			case '[':
+				depth++
+			case ']':
+				if depth > 0 {
+					depth--
+					if match := markdownInlineLink.FindSubmatch(text[i+1:]); match != nil {
+						targets = append(targets, markdownLinkTarget(match))
+						i += len(match[0])
+					}
 				}
 			}
 		}
+		for _, match := range markdownReferenceDef.FindAllSubmatch(text, -1) {
+			targets = append(targets, markdownLinkTarget(match))
+		}
 	}
 	return targets
+}
+
+func markdownLinkTarget(match [][]byte) string {
+	if len(match[1]) > 0 {
+		return string(match[1])
+	}
+	return markdownEscapes.ReplaceAllStringFunc(string(match[2]), func(escape string) string {
+		return escape[1:]
+	})
 }

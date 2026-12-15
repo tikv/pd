@@ -18,6 +18,9 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -27,10 +30,24 @@ func TestPrometheusMetricsContractSnippets(t *testing.T) {
 	const metric = `var count = p.NewCounter(p.CounterOpts{Namespace: "pd", Name: "count_total"})`
 	tests := []struct{ name, source, sibling, violation string }{
 		{"valid across files", metric, `func init() { p.MustRegister(count) }`, ""},
+		{"default registerer declared in later file", metric + `; func init() { reg.MustRegister(count) }`, `var reg = p.DefaultRegisterer`, ""},
+		{"wrapped registerer declared later", metric + `; func setCustom() { reg = p.NewRegistry() }; func init() { reg.MustRegister(count) }`,
+			`import q "` + prometheusImportPath + `"; var reg = q.WrapRegistererWith(nil, base); var base = q.DefaultRegisterer`, ""},
 		{"missing namespace", `var _ = p.CounterOpts{Name: "count"}`, "", "non-empty Namespace"},
+		{"invalid namespace", `var _ = p.GaugeOpts{Namespace: "Bad-Name", Name: "count"}`, "", "Namespace must be snake_case"},
+		{"invalid subsystem", `var _ = p.GaugeOpts{Namespace: "pd", Subsystem: "Bad-Name", Name: "count"}`, "", "Subsystem must be snake_case"},
 		{"invalid name", `var _ = p.GaugeOpts{Namespace: "pd", Name: name}`, `const name = "Bad-" + "Name"`, "snake_case"},
+		{"valid self-referential name", `func f() { name := "request"; name = name + "_total"; _ = p.CounterOpts{Namespace: "pd", Name: name} }`, "", ""},
+		{"self-referential name assignment", `func f() { name := "pd_"; name = name + "Count"; _ = p.GaugeOpts{Namespace: "pd", Name: name} }`, "", "snake_case"},
 		{"unbounded vector label", `func f() { labels := []string{"region_id"}; p.NewGaugeVec(p.GaugeOpts{Namespace: "pd", Name: "count"}, labels) }`, "", "unbounded metric label region_id"},
+		{"reassigned global vector label", `func init() { labels = []string{"region_id"}; p.NewGaugeVec(p.GaugeOpts{Namespace: "pd", Name: "count"}, labels) }`,
+			`var labels []string`, "unbounded metric label region_id"},
 		{"unbounded constant label", `var _ = p.GaugeOpts{Namespace: "pd", Name: "count", ConstLabels: labels}`, `const key = "request_id"; var labels = p.Labels{key: "sample"}`, "unbounded metric label request_id"},
+		{"valid descriptor name", `var _ = p.NewDesc(name, "", nil, nil)`,
+			`import q "` + prometheusImportPath + `"; var name = q.BuildFQName("pd", "", "count")`, ""},
+		{"invalid descriptor name", `var _ = p.NewDesc("count", "", nil, nil)`, "", "metric descriptor name must be snake_case"},
+		{"unbounded descriptor variable label", `var _ = p.NewDesc("pd_count", "", []string{"peer_id"}, nil)`, "", "unbounded metric label peer_id"},
+		{"unbounded descriptor constant label", `var _ = p.NewDesc("pd_count", "", nil, p.Labels{"region_id": "sample"})`, "", "unbounded metric label region_id"},
 		{"unregistered assignment", `var count p.Gauge`, `func f() { count = p.NewGauge(p.GaugeOpts{Namespace: "pd", Name: "count"}) }`, "count must be passed to MustRegister or Register"},
 		{"default registerer", metric, `func init() { p.DefaultRegisterer.MustRegister(count) }`, ""},
 		{"wrapped registerer", metric, `func f() error { reg := p.WrapRegistererWith(nil, p.DefaultRegisterer); return reg.Register(count) }`, ""},
@@ -48,7 +65,11 @@ func TestPrometheusMetricsContractSnippets(t *testing.T) {
 			fset := token.NewFileSet()
 			metrics, err := parser.ParseFile(fset, "metrics.go", imports+tt.source, 0)
 			require.NoError(t, err)
-			sibling, err := parser.ParseFile(fset, "sibling.go", imports+tt.sibling, 0)
+			siblingImports := imports
+			if strings.HasPrefix(tt.sibling, "import ") {
+				siblingImports = "package sample\n"
+			}
+			sibling, err := parser.ParseFile(fset, "sibling.go", siblingImports+tt.sibling, 0)
 			require.NoError(t, err)
 			violations := prometheusViolations(fset, []*ast.File{metrics, sibling})
 			if tt.violation == "" {
@@ -59,4 +80,20 @@ func TestPrometheusMetricsContractSnippets(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckPrometheusMetrics(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer root.Close()
+	require.ErrorContains(t, checkPrometheusMetrics(root), "no Go packages")
+	require.NoError(t, root.Mkdir("testdata", 0o700))
+	require.NoError(t, root.WriteFile(filepath.Join("testdata", "broken.go"), []byte("invalid Go"), 0o600))
+	require.NoError(t, root.WriteFile("ignored_test.go", []byte("invalid Go"), 0o600))
+	require.NoError(t, root.WriteFile("metrics.go", []byte("package sample\nimport \""+prometheusImportPath+"\"\n"+
+		"var _ = prometheus.GaugeOpts{Namespace: \"pd\", Name: \"Bad-Name\"}"), 0o600))
+	require.ErrorContains(t, checkPrometheusMetrics(root), "metric name must be snake_case")
+	require.NoError(t, root.WriteFile("broken.go", []byte("invalid Go"), 0o600))
+	require.ErrorContains(t, checkPrometheusMetrics(root), "broken.go:1")
 }

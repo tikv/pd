@@ -218,9 +218,7 @@ check-repo:
 	@ go run ./scripts/repochk
 
 test-scripts:
-	@ echo "test-scripts ..."
-	@ python3 -B -m unittest discover -s scripts -p '*_test.py' -v
-	@ go test -count=1 ./scripts/repochk
+	@ go test -count=1 ./scripts/gotest ./scripts/repochk
 
 static: install-tools pre-build
 	@ echo "gofmt ..."

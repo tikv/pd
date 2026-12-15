@@ -673,6 +673,7 @@ func TestRegionHasLearner(t *testing.T) {
 			}
 		}
 		re.GreaterOrEqual(max, min)
+		re.Positive(min)
 		re.LessOrEqual(max-min, uint64(2))
 	}
 	check(scatterer.ordinaryEngine.selectedPeer)
