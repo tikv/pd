@@ -95,7 +95,7 @@ func pauseMemberHook(t *testing.T, memberID uint64, hook string) (wait, resume f
 
 func earlyTSOClient(t *testing.T, server *tests.TestServer) pdpb.PDClient {
 	t.Helper()
-	client, conn := testutil.MustNewGrpcClient(require.New(t), server.GetAddr())
+	client, conn := testutil.MustNewGRPCClient(t.Context(), require.New(t), server.GetAddr())
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 	return client
 }

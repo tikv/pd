@@ -338,133 +338,39 @@ func TestDeleteMaxG(t *testing.T) {
 }
 
 func TestAscendRangeG(t *testing.T) {
-	tr := NewG[Int](2)
-	for _, v := range perm(100) {
-		tr.ReplaceOrInsert(v)
-	}
-	var got []Int
-	tr.AscendRange(Int(40), Int(60), func(a Int) bool {
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[40:60]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
-	got = got[:0]
-	tr.AscendRange(Int(40), Int(60), func(a Int) bool {
-		if a > 50 {
-			return false
-		}
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[40:51]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
+	testBTreeIteration(t, 2,
+		func(tr *BTreeG[Int], visit func(Int) bool, _ bool) { tr.AscendRange(40, 60, visit) },
+		rang(100)[40:60], rang(100)[40:51], func(v Int) bool { return v > 50 })
 }
 
 func TestDescendRangeG(t *testing.T) {
-	tr := NewG[Int](2)
-	for _, v := range perm(100) {
-		tr.ReplaceOrInsert(v)
-	}
-	var got []Int
-	tr.DescendRange(Int(60), Int(40), func(a Int) bool {
-		got = append(got, a)
-		return true
-	})
-	if want := rangrev(100)[39:59]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendrange:\n got: %v\nwant: %v", got, want)
-	}
-	got = got[:0]
-	tr.DescendRange(Int(60), Int(40), func(a Int) bool {
-		if a < 50 {
-			return false
-		}
-		got = append(got, a)
-		return true
-	})
-	if want := rangrev(100)[39:50]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendrange:\n got: %v\nwant: %v", got, want)
-	}
+	testBTreeIteration(t, 2,
+		func(tr *BTreeG[Int], visit func(Int) bool, _ bool) { tr.DescendRange(60, 40, visit) },
+		rangrev(100)[39:59], rangrev(100)[39:50], func(v Int) bool { return v < 50 })
 }
 
 func TestAscendLessThanG(t *testing.T) {
-	tr := NewG[Int](*btreeDegree)
-	for _, v := range perm(100) {
-		tr.ReplaceOrInsert(v)
-	}
-	var got []Int
-	tr.AscendLessThan(Int(60), func(a Int) bool {
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[:60]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
-	got = got[:0]
-	tr.AscendLessThan(Int(60), func(a Int) bool {
-		if a > 50 {
-			return false
-		}
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[:51]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
+	testBTreeIteration(t, *btreeDegree,
+		func(tr *BTreeG[Int], visit func(Int) bool, _ bool) { tr.AscendLessThan(60, visit) },
+		rang(100)[:60], rang(100)[:51], func(v Int) bool { return v > 50 })
 }
 
 func TestDescendLessOrEqualG(t *testing.T) {
-	tr := NewG[Int](*btreeDegree)
-	for _, v := range perm(100) {
-		tr.ReplaceOrInsert(v)
-	}
-	var got []Int
-	tr.DescendLessOrEqual(Int(40), func(a Int) bool {
-		got = append(got, a)
-		return true
-	})
-	if want := rangrev(100)[59:]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendlessorequal:\n got: %v\nwant: %v", got, want)
-	}
-	got = got[:0]
-	tr.DescendLessOrEqual(Int(60), func(a Int) bool {
-		if a < 50 {
-			return false
-		}
-		got = append(got, a)
-		return true
-	})
-	if want := rangrev(100)[39:50]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendlessorequal:\n got: %v\nwant: %v", got, want)
-	}
+	testBTreeIteration(t, *btreeDegree,
+		func(tr *BTreeG[Int], visit func(Int) bool, limited bool) {
+			bound := Int(40)
+			if limited {
+				bound = 60
+			}
+			tr.DescendLessOrEqual(bound, visit)
+		},
+		rangrev(100)[59:], rangrev(100)[39:50], func(v Int) bool { return v < 50 })
 }
 
 func TestAscendGreaterOrEqualG(t *testing.T) {
-	tr := NewG[Int](*btreeDegree)
-	for _, v := range perm(100) {
-		tr.ReplaceOrInsert(v)
-	}
-	var got []Int
-	tr.AscendGreaterOrEqual(Int(40), func(a Int) bool {
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[40:]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
-	got = got[:0]
-	tr.AscendGreaterOrEqual(Int(40), func(a Int) bool {
-		if a > 50 {
-			return false
-		}
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[40:51]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
+	testBTreeIteration(t, *btreeDegree,
+		func(tr *BTreeG[Int], visit func(Int) bool, _ bool) { tr.AscendGreaterOrEqual(40, visit) },
+		rang(100)[40:], rang(100)[40:51], func(v Int) bool { return v > 50 })
 }
 
 func TestAscendFromFloorG(t *testing.T) {
@@ -507,28 +413,35 @@ func TestAscendFromFloorG(t *testing.T) {
 }
 
 func TestDescendGreaterThanG(t *testing.T) {
-	tr := NewG[Int](*btreeDegree)
+	testBTreeIteration(t, *btreeDegree,
+		func(tr *BTreeG[Int], visit func(Int) bool, _ bool) { tr.DescendGreaterThan(40, visit) },
+		rangrev(100)[:59], rangrev(100)[:50], func(v Int) bool { return v < 50 })
+}
+
+func testBTreeIteration(t *testing.T, degree int, iterate func(*BTreeG[Int], func(Int) bool, bool), want, limited []Int, stop func(Int) bool) {
+	t.Helper()
+	tr := NewG[Int](degree)
 	for _, v := range perm(100) {
 		tr.ReplaceOrInsert(v)
 	}
 	var got []Int
-	tr.DescendGreaterThan(Int(40), func(a Int) bool {
-		got = append(got, a)
+	iterate(tr, func(v Int) bool {
+		got = append(got, v)
 		return true
-	})
-	if want := rangrev(100)[:59]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendgreaterthan:\n got: %v\nwant: %v", got, want)
+	}, false)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("iteration:\n got: %v\nwant: %v", got, want)
 	}
 	got = got[:0]
-	tr.DescendGreaterThan(Int(40), func(a Int) bool {
-		if a < 50 {
+	iterate(tr, func(v Int) bool {
+		if stop(v) {
 			return false
 		}
-		got = append(got, a)
+		got = append(got, v)
 		return true
-	})
-	if want := rangrev(100)[:50]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendgreaterthan:\n got: %v\nwant: %v", got, want)
+	}, true)
+	if !reflect.DeepEqual(got, limited) {
+		t.Fatalf("early stop:\n got: %v\nwant: %v", got, limited)
 	}
 }
 

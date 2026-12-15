@@ -79,6 +79,12 @@ func TestLoadGCSafePointPairs(t *testing.T) {
 	expectedGC := []uint64{0, 42, 0, 63, 0, 0, 0, math.MaxUint64}
 	for i, result := range results {
 		re.Equal(ids[i], result.KeyspaceID)
+		if ids[i] == 9 {
+			re.Zero(result.TxnSafePointRevision)
+		} else {
+			re.Positive(result.TxnSafePointRevision)
+		}
+		re.Equal(ids[i] == 0, result.TxnSafePointEmpty)
 		if ids[i] == 11 || ids[i] == 12 {
 			re.Error(result.Err)
 			continue
@@ -120,7 +126,10 @@ func TestLoadGCSafePointPairs(t *testing.T) {
 	re.NoError(se.Save(keypath.TxnSafePointPath(constant.NullKeyspaceID), ""))
 	results, err = provider.LoadGCSafePointPairs(context.Background(), []uint32{constant.NullKeyspaceID})
 	re.NoError(err)
-	re.Equal([]GCSafePointReadResult{{KeyspaceID: constant.NullKeyspaceID}}, results)
+	revision, err := provider.LoadTxnSafePointRevision(context.Background(), constant.NullKeyspaceID)
+	re.NoError(err)
+	re.Positive(revision)
+	re.Equal([]GCSafePointReadResult{{KeyspaceID: constant.NullKeyspaceID, TxnSafePointRevision: revision, TxnSafePointEmpty: true}}, results)
 }
 
 func TestLoadGCSafePointPairsBatchBounds(t *testing.T) {
@@ -174,6 +183,38 @@ func TestLoadGCSafePointPairsBatchBounds(t *testing.T) {
 		re.NotNil(op.GetRequestRange())
 		re.Empty(op.GetRequestRange().RangeEnd)
 	}
+}
+
+func TestLoadGCStateSnapshotWithOnlyGlobalBarriers(t *testing.T) {
+	re := require.New(t)
+	var requests []*etcdserverpb.TxnRequest
+	se := newGCBatchTestStorage(t, func(ctx context.Context, method string, req, reply any,
+		cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if txn, ok := req.(*etcdserverpb.TxnRequest); ok {
+			requests = append(requests, txn)
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+	const id = uint32(7)
+	_, err := se.GetGCStateProvider().LoadGCStateSnapshot(t.Context(), id, false, true)
+	re.NoError(err)
+	re.Len(requests, 1)
+	txn := requests[0]
+	re.Empty(txn.Compare)
+	re.Empty(txn.Failure)
+	var ranges [][2]string
+	for _, op := range txn.Success {
+		r := op.GetRequestRange()
+		re.NotNil(r)
+		re.False(r.Serializable)
+		ranges = append(ranges, [2]string{string(r.Key), string(r.RangeEnd)})
+	}
+	prefix := keypath.GlobalGCBarrierPrefix()
+	re.ElementsMatch([][2]string{
+		{keypath.TxnSafePointPath(id), ""},
+		{keypath.GCSafePointPath(id), ""},
+		{prefix, clientv3.GetPrefixRangeEnd(prefix)},
+	}, ranges)
 }
 
 func TestLoadGCSafePointPairsUnsupported(t *testing.T) {
@@ -239,6 +280,9 @@ func TestLoadGCSafePointPairsInvalidResponse(t *testing.T) {
 		{"extra response", func(resp *etcdserverpb.TxnResponse) { resp.Responses = append(resp.Responses, resp.Responses[0]) }},
 		{"wrong key", func(resp *etcdserverpb.TxnResponse) {
 			resp.Responses[0].GetResponseRange().Kvs[0].Key = []byte("wrong-key")
+		}},
+		{"missing modification revision", func(resp *etcdserverpb.TxnResponse) {
+			resp.Responses[0].GetResponseRange().Kvs[0].ModRevision = 0
 		}},
 		{"multiple keys", func(resp *etcdserverpb.TxnResponse) {
 			r := resp.Responses[0].GetResponseRange()

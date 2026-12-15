@@ -22,6 +22,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -30,7 +31,10 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -42,12 +46,15 @@ import (
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/ratelimit"
+	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	"github.com/tikv/pd/server"
+	"github.com/tikv/pd/server/api"
+	"github.com/tikv/pd/server/apiv2"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 )
@@ -66,21 +73,115 @@ const (
 	watchGCStatesRegisteredFailpoint  = "github.com/tikv/pd/pkg/gc/watchGCStatesRegistered"
 )
 
+func TestGCMigrationStartupRetry(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("only NextGen PD reads the GC migration cutoff")
+	}
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 3)
+	re.NoError(err)
+	t.Cleanup(cluster.Destroy)
+	re.NoError(cluster.RunInitialServers())
+	leader := cluster.WaitLeader()
+	re.NotEmpty(leader)
+	leaderServer := cluster.GetServer(leader)
+	re.NoError(leaderServer.BootstrapCluster())
+	manager := leaderServer.GetServer().GetGCStateManager()
+	_, err = manager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 120, time.Now())
+	re.NoError(err)
+	_, _, err = manager.AdvanceGCSafePoint(constant.NullKeyspaceID, 100)
+	re.NoError(err)
+	client := leaderServer.GetEtcdClient()
+	follower := cluster.GetServer(cluster.GetFollower())
+	re.NotNil(follower)
+	cfg := follower.GetConfig().Clone()
+	re.NoError(follower.Stop())
+
+	key := keypath.GCMigrationCutoffPath()
+	_, err = client.Put(ctx, key, "invalid")
+	re.NoError(err)
+	failed, err := tests.NewTestServer(ctx, cfg.Clone(), nil)
+	re.NoError(err)
+	re.ErrorContains(failed.Run(), "invalid GC migration cutoff")
+
+	// The live quorum can repair the cutoff while this member is down.
+	_, err = client.Delete(ctx, key)
+	re.NoError(err)
+	_, err = client.Put(ctx, key, "1")
+	re.NoError(err)
+	retry, err := tests.NewTestServer(ctx, cfg, nil)
+	re.NoError(err)
+	re.NoError(retry.Run())
+	t.Cleanup(func() { re.NoError(retry.Stop()) })
+	re.Equal(follower.GetServerID(), retry.GetServerID())
+
+	// Unified GC reads are served locally even on a follower with a cutoff.
+	re.False(retry.IsLeader())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, retry.GetAddr()+"/pd/api/v1/gc/safepoint", http.NoBody)
+	re.NoError(err)
+	req.Header.Set(apiutil.PDAllowFollowerHandleHeader, "true")
+	resp, err := tests.TestDialClient.Do(req)
+	re.NoError(err)
+	defer resp.Body.Close()
+	re.Equal(http.StatusOK, resp.StatusCode)
+	var points api.ListServiceGCSafepoint
+	re.NoError(json.NewDecoder(resp.Body).Decode(&points))
+	re.EqualValues(100, points.GCSafePoint)
+	re.EqualValues(120, points.MinServiceGcSafepoint)
+}
+
+func TestGCMigrationWriteRPCsAfterLeaderLoss(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("only NextGen PD reads the GC migration cutoff")
+	}
+	re := require.New(t)
+	ctx := t.Context()
+	cluster := newWatchGCStatesCluster(t, 1, true)
+	original := cluster.GetLeaderServer()
+	_, err := original.GetEtcdClient().Put(ctx, keypath.GCMigrationCutoffPath(), "1")
+	re.NoError(err)
+	cfg := original.GetConfig().Clone()
+	re.NoError(original.Stop())
+	upgraded, err := tests.NewTestServer(ctx, cfg, nil)
+	re.NoError(err)
+	re.NoError(upgraded.Run())
+	t.Cleanup(func() { re.NoError(upgraded.Stop()) })
+	re.True(upgraded.WaitLeader())
+
+	// The RPC role check still succeeds while the GC manager's generation has
+	// already retired. Its fencing error must reach clients as Unavailable.
+	manager := upgraded.GetServer().GetGCStateManager()
+	stop := manager.OnNodeBecomesLeader()
+	stop()
+	re.True(upgraded.IsLeader())
+	client := newWatchGCStatesClient(t, upgraded.GetAddr())
+	header := testutil.NewRequestHeader(upgraded.GetClusterID())
+	scope := makeKeyspaceScope(constant.NullKeyspaceID)
+	_, err = client.AdvanceGCSafePoint(ctx, &pdpb.AdvanceGCSafePointRequest{Header: header, KeyspaceScope: scope, Target: 10})
+	re.Equal(codes.Unavailable, status.Code(err))
+	_, err = client.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{Header: header, KeyspaceScope: scope, Target: 10})
+	re.Equal(codes.Unavailable, status.Code(err))
+	_, err = client.SetGCBarrier(ctx, &pdpb.SetGCBarrierRequest{Header: header, KeyspaceScope: scope, BarrierId: "cdc", BarrierTs: 10, TtlSeconds: 60})
+	re.Equal(codes.Unavailable, status.Code(err))
+}
+
 func makeKeyspaceScope(keyspaceID uint32) *pdpb.KeyspaceScope {
 	return &pdpb.KeyspaceScope{
 		Keyspace: &pdpb.KeyspaceScope_KeyspaceId{KeyspaceId: keyspaceID},
 	}
 }
 
-func newGCStateLeaderTransitionCluster(t *testing.T) (*tests.TestCluster, *pdpb.GetGCStateRequest, func()) {
+func newGCStateLeaderTransitionCluster(t *testing.T, opts ...tests.ConfigOption) (*tests.TestCluster, *pdpb.GetGCStateRequest, func()) {
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// These tests need two PDs so the request can target a concrete old leader
 	// while another node takes over leadership.
-	cluster, err := tests.NewTestCluster(ctx, 2, func(conf *config.Config, _ string) {
+	opts = append([]tests.ConfigOption{func(conf *config.Config, _ string) {
 		conf.Keyspace.WaitRegionSplit = false
-	})
+	}}, opts...)
+	cluster, err := tests.NewTestCluster(ctx, 2, opts...)
 	re.NoError(err)
 	re.NoError(cluster.RunInitialServers())
 	re.NotEmpty(cluster.WaitLeader())
@@ -103,7 +204,7 @@ func newGCStateLeaderTransitionCluster(t *testing.T) (*tests.TestCluster, *pdpb.
 }
 
 func getGCStateFromAddr(ctx context.Context, re *require.Assertions, addr string, req *pdpb.GetGCStateRequest) (*pdpb.GetGCStateResponse, error) {
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, addr)
+	grpcPDClient, conn := testutil.MustNewGRPCClient(ctx, re, addr)
 	defer conn.Close()
 	return grpcPDClient.GetGCState(ctx, req)
 }
@@ -125,7 +226,7 @@ func TestStarterNativeBRBarrierOnLeaderChange(t *testing.T) {
 	re.NotEmpty(cluster.WaitLeaderChange(oldLeader.GetConfig().Name))
 
 	ctx := t.Context()
-	client, conn := testutil.MustNewGrpcClient(re, cluster.GetLeaderServer().GetAddr())
+	client, conn := testutil.MustNewGRPCClient(t.Context(), re, cluster.GetLeaderServer().GetAddr())
 	defer conn.Close()
 	advance, err := client.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{
 		Header: req.Header, KeyspaceScope: makeKeyspaceScope(keyspace.GetBootstrapKeyspaceID()), Target: 150,
@@ -224,13 +325,25 @@ func (p *watchGCStatesRegistrationPoint) disable(re *require.Assertions) {
 	})
 }
 
-func newWatchGCStatesCluster(t *testing.T, serverCount int, bootstrap bool) *tests.TestCluster {
+func withGCStateWarmup(conf *config.Config, _ string) {
+	conf.PDServerCfg.GCStateCacheWarmupConcurrency = 1
+}
+
+func requireNextGenWatchGCStates(t *testing.T) {
+	t.Helper()
+	if !kerneltype.IsNextGen() {
+		t.Skip("WatchGCStates requires NextGen")
+	}
+}
+
+func newWatchGCStatesCluster(t *testing.T, serverCount int, bootstrap bool, opts ...tests.ConfigOption) *tests.TestCluster {
 	t.Helper()
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	cluster, err := tests.NewTestCluster(ctx, serverCount, func(conf *config.Config, _ string) {
+	opts = append([]tests.ConfigOption{func(conf *config.Config, _ string) {
 		conf.Keyspace.WaitRegionSplit = false
-	})
+	}}, opts...)
+	cluster, err := tests.NewTestCluster(ctx, serverCount, opts...)
 	re.NoError(err)
 	t.Cleanup(func() {
 		cancel()
@@ -247,7 +360,7 @@ func newWatchGCStatesCluster(t *testing.T, serverCount int, bootstrap bool) *tes
 func newWatchGCStatesClient(t *testing.T, addr string) pdpb.PDClient {
 	t.Helper()
 	re := require.New(t)
-	client, conn := testutil.MustNewGrpcClient(re, addr)
+	client, conn := testutil.MustNewGRPCClient(t.Context(), re, addr)
 	t.Cleanup(func() {
 		re.NoError(conn.Close())
 	})
@@ -433,7 +546,7 @@ func TestLegacyServiceSafePointBarrierTTL(t *testing.T) {
 				duration := time.Duration(ttl) * time.Second
 				earliestExpiry := time.Now().Add(duration)
 				update("cdc", globalTS, ttl)
-				state, err := leader.GetServer().GetGCStateManager().GetGCState(tc.keyspaceID, false)
+				state, err := leader.GetServer().GetGCStateManager().GetGCState(ctx, tc.keyspaceID, false)
 				re.NoError(err)
 				re.Len(state.GCBarriers, 1)
 				barrier := state.GCBarriers[0]
@@ -517,7 +630,7 @@ func TestGCOperations(t *testing.T) {
 	})
 	re.NoError(err)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	header := testutil.NewRequestHeader(clusterID)
@@ -1061,6 +1174,71 @@ func TestGetGCStateRejectsOldLeaderAfterTransfer(t *testing.T) {
 	re.ErrorContains(err, "not leader")
 }
 
+func TestGlobalBarrierReadLeavesCacheColdAfterLeaderTransfer(t *testing.T) {
+	re := require.New(t)
+	cluster := newWatchGCStatesCluster(t, 2, true)
+	oldLeader := cluster.GetLeaderServer()
+	oldClient := newWatchGCStatesClient(t, oldLeader.GetAddr())
+	header := testutil.NewRequestHeader(oldLeader.GetClusterID())
+	scope := makeKeyspaceScope(constant.NullKeyspaceID)
+	advanceWatchGCStatesTxnSafePoint(t, oldClient, header, constant.NullKeyspaceID, 100)
+
+	// A fresh cluster has no migration cutoff, so a write admitted by the old
+	// leader can commit after leadership transfers.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	write := enableBlockingFailpoint(re, "github.com/tikv/pd/pkg/gc/txnSafePointKeyspaceLoaded")
+	defer write.releaseAndDisable(re)
+	var advanced *pdpb.AdvanceTxnSafePointResponse
+	written := make(chan error, 1)
+	go func() {
+		var err error
+		advanced, err = oldClient.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{
+			Header: header, KeyspaceScope: scope, Target: 200,
+		})
+		written <- err
+	}()
+	write.wait(re, "in-flight advancement on old leader")
+	re.NoError(oldLeader.ResignLeaderWithRetry())
+	newLeader := cluster.WaitLeaderChange(oldLeader.GetConfig().Name)
+	re.NotEmpty(newLeader)
+	newClient := newWatchGCStatesClient(t, cluster.GetServer(newLeader).GetAddr())
+
+	type result struct {
+		resp *pdpb.GetGCStateResponse
+		err  error
+	}
+	read := func(includeGlobal bool) result {
+		resp, err := newClient.GetGCState(ctx, &pdpb.GetGCStateRequest{
+			Header: header, KeyspaceScope: scope, ExcludeGcBarriers: true, IncludeGlobalGcBarriers: includeGlobal,
+		})
+		return result{resp: resp, err: err}
+	}
+	check := func(want uint64, got result) {
+		t.Helper()
+		re.NoError(got.err)
+		re.Nil(got.resp.GetHeader().GetError())
+		re.Equal(want, got.resp.GetGcState().GetTxnSafePoint())
+	}
+
+	// Pause the global-only read after it sees 100, with the new leader's cache still cold.
+	snapshot := enableBlockingFailpoint(re, "github.com/tikv/pd/pkg/gc/getGCStateWithGlobalGCBarriersAfterRead")
+	defer snapshot.releaseAndDisable(re)
+	delayed := make(chan result, 1)
+	go func() { delayed <- read(true) }()
+	snapshot.wait(re, "after reading the global barriers and safe points")
+
+	write.releaseAndDisable(re)
+	re.NoError(<-written)
+	re.Nil(advanced.GetHeader().GetError())
+	re.Equal(uint64(200), advanced.GetNewTxnSafePoint())
+
+	snapshot.releaseAndDisable(re)
+	check(100, <-delayed)
+	// The first ordinary read must fetch the completed advance from storage.
+	check(200, read(false))
+}
+
 func TestGetGCStateReturnsCachedStateIfLeaderLostBeforeReply(t *testing.T) {
 	re := require.New(t)
 	cluster, req, cleanup := newGCStateLeaderTransitionCluster(t)
@@ -1082,7 +1260,7 @@ func TestGetGCStateReturnsCachedStateIfLeaderLostBeforeReply(t *testing.T) {
 	point := enableBlockingFailpoint(re, postGetGCStateCallFailpoint)
 	defer point.releaseAndDisable(re)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 
 	type result struct {
@@ -1148,7 +1326,7 @@ func TestGetGCStateReturnsCachedStateAfterLeadershipRecovery(t *testing.T) {
 	point := enableBlockingFailpoint(re, postGetGCStateCallFailpoint)
 	defer point.releaseAndDisable(re)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 
 	type result struct {
@@ -1210,7 +1388,7 @@ func TestGetGCStateSlowPathReadsLatestStateIfLeaderLostBeforeRead(t *testing.T) 
 	point := enableBlockingFailpoint(re, getGCStateBeforeSlowPathFailpoint)
 	defer point.releaseAndDisable(re)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 
 	type result struct {
@@ -1242,6 +1420,95 @@ func TestGetGCStateSlowPathReadsLatestStateIfLeaderLostBeforeRead(t *testing.T) 
 	re.NoError(res.err)
 	re.Nil(res.resp.GetHeader().GetError())
 	re.Equal(uint64(20), res.resp.GetGcState().GetTxnSafePoint())
+}
+
+func TestGCReadRequestContextAtAPIEntryPoints(t *testing.T) {
+	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
+	svr := leader.GetServer()
+	grpcServer := &server.GrpcServer{Server: svr}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	req := &pdpb.GetGCStateRequest{
+		Header:        testutil.NewRequestHeader(leader.GetClusterID()),
+		KeyspaceScope: makeKeyspaceScope(constant.NullKeyspaceID),
+	}
+	resp, err := grpcServer.GetGCState(ctx, req)
+	require.Nil(t, resp)
+	require.Equal(t, codes.Canceled, status.Code(err))
+	req.IncludeGlobalGcBarriers = true
+	resp, err = grpcServer.GetGCState(expired, req)
+	require.Nil(t, resp)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+
+	v1, _, err := api.NewHandler(t.Context(), svr)
+	require.NoError(t, err)
+	v2, _, err := apiv2.NewV2Handler(t.Context(), svr)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		path    string
+		handler http.Handler
+	}{
+		{path: "/pd/api/v1/gc/safepoint", handler: v1},
+		{path: fmt.Sprintf("/pd/api/v2/gc/safepoint/%d", constant.NullKeyspaceID), handler: v2},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			tc.handler.ServeHTTP(recorder, httptest.NewRequestWithContext(ctx, http.MethodGet, tc.path, nil))
+			require.Equal(t, http.StatusInternalServerError, recorder.Code)
+			require.Contains(t, recorder.Body.String(), context.Canceled.Error())
+		})
+	}
+}
+
+func TestGetGCStateGRPCCancelsInFlightSnapshot(t *testing.T) {
+	const hook = "github.com/tikv/pd/pkg/utils/etcdutil/configureEtcdClient"
+	type onSnapshotTxnKey struct{}
+	require.NoError(t, failpoint.EnableCall(hook, func(cfg *clientv3.Config) {
+		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			txn, ok := req.(*etcdserverpb.TxnRequest)
+			onTxn, tagged := ctx.Value(onSnapshotTxnKey{}).(func(context.Context))
+			if ok && tagged && slices.ContainsFunc(txn.Success, func(op *etcdserverpb.RequestOp) bool {
+				return string(op.GetRequestRange().GetKey()) == keypath.TxnSafePointPath(constant.NullKeyspaceID)
+			}) {
+				onTxn(ctx)
+			}
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}))
+	}))
+	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
+	grpcServer := &server.GrpcServer{Server: leader.GetServer()}
+
+	for _, tc := range []struct {
+		name          string
+		excludeLocal  bool
+		includeGlobal bool
+	}{
+		{name: "local barriers"},
+		{name: "global barriers only", excludeLocal: true, includeGlobal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var storageErr error
+			// Cancel at the etcd client boundary, while the target snapshot is in flight.
+			ctx = context.WithValue(ctx, onSnapshotTxnKey{}, func(storageCtx context.Context) {
+				cancel()
+				storageErr = storageCtx.Err()
+			})
+			resp, err := grpcServer.GetGCState(ctx, &pdpb.GetGCStateRequest{
+				Header:                  testutil.NewRequestHeader(leader.GetClusterID()),
+				KeyspaceScope:           makeKeyspaceScope(constant.NullKeyspaceID),
+				ExcludeGcBarriers:       tc.excludeLocal,
+				IncludeGlobalGcBarriers: tc.includeGlobal,
+			})
+			require.ErrorIs(t, storageErr, context.Canceled)
+			require.Nil(t, resp)
+			require.Equal(t, codes.Canceled, status.Code(err))
+		})
+	}
 }
 
 func TestGCReadApplicationErrorsRemainInHeader(t *testing.T) {
@@ -1340,8 +1607,7 @@ func TestGetGCStateLeaderTransferRetiresInFlightLoad(t *testing.T) {
 func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(context.Context, pdpb.PDClient, *pdpb.GetGCStateRequest) (any, error)) {
 	t.Helper()
 	re := require.New(t)
-	// Observe actual cache stores, including the initial NextGen warmup. Waiting
-	// for that warmup prevents it from racing with the later cache invalidation.
+	// Observe cache stores so the test can detect publication by a retired load.
 	const publishedFailpoint = "github.com/tikv/pd/pkg/gc/onGCStateLoadPublished"
 	published := make(chan *gcmanager.GCStateManager, 16)
 	re.NoError(failpoint.EnableCall(publishedFailpoint, func(manager *gcmanager.GCStateManager, id uint32) {
@@ -1356,14 +1622,6 @@ func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(cont
 	oldManager := oldLeader.GetServer().GetGCStateManager()
 	newLeader := cluster.GetServer(cluster.GetFollower())
 	re.NotNil(newLeader)
-	if kerneltype.IsNextGen() {
-		select {
-		case manager := <-published:
-			re.Same(oldManager, manager)
-		case <-time.After(5 * time.Second):
-			t.Fatal("initial null-scope warmup did not publish")
-		}
-	}
 	_, err := oldManager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 90, time.Now())
 	re.NoError(err)
 	_, _, err = oldManager.AdvanceGCSafePoint(constant.NullKeyspaceID, 70)
@@ -1411,7 +1669,7 @@ func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(cont
 		}
 	}))
 	defer func() { re.NoError(failpoint.Disable(joinedFailpoint)) }()
-	client, conn := testutil.MustNewGrpcClient(re, oldLeader.GetAddr())
+	client, conn := testutil.MustNewGRPCClient(t.Context(), re, oldLeader.GetAddr())
 	defer conn.Close()
 	req.ExcludeGcBarriers = true
 	type result struct {
@@ -1517,8 +1775,9 @@ func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(cont
 }
 
 func TestWatchGCStatesInitialAndSkipInitialRegistrationBoundary(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	re := require.New(t)
-	cluster := newWatchGCStatesCluster(t, 1, true)
+	cluster := newWatchGCStatesCluster(t, 1, true, withGCStateWarmup)
 	leaderServer := cluster.GetLeaderServer()
 	re.NotNil(leaderServer)
 
@@ -1565,29 +1824,61 @@ func TestWatchGCStatesInitialAndSkipInitialRegistrationBoundary(t *testing.T) {
 	re.Empty(firstAfterRegistration.GetGcBarriers())
 }
 
-func TestWatchGCStatesUsesIndexOnlyInNextGen(t *testing.T) {
-	cluster := newWatchGCStatesCluster(t, 1, true)
+func TestWatchGCStatesWithoutWarmup(t *testing.T) {
+	requireNextGenWatchGCStates(t)
+	re := require.New(t)
+	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
+	client := newWatchGCStatesClient(t, leader.GetAddr())
+	header := testutil.NewRequestHeader(leader.GetClusterID())
+
+	initial, cancel := openWatchGCStates(t, client, header, false)
+	defer cancel()
+	_, err := initial.Recv()
+	re.Equal(codes.Unimplemented, status.Code(err))
+	re.ErrorContains(err, "set skip_loading_initial to true")
+
+	registration := enableWatchGCStatesRegistrationPoint(t)
+	incremental, _ := openWatchGCStates(t, client, header, true)
+	registration.wait(t)
+	registration.disable(re)
+	advanceWatchGCStatesTxnSafePoint(t, client, header, constant.NullKeyspaceID, 10)
+	state := recvWatchGCStateForKeyspace(t, incremental, constant.NullKeyspaceID)
+	re.Equal(uint64(10), state.GetTxnSafePoint())
+}
+
+func TestWatchGCStatesUsesEnabledKeyspaceIndex(t *testing.T) {
+	requireNextGenWatchGCStates(t)
+	cluster := newWatchGCStatesCluster(t, 1, true, withGCStateWarmup)
 	leader := cluster.GetLeaderServer()
 	require.NotNil(t, leader)
 	const legacyIterator = "github.com/tikv/pd/pkg/gc/iterateAllKeyspacesGCStatesError"
-	const legacyError = "legacy keyspace iterator reached"
 	require.NoError(t, failpoint.Enable(legacyIterator, `return("legacy keyspace iterator reached")`))
 	defer func() { require.NoError(t, failpoint.Disable(legacyIterator)) }()
 
 	client := newWatchGCStatesClient(t, leader.GetAddr())
 	stream, _ := openWatchGCStates(t, client, testutil.NewRequestHeader(leader.GetClusterID()), false)
+	state := recvWatchGCStateForKeyspace(t, stream, constant.NullKeyspaceID)
+	require.False(t, state.GetIsKeyspaceLevelGc())
+}
+
+func TestWatchGCStatesUnavailableOnClassic(t *testing.T) {
 	if kerneltype.IsNextGen() {
-		state := recvWatchGCStateForKeyspace(t, stream, constant.NullKeyspaceID)
-		require.False(t, state.GetIsKeyspaceLevelGc())
-		return
+		t.Skip("requires Classic PD")
 	}
-	response, err := stream.Recv()
-	require.Nil(t, response)
-	require.ErrorContains(t, err, legacyError)
-	require.Equal(t, codes.Unavailable, status.Code(err))
+	leader := newWatchGCStatesCluster(t, 1, true, withGCStateWarmup).GetLeaderServer()
+	client := newWatchGCStatesClient(t, leader.GetAddr())
+	header := testutil.NewRequestHeader(leader.GetClusterID())
+	for _, skipInitial := range []bool{false, true} {
+		stream, cancel := openWatchGCStates(t, client, header, skipInitial)
+		response, err := stream.Recv()
+		cancel()
+		require.Nil(t, response)
+		require.Equal(t, codes.Unimplemented, status.Code(err))
+	}
 }
 
 func TestWatchGCStatesRequestPreflight(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	tests := []struct {
 		name     string
 		setup    func(*testing.T) (string, *pdpb.RequestHeader)
@@ -1636,6 +1927,7 @@ func TestWatchGCStatesRequestPreflight(t *testing.T) {
 }
 
 func TestWatchGCStatesSendFailureCleansUpPublicHandler(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	for _, route := range []string{"direct", "forwarded"} {
 		t.Run(route, func(t *testing.T) {
 			re := require.New(t)
@@ -1698,6 +1990,7 @@ func TestWatchGCStatesSendFailureCleansUpPublicHandler(t *testing.T) {
 }
 
 func TestWatchGCStatesHoldsRateLimitTokenForStreamLifetime(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	re := require.New(t)
 	cluster := newWatchGCStatesCluster(t, 1, true)
 	leaderServer := cluster.GetLeaderServer()
@@ -1735,6 +2028,7 @@ func TestWatchGCStatesHoldsRateLimitTokenForStreamLifetime(t *testing.T) {
 }
 
 func TestWatchGCStatesTerminatesOnLeaderTransferAndReinitializes(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	for _, forwarded := range []bool{false, true} {
 		name := "direct"
 		if forwarded {
@@ -1742,7 +2036,7 @@ func TestWatchGCStatesTerminatesOnLeaderTransferAndReinitializes(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			re := require.New(t)
-			cluster, req, cleanup := newGCStateLeaderTransitionCluster(t)
+			cluster, req, cleanup := newGCStateLeaderTransitionCluster(t, withGCStateWarmup)
 			t.Cleanup(cleanup)
 
 			oldLeader := cluster.GetLeader()
@@ -1841,6 +2135,7 @@ func waitWatchGCStatesSignal(t *testing.T, signal <-chan struct{}, message strin
 }
 
 func TestWatchGCStatesBlockedSendCleansUpPublicHandler(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	const liveQueueCapacity = 1024
 	for _, tc := range []struct {
 		name      string
@@ -1990,8 +2285,9 @@ func openForwardedWatchGCStates(t *testing.T, client pdpb.PDClient, header *pdpb
 }
 
 func TestWatchGCStatesForwarding(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	re := require.New(t)
-	cluster := newWatchGCStatesCluster(t, 2, true)
+	cluster := newWatchGCStatesCluster(t, 2, true, withGCStateWarmup)
 	leader := cluster.GetLeaderServer()
 	follower := cluster.GetServer(cluster.GetFollower())
 	leaderClient := newWatchGCStatesClient(t, leader.GetAddr())

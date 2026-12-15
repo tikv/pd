@@ -182,6 +182,9 @@ type RaftCluster struct {
 	minResolvedTS            atomic.Value // Store as uint64
 	externalTS               atomic.Value // Store as uint64
 
+	// Boundary lookups must bypass both the cluster and scheduling controller locks during shutdown.
+	boundaryWatcher atomic.Pointer[embeddedBoundaryWatcher]
+
 	// Keep the previous store limit settings when removing a store.
 	prevStoreLimit sync.Map // map[uint64]map[storelimit.Type]float64
 
@@ -296,6 +299,15 @@ func (c *RaftCluster) GetSchedulerConfig() sc.SchedulerConfigProvider {
 // GetSharedConfig returns the shared config.
 func (c *RaftCluster) GetSharedConfig() sc.SharedConfigProvider {
 	return c.GetOpts()
+}
+
+// GetKeyspaceBoundaryIDs looks up watched keyspace boundaries for embedded scheduling.
+func (c *RaftCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
+	if watch := c.boundaryWatcher.Load(); watch != nil {
+		return watch.watcher.Lookup(raw, txn, limit, watch.options.GetKeyType(), includeUnknown)
+	}
+	// A merge request can reach PD before its watcher starts or after it stops.
+	return nil, nil, false
 }
 
 // LoadClusterStatus loads the cluster status.
@@ -425,6 +437,10 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	}
 	resignOnFailure := sync.OnceFunc(func() {
 		if !bootstrap {
+			// Classify lease loss before Resign clears the captured lease.
+			if errorspkg.Is(err, errs.ErrEtcdTxnConflict) && !c.member.IsLeaseValid(lease) {
+				err = errs.ErrNotLeader
+			}
 			// Bootstrap does not own the leadership, but an election may already
 			// be serving embedded TSO. Resign before any failure log or cleanup.
 			c.member.Resign()
@@ -470,7 +486,7 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	}
 	if c.opt.IsPlacementRulesEnabled() {
 		ruleInitStart := time.Now()
-		err := c.ruleManager.Initialize(c.opt.GetMaxReplicas(), c.opt.GetLocationLabels(), c.opt.GetIsolationLevel(), false)
+		err = c.ruleManager.Initialize(c.opt.GetMaxReplicas(), c.opt.GetLocationLabels(), c.opt.GetIsolationLevel(), false)
 		if err != nil {
 			resignOnFailure()
 			log.Warn("failed to initialize placement rules", errs.ZapError(err), zap.Duration("cost", time.Since(ruleInitStart)))
@@ -552,7 +568,13 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	go c.runUpdateStoreStats()
 	go c.startGCTuner()
 	go c.startProgressGC()
-	go c.runStorageSizeCollector(s.GetMeteringWriter(), c.regionLabeler, s.GetKeyspaceManager())
+	keyspaceManager := s.GetKeyspaceManager()
+	go c.runStorageSizeCollector(s.GetMeteringWriter(), c.regionLabeler, keyspaceManager)
+	if c.isKeyspaceGroupEnabled && keyspaceManager != nil {
+		keyspaceManager.ResetKeyspaceAssignmentPatrol()
+		c.wg.Add(1)
+		go c.runKeyspaceAssignmentPatrol(keyspaceManager)
+	}
 
 	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesLeader()
 
@@ -565,6 +587,26 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	c.syncRegionRunner.Start(c.ctx)
 	log.Info("start runners completed", zap.Duration("cost", time.Since(runnersStart)))
 	return nil
+}
+
+func (c *RaftCluster) runKeyspaceAssignmentPatrol(manager *keyspace.Manager) {
+	defer logutil.LogPanic()
+	defer c.wg.Done()
+	for delay := 200 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		err := manager.EnsureKeyspaceAssignmentPatrolled(c.ctx)
+		if err == nil || errorspkg.Is(err, context.Canceled) {
+			return
+		}
+		if !errorspkg.Is(err, errs.ErrKeyspaceGroupInSplit) && !errorspkg.Is(err, errs.ErrKeyspaceGroupInMerging) {
+			log.Warn("failed to patrol keyspace assignments", zap.Error(err))
+			return
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
 }
 
 func (c *RaftCluster) checkSchedulingService() {
@@ -1397,13 +1439,7 @@ func (c *RaftCluster) persistStoreHeartbeat(storeID uint64, heartbeatTime time.T
 	persisted := false
 	err := c.storage.RunInTxn(ctx, func(txn kv.Txn) error {
 		key := keypath.StorePath(storeID)
-		var value string
-		var err error
-		if revisionTxn, ok := txn.(kv.RevisionTxn); ok {
-			value, err = revisionTxn.LoadWithRevision(key)
-		} else {
-			value, err = txn.Load(key)
-		}
+		value, _, err := kv.LoadWithRevision(txn, key)
 		if err != nil || value == "" {
 			return err
 		}

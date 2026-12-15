@@ -487,20 +487,9 @@ func (mc *Cluster) AddRegionWithReadInfo(
 	r = r.Clone(core.SetReadKeys(readKeys))
 	r = r.Clone(core.SetReportInterval(0, reportInterval))
 	r = r.Clone(core.SetReadQuery(readQuery))
-	filledNum := utils.DefaultAotSize
-	if len(filledNums) > 0 {
-		filledNum = filledNums[0]
-	}
 
 	mc.PutRegion(r)
-	var items []*statistics.HotPeerStat
-	for range filledNum {
-		items = mc.CheckRegionRead(r)
-		for _, item := range items {
-			mc.Update(item, utils.Read)
-		}
-	}
-	return items
+	return mc.fillRegionHotStats(r, utils.Read, filledNums, mc.CheckRegionRead)
 }
 
 // AddRegionWithPeerReadInfo adds region with specified peer read info.
@@ -536,20 +525,9 @@ func (mc *Cluster) AddRegionLeaderWithReadInfo(
 	r = r.Clone(core.SetReadKeys(readKeys))
 	r = r.Clone(core.SetReadQuery(readQuery))
 	r = r.Clone(core.SetReportInterval(0, reportInterval))
-	filledNum := utils.DefaultAotSize
-	if len(filledNums) > 0 {
-		filledNum = filledNums[0]
-	}
 
 	mc.PutRegion(r)
-	var items []*statistics.HotPeerStat
-	for range filledNum {
-		items = mc.CheckRegionLeaderRead(r)
-		for _, item := range items {
-			mc.Update(item, utils.Read)
-		}
-	}
-	return items
+	return mc.fillRegionHotStats(r, utils.Read, filledNums, mc.CheckRegionLeaderRead)
 }
 
 // AddLeaderRegionWithWriteInfo adds region with specified leader and peers write info.
@@ -564,19 +542,22 @@ func (mc *Cluster) AddLeaderRegionWithWriteInfo(
 	r = r.Clone(core.SetReportInterval(0, reportInterval))
 	r = r.Clone(core.SetWrittenQuery(writtenQuery))
 
+	return mc.fillRegionHotStats(r, utils.Write, filledNums, mc.CheckRegionWrite)
+}
+
+func (mc *Cluster) fillRegionHotStats(region *core.RegionInfo, kind utils.RWType, filledNums []int, check func(*core.RegionInfo) []*statistics.HotPeerStat) []*statistics.HotPeerStat {
 	filledNum := utils.DefaultAotSize
 	if len(filledNums) > 0 {
 		filledNum = filledNums[0]
 	}
-
 	var items []*statistics.HotPeerStat
 	for range filledNum {
-		items = mc.CheckRegionWrite(r)
+		items = check(region)
 		for _, item := range items {
-			mc.Update(item, utils.Write)
+			mc.Update(item, kind)
 		}
 	}
-	mc.PutRegion(r)
+	mc.PutRegion(region)
 	return items
 }
 
