@@ -91,6 +91,9 @@ func (t *regionSizeTree) stop() {
 }
 
 func (t *regionSizeTree) notify(regionIDs ...uint64) {
+	if len(regionIDs) == 0 {
+		return
+	}
 	t.pendingMu.Lock()
 	for _, regionID := range regionIDs {
 		if _, ok := t.pending[regionID]; ok {
@@ -176,11 +179,11 @@ func (t *regionSizeTree) drain() {
 		if reset {
 			t.reset()
 		}
-		if !t.reconcilePending(pending) {
-			t.finishPending()
+		ok := t.reconcilePending(pending)
+		t.finishPending()
+		if !ok {
 			continue
 		}
-		t.finishPending()
 		if reset {
 			t.markReadyIfCurrent()
 		}
@@ -356,19 +359,25 @@ func (t *regionSizeTree) findLocked(item *regionSizeItem) *regionSizeItem {
 }
 
 func (t *regionSizeTree) overlapsLocked(item *regionSizeItem) []*regionSizeItem {
-	start := t.findLocked(item)
-	if start == nil {
-		start = item
-	}
 	var overlaps []*regionSizeItem
-	t.tree.AscendGreaterOrEqual(start, func(current *regionSizeItem) bool {
-		if len(item.endKey) > 0 && bytes.Compare(item.endKey, current.startKey) <= 0 {
-			return false
-		}
+	t.scanRangeLocked(item.startKey, item.endKey, func(current *regionSizeItem) {
 		overlaps = append(overlaps, current)
-		return true
 	})
 	return overlaps
+}
+
+func (t *regionSizeTree) scanRangeLocked(startKey, endKey []byte, visit func(*regionSizeItem)) {
+	start := &regionSizeItem{startKey: startKey}
+	if prev := t.findLocked(start); prev != nil {
+		start = prev
+	}
+	t.tree.AscendGreaterOrEqual(start, func(current *regionSizeItem) bool {
+		if len(endKey) > 0 && bytes.Compare(current.startKey, endKey) >= 0 {
+			return false
+		}
+		visit(current)
+		return true
+	})
 }
 
 func (t *regionSizeTree) reset() {
@@ -393,17 +402,8 @@ func (t *regionSizeTree) getRegionSizeByRange(startKey, endKey []byte) (int64, b
 
 func (t *regionSizeTree) getRegionSizeByRangeLocked(startKey, endKey []byte) int64 {
 	var size int64
-	start := &regionSizeItem{startKey: startKey}
-	startItem := t.findLocked(start)
-	if startItem == nil {
-		startItem = start
-	}
-	t.tree.AscendGreaterOrEqual(startItem, func(item *regionSizeItem) bool {
-		if len(endKey) > 0 && bytes.Compare(item.startKey, endKey) >= 0 {
-			return false
-		}
+	t.scanRangeLocked(startKey, endKey, func(item *regionSizeItem) {
 		size += item.size
-		return true
 	})
 	return size
 }

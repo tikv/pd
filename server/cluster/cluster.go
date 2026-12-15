@@ -2219,12 +2219,6 @@ type regionSizeCache struct {
 	sizes  map[regionSizeCacheKey]regionSizeCacheValue
 }
 
-func newRegionSizeCache(loader func(startKey, endKey []byte) int64) regionSizeCache {
-	return newRegionSizeCacheWithResult(func(startKey, endKey []byte) regionSizeCacheValue {
-		return regionSizeCacheValue{size: loader(startKey, endKey), available: true}
-	})
-}
-
 func newRegionSizeCacheWithResult(
 	loader func(startKey, endKey []byte) regionSizeCacheValue,
 ) regionSizeCache {
@@ -2404,29 +2398,25 @@ func (c *RaftCluster) getThreshold(
 	}
 
 	keys := c.ruleManager.GetSplitKeys(kr.StartKey, kr.EndKey)
-	if len(keys) == 0 {
-		storeSize, available := c.calculateRange(stores, store, kr.StartKey, kr.EndKey, regionSizes)
-		return storeSize * 0.9, available
-	}
-
 	storeSize := 0.0
 	startKey := kr.StartKey
 	for _, key := range keys {
-		endKey := key
-		rangeSize, available := c.calculateRange(stores, store, startKey, endKey, regionSizes)
+		rangeSize, available := c.calculateRange(stores, store, startKey, key, regionSizes)
 		if !available {
 			return 0, false
 		}
 		storeSize += rangeSize
-		startKey = endKey
+		startKey = key
 	}
-	// the range from the last split key to the last key
+	// Calculate the remaining range after processing any split keys.
 	rangeSize, available := c.calculateRange(stores, store, startKey, kr.EndKey, regionSizes)
 	if !available {
 		return 0, false
 	}
 	storeSize += rangeSize
-	log.Debug("threshold calculation time", zap.Duration("cost", time.Since(start)))
+	if len(keys) > 0 {
+		log.Debug("threshold calculation time", zap.Duration("cost", time.Since(start)))
+	}
 	return storeSize * 0.9, true
 }
 

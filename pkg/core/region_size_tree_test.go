@@ -22,8 +22,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
-
-	"github.com/pingcap/kvproto/pkg/metapb"
 )
 
 func TestRegionSizeTreeMetrics(t *testing.T) {
@@ -135,106 +133,61 @@ func TestRegionSizeTreeRebuildsAndScansInBatches(t *testing.T) {
 	})
 }
 
-func TestRegionSizeTreeResetInvalidatesLockedQuery(t *testing.T) {
-	re := require.New(t)
-	regions := NewRegionsInfo()
-	regions.PutRegion(newRegionSizeTreeTestRegion(1, "a", "z", 1, 10))
-	tree := startRegionSizeTreeForTest(t, regions)
+func TestRegionSizeTreeRebuildInterruption(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		reset bool
+	}{
+		{name: "cancel"},
+		{name: "reset", reset: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			regions := NewRegionsInfo()
+			regionCount := ScanRegionLimit + 1
+			populateContiguousRegionsForTest(regions, regionCount)
+			tree := newStoppedRegionSizeTreeForTest(t, regions)
 
-	// Model a query that has acquired the size-tree read lock and passed its
-	// initial readiness check. Reset invalidates the result immediately, but the
-	// worker cannot clear the tree until the query releases its read lock.
-	tree.mu.RLock()
-	re.True(tree.isReady())
-	resetDone := make(chan struct{})
-	go func() {
-		regions.ResetRegionCache()
-		close(resetDone)
-	}()
-	re.Eventually(func() bool { return !tree.isReady() }, 5*time.Second, 10*time.Millisecond)
-	re.Equal(int64(10), tree.getRegionSizeByRangeLocked([]byte("a"), []byte("z")))
-	re.False(tree.isReady())
-	tree.mu.RUnlock()
-	<-resetDone
-}
+			rebuildDone := make(chan bool, 1)
+			defer func() {
+				tree.cancel()
+				<-rebuildDone
+			}()
+			var rootLockCount int64
+			withRegionSizeTreeReadLock(tree, func() {
+				regions.t.lockCount.Store(0)
+				go func() {
+					defer close(rebuildDone)
+					rebuildDone <- tree.rebuild()
+				}()
+				require.Eventually(t, func() bool {
+					return regions.t.lockCount.Load() > 0
+				}, 5*time.Second, 10*time.Millisecond)
 
-func TestRegionSizeTreeCanceledRebuildIsNeverReady(t *testing.T) {
-	regions := NewRegionsInfo()
-	regionCount := ScanRegionLimit + 1
-	for i := range regionCount {
-		endKey := fmt.Sprintf("%04d", i+1)
-		if i == regionCount-1 {
-			endKey = ""
-		}
-		regions.PutRegion(newRegionSizeTreeTestRegion(
-			uint64(i+1), fmt.Sprintf("%04d", i), endKey, 1, 1,
-		))
+				// Interrupt while the first batch cannot acquire the size-tree
+				// write lock. Even if that batch is applied, it is incomplete.
+				if test.reset {
+					regions.ResetRegionCache()
+					regions.PutRegion(newRegionSizeTreeTestRegion(uint64(regionCount+1), "a", "z", 2, 40))
+					require.False(t, tree.isReady())
+				} else {
+					tree.cancel()
+				}
+				rootLockCount = regions.t.lockCount.Load()
+			})
+
+			require.False(t, <-rebuildDone)
+			require.Equal(t, rootLockCount, regions.t.lockCount.Load())
+			tree.markReadyIfCurrent()
+			require.False(t, tree.isReady())
+			require.Less(t, regionSizeTreeLengthForTest(tree), regionCount)
+
+			if test.reset {
+				tree.drain()
+				require.Equal(t, int64(40), getRegionSizeFromReadyTree(t, regions, nil, nil))
+				require.Equal(t, 1, regionSizeTreeLengthForTest(tree))
+			}
+		})
 	}
-
-	tree := newRegionSizeTree(context.Background(), regions)
-	tree.reset()
-	tree.mu.RLock()
-	regions.t.lockCount.Store(0)
-	rebuildDone := make(chan bool, 1)
-	go func() {
-		rebuildDone <- tree.rebuild()
-	}()
-	require.Eventually(t, func() bool {
-		return regions.t.lockCount.Load() > 0
-	}, 5*time.Second, 10*time.Millisecond)
-
-	// Cancel while the first batch is blocked on the size-tree lock. The first
-	// batch may be applied after the lock is released, but it must not be
-	// published as a complete index.
-	tree.cancel()
-	tree.mu.RUnlock()
-	require.False(t, <-rebuildDone)
-	tree.markReadyIfCurrent()
-	require.False(t, tree.isReady())
-	require.Less(t, regionSizeTreeLengthForTest(tree), regionCount)
-}
-
-func TestRegionSizeTreeResetDuringRebuildPublishesResetState(t *testing.T) {
-	regions := NewRegionsInfo()
-	regionCount := ScanRegionLimit + 1
-	for i := range regionCount {
-		endKey := fmt.Sprintf("%04d", i+1)
-		if i == regionCount-1 {
-			endKey = ""
-		}
-		regions.PutRegion(newRegionSizeTreeTestRegion(
-			uint64(i+1), fmt.Sprintf("%04d", i), endKey, 1, 1,
-		))
-	}
-	tree := newRegionSizeTree(context.Background(), regions)
-	regions.sizeTree.Store(tree)
-	t.Cleanup(regions.StopRegionSizeTree)
-
-	tree.reset()
-	tree.mu.RLock()
-	regions.t.lockCount.Store(0)
-	rebuildDone := make(chan bool, 1)
-	go func() {
-		rebuildDone <- tree.rebuild()
-	}()
-	require.Eventually(t, func() bool {
-		return regions.t.lockCount.Load() > 0
-	}, 5*time.Second, 10*time.Millisecond)
-
-	regions.ResetRegionCache()
-	regions.PutRegion(newRegionSizeTreeTestRegion(uint64(regionCount+1), "a", "z", 2, 40))
-	require.False(t, tree.isReady())
-	rootLockCount := regions.t.lockCount.Load()
-	tree.mu.RUnlock()
-	require.False(t, <-rebuildDone)
-	require.Equal(t, rootLockCount, regions.t.lockCount.Load())
-	require.Less(t, regionSizeTreeLengthForTest(tree), regionCount)
-	tree.markReadyIfCurrent()
-	require.False(t, tree.isReady())
-
-	tree.drain()
-	require.Equal(t, int64(40), getRegionSizeFromReadyTree(t, regions, nil, nil))
-	require.Equal(t, 1, regionSizeTreeLengthForTest(tree))
 }
 
 func TestRegionSizeTreePendingReconcileCanBeInterrupted(t *testing.T) {
@@ -270,29 +223,25 @@ func TestRegionSizeTreePendingReconcileCanBeInterrupted(t *testing.T) {
 			}
 
 			tree := newRegionSizeTree(context.Background(), regions)
-			defer tree.cancel()
-			tree.mu.RLock()
-			regions.t.lockCount.Store(0)
 			reconcileDone := make(chan bool, 1)
-			go func() {
-				reconcileDone <- tree.reconcilePending(pending)
-			}()
-
-			deadline := time.Now().Add(5 * time.Second)
-			for regions.t.lockCount.Load() == 0 && time.Now().Before(deadline) {
-				time.Sleep(10 * time.Millisecond)
-			}
-			if regions.t.lockCount.Load() == 0 {
+			defer func() {
 				tree.cancel()
-				tree.mu.RUnlock()
 				<-reconcileDone
-				t.Fatal("pending reconciliation did not start")
-			}
+			}()
+			withRegionSizeTreeReadLock(tree, func() {
+				regions.t.lockCount.Store(0)
+				go func() {
+					defer close(reconcileDone)
+					reconcileDone <- tree.reconcilePending(pending)
+				}()
+				require.Eventually(t, func() bool {
+					return regions.t.lockCount.Load() > 0
+				}, 5*time.Second, 10*time.Millisecond)
 
-			// The first group has loaded its root state and is blocked on the
-			// size-tree lock. Interrupt it before allowing that group to commit.
-			test.interrupt(tree)
-			tree.mu.RUnlock()
+				// Interrupt the first group before it can commit under the
+				// size-tree write lock.
+				test.interrupt(tree)
+			})
 			require.False(t, <-reconcileDone)
 			require.Equal(t, ScanRegionLimit, regionSizeTreeLengthForTest(tree))
 			require.Equal(t, int64((ScanRegionLimit+batchSearchSize-1)/batchSearchSize),
@@ -301,34 +250,75 @@ func TestRegionSizeTreePendingReconcileCanBeInterrupted(t *testing.T) {
 	}
 }
 
-func TestRegionSizeTreeQueryDoesNotBlockSubTreeUpdate(t *testing.T) {
-	re := require.New(t)
-	regions := NewRegionsInfo()
-	tree := startRegionSizeTreeForTest(t, regions)
-	region := newRegionSizeTreeTestRegion(1, "a", "z", 1, 10)
-	regions.PutRegion(region)
-	requireTotalRegionSizeEventually(t, regions, 10)
-
-	// Simulate a long range query. The synchronous root/subtree path must only
-	// enqueue the ID and must not wait for the size-tree writer lock.
-	tree.mu.RLock()
-	updated := newRegionSizeTreeTestRegion(1, "a", "z", 1, 20)
-	updateDone := make(chan struct{})
-	go func() {
-		regions.PutRegion(updated)
-		close(updateDone)
-	}()
-
-	completed := false
-	select {
-	case <-updateDone:
-		completed = true
-	case <-time.After(time.Second):
+func TestRegionSizeTreeReadLockIsolation(t *testing.T) {
+	requireCompletes := func(t *testing.T, operation func(), message string) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			operation()
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal(message)
+		}
 	}
-	tree.mu.RUnlock()
-	re.True(completed, "subtree update waited for the size-tree query")
-	re.Equal(int64(20), regions.GetRegionSizeByRange(nil, nil))
-	requireTotalRegionSizeEventually(t, regions, 20)
+
+	t.Run("put_region", func(t *testing.T) {
+		regions := NewRegionsInfo()
+		tree := startRegionSizeTreeForTest(t, regions)
+		regions.PutRegion(newRegionSizeTreeTestRegion(1, "a", "z", 1, 10))
+		requireTotalRegionSizeEventually(t, regions, 10)
+
+		// The synchronous root and subtree updates must finish while a
+		// long-running query holds the size-tree read lock.
+		withRegionSizeTreeReadLock(tree, func() {
+			requireCompletes(t, func() {
+				regions.PutRegion(newRegionSizeTreeTestRegion(1, "a", "z", 1, 20))
+			}, "subtree update waited for the size-tree query")
+			require.Equal(t, int64(20), regions.GetRegionSizeByRange(nil, nil))
+			require.Equal(t, int64(20), regions.GetStoreLeaderRegionSize(1))
+		})
+		requireTotalRegionSizeEventually(t, regions, 20)
+	})
+
+	t.Run("reset_and_post_reset_put", func(t *testing.T) {
+		regions := NewRegionsInfo()
+		regions.PutRegion(newRegionSizeTreeTestRegion(1, "a", "m", 1, 10))
+		regions.PutRegion(newRegionSizeTreeTestRegion(2, "m", "z", 1, 20))
+		tree := newStoppedRegionSizeTreeForTest(t, regions, 1, 2)
+		tree.markReadyIfCurrent()
+		requireTotalRegionSizeEventually(t, regions, 30)
+
+		startKey, endKey := []byte("a"), []byte("z")
+		withRegionSizeTreeReadLock(tree, func() {
+			require.True(t, tree.isReady())
+			requireCompletes(t, regions.ResetRegionCache, "reset waited for the size-tree query")
+
+			// A query that passed its first readiness check can still read the
+			// old tree, but its final readiness check must reject that result.
+			require.False(t, tree.isReady())
+			require.Equal(t, int64(30), tree.getRegionSizeByRangeLocked(startKey, endKey))
+			require.False(t, tree.isReady())
+			// Let a second reader check readiness before the worker can queue
+			// for the write lock and prevent new readers from entering.
+			var ready bool
+			requireCompletes(t, func() {
+				_, ready = regions.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
+			}, "query waited for the size-tree worker")
+			require.False(t, ready)
+
+			tree.start()
+			requireCompletes(t, func() {
+				regions.PutRegion(newRegionSizeTreeTestRegion(3, "a", "z", 2, 40))
+			}, "post-reset update waited for the size-tree query")
+		})
+		require.Eventually(t, func() bool {
+			size, ready := regions.GetRegionSizeByRangeFromSizeTree(nil, nil)
+			return regionSizeTreeLengthForTest(tree) == 1 && ready && size == 40
+		}, 5*time.Second, 10*time.Millisecond)
+	})
 }
 
 func TestRegionSizeTreeSplitMerge(t *testing.T) {
@@ -366,58 +356,6 @@ func TestRegionSizeTreeSplitMerge(t *testing.T) {
 
 		regions.StopRegionSizeTree()
 	}
-}
-
-func TestRegionSizeTreeDelayedChildNotificationsDoNotRemoveMergedRegion(t *testing.T) {
-	re := require.New(t)
-	regions := NewRegionsInfo()
-	merged := newRegionSizeTreeTestRegion(3, "a", "z", 3, 120)
-	regions.PutRegion(merged)
-
-	// Keep the worker stopped so both delayed child notifications are present
-	// before reconciliation reloads their latest root state.
-	tree := newRegionSizeTree(context.Background(), regions)
-	tree.reconcileIDs([]uint64{merged.GetID()})
-	regions.sizeTree.Store(tree)
-	t.Cleanup(regions.StopRegionSizeTree)
-
-	tree.notify(1, 2)
-	tree.pendingMu.Lock()
-	pendingCount := len(tree.pending)
-	tree.pendingMu.Unlock()
-	re.Equal(2, pendingCount)
-	tree.drain()
-
-	re.Equal(1, regionSizeTreeLengthForTest(tree))
-	re.Equal(int64(120), regionSizeTreeSizeForTest(tree))
-}
-
-func TestRegionSizeTreeCoalescesRemoveAndSameIDReplacement(t *testing.T) {
-	re := require.New(t)
-	regions := NewRegionsInfo()
-	original := newRegionSizeTreeTestRegion(1, "a", "z", 1, 10)
-	regions.PutRegion(original)
-
-	// Keep the worker stopped so remove and replacement deterministically
-	// coalesce into one pending ID before the latest root state is loaded.
-	tree := newRegionSizeTree(context.Background(), regions)
-	tree.reconcileIDs([]uint64{original.GetID()})
-	regions.sizeTree.Store(tree)
-	t.Cleanup(regions.StopRegionSizeTree)
-
-	regions.RemoveRegionIfExist(original.GetID())
-	replacement := newRegionSizeTreeTestRegion(1, "a", "z", 2, 40)
-	regions.PutRegion(replacement)
-	tree.pendingMu.Lock()
-	pendingCount := len(tree.pending)
-	_, pending := tree.pending[replacement.GetID()]
-	tree.pendingMu.Unlock()
-	re.Equal(1, pendingCount)
-	re.True(pending)
-	tree.drain()
-
-	re.Equal(1, regionSizeTreeLengthForTest(tree))
-	re.Equal(int64(40), regionSizeTreeSizeForTest(tree))
 }
 
 func TestRegionSizeTreeRemoveStaleRegionAfterSplit(t *testing.T) {
@@ -465,7 +403,47 @@ func TestRegionSizeTreeRemoveStaleRegionAfterSplit(t *testing.T) {
 	re.Equal(int64(60), getRegionSizeFromReadyTree(t, regions, m, z))
 }
 
-func TestRegionSizeTreeConvergesAfterCoalescedOverlapReplacementRemoval(t *testing.T) {
+func TestRegionSizeTreePendingCoalescing(t *testing.T) {
+	t.Run("delayed_merge_children", func(t *testing.T) {
+		re := require.New(t)
+		regions := NewRegionsInfo()
+		merged := newRegionSizeTreeTestRegion(3, "a", "z", 3, 120)
+		regions.PutRegion(merged)
+		tree := newStoppedRegionSizeTreeForTest(t, regions, merged.GetID())
+
+		tree.notify(1, 2)
+		tree.pendingMu.Lock()
+		pendingCount := len(tree.pending)
+		tree.pendingMu.Unlock()
+		re.Equal(2, pendingCount)
+		tree.drain()
+
+		re.Equal(1, regionSizeTreeLengthForTest(tree))
+		re.Equal(int64(120), regionSizeTreeSizeForTest(tree))
+	})
+
+	t.Run("remove_and_same_id_replace", func(t *testing.T) {
+		re := require.New(t)
+		regions := NewRegionsInfo()
+		original := newRegionSizeTreeTestRegion(1, "a", "z", 1, 10)
+		regions.PutRegion(original)
+		tree := newStoppedRegionSizeTreeForTest(t, regions, original.GetID())
+
+		regions.RemoveRegionIfExist(original.GetID())
+		replacement := newRegionSizeTreeTestRegion(1, "a", "z", 2, 40)
+		regions.PutRegion(replacement)
+		tree.pendingMu.Lock()
+		pendingCount := len(tree.pending)
+		_, pending := tree.pending[replacement.GetID()]
+		tree.pendingMu.Unlock()
+		re.Equal(1, pendingCount)
+		re.True(pending)
+		tree.drain()
+
+		re.Equal(1, regionSizeTreeLengthForTest(tree))
+		re.Equal(int64(40), regionSizeTreeSizeForTest(tree))
+	})
+
 	tests := []struct {
 		name      string
 		putRegion func(*RegionsInfo, *RegionInfo) ([]*RegionInfo, error)
@@ -503,14 +481,7 @@ func TestRegionSizeTreeConvergesAfterCoalescedOverlapReplacementRemoval(t *testi
 			regions := NewRegionsInfo()
 			original := newRegionSizeTreeTestRegion(1, "a", "z", 1, 10)
 			regions.PutRegion(original)
-
-			// Install a populated index without starting its worker so the replace
-			// and remove notifications deterministically coalesce before loading
-			// the latest root state.
-			tree := newRegionSizeTree(context.Background(), regions)
-			tree.reconcileIDs([]uint64{original.GetID()})
-			regions.sizeTree.Store(tree)
-			t.Cleanup(regions.StopRegionSizeTree)
+			tree := newStoppedRegionSizeTreeForTest(t, regions, original.GetID())
 
 			replacement := newRegionSizeTreeTestRegion(2, "a", "z", 2, 20)
 			overlaps, err := test.putRegion(regions, replacement)
@@ -528,47 +499,31 @@ func TestRegionSizeTreeConvergesAfterCoalescedOverlapReplacementRemoval(t *testi
 	}
 }
 
-func TestRegionSizeTreeResetDoesNotBlockRootOrSubTree(t *testing.T) {
-	re := require.New(t)
-	regions := NewRegionsInfo()
-	tree := startRegionSizeTreeForTest(t, regions)
-	regions.PutRegion(newRegionSizeTreeTestRegion(1, "a", "m", 1, 10))
-	regions.PutRegion(newRegionSizeTreeTestRegion(2, "m", "z", 1, 20))
-	requireTotalRegionSizeEventually(t, regions, 30)
+func populateContiguousRegionsForTest(regions *RegionsInfo, regionCount int) {
+	for i := range regionCount {
+		endKey := fmt.Sprintf("%04d", i+1)
+		if i == regionCount-1 {
+			endKey = ""
+		}
+		regions.PutRegion(newRegionSizeTreeTestRegion(
+			uint64(i+1), fmt.Sprintf("%04d", i), endKey, 1, 1,
+		))
+	}
+}
 
+// Install an index without starting its worker so notifications can accumulate.
+func newStoppedRegionSizeTreeForTest(t *testing.T, regions *RegionsInfo, initialIDs ...uint64) *regionSizeTree {
+	tree := newRegionSizeTree(t.Context(), regions)
+	tree.reconcileIDs(initialIDs)
+	regions.sizeTree.Store(tree)
+	t.Cleanup(regions.StopRegionSizeTree)
+	return tree
+}
+
+func withRegionSizeTreeReadLock(tree *regionSizeTree, run func()) {
 	tree.mu.RLock()
-	resetDone := make(chan struct{})
-	go func() {
-		regions.ResetRegionCache()
-		close(resetDone)
-	}()
-	resetCompleted := false
-	select {
-	case <-resetDone:
-		resetCompleted = true
-	case <-time.After(time.Second):
-	}
-
-	newRegion := newRegionSizeTreeTestRegion(3, "a", "z", 2, 40)
-	updateDone := make(chan struct{})
-	go func() {
-		regions.PutRegion(newRegion)
-		close(updateDone)
-	}()
-	updateCompleted := false
-	select {
-	case <-updateDone:
-		updateCompleted = true
-	case <-time.After(time.Second):
-	}
-	tree.mu.RUnlock()
-
-	re.True(resetCompleted, "reset waited for the size-tree query")
-	re.True(updateCompleted, "post-reset update waited for the size-tree query")
-	require.Eventually(t, func() bool {
-		size, ready := regions.GetRegionSizeByRangeFromSizeTree(nil, nil)
-		return regionSizeTreeLengthForTest(tree) == 1 && ready && size == 40
-	}, 5*time.Second, 10*time.Millisecond)
+	defer tree.mu.RUnlock()
+	run()
 }
 
 func startRegionSizeTreeForTest(t *testing.T, regions *RegionsInfo) *regionSizeTree {
@@ -610,13 +565,5 @@ func regionSizeTreeSizeForTest(tree *regionSizeTree) int64 {
 }
 
 func newRegionSizeTreeTestRegion(id uint64, startKey, endKey string, version uint64, size int64) *RegionInfo {
-	return NewRegionInfo(&metapb.Region{
-		Id:       id,
-		StartKey: []byte(startKey),
-		EndKey:   []byte(endKey),
-		RegionEpoch: &metapb.RegionEpoch{
-			Version: version,
-			ConfVer: 2,
-		},
-	}, nil, SetApproximateSize(size))
+	return NewTestRegionInfo(id, 1, []byte(startKey), []byte(endKey), SetApproximateSize(size), SetRegionVersion(version))
 }

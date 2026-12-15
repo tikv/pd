@@ -2846,6 +2846,12 @@ func TestCalculateStoreSize1(t *testing.T) {
 	re.Equal(2250.0, threshold)
 }
 
+func newRegionSizeCache(loader func(startKey, endKey []byte) int64) regionSizeCache {
+	return newRegionSizeCacheWithResult(func(startKey, endKey []byte) regionSizeCacheValue {
+		return regionSizeCacheValue{size: loader(startKey, endKey), available: true}
+	})
+}
+
 func TestRegionSizeCacheAcrossStoresAndRules(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
@@ -2978,18 +2984,12 @@ func TestPreparingRegionSizeUsesRegionSizeTree(t *testing.T) {
 	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
 	cluster.SetServiceIndependent(mcsconstant.SchedulingServiceName)
 	t.Cleanup(cluster.StopRegionSizeTree)
-	peer := &metapb.Peer{Id: 1, StoreId: 1}
-	region := core.NewRegionInfo(&metapb.Region{
-		Id:       1,
-		StartKey: []byte("a"),
-		EndKey:   []byte("z"),
-		Peers:    []*metapb.Peer{peer},
-	}, peer, core.SetApproximateSize(10))
+	startKey, endKey := []byte("a"), []byte("z")
+	region := core.NewTestRegionInfo(1, 1, startKey, endKey, core.SetApproximateSize(10))
 	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
 	result := cluster.getPreparingRegionSize(nil, nil)
 	re.Equal(int64(10), result.size)
 	re.True(result.available)
-	startKey, endKey := []byte("a"), []byte("z")
 	_, ready := cluster.GetRegionSizeByRangeFromSizeTree(startKey, endKey)
 	re.False(ready)
 
@@ -3056,15 +3056,12 @@ func TestCheckStoresDefersPreparingWhenRegionSizeTreeIsUnavailable(t *testing.T)
 		))
 	}
 
+	regionStoreID := stores[len(stores)-1].GetID()
 	for i := range core.InitClusterRegionThreshold {
-		peer := &metapb.Peer{Id: uint64(i + 1), StoreId: stores[len(stores)-1].GetID()}
-		region := core.NewRegionInfo(&metapb.Region{
-			Id:       uint64(i + 1),
-			StartKey: []byte(fmt.Sprintf("%04d", i)),
-			EndKey:   []byte(fmt.Sprintf("%04d", i+1)),
-			Peers:    []*metapb.Peer{peer},
-		}, peer, core.SetApproximateSize(3))
-		cluster.PutRegion(region)
+		startKey, endKey := fmt.Sprintf("%04d", i), fmt.Sprintf("%04d", i+1)
+		cluster.PutRegion(core.NewTestRegionInfo(
+			uint64(i+1), regionStoreID, []byte(startKey), []byte(endKey), core.SetApproximateSize(3),
+		))
 	}
 
 	indexCtx, stopIndex := context.WithCancel(ctx)
@@ -3161,15 +3158,13 @@ func (s *failingSaveStoreMetaStorage) SaveStoreMeta(*metapb.Store) error {
 }
 
 func TestClusterMetricsCollectRegionSizeTreeInIndependentSchedulingMode(t *testing.T) {
-	ctx := t.Context()
-
 	cluster := &RaftCluster{BasicCluster: core.NewBasicCluster()}
 	cluster.PutRegion(core.NewRegionInfo(&metapb.Region{
 		Id:       1,
 		StartKey: []byte("a"),
 		EndKey:   []byte("z"),
 	}, nil, core.SetApproximateSize(10)))
-	cluster.StartRegionSizeTree(ctx)
+	cluster.StartRegionSizeTree(t.Context())
 	t.Cleanup(cluster.StopRegionSizeTree)
 	require.Eventually(t, func() bool {
 		_, ready := cluster.GetRegionSizeByRangeFromSizeTree([]byte("a"), []byte("z"))

@@ -1224,11 +1224,7 @@ func (r *RegionsInfo) notifyRegionSizeTreeIfChanged(
 		}
 		return
 	}
-	capacity := len(overlaps)
-	if sizeChanged {
-		capacity++
-	}
-	regionIDs := make([]uint64, 0, capacity)
+	regionIDs := make([]uint64, 0, len(overlaps)+1)
 	if sizeChanged {
 		regionIDs = append(regionIDs, region.GetID())
 	}
