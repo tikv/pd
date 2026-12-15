@@ -19,12 +19,14 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
@@ -50,7 +52,7 @@ class NativeCaptureTests(unittest.TestCase):
             output = io.StringIO()
             with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(root / "artifacts")}), contextlib.redirect_stdout(output):
                 result = SHARD.run_native_tests([sys.executable, str(replay)], root / "client", dict(os.environ))
-            self.assertEqual(result, (7, []))
+            self.assertEqual(result, 7)
             self.assertEqual(output.getvalue(), "--- FAIL: TestA/leaf (1s)\nFAIL github.com/tikv/pd/client/a\n")
             self.assertEqual((root / "artifacts/client.jsonl").read_bytes(), raw)
             status = json.loads((root / "artifacts/client.status.json").read_text())
@@ -63,14 +65,14 @@ class NativeCaptureTests(unittest.TestCase):
             self.assertIsNone(capture.stream)
 
     def test_cap_is_visible_and_incomplete(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": directory}), contextlib.redirect_stderr(io.StringIO()) as warning:
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": directory}), patch.object(SHARD.os, "write") as warning:
             with SHARD.NativeJSONCapture("tools", limit=1) as capture:
                 capture.write("more than cap\n")
                 capture.test_exit = 0
             status = json.loads((Path(directory) / "tools.status.json").read_text())
             self.assertEqual(status["state"], "incomplete")
             self.assertEqual(status["test_exit"], 0)
-            self.assertIn("WARNING", warning.getvalue())
+            warning.assert_called_once_with(2, b"WARNING: incomplete native Go JSON: capture write failed: per-module capture limit exceeded\n")
 
     def test_early_exception_stays_incomplete(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": directory}):
@@ -91,14 +93,16 @@ class NativeCaptureTests(unittest.TestCase):
             self.assertEqual(json.loads(path.with_name("client.status.json").read_text())["state"], "incomplete")
 
     def test_open_failure_never_replaces_test_status(self):
-        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()) as warning:
+        with tempfile.TemporaryDirectory() as directory, patch.object(SHARD.os, "write") as warning:
             path = Path(directory) / "not-a-directory"
             path.write_text("file")
             with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(path)}), SHARD.NativeJSONCapture("client") as capture:
                 capture.write("raw")
                 capture.test_exit = 7
             self.assertEqual(capture.test_exit, 7)
-            self.assertIn("incomplete", warning.getvalue())
+            warning.assert_called_once()
+            self.assertEqual(warning.call_args[0][0], 2)
+            self.assertIn(b"incomplete", warning.call_args[0][1])
 
     def test_disk_write_and_close_errors_are_incomplete(self):
         class BrokenFile:
@@ -127,7 +131,7 @@ class NativeCaptureTests(unittest.TestCase):
             self.assertEqual(status["state"], "incomplete")
             self.assertIn("close failed", status["error"])
 
-    def test_cached_skipped_passed_results_keep_original_timings(self):
+    def test_cached_skipped_passed_results_keep_original_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "tools").mkdir()
@@ -135,10 +139,164 @@ class NativeCaptureTests(unittest.TestCase):
             events = [{"Action": "pass", "Package": "github.com/tikv/pd/tools/a", "Test": "TestA", "Elapsed": 1}, {"Action": "skip", "Package": "github.com/tikv/pd/tools/a", "Test": "TestSkip"}, {"Action": "output", "Package": "github.com/tikv/pd/tools/a", "Output": "ok github.com/tikv/pd/tools/a (cached)\n"}]
             replay.write_text("import sys\nfor line in " + repr([json.dumps(event) + "\n" for event in events]) + ": sys.stdout.write(line)\n")
             with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(root / "artifacts")}), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(SHARD.run_native_tests([sys.executable, str(replay)], root / "tools", dict(os.environ)), (0, []))
+                self.assertEqual(SHARD.run_native_tests([sys.executable, str(replay)], root / "tools", dict(os.environ)), 0)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX pipes and file-size limits")
+    def test_broken_stderr_never_prevents_native_tests_or_changes_exit(self):
+        script = '''import importlib.util, os, pathlib, resource, signal, sys
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location("native_go_test", sys.argv[1])
+shard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(shard)
+stage, stderr_mode, directory, replay = sys.argv[2:]
+class ArtifactFile:
+    def write(self, raw):
+        if stage == "write":
+            raise OSError("artifact write failed")
+    def close(self):
+        if stage == "close":
+            raise OSError("artifact close failed")
+def artifact_open(*args, **kwargs):
+    if stage == "open":
+        raise OSError("artifact open failed")
+    return ArtifactFile()
+if stderr_mode == "full":
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1, 1))
+with patch.object(shard, "open", side_effect=artifact_open, create=True):
+    result = shard.run_native_tests([sys.executable, replay], pathlib.Path(directory), dict(os.environ))
+raise SystemExit(result)
+'''
+        for stage in ("open", "write", "close"):
+            for stderr_mode in ("pipe", "full"):
+                for code in (0, 7):
+                    with self.subTest(stage=stage, stderr=stderr_mode, test_exit=code), tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory)
+                        (root / "client").mkdir()
+                        replay = root / "replay.py"
+                        marker = root / "started"
+                        replay.write_text("from pathlib import Path\nPath(" + repr(str(marker)) + ").write_text('1')\nprint('{\"Action\":\"pass\",\"Package\":\"example/client\"}')\nraise SystemExit(" + str(code) + ")\n")
+                        environment = dict(os.environ, PD_NATIVE_JSON_DIR=str(root / "artifacts"))
+                        if stderr_mode == "pipe":
+                            reader, writer = os.pipe()
+                            os.close(reader)
+                            stderr = os.fdopen(writer, "wb")
+                        else:
+                            stderr = tempfile.TemporaryFile()
+                        with stderr:
+                            result = subprocess.run([sys.executable, "-c", script, str(Path(SHARD.__file__)), stage, stderr_mode, str(root / "client"), str(replay)], env=environment, stdout=subprocess.PIPE, stderr=stderr, timeout=10)
+                        self.assertTrue(marker.exists(), "artifact warning prevented test startup")
+                        self.assertEqual(result.returncode, code, "artifact warning replaced the test result")
+
+    def test_output_buffer_is_bounded_after_capture_failure(self):
+        class Sink:
+            def write(self, message):
+                return len(message)
+            def flush(self):
+                pass
+        for capture_mode in ("complete", "capped", "open-error"):
+            with self.subTest(capture=capture_mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                module = root / "client"
+                module.mkdir()
+                capture_dir = root / "capture"
+                if capture_mode == "open-error":
+                    capture_dir.write_text("not a directory")
+                original_capture = SHARD.NativeJSONCapture
+                def capture(module):
+                    return original_capture(module, limit=1 if capture_mode == "capped" else 128 << 20)
+                def lines():
+                    for index in range(4096):
+                        yield json.dumps({"Action": "output", "Package": "example/client", "Test": "Test" + str(index % 8), "Output": "x" * 1024 + "\n"}) + "\n"
+                    for index in range(8):
+                        yield json.dumps({"Action": "fail", "Package": "example/client", "Test": "Test" + str(index)}) + "\n"
+                with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(capture_dir)}), patch.object(SHARD, "NativeJSONCapture", side_effect=capture), patch.object(SHARD, "OUTPUT_LIMIT", 64 << 10, create=True), patch.object(SHARD.subprocess, "Popen") as popen, contextlib.redirect_stdout(Sink()), contextlib.redirect_stderr(io.StringIO()):
+                    process = popen.return_value.__enter__.return_value
+                    process.stdout = lines()
+                    process.wait.return_value = 7
+                    tracemalloc.start()
+                    try:
+                        SHARD.run_native_tests(["go", "test"], module, dict(os.environ))
+                        _, peak = tracemalloc.get_traced_memory()
+                    finally:
+                        tracemalloc.stop()
+                self.assertLess(peak, 1 << 20, "output kept growing after the buffer/capture limit")
+
+    def test_overflow_streams_every_diagnostic_once_before_test_finishes(self):
+        events = [
+            {"Action": "output", "Package": "example/a", "Test": "TestA", "Output": "first diagnostic\n"},
+            {"Action": "output", "Package": "example/b", "Test": "TestB", "Output": "second diagnostic\n"},
+            {"Action": "output", "Package": "example/a", "Test": "TestA", "Output": "third diagnostic\n"},
+        ]
+        output = io.StringIO()
+        def lines():
+            for event in events:
+                yield json.dumps(event) + "\n"
+            self.assertEqual(output.getvalue(), "first diagnostic\nsecond diagnostic\nthird diagnostic\n")
+            yield json.dumps({"Action": "fail", "Package": "example/a", "Test": "TestA"}) + "\n"
+            yield json.dumps({"Action": "pass", "Package": "example/b", "Test": "TestB"}) + "\n"
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True), patch.object(SHARD, "OUTPUT_LIMIT", 20, create=True), patch.object(SHARD.subprocess, "Popen") as popen, contextlib.redirect_stdout(output):
+            process = popen.return_value.__enter__.return_value
+            process.stdout = lines()
+            process.wait.return_value = 7
+            SHARD.run_native_tests(["go", "test"], Path(directory), dict(os.environ))
+        self.assertEqual(output.getvalue(), "first diagnostic\nsecond diagnostic\nthird diagnostic\n")
+
+    def test_signal_handlers_are_restored_on_normal_and_exceptional_exit(self):
+        handlers = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+        for launch_error in (False, True):
+            with self.subTest(launch_error=launch_error), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True), patch.object(SHARD.subprocess, "Popen") as popen:
+                if launch_error:
+                    popen.side_effect = OSError("cannot launch test")
+                    with self.assertRaises(OSError):
+                        SHARD.run_native_tests(["go", "test"], Path(directory), {})
+                else:
+                    process = popen.return_value.__enter__.return_value
+                    process.stdout = iter(())
+                    process.wait.return_value = 0
+                    self.assertEqual(SHARD.run_native_tests(["go", "test"], Path(directory), {}), 0)
+                self.assertEqual({number: signal.getsignal(number) for number in handlers}, handlers)
+
+    def test_native_json_is_utf8_even_with_an_ascii_locale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "client").mkdir()
+            replay = root / "replay.py"
+            raw = (json.dumps({"Action": "output", "Package": "example/client", "Output": "caf\u00e9 \u4e2d\u6587\n"}, ensure_ascii=False) + "\n").encode("utf-8")
+            replay.write_text("import sys\nsys.stdout.buffer.write(" + repr(raw) + ")\n")
+            environment = dict(os.environ, PD_NATIVE_JSON_DIR=str(root / "capture"), LC_ALL="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+            environment.pop("PYTHONIOENCODING", None)
+            result = subprocess.run([sys.executable, str(Path(SHARD.__file__)), "client", "--", sys.executable, str(replay)], cwd=root / "client", env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+            self.assertEqual(result.stdout.decode("utf-8"), "caf\u00e9 \u4e2d\u6587\n")
+            self.assertEqual((root / "capture/client.jsonl").read_bytes(), raw)
 
 
 class ReleaseMakefileTests(unittest.TestCase):
+    def test_handled_signals_still_mark_positive_child_exits_incomplete(self):
+        for signum, code in ((signal.SIGINT, 1), (signal.SIGTERM, 7), (signal.SIGINT, 0)):
+            with self.subTest(signal=signum, test_exit=code), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "client").mkdir()
+                child = root / "handled.py"
+                child.write_text("import json,signal,time\ndef stop(*args): raise SystemExit(" + str(code) + ")\nsignal.signal(signal.SIGINT,stop)\nsignal.signal(signal.SIGTERM,stop)\nprint(json.dumps({'Action':'output','Package':'example/client','Output':'ready\\n'}),flush=True)\ntime.sleep(10)\n")
+                environment = dict(os.environ, PD_NATIVE_JSON_DIR=str(root / "capture"))
+                with subprocess.Popen([sys.executable, str(Path(SHARD.__file__)), "client", "--", sys.executable, str(child)], cwd=root / "client", env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                    try:
+                        self.assertTrue(select.select([process.stdout], [], [], 5)[0], "child never became ready")
+                        self.assertEqual(process.stdout.readline(), b"ready\n")
+                        process.send_signal(signum)
+                        process.communicate(timeout=5)
+                        self.assertEqual(process.returncode, code)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.communicate()
+                status = json.loads((root / "capture/client.status.json").read_text())
+                self.assertEqual(status["state"], "incomplete")
+                self.assertEqual(status["test_exit"], code)
+
+
     def test_cli_forwards_catchable_signals_without_hiding_interruption(self):
         for signum in (signal.SIGTERM, signal.SIGINT):
             with self.subTest(signal=signum), tempfile.TemporaryDirectory() as temporary:

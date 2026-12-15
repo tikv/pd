@@ -16,10 +16,13 @@
 """Opt-in CI native Go JSON; PD_NATIVE_JSON_DIR is fresh per invocation.
 
 Default Makefile commands do not use this helper. JSON mode preserves their
-arguments and exit status and prints failed test/package output as the shard
-runner does. Captures are capped at 128 MiB per module, with explicit status.
+arguments and exit status and normally prints only failed test/package output.
+After 1 MiB of pending test output, flush and stream all output to keep memory
+bounded without discarding diagnostics. Captures are capped at 128 MiB per
+module, with explicit status.
 """
 import collections
+import io
 import json
 import os
 from pathlib import Path
@@ -27,6 +30,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+
+
+OUTPUT_LIMIT = 1 << 20
 
 
 class NativeJSONCapture:
@@ -44,19 +50,25 @@ class NativeJSONCapture:
         self.size = 0
         self.error = None
         self.test_exit = None
+        self.interrupted = None
 
     def fail(self, message):
         if self.error is None:
             self.error = message
-            print("WARNING: incomplete native Go JSON: " + message, file=sys.stderr, flush=True)
+            try:
+                # Failed buffered warnings can replace the test exit during shutdown.
+                os.write(2, ("WARNING: incomplete native Go JSON: " + message + "\n").encode("utf-8", "backslashreplace"))
+            except OSError:
+                pass
 
     def status(self):
         if not self.directory:
             return
         status = {
             "version": 1, "module": self.module,
-            "state": "complete" if self.test_exit is not None and self.test_exit >= 0 and not self.error else "incomplete",
-            "test_exit": self.test_exit, "bytes": self.size, "error": self.error,
+            "state": "complete" if self.test_exit is not None and self.test_exit >= 0 and not self.error and not self.interrupted else "incomplete",
+            "test_exit": self.test_exit, "bytes": self.size,
+            "error": self.error or ("interrupted by signal " + str(self.interrupted) if self.interrupted else None),
         }
         temporary = None
         try:
@@ -108,61 +120,72 @@ class NativeJSONCapture:
 
 
 def run_native_tests(command, directory, environment):
-    global native_process
-    timings = []
-    cached = set()
     output = collections.defaultdict(list)
+    buffered = 0
+    streaming = False
     command = [*command[:2], "-json", *command[2:]]
-    with NativeJSONCapture(directory.name) as capture, subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE, universal_newlines=True) as process:
-        native_process = process
-        for line in process.stdout:
-            capture.write(line)
+    with NativeJSONCapture(directory.name) as capture:
+        process = None
+
+        def forward_signal(signum, _frame):
+            capture.interrupted = signum
+            if process is None:
+                raise SystemExit(128 + signum)
             try:
-                event = json.loads(line)
-            except ValueError:
-                print(line, end="", flush=True)
-                continue
-            package, test = event.get("Package", ""), event.get("Test", "")
-            key = (package, test.split("/", 1)[0])
-            message = event.get("Output", "")
-            if message:
-                if test:
-                    output[key].append(message)
-                else:
-                    if "(cached)" in message:
-                        cached.add(package)
-                    print(message, end="", flush=True)
-            if test and "/" not in test and event.get("Action") in ("pass", "fail", "skip"):
-                if event["Action"] == "fail":
-                    print("".join(output[key]), end="", flush=True)
-                output.pop(key, None)
-                if event["Action"] == "pass":
-                    timings.append((event.get("Elapsed", 0), package, test))
-        returncode = process.wait()
-        capture.test_exit = returncode
-    if returncode:
+                process.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+        handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            for signum in handlers:
+                signal.signal(signum, forward_signal)
+            with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE, encoding="utf-8") as process:
+                for line in process.stdout:
+                    capture.write(line)
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        print(line, end="", flush=True)
+                        continue
+                    package, test = event.get("Package", ""), event.get("Test", "")
+                    key = (package, test.split("/", 1)[0])
+                    message = event.get("Output", "")
+                    if message:
+                        if test and not streaming:
+                            if buffered + len(message.encode("utf-8")) > OUTPUT_LIMIT:
+                                for messages in output.values():
+                                    print("".join(messages), end="", flush=True)
+                                output.clear()
+                                buffered = 0
+                                streaming = True
+                            else:
+                                output[key].append(message)
+                                buffered += len(message.encode("utf-8"))
+                        if not test or streaming:
+                            print(message, end="", flush=True)
+                    if test and "/" not in test and event.get("Action") in ("pass", "fail", "skip"):
+                        messages = output.pop(key, [])
+                        buffered -= sum(len(message.encode("utf-8")) for message in messages)
+                        if event["Action"] == "fail":
+                            print("".join(messages), end="", flush=True)
+                returncode = process.wait()
+                capture.test_exit = returncode
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+    if returncode or capture.interrupted:
         for messages in output.values():
             print("".join(messages), end="", flush=True)
-    return returncode, [timing for timing in timings if timing[1] not in cached]
-
-native_process = None
-
-
-def forward_signal(signum, _frame):
-    if native_process is None:
-        raise SystemExit(128 + signum)
-    try:
-        native_process.send_signal(signum)
-    except ProcessLookupError:
-        pass
+    return returncode
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, forward_signal)
-    signal.signal(signal.SIGINT, forward_signal)
+    # Go emits UTF-8 even when the host locale would make Python stdout ASCII.
+    sys.stdout = io.TextIOWrapper(sys.stdout.detach(), encoding="utf-8")
     if len(sys.argv) < 5 or sys.argv[1] not in ("client", "tools") or sys.argv[2] != "--":
         raise SystemExit("usage: native-go-test.py {client|tools} -- go test [args...]")
     if Path.cwd().name != sys.argv[1]:
         raise SystemExit("native Go test module does not match working directory")
-    code, _ = run_native_tests(sys.argv[3:], Path.cwd(), os.environ.copy())
+    code = run_native_tests(sys.argv[3:], Path.cwd(), os.environ.copy())
     raise SystemExit(code if code >= 0 else 128 - code)
