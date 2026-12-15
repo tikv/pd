@@ -1143,12 +1143,17 @@ func (l *RWLockStats) RUnlock() {
 	l.RWMutex.RUnlock()
 }
 
-// regionEntry keeps the locked tree view and its independently published frame
-// together. Only the root cache needs atomic publication; subtrees keep using
-// their existing lock.
-type regionEntry struct {
-	regionItem
-	current atomic.Pointer[RegionInfo]
+// regionEntry shares one frame between the locked tree and independent ID
+// readers. Writers publish atomically while holding t; ordinary tree reads
+// remain protected by t. Pointer access uses the same backing field in both views.
+type regionEntry struct{ regionItem }
+
+func (e *regionEntry) loadFrame() *RegionInfo {
+	return (*RegionInfo)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&e.RegionInfo))))
+}
+
+func (e *regionEntry) publishFrame(region *RegionInfo) {
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&e.RegionInfo)), unsafe.Pointer(region))
 }
 
 // RegionsInfo for export
@@ -1212,7 +1217,7 @@ func (r *RegionsInfo) LoadRegion(regionID uint64) *RegionInfo {
 		return nil
 	}
 	if item, ok := index.load(regionID); ok {
-		return item.current.Load()
+		return item.loadFrame()
 	}
 	return nil
 }
@@ -1238,7 +1243,7 @@ func (r *RegionsInfo) LoadRegionsByIDsInto(ids []uint64, dst []*RegionInfo) []*R
 	}
 	for i, id := range ids {
 		if item, ok := index.load(id); ok {
-			dst[i] = item.current.Load()
+			dst[i] = item.loadFrame()
 		} else {
 			dst[i] = nil
 		}
@@ -1517,9 +1522,8 @@ func (r *RegionsInfo) setRegionLocked(region *RegionInfo, item *regionEntry, wit
 	if item != nil && item.rangeEqualsTo(region) {
 		origin := item.RegionInfo
 		r.tree.updateStat(origin, region)
-		item.RegionInfo = region
 		failpoint.InjectCall("beforeRegionFramePublication")
-		item.current.Store(region)
+		item.publishFrame(region)
 		failpoint.InjectCall("afterRegionFramePublication")
 		return origin, nil, false
 	}
@@ -1538,7 +1542,7 @@ func (r *RegionsInfo) setRegionRangeLocked(region *RegionInfo, item *regionEntry
 			}
 		}
 		r.tree.remove(origin)
-		item.RegionInfo = region
+		item.publishFrame(region)
 	} else {
 		item = &regionEntry{RegionInfo: region}
 		r.regions[region.GetID()] = item
@@ -1548,7 +1552,6 @@ func (r *RegionsInfo) setRegionRangeLocked(region *RegionInfo, item *regionEntry
 		delete(r.regions, old.GetID())
 		r.regionReadIndex.Load().delete(old.GetID())
 	}
-	item.current.Store(region)
 	if origin == nil {
 		r.regionReadIndex.Load().store(region.GetID(), item)
 	}
