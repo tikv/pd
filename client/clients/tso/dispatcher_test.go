@@ -45,6 +45,7 @@ func TestMain(m *testing.M) {
 type mockTSOServiceProvider struct {
 	option       *opt.Option
 	createStream func(ctx context.Context) *tsoStream
+	refresh      func(ctx context.Context) bool
 	conCtxMgr    *cctx.Manager[*tsoStream]
 	svcDiscovery sd.ServiceDiscovery
 }
@@ -73,6 +74,9 @@ func (m *mockTSOServiceProvider) getConnectionCtxMgr() *cctx.Manager[*tsoStream]
 }
 
 func (m *mockTSOServiceProvider) updateConnectionCtxs(ctx context.Context) bool {
+	if m.refresh != nil {
+		return m.refresh(ctx)
+	}
 	if m.conCtxMgr.Exist(mockStreamURL) {
 		return true
 	}

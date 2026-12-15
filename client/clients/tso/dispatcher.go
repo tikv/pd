@@ -203,6 +203,12 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 	defer batchingTimer.Stop()
 
 	bo := retry.InitialBackoffer(sd.UpdateMemberBackOffBaseTime, sd.UpdateMemberMaxBackoffTime, sd.UpdateMemberTimeout)
+	cancelOnStreamTimeout := func() {
+		err := errs.ErrClientCreateTSOStream.FastGenByArgs(errs.RetryTimeoutErr)
+		log.Warn("[tso] create tso stream error", errs.ZapError(err))
+		svcDiscovery.ScheduleCheckMemberChanged()
+		td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(err))
+	}
 tsoBatchLoop:
 	for {
 		select {
@@ -252,6 +258,17 @@ tsoBatchLoop:
 			}
 			// Check stream and retry if necessary.
 			if stream == nil {
+				// A successful refresh may publish nothing. Check the deadline before
+				// starting another refresh, while still reselecting streams immediately.
+				select {
+				case <-ctx.Done():
+					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(ctx.Err()))
+					return
+				case <-streamLoopTimer.C:
+					cancelOnStreamTimeout()
+					continue tsoBatchLoop
+				default:
+				}
 				log.Info("[tso] tso stream is not ready")
 				if provider.updateConnectionCtxs(ctx) {
 					continue streamChoosingLoop
@@ -264,11 +281,7 @@ tsoBatchLoop:
 					timer.Stop()
 					return
 				case <-streamLoopTimer.C:
-					err = errs.ErrClientCreateTSOStream.FastGenByArgs(errs.RetryTimeoutErr)
-					log.Warn("[tso] create tso stream error", errs.ZapError(err))
-					svcDiscovery.ScheduleCheckMemberChanged()
-					// Finish the collected requests if the stream is failed to be created.
-					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(err))
+					cancelOnStreamTimeout()
 					timer.Stop()
 					continue tsoBatchLoop
 				case <-timer.C:

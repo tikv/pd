@@ -17,6 +17,8 @@ package tso
 import (
 	"context"
 	"net"
+	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -431,5 +433,83 @@ func TestTSODispatcherDeadlineAfterLeaderChange(t *testing.T) {
 		re.True(errs.ErrClientCreateTSOStream.Equal(err), "unexpected request error: %v", err)
 		re.LessOrEqual(elapsed, option.Timeout)
 		re.Equal(constants.MaxRetryTimes, builds, "an empty refresh must check the dispatcher timeout before another build round")
+	})
+}
+
+func TestTSOProxyEmptyRefreshReselectsStream(t *testing.T) {
+	// Successful dispatch uses a global timer pool. Keep fake-time timers in a
+	// separate process so later tests cannot reuse them outside the synctest bubble.
+	if os.Getenv("PD_TEST_PROXY_REFRESH_CHILD") != "1" {
+		binary, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestTSOProxyEmptyRefreshReselectsStream$", "-test.v", "-test.timeout=30s")
+		cmd.Env = append(os.Environ(), "PD_TEST_PROXY_REFRESH_CHILD=1")
+		output, err := cmd.CombinedOutput()
+		t.Log(string(output))
+		require.NoError(t, err)
+		return
+	}
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		option := opt.NewOption()
+		option.SetEnableTSOFollowerProxy(true)
+		discovery := sd.NewMockServiceDiscovery(nil, nil)
+		cli := NewClient(t.Context(), option, discovery, nil)
+		cli.dispatcher.Store(&tsoDispatcher{})
+		re.NoError(cli.updateTSOLeaderURL("old"))
+		generation := cli.leaderSwitched()
+
+		provider := newMockTSOServiceProvider(option, nil)
+		provider.svcDiscovery = discovery
+		provider.conCtxMgr = cli.conCtxMgr
+		refreshes := 0
+		provider.refresh = func(ctx context.Context) bool {
+			refreshes++
+			// An empty proxy discovery is a successful refresh. Leave a window
+			// for background publication between the result and re-selection.
+			updated := cli.updateConnectionCtxs(ctx)
+			time.Sleep(100 * time.Millisecond)
+			return updated
+		}
+		dispatcher := newTSODispatcher(cli.ctx, provider)
+		cli.dispatcher.Store(dispatcher)
+		cli.wg.Add(1)
+		go dispatcher.handleDispatcher(&cli.wg)
+
+		var stream *tsoStream
+		published := make(chan struct{})
+		defer func() {
+			cli.Close()
+			<-published
+			if stream != nil {
+				stream.WaitForClosed()
+			}
+		}()
+		go func() {
+			defer close(published)
+			select {
+			case <-cli.ctx.Done():
+				return
+			case <-time.After(2750 * time.Millisecond):
+			}
+			ctx, cancel := context.WithCancel(cli.ctx)
+			stream = newTSOStream(ctx, "old", newMockTSOStreamImpl(ctx, resultModeGenerated))
+			if !cli.conCtxMgr.Store(ctx, cancel, "old", stream) {
+				cancel()
+			}
+		}()
+
+		request := cli.GetTSORequest(t.Context())
+		start := time.Now()
+		_, err := cli.DispatchRequest(request)
+		re.NoError(err)
+		physical, _, err := request.Wait()
+		elapsed := time.Since(start)
+		t.Logf("proxy request returned after %s with %d empty refreshes", elapsed, refreshes)
+		re.NoError(err)
+		re.Positive(physical)
+		re.Less(elapsed, option.Timeout)
+		re.Equal(28, refreshes)
+		re.Equal(generation, cli.leaderSwitched(), "this recovery must not depend on a leader change")
 	})
 }

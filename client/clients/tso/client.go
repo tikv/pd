@@ -353,15 +353,17 @@ func (c *Cli) connectionCtxsUpdater() {
 func (c *Cli) updateConnectionCtxs(ctx context.Context) bool {
 	// Normal connection creating, it will be affected by the `enableForwarding`.
 	createTSOConnection := c.tryConnectToTSO
-	if c.option.GetEnableTSOFollowerProxy() {
+	enableTSOFollowerProxy := c.option.GetEnableTSOFollowerProxy()
+	if enableTSOFollowerProxy {
 		createTSOConnection = c.tryConnectToTSOWithProxy
 	}
 	if err := createTSOConnection(ctx); err != nil {
 		log.Warn("[tso] update connection contexts failed", errs.ZapError(err))
 		return false
 	}
-	// An obsolete build can finish without an error or a published stream.
-	return c.conCtxMgr.Size() > 0
+	// Proxy refreshes retain immediate re-selection after an empty discovery.
+	// An obsolete direct build must reach the deadline wait before another retry round.
+	return enableTSOFollowerProxy || c.conCtxMgr.Size() > 0
 }
 
 // tryConnectToTSO will try to connect to the TSO leader. If the connection becomes unreachable
