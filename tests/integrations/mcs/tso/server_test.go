@@ -495,23 +495,27 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 			re.FailNow("GetTS does not succeed before the primary change")
 		}
 		changePrimary()
-		primary := tc.WaitForDefaultPrimaryServing(re)
 		// The first request on each server synchronizes the timestamp again, even
-		// after the primary is elected. Probe the server independently of the client
-		// so this initialization is also outside the client recovery budget.
+		// after election. Check both readiness conditions in one tight poll so the
+		// polling delay cannot consume the old 500ms client retry interval.
 		testutil.Eventually(re, func() bool {
+			primary := tc.GetPrimaryServer(keyspaceID, constant.DefaultKeyspaceGroupID)
+			if primary == nil {
+				return false
+			}
 			_, _, err := primary.GetKeyspaceGroupManager().HandleTSORequest(ctx, keyspaceID, constant.DefaultKeyspaceGroupID, 1)
-			return err == nil
-		})
-		// Election and timestamp initialization can take longer under CI load. Start
-		// the client recovery budget only once the new primary can serve requests.
-		// Keep issuing GetTS throughout the change so recovery still starts while
-		// no primary is available, exercising the leader-change retry notification.
+			if err != nil {
+				return false
+			}
+			recovery.Lock()
+			recovery.readyAt = time.Now()
+			recovery.Unlock()
+			return true
+		}, testutil.WithWaitFor(30*time.Second), testutil.WithTickInterval(time.Millisecond))
 		recovery.Lock()
-		readyAt := time.Now()
-		recovery.readyAt = readyAt
+		readyAt := recovery.readyAt
 		recovery.Unlock()
-		timer := time.NewTimer(400 * time.Millisecond)
+		timer := time.NewTimer(time.Until(readyAt.Add(400 * time.Millisecond)))
 		defer timer.Stop()
 		if observeAfterDeadline {
 			// Exercise delayed observation while keeping the worker's 400ms bound.

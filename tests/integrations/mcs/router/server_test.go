@@ -395,8 +395,6 @@ func (suite *serverTestSuite) TestSyncAfterFirstPDMemberStops() {
 	})
 
 	re.NoError(firstServer.Stop())
-	// Restore the stopped member during cleanup.
-	defer func() { re.NoError(firstServer.Run()) }()
 	re.NotEmpty(suite.cluster.WaitLeaderChange(first.Name))
 	// Only the PD leader serves region sync, so the change reaches the router
 	// only after its scan gets past the stopped member to the new leader.
