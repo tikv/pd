@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
@@ -232,13 +233,33 @@ func TestReadHotPeerStatsUseCurrentRegionLeader(t *testing.T) {
 	// Only region metadata changes; none of the stores has sent another sample.
 	moved := core.NewRegionInfo(region.GetMeta(), region.GetPeers()[1])
 	re.Same(region.GetMeta(), moved.GetMeta(), "leader changes may reuse immutable region metadata")
+	const publication = "github.com/tikv/pd/pkg/core/afterRegionFramePublication"
+	const beforePublication = "github.com/tikv/pd/pkg/core/beforeRegionFramePublication"
+	var unpublished map[uint64][]*HotPeerStat
+	re.NoError(failpoint.EnableCall(beforePublication, func() {
+		unpublished = cache.GetHotPeerStats(utils.Read, 3)
+	}))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(beforePublication)) })
+	var during map[uint64][]*HotPeerStat
+	re.NoError(failpoint.EnableCall(publication, func() {
+		// Queries must see the new frame while the root writer still holds its lock.
+		during = cache.GetHotPeerStats(utils.Read, 3)
+	}))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(publication)) })
 	cluster.PutRegion(moved)
+	re.NoError(failpoint.Disable(beforePublication))
+	re.NoError(failpoint.Disable(publication))
 	after := cache.GetHotPeerStats(utils.Read, 3)
 	for _, peer := range region.GetPeers() {
 		storeID := peer.GetStoreId()
 		re.Len(after[storeID], 1)
+		re.Len(during[storeID], 1)
+		re.Len(unpublished[storeID], 1)
 		old, current := before[storeID][0], after[storeID][0]
-		re.Equal(storeID == moved.GetLeader().GetStoreId(), current.IsLeader())
+		re.Same(during[storeID][0], current, "repeated queries must reuse reconciled role headers")
+		re.Equal(old.IsLeader(), unpublished[storeID][0].IsLeader())
+		re.Equal(storeID == moved.GetLeader().GetStoreId(), current.IsLeader(), "later queries must observe the newly published frame")
+		re.Equal(current.IsLeader(), during[storeID][0].IsLeader())
 		re.Equal(float64(storeID)*(1<<20), current.GetLoad(utils.ByteDim))
 		re.Equal(old.GetLoads(), current.GetLoads(), "metadata must not move load between peers")
 		re.Equal(old.HotDegree, current.HotDegree)
@@ -262,6 +283,12 @@ func TestReadHotPeerStatsUseCurrentRegionLeader(t *testing.T) {
 	for _, stat := range info.AsPeer {
 		re.Equal(1, stat.Count)
 	}
+
+	// A delayed sample must not undo an already reconciled role.
+	reportReadProjectionSample(t, cache, region, region.GetLeader(), 1<<20)
+	delayed := cache.GetHotPeerStats(utils.Read, 3)
+	re.Len(delayed[region.GetLeader().GetStoreId()], 1)
+	re.False(delayed[region.GetLeader().GetStoreId()][0].IsLeader())
 
 	// New samples must be visible even when routing metadata stays unchanged.
 	latest := core.NewRegionInfo(region.GetMeta(), region.GetPeers()[2])
@@ -289,6 +316,15 @@ func TestReadHotPeerStatsUseLatestAcceptedMetadata(t *testing.T) {
 	// runs. The last snapshot must win, including removal and reinsertion.
 	cluster.PutRegion(region.Clone(core.WithLeader(region.GetPeers()[1])))
 	cluster.PutRegion(region)
+	// More changes than the bounded root log can retain must still converge.
+	for i := range 5001 {
+		cluster.PutRegion(region.Clone(core.WithLeader(region.GetPeers()[i%2])))
+	}
+	converged := cache.GetHotPeerStats(utils.Read, 3)
+	for _, peer := range region.GetPeers() {
+		re.Len(converged[peer.GetStoreId()], 1)
+		re.Equal(peer.GetStoreId() == region.GetPeers()[0].GetStoreId(), converged[peer.GetStoreId()][0].IsLeader())
+	}
 	cluster.RemoveRegion(region)
 	latest := region.Clone(core.WithLeader(region.GetPeers()[2]))
 	cluster.PutRegion(latest)
@@ -404,8 +440,43 @@ func TestReadHotPeerStatsRejectReplacedPeerSamples(t *testing.T) {
 			reportReadProjectionSample(t, cache, region, region.GetLeader(), 1<<20)
 			afterDelayedSample := cache.GetHotPeerStat(utils.Read, region.GetID(), replacement.GetStoreId())
 			re.Same(fresh, afterDelayedSample, "a delayed sample from the removed peer must not overwrite its replacement")
+			loads := make([]float64, utils.RegionStatCount)
+			loads[utils.RegionReadBytes] = newByteRate * utils.StoreHeartBeatReportInterval
+			re.True(cache.CheckReadPeersAsync(replacement.GetStoreId(), []ReadPeerSample{
+				NewReadPeerSample(replaced, loads), NewReadPeerSample(region, loads),
+			}, utils.StoreHeartBeatReportInterval))
+			mixed := cache.GetHotPeerStat(utils.Read, region.GetID(), replacement.GetStoreId())
+			re.NotNil(mixed)
+			re.Equal(replacement.GetId(), mixed.peerID)
+			re.Equal(fresh.HotDegree+1, mixed.HotDegree, "only the replacement's own sample may contribute within a mixed batch")
 		})
 	}
+}
+
+func TestReadBatchDuringRegionPublication(t *testing.T) {
+	re := require.New(t)
+	cache, cluster, region := newReadProjectionTestCache(t)
+	seedReadProjectionSamples(t, cache, region)
+	cache.GetHotPeerStats(utils.Read, 0)
+	storeID := region.GetLeader().GetStoreId()
+	moved := core.NewRegionInfo(region.GetMeta(), region.GetPeers()[1])
+	loads := make([]float64, utils.RegionStatCount)
+	loads[utils.RegionReadBytes] = 1 << 20 * utils.StoreHeartBeatReportInterval
+	const publication = "github.com/tikv/pd/pkg/core/afterRegionFramePublication"
+	checked := false
+	re.NoError(failpoint.EnableCall(publication, func() {
+		// The published frame must win even before the root writer releases its
+		// lock. Inspect without refreshing the peer.
+		re.True(cache.CheckReadPeersAsync(storeID, []ReadPeerSample{NewReadPeerSample(region, loads)}, utils.StoreHeartBeatReportInterval))
+		stat := readProjectionRawPeer(t, cache, region.GetID(), storeID)
+		re.NotNil(stat)
+		re.False(stat.IsLeader(), "an in-flight publication must override a delayed sample")
+		re.Equal(6, stat.HotDegree)
+		checked = true
+	}))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(publication)) })
+	cluster.PutRegion(moved)
+	re.True(checked)
 }
 
 func TestReadHotPeerStatsPreserveSampleCooldown(t *testing.T) {
@@ -541,9 +612,8 @@ func TestReadMetadataDoesNotRetainRemovedRegions(t *testing.T) {
 	cache, cluster, region := newReadProjectionTestCache(t)
 	seedReadProjectionSamples(t, cache, region)
 	cache.GetHotPeerStats(utils.Read, 3)
-	remaining := make(chan [5]int, 1)
+	remaining := make(chan [4]int, 1)
 	re.True(cache.CheckReadAsync(func(owner *HotPeerCache) {
-		validated := len(owner.readRegions)
 		for _, peer := range region.GetPeers() {
 			removed := *owner.getHotPeerStat(region.GetID(), peer.GetStoreId())
 			removed.actionType = utils.Remove
@@ -555,18 +625,17 @@ func TestReadMetadataDoesNotRetainRemovedRegions(t *testing.T) {
 				retained++
 			}
 		}
-		remaining <- [5]int{validated, len(owner.peersOfRegion), len(owner.readRegions), retained, cap(owner.readMetadataRegions)}
+		remaining <- [4]int{len(owner.peersOfRegion), retained, cap(owner.readMetadataRegions), len(owner.readRegions)}
 	}))
 	counts := <-remaining
-	re.Equal(1, counts[0], "the samples must match the validated metadata before removal")
-	re.Zero(counts[1], "metadata refresh must not retain historically hot Region IDs")
-	re.Zero(counts[2], "removal must release the validated metadata")
-	re.Zero(counts[3], "lookup buffers must not retain Region snapshots")
-	re.Positive(counts[4], "sample processing must exercise the reusable lookup buffer")
+	re.Zero(counts[0], "metadata refresh must not retain historically hot Region IDs")
+	re.Zero(counts[1], "lookup buffers must not retain Region snapshots")
+	re.Positive(counts[2], "sample processing must exercise the reusable lookup buffer")
+	re.Zero(counts[3], "removing the final peer must release the cached index view")
 
 	cache.GetHotPeerStats(utils.Read, 0)
 
-	// A later sample recreates the index and still observes accepted metadata.
+	// A later sample still observes accepted metadata.
 	moved := region.Clone(core.WithLeader(region.GetPeers()[1]))
 	cluster.PutRegion(moved)
 	seedReadProjectionSamples(t, cache, moved)

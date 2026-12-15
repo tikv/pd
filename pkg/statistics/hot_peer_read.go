@@ -22,13 +22,12 @@ import (
 )
 
 // getReadHotPeerStats validates the current accepted metadata before collecting
-// results. Samples already matching unchanged immutable metadata need no further
-// role validation. Role projections are local to this query.
+// results. Persist eligible role changes as immutable headers so later queries
+// reuse them without renewing samples, TTL or transfer cooldown.
 func (f *HotPeerCache) getReadHotPeerStats(minHotDegree int) map[uint64][]*HotPeerStat {
 	var idBuffer [core.RegionQueryBatchSize]uint64
 	var regionBuffer [core.RegionQueryBatchSize]*core.RegionInfo
 	regionIDs := idBuffer[:0]
-	var projected map[*HotPeerStat]*HotPeerStat
 	defaultAntiCount := f.kind.DefaultAntiCount()
 	reconcile := func() {
 		for i, region := range f.cluster.LoadRegionsByIDsInto(regionIDs, regionBuffer[:0]) {
@@ -46,16 +45,11 @@ func (f *HotPeerCache) getReadHotPeerStats(minHotDegree int) map[uint64][]*HotPe
 					peers[j] = peer
 				}
 				if peer.readRole != role {
-					matched = false
 					if role == readRoleInvalid || peer.HotDegree < minHotDegree || peer.inCold || peer.AntiCount != defaultAntiCount {
+						matched = false
 						continue
 					}
-					updated := *peer
-					updated.readRole = role
-					if projected == nil {
-						projected = make(map[*HotPeerStat]*HotPeerStat)
-					}
-					projected[peer] = &updated
+					peers[j] = f.refreshReadPeer(peer, role)
 				}
 			}
 			if region == nil || !matched {
@@ -78,17 +72,7 @@ func (f *HotPeerCache) getReadHotPeerStats(minHotDegree int) map[uint64][]*HotPe
 	if len(regionIDs) > 0 {
 		reconcile()
 	}
-	res := f.GetHotPeerStats(minHotDegree)
-	if len(projected) > 0 {
-		for _, peers := range res {
-			for i, peer := range peers {
-				if view := projected[peer]; view != nil {
-					peers[i] = view
-				}
-			}
-		}
-	}
-	return res
+	return f.GetHotPeerStats(minHotDegree)
 }
 
 // refreshReadMetadataForStores restores invalid descriptors before validating

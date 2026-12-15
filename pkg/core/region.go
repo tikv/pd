@@ -1518,7 +1518,9 @@ func (r *RegionsInfo) setRegionLocked(region *RegionInfo, item *regionEntry, wit
 		origin := item.RegionInfo
 		r.tree.updateStat(origin, region)
 		item.RegionInfo = region
+		failpoint.InjectCall("beforeRegionFramePublication")
 		item.current.Store(region)
+		failpoint.InjectCall("afterRegionFramePublication")
 		return origin, nil, false
 	}
 	return r.setRegionRangeLocked(region, item, withOverlaps, ol...)
