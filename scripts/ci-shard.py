@@ -17,10 +17,12 @@
 
 import argparse
 import collections
+import io
 import json
 import math
 import os
 from pathlib import Path
+import signal
 import statistics
 import subprocess
 import sys
@@ -35,6 +37,8 @@ PLANNING_PARALLELISM = 4
 # A scheduling preference for keeping modules together; common dependency
 # compilation is already part of the runner's preparation step.
 MODULE_PENALTY_SECONDS = 30
+# Flush pending diagnostics and stream all output instead of retaining more text.
+OUTPUT_LIMIT = 1 << 20
 
 
 # The pinned Prow image provides Python 3.6; keep the planner dependency-free.
@@ -193,6 +197,7 @@ class NativeJSONCapture:
         self.size = 0
         self.error = None
         self.test_exit = None
+        self.interrupted = None
 
     def fail(self, message):
         if self.error is None:
@@ -208,8 +213,9 @@ class NativeJSONCapture:
             return
         status = {
             "version": 1, "module": self.module,
-            "state": "complete" if self.test_exit is not None and self.test_exit >= 0 and not self.error else "incomplete",
-            "test_exit": self.test_exit, "bytes": self.size, "error": self.error,
+            "state": "complete" if self.test_exit is not None and self.test_exit >= 0 and not self.error and not self.interrupted else "incomplete",
+            "test_exit": self.test_exit, "bytes": self.size,
+            "error": self.error or ("interrupted by signal " + str(self.interrupted) if self.interrupted else None),
         }
         temporary = None
         try:
@@ -264,33 +270,72 @@ def run_native_tests(command, directory, environment):
     timings = []
     cached = set()
     output = collections.defaultdict(list)
+    buffered = 0
+    streaming = False
     command = [*command[:2], "-json", *command[2:]]
-    with NativeJSONCapture(directory.name) as capture, subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE, universal_newlines=True) as process:
-        for line in process.stdout:
-            capture.write(line)
+    with NativeJSONCapture(directory.name) as capture:
+        process = None
+        pending_signal = None
+
+        def forward_signal(signum, _frame):
+            nonlocal pending_signal
+            capture.interrupted = signum
+            if process is None:
+                pending_signal = signum
+                return
             try:
-                event = json.loads(line)
-            except ValueError:
-                print(line, end="", flush=True)
-                continue
-            package, test = event.get("Package", ""), event.get("Test", "")
-            key = (package, test.split("/", 1)[0])
-            message = event.get("Output", "")
-            if message:
-                if test:
-                    output[key].append(message)
-                else:
-                    if "(cached)" in message:
-                        cached.add(package)
-                    print(message, end="", flush=True)
-            if test and "/" not in test and event.get("Action") in ("pass", "fail", "skip"):
-                if event["Action"] == "fail":
-                    print("".join(output[key]), end="", flush=True)
-                output.pop(key, None)
-                if event["Action"] == "pass":
-                    timings.append((event.get("Elapsed", 0), package, test))
-        returncode = process.wait()
-        capture.test_exit = returncode
+                process.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+        handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            for signum in handlers:
+                signal.signal(signum, forward_signal)
+            with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE, encoding="utf-8") as process:
+                if pending_signal is not None:
+                    forward_signal(pending_signal, None)
+                    pending_signal = None
+                for line in process.stdout:
+                    capture.write(line)
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        print(line, end="", flush=True)
+                        continue
+                    package, test = event.get("Package", ""), event.get("Test", "")
+                    key = (package, test.split("/", 1)[0])
+                    message = event.get("Output", "")
+                    if message:
+                        if test and not streaming:
+                            if buffered + len(message.encode("utf-8")) > OUTPUT_LIMIT:
+                                for messages in output.values():
+                                    print("".join(messages), end="", flush=True)
+                                output.clear()
+                                buffered = 0
+                                streaming = True
+                            else:
+                                output[key].append(message)
+                                buffered += len(message.encode("utf-8"))
+                        if not test and "(cached)" in message:
+                            cached.add(package)
+                        if not test or streaming:
+                            print(message, end="", flush=True)
+                    if test and "/" not in test and event.get("Action") in ("pass", "fail", "skip"):
+                        messages = output.pop(key, [])
+                        buffered -= sum(len(message.encode("utf-8")) for message in messages)
+                        if event["Action"] == "fail":
+                            print("".join(messages), end="", flush=True)
+                        if event["Action"] == "pass":
+                            timings.append((event.get("Elapsed", 0), package, test))
+                returncode = process.wait()
+                capture.test_exit = returncode
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+    if capture.interrupted:
+        # Cancellation still fails the runner even if the child handles it with exit 0.
+        returncode = 128 + capture.interrupted
     if returncode:
         for messages in output.values():
             print("".join(messages), end="", flush=True)
@@ -461,4 +506,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # Native Go output and profile descriptions must not depend on the locale.
+    sys.stdout = io.TextIOWrapper(sys.stdout.detach(), encoding="utf-8")
     raise SystemExit(main())
