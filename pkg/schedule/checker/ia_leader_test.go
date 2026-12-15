@@ -20,6 +20,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -77,6 +78,10 @@ func checkIA(c *Controller, r *core.RegionInfo) {
 	synctest.Wait()
 }
 
+func iaEventCount(name string) float64 {
+	return promtestutil.ToFloat64(checkerCounter.WithLabelValues(iaLeaderCheckerName, name))
+}
+
 func TestIAReturnSendsOnceAndYieldsToRepair(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, stream := newIAReturnTest(t)
@@ -124,7 +129,9 @@ func TestIAReturnRespectsPlacementAndScheduleDeny(t *testing.T) {
 			{GroupID: placement.DefaultGroupID, ID: "followers", Index: 2, Role: placement.Follower, Count: 2},
 		}))
 		observeIA(c, r)
+		placementBefore := iaEventCount("placement")
 		checkIA(c, r)
+		require.Equal(t, placementBefore+1, iaEventCount("placement"))
 		require.Zero(t, stream.MsgLength())
 		require.Empty(t, c.opController.GetOperators())
 
@@ -142,7 +149,9 @@ func TestIAReturnRespectsPlacementAndScheduleDeny(t *testing.T) {
 			ID: "deny", Labels: []labeler.RegionLabel{{Key: "schedule", Value: "deny"}},
 			RuleType: labeler.KeyRange, Data: []any{map[string]any{"start_key": "", "end_key": ""}},
 		}))
+		policyBefore := iaEventCount("policy")
 		checkIA(c, r)
+		require.Equal(t, policyBefore+1, iaEventCount("policy"))
 		require.Zero(t, stream.MsgLength())
 		require.Empty(t, c.opController.GetOperators())
 		require.NoError(t, labels.DeleteLabelRule("deny"))
@@ -187,6 +196,12 @@ func TestIAReturnWaitsForHealthyReplicas(t *testing.T) {
 				tc.PutRegion(short)
 				observeIA(c, short)
 				checkIA(c, short)
+				pending := r.Clone(core.WithPendingPeers([]*metapb.Peer{r.GetStorePeer(2)}))
+				tc.PutRegion(pending)
+				before := iaEventCount("region-state")
+				observeIA(c, pending)
+				checkIA(c, pending)
+				require.Equal(t, before+1, iaEventCount("region-state"))
 				tc.PutRegion(r)
 				// The heartbeat has not reported the third peer down yet.
 				tc.SetStoreDown(3)
@@ -253,8 +268,11 @@ func TestIAReturnRespectsActiveAffinityGroup(t *testing.T) {
 }
 
 func TestIAHotCacheWaitIsBounded(t *testing.T) {
-	for _, mode := range []string{"timeout", "eviction", "new-term", "operator", "halt"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, test := range []struct{ mode, event string }{
+		{"timeout", "hot-unavailable"}, {"eviction", "store-state"},
+		{"new-term", "stale"}, {"operator", "stale"}, {"halt", "policy"},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				tc, c, hb, stream := newIAReturnTest(t)
 				r := tc.GetRegion(hb.Region.Id)
@@ -266,10 +284,11 @@ func TestIAHotCacheWaitIsBounded(t *testing.T) {
 					case <-t.Context().Done():
 					}
 				}))
+				before := iaEventCount(test.event)
 				// Even a stalled hot cache must not block the patrol worker.
 				checkIA(c, r)
 				require.Empty(t, c.opController.GetOperators())
-				switch mode {
+				switch test.mode {
 				case "timeout":
 					time.Sleep(iaHotQueryTimeout)
 					synctest.Wait()
@@ -288,6 +307,7 @@ func TestIAHotCacheWaitIsBounded(t *testing.T) {
 				}
 				close(release)
 				synctest.Wait()
+				require.Equal(t, before+1, iaEventCount(test.event))
 				require.Zero(t, stream.MsgLength())
 			})
 		})
@@ -306,7 +326,9 @@ func TestIAReturnUsesCurrentHeat(t *testing.T) {
 			require.True(t, tc.CheckReadPeerAsync(r, r.GetLeader(), loads, utils.StoreHeartBeatReportInterval))
 		}
 		require.True(t, tc.IsRegionHot(r))
+		before := iaEventCount("hot")
 		checkIA(c, r)
+		require.Equal(t, before+1, iaEventCount("hot"))
 		require.Zero(t, stream.MsgLength())
 		// Cooling doesn't restart the stable leader timer.
 		clear(loads)
@@ -503,11 +525,14 @@ func TestIAHintYieldsToOrdinaryTransfer(t *testing.T) {
 		// neither block patrol nor get in front of a regular command.
 		observeIA(c, r)
 		observeIA(c, other)
+		dispatched, busy := iaEventCount("dispatched"), iaEventCount("writer-busy")
 		checkIA(c, r)
 		checkIA(c, other)
 		stream.SendMsg(other, &hbstream.Operation{TransferLeader: &pdpb.TransferLeader{Peer: other.GetStorePeer(2)}})
 		first := <-sink
 		second := <-sink
+		require.Equal(t, dispatched+1, iaEventCount("dispatched"))
+		require.Equal(t, busy+1, iaEventCount("writer-busy"))
 		synctest.Wait()
 		select {
 		case <-sink:
@@ -518,10 +543,13 @@ func TestIAHintYieldsToOrdinaryTransfer(t *testing.T) {
 		require.Equal(t, uint64(2), second.(*pdpb.RegionHeartbeatResponse).GetTransferLeader().GetPeer().GetStoreId())
 		// Only a handed-off hint starts the cooldown. Check the target again.
 		require.NoError(t, tc.PauseLeaderTransfer(3, constant.In))
+		blocked := iaEventCount("store-state")
 		checkIA(c, other)
+		require.Equal(t, blocked+1, iaEventCount("store-state"))
 		tc.ResumeLeaderTransfer(3, constant.In)
 		checkIA(c, other)
 		retry := <-sink
+		require.Equal(t, dispatched+2, iaEventCount("dispatched"))
 		require.Equal(t, uint64(3), retry.(*pdpb.RegionHeartbeatResponse).GetTransferLeader().GetPeer().GetStoreId())
 	})
 }

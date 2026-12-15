@@ -798,6 +798,9 @@ func (suite *balanceLeaderSchedulerTestSuite) TestStickyIALeaderIsPreservedByBal
 	cfg.EnableIAStickyLeader = true
 	tc.SetScheduleConfig(cfg)
 	suite.Empty(suite.schedule())
+	plans := suite.dryRun()
+	suite.Require().NotEmpty(plans)
+	suite.Equal(plan.StatusRegionStickyLeader, int(plans[0].GetStatus().StatusCode))
 	synced := core.NewRegionInfo(hb.Region, hb.Leader, core.SetSource(core.Sync), core.SetApproximateSize(10))
 	tc.PutRegion(synced)
 	suite.Empty(suite.schedule())
@@ -859,6 +862,57 @@ func TestBalanceLeaderRechecksIAAfterElection(t *testing.T) {
 			require.Zero(t, stream.MsgLength())
 			require.Nil(t, oc.GetOperator(r.GetID()))
 			require.Zero(t, oc.OperatorCount(operator.OpLeader))
+		})
+	}
+}
+
+type iaLeaderSampleCluster struct {
+	*mockcluster.Cluster
+	sample []*core.RegionInfo
+}
+
+func (c *iaLeaderSampleCluster) RandLeaderRegions(uint64, []keyutil.KeyRange) []*core.RegionInfo {
+	return c.sample
+}
+
+func (c *iaLeaderSampleCluster) RandFollowerRegions(uint64, []keyutil.KeyRange) []*core.RegionInfo {
+	return c.sample
+}
+
+func (suite *balanceLeaderSchedulerTestSuite) TestSkipStickyIAWithinLeaderSample() {
+	tc := suite.tc
+	cfg := tc.GetScheduleConfig().Clone()
+	cfg.EnableIAStickyLeader = true
+	tc.SetScheduleConfig(cfg)
+	s := suite.lb.(*balanceLeaderScheduler)
+	for _, dir := range []string{transferOut, transferIn} {
+		suite.Run(dir, func() {
+			// Store 2 is the preferred voter. Protect it as source or target.
+			source, target := uint64(2), uint64(1)
+			if dir == transferIn {
+				source, target = target, source
+			}
+			tc.AddLeaderStore(source, 100)
+			tc.AddLeaderStore(target, 1)
+			tc.AddLeaderStore(3, 1)
+			sticky := tc.AddLeaderRegion(10, source, target, 3).Clone(core.SetApproximateIAKvSize(1))
+			suite.Require().Equal(uint64(2), sticky.PreferredIALeaderStore())
+			movable := tc.AddLeaderRegion(11, source, target, 3).Clone(core.SetApproximateIAKvSize(0))
+			tc.PutRegion(sticky)
+			tc.PutRegion(movable)
+			cluster := &iaLeaderSampleCluster{tc, []*core.RegionInfo{sticky, movable}}
+			kind := constant.NewScheduleKind(constant.LeaderKind, tc.GetSchedulerConfig().GetLeaderSchedulePolicy())
+			solver := newSolver(plan.NewBalanceSchedulerPlan(), kind, cluster, suite.oc.GetOpInfluence(tc.GetBasicCluster()))
+			var op *operator.Operator
+			if dir == transferOut {
+				solver.Source = tc.GetStore(source)
+				op = s.transferLeaderOut(solver, nil)
+			} else {
+				solver.Target = tc.GetStore(target)
+				op = s.transferLeaderIn(solver, nil)
+			}
+			suite.Require().NotNil(op)
+			suite.Equal(movable.GetID(), op.RegionID())
 		})
 	}
 }

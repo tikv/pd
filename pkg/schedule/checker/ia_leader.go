@@ -97,31 +97,58 @@ func (s *iaLeaderChecker) tryReturn(c *Controller, r *core.RegionInfo, now time.
 }
 
 func (e iaElection) sendHint(c *Controller, r *core.RegionInfo) bool {
-	if !filter.IsRegionHealthy(r) || core.IsInJointState(r.GetPeers()...) || !e.storesReady(c, r) {
+	if !filter.IsRegionHealthy(r) || core.IsInJointState(r.GetPeers()...) {
+		iaLeaderRegionStateCounter.Inc()
+		return false
+	}
+	if !e.storesReady(c, r) {
+		iaLeaderStoreStateCounter.Inc()
 		return false
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, iaHotQueryTimeout)
 	defer cancel()
 	hot, available := c.cluster.RegionHotStatus(ctx, r)
-	if !available || hot || ctx.Err() != nil {
+	if !available || ctx.Err() != nil {
+		iaLeaderHotUnavailableCounter.Inc()
+		return false
+	}
+	if hot {
+		iaLeaderHotCounter.Inc()
 		return false
 	}
 	// Reuse the ordinary wire command without creating or tracking an operator.
 	step := operator.TransferLeader{FromStore: e.from, ToStore: e.home}
 	cmd := step.GetCmd(r, false)
-	if cmd == nil || !e.placementAllowed(c, r) {
+	if cmd == nil {
+		iaLeaderRegionStateCounter.Inc()
+		return false
+	}
+	if !e.placementAllowed(c, r) {
+		iaLeaderPlacementCounter.Inc()
 		return false
 	}
 	// Recheck policy and the patrol snapshot after the asynchronous lookup.
 	// Yield if another scheduler has already started work on this Region.
 	if !c.conf.IsIAStickyLeaderEnabled() || c.conf.GetLeaderScheduleLimit() == 0 || c.cluster.IsSchedulingHalted() ||
 		c.cluster.GetKeyRangeManager().Intersects(r.GetStartKey(), r.GetEndKey()) ||
-		c.cluster.GetRegionLabeler().ScheduleDisabled(r) || !filter.NewAffinityFilter(c.cluster).Select(r).IsOK() ||
-		!e.storesReady(c, r) || c.cluster.GetRegion(r.GetID()) != r || ctx.Err() != nil ||
-		c.opController.GetOperator(r.GetID()) != nil {
+		c.cluster.GetRegionLabeler().ScheduleDisabled(r) || !filter.NewAffinityFilter(c.cluster).Select(r).IsOK() {
+		iaLeaderPolicyCounter.Inc()
 		return false
 	}
-	return c.opController.GetHBStreams().TrySendHint(r, cmd)
+	if !e.storesReady(c, r) {
+		iaLeaderStoreStateCounter.Inc()
+		return false
+	}
+	if c.cluster.GetRegion(r.GetID()) != r || ctx.Err() != nil || c.opController.GetOperator(r.GetID()) != nil {
+		iaLeaderStaleCounter.Inc()
+		return false
+	}
+	if !c.opController.GetHBStreams().TrySendHint(r, cmd) {
+		iaLeaderWriterBusyCounter.Inc()
+		return false
+	}
+	iaLeaderDispatchedCounter.Inc()
+	return true
 }
 
 func (e iaElection) storesReady(c *Controller, r *core.RegionInfo) bool {
