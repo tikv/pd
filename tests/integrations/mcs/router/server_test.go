@@ -16,10 +16,12 @@ package router
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -229,6 +231,87 @@ func (suite *serverTestSuite) TestRegionAPI() {
 	// test region apis with router client enabled
 	re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
 	suite.checkRegionAPI(cli)
+}
+
+func (suite *serverTestSuite) TestMixedBatchRoutesToRouterService() {
+	re := suite.Require()
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/queryRegionMetError", "return(true)"))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/queryRegionMetError"))
+	}()
+
+	cli, err := pd.NewClientWithContext(suite.ctx, caller.TestComponent,
+		[]string{suite.backendEndpoints}, pd.SecurityOption{}, opt.WithEnableFollowerHandle(true))
+	re.NoError(err)
+	defer cli.Close()
+
+	// Wait until the router service stream is established and serving region 1.
+	const regionID = uint64(1)
+	var r1 *router.Region
+	testutil.Eventually(re, func() bool {
+		r1, err = cli.GetRegionByID(suite.ctx, regionID, opt.WithAllowRouterServiceHandle())
+		return err == nil && r1 != nil && r1.Meta.GetId() == regionID
+	})
+
+	// Concurrently issue router-service-eligible GetRegion calls alongside PD-only
+	// GetRegionByID calls. Because PD rejects QueryRegion via queryRegionMetError,
+	// any mixed batch that bypasses the router service fails the GetRegion call.
+	const (
+		routerWorkers = 16
+		pdWorkers     = 4
+		rounds        = 25
+	)
+	startKey := r1.Meta.GetStartKey()
+	startCh := make(chan struct{})
+	errCh := make(chan error, routerWorkers*rounds+pdWorkers*rounds)
+	var wg sync.WaitGroup
+
+	for range routerWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			for range rounds {
+				r, callErr := cli.GetRegion(suite.ctx, startKey, opt.WithAllowRouterServiceHandle())
+				if callErr != nil {
+					errCh <- fmt.Errorf("router-eligible GetRegion failed: %w", callErr)
+					return
+				}
+				if r == nil || r.Meta.GetId() != regionID {
+					errCh <- fmt.Errorf("unexpected region result: %v", r)
+					return
+				}
+			}
+		}()
+	}
+
+	for range pdWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			for range rounds {
+				_, callErr := cli.GetRegionByID(suite.ctx, regionID)
+				if callErr == nil {
+					errCh <- errors.New("PD-only GetRegionByID unexpectedly succeeded")
+					return
+				}
+				if errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, context.Canceled) ||
+					!strings.Contains(callErr.Error(), "not bootstrapped") {
+					errCh <- fmt.Errorf("PD-only GetRegionByID returned unexpected error: %w", callErr)
+					return
+				}
+			}
+		}()
+	}
+
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+
+	for callErr := range errCh {
+		re.NoError(callErr)
+	}
 }
 
 func (suite *serverTestSuite) checkRegionAPI(cli pd.Client) {

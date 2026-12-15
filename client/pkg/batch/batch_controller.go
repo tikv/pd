@@ -46,7 +46,7 @@ type Controller[T any] struct {
 }
 
 // SetRequestFilter sets a filter applied when collecting requests and by FilterCollectedRequests.
-// The filter must finish any request it rejects.
+// The filter must finish or take ownership of any request it rejects.
 func (bc *Controller[T]) SetRequestFilter(filter func(T) bool) {
 	bc.requestFilter = filter
 }

@@ -466,8 +466,12 @@ func (c *Cli) available() bool {
 	return c.supportsQueryRegion(c.getLeaderURL())
 }
 
+func (c *Cli) hasRouterServiceConn() bool {
+	return c.msConCtxMgr != nil && c.msConCtxMgr.Size() > 0
+}
+
 func (c *Cli) canRoute(op opt.GetRegionOp) bool {
-	return c.available() || (op.AllowRouterServiceHandle && c.msConCtxMgr != nil && c.msConCtxMgr.Size() > 0)
+	return c.available() || (op.AllowRouterServiceHandle && c.hasRouterServiceConn())
 }
 
 // markUnsupported records url as unsupported for one cooldown window.
@@ -739,6 +743,7 @@ func (c *Cli) dispatcher() {
 
 	var (
 		leaderRetryCh     chan *Request
+		deferredPDCh      chan *Request
 		streamURL         string
 		timeoutTimer      *time.Timer
 		resetTimeoutTimer = func() {
@@ -762,6 +767,9 @@ func (c *Cli) dispatcher() {
 		for len(leaderRetryCh) > 0 {
 			finishRegionRequest(<-leaderRetryCh, nil, cancelErr)
 		}
+		for len(deferredPDCh) > 0 {
+			finishRegionRequest(<-deferredPDCh, nil, cancelErr)
+		}
 		log.Info("[router] dispatcher exited")
 	}()
 batchLoop:
@@ -773,12 +781,18 @@ batchLoop:
 		}
 
 		// Step 1: Fetch the pending router requests in batch. Requests missed by a
-		// follower are prioritized in the next standalone batch. Fresh requests retain
-		// their own routing and retry semantics.
+		// follower are prioritized in the next standalone leader-only batch, followed
+		// by PD-only requests split out of the previous mixed batch. Fresh requests
+		// retain their own routing and retry semantics.
 		isLeaderRetryBatch := len(leaderRetryCh) > 0
+		isDeferredPDBatch := false
 		batchRequestCh := c.requestCh
-		if isLeaderRetryBatch {
+		switch {
+		case isLeaderRetryBatch:
 			batchRequestCh = leaderRetryCh
+		case len(deferredPDCh) > 0:
+			isDeferredPDBatch = true
+			batchRequestCh = deferredPDCh
 		}
 		err := c.batchController.FetchPendingRequests(ctx, batchRequestCh, nil, 0)
 		if err != nil {
@@ -796,6 +810,8 @@ batchLoop:
 			processQueryFunc processFn
 			retry            bool
 			isMsStream       bool
+			msPrepared       bool
+			allowMs          bool
 		)
 	connectionCtxChoosingLoop:
 		for {
@@ -810,10 +826,14 @@ batchLoop:
 				continue batchLoop
 			default:
 			}
+			if !isLeaderRetryBatch && !isDeferredPDBatch && !msPrepared && c.hasRouterServiceConn() {
+				deferredPDCh, allowMs = c.prepareRouterServiceBatch(deferredPDCh)
+				msPrepared = true
+			}
 			if isLeaderRetryBatch {
 				isMsStream = false
 				processQueryFunc, streamURL, retry = c.sendToPD(ctx, true)
-			} else {
+			} else if allowMs {
 				processQueryFunc, streamURL = c.sendToMs(ctx)
 				if processQueryFunc != nil {
 					isMsStream = true
@@ -822,6 +842,9 @@ batchLoop:
 					isMsStream = false
 					processQueryFunc, streamURL, retry = c.sendToPD(ctx, false)
 				}
+			} else {
+				isMsStream = false
+				processQueryFunc, streamURL, retry = c.sendToPD(ctx, false)
 			}
 			if retry {
 				continue connectionCtxChoosingLoop
@@ -914,21 +937,45 @@ func (c *Cli) sendToPD(ctx context.Context, forceLeader bool) (processFn, string
 
 type processFn func() ([]*Request, error)
 
-// sendToMs returns the stream function, stream url
-func (c *Cli) sendToMs(ctx context.Context) (processFn, string) {
-	allowRouterServiceHandle := c.msConCtxMgr.Size() > 0
-	if allowRouterServiceHandle {
-		// We need to ensure all requests in a same batch allow to be handled by the router service.
-		c.batchController.IterCollectedRequests(func(req *Request) bool {
-			if !req.options.AllowRouterServiceHandle {
-				allowRouterServiceHandle = false
-				return false
-			}
-			return true
-		})
+// prepareRouterServiceBatch inspects the collected batch for router service
+// eligibility. When the batch mixes router-eligible and PD-only requests,
+// PD-only requests are moved into deferredPDCh in order so the router-eligible
+// subset still routes to the router service while PD-only requests are
+// dispatched in the next batch.
+func (c *Cli) prepareRouterServiceBatch(deferredPDCh chan *Request) (chan *Request, bool) {
+	var hasRouter, hasNonRouter bool
+	c.batchController.IterCollectedRequests(func(req *Request) bool {
+		if req.options.AllowRouterServiceHandle {
+			hasRouter = true
+		} else {
+			hasNonRouter = true
+		}
+		return !hasRouter || !hasNonRouter
+	})
+	if !hasRouter {
+		return deferredPDCh, false
 	}
-	allowRouterServiceHandle = allowRouterServiceHandle && c.msConCtxMgr.Size() > 0
-	if !allowRouterServiceHandle {
+	if !hasNonRouter {
+		return deferredPDCh, true
+	}
+	if deferredPDCh == nil {
+		deferredPDCh = make(chan *Request, defaultMaxRouterRequestBatchSize)
+	}
+	c.batchController.SetRequestFilter(func(req *Request) bool {
+		if req.options.AllowRouterServiceHandle {
+			return true
+		}
+		deferredPDCh <- req
+		return false
+	})
+	c.batchController.FilterCollectedRequests()
+	c.batchController.SetRequestFilter(nil)
+	return deferredPDCh, true
+}
+
+// sendToMs returns the stream function and stream URL for a router-eligible batch.
+func (c *Cli) sendToMs(ctx context.Context) (processFn, string) {
+	if !c.hasRouterServiceConn() {
 		return nil, ""
 	}
 	connectionCtx := c.msConCtxMgr.RandomlyPick()
