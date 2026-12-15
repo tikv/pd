@@ -15,6 +15,7 @@
 package filter
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -157,45 +158,20 @@ func TestRuleFitFilterWithPlacementRule(t *testing.T) {
 	opt := mockconfig.NewTestOptions()
 	testCluster := mockcluster.NewCluster(ctx, opt)
 	testCluster.SetEnablePlacementRules(true)
-	ruleManager := testCluster.RuleManager
-	err := ruleManager.SetRules([]*placement.Rule{
-		{
-			GroupID: "test",
-			ID:      "r1",
-			Index:   100,
-			Role:    placement.Leader,
-			Count:   1,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "dc", Op: "in", Values: []string{"dc1"}},
-			},
-			LocationLabels: []string{"dc", "zone", "host"},
-		},
-		{
-			GroupID: "test",
-			ID:      "r2",
-			Index:   100,
-			Role:    placement.Voter,
-			Count:   2,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "dc", Op: "in", Values: []string{"dc1"}},
-			},
-			LocationLabels: []string{"dc", "zone", "host"},
-		},
-		{
-			GroupID: "test",
-			ID:      "r3",
-			Index:   100,
-			Role:    placement.Voter,
-			Count:   2,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "dc", Op: "in", Values: []string{"dc2"}},
-			},
-			LocationLabels: []string{"dc", "zone", "host"},
-		},
-	})
-	re.NoError(err)
-	err = ruleManager.DeleteRule(placement.DefaultGroupID, placement.DefaultRuleID)
-	re.NoError(err)
+	ruleManager, basic := testCluster.RuleManager, testCluster.GetBasicCluster()
+	setRules := func(rules ...*placement.Rule) {
+		t.Helper()
+		for i, rule := range rules {
+			ordered := *rule
+			ordered.ID, ordered.Index = strconv.Itoa(i), i
+			rules[i] = &ordered
+		}
+		re.NoError(ruleManager.SetGroupBundle(placement.GroupBundle{ID: placement.DefaultGroupID, Rules: rules}))
+	}
+	rule := func(role placement.PeerRoleType, count int, key string, values ...string) *placement.Rule {
+		return &placement.Rule{Role: role, Count: count,
+			LabelConstraints: []placement.LabelConstraint{{Key: key, Op: placement.In, Values: values}}}
+	}
 	stores := []struct {
 		storeID     uint64
 		regionCount int
@@ -207,8 +183,8 @@ func TestRuleFitFilterWithPlacementRule(t *testing.T) {
 		{4, 1, map[string]string{"dc": "dc1", "zone": "z4", "host": "h4"}},
 		{5, 1, map[string]string{"dc": "dc2", "zone": "z5", "host": "h5"}},
 		{6, 1, map[string]string{"dc": "dc2", "zone": "z6", "host": "h6"}},
+		{7, 1, map[string]string{"dc": "dc2", "zone": "z5", "host": "h7", "rack": "2"}},
 	}
-	// Init cluster
 	for _, store := range stores {
 		testCluster.AddLabelsStore(store.storeID, store.regionCount, store.labels)
 	}
@@ -219,8 +195,119 @@ func TestRuleFitFilterWithPlacementRule(t *testing.T) {
 		{StoreId: 5, Id: 4},
 		{StoreId: 6, Id: 5},
 	}}, &metapb.Peer{StoreId: 1, Id: 1})
-	leaderFilter := newRuleLeaderFitFilter("", testCluster.GetBasicCluster(), testCluster.GetRuleManager(), region, nil, 1, true)
-	re.Equal(plan.StatusText(plan.StatusStoreNotMatchRule), leaderFilter.Target(testCluster.GetSharedConfig(), testCluster.GetStore(6)).String())
+	baseRegion := region.Clone(core.WithRemoveStorePeer(5), core.WithRemoveStorePeer(6))
+	fourPeers := testCluster.MockRegionInfo(2, 1, []uint64{2, 3, 4}, nil, nil)
+	store, fit := testCluster.GetStore, ruleManager.FitRegionWithoutCache
+	checkTarget := func(region *core.RegionInfo, target uint64, move bool, want plan.StatusCode) {
+		t.Helper()
+		safeguard := NewPlacementLeaderSafeguard("", opt, basic, ruleManager, region, store(region.GetLeader().GetStoreId()), move)
+		re.Equal(want, safeguard.Target(opt, store(target)).StatusCode)
+	}
+	const reject plan.StatusCode = plan.StatusStoreNotMatchRule
+	leader := &placement.Rule{Role: placement.Leader, Count: 1}
+	follower := &placement.Rule{Role: placement.Follower, Count: 1}
+
+	dcVoters := rule(placement.Voter, 2, "dc", "dc2")
+	dcVoters.LocationLabels, dcVoters.IsolationLevel = []string{"dc", "zone", "host"}, "dc"
+	setRules(rule(placement.Leader, 1, "dc", "dc1"), rule(placement.Voter, 2, "dc", "dc1"), dcVoters)
+	re.False(fit(basic, region).RuleFits[2].IsIsolationSatisfied())
+	checkTarget(region, 6, true, reject)
+	checkTarget(region, 2, false, plan.StatusOK)
+
+	setRules(&placement.Rule{Role: placement.Voter, Count: 4, LocationLabels: []string{"dc", "zone"}, IsolationLevel: "zone"})
+	moveRegion := region.Clone(core.WithRemoveStorePeer(6))
+	re.True(fit(basic, moveRegion).RuleFits[0].IsIsolationSatisfied())
+	checkTarget(moveRegion, 6, true, plan.StatusOK)
+	checkTarget(moveRegion, 7, true, reject)
+
+	setRules(&placement.Rule{Role: placement.Voter, Count: 2, LocationLabels: []string{"zone", "rack"}, IsolationLevel: "rack"})
+	rackStatus := func(source, target uint64) plan.StatusCode {
+		region := testCluster.MockRegionInfo(3, 6, []uint64{source}, nil, nil)
+		return NewPlacementSafeguard("", opt, basic, ruleManager, region, store(source), nil).Target(opt, store(target)).StatusCode
+	}
+	re.Equal(plan.StatusOK, rackStatus(5, 7))
+	re.Equal(reject, rackStatus(7, 5))
+
+	setRules(rule(placement.Voter, 1, "host", "h3"), leader, &placement.Rule{Role: placement.Voter, Count: 1})
+	ordered := baseRegion.Clone(core.WithLeader(baseRegion.GetStorePeer(2)))
+	for _, move := range []bool{false, true} {
+		checkTarget(ordered, 1, move, plan.StatusOK)
+		checkTarget(ordered, 3, move, reject)
+	}
+	checkTarget(ordered, 4, false, reject)
+	checkTarget(ordered, 4, true, plan.StatusOK)
+
+	orphan := fourPeers.GetStorePeer(4)
+	promoted := fourPeers.Clone(core.WithLeader(orphan))
+	voterOn2Or4 := rule(placement.Voter, 1, "host", "h2", "h4")
+	followerOn3 := rule(placement.Follower, 1, "host", "h3")
+	for _, rules := range [][]*placement.Rule{
+		{rule(placement.Voter, 1, "host", "h1"), voterOn2Or4, followerOn3},
+		{rule(placement.Voter, 3, "host", "h1", "h2", "h3")},
+	} {
+		setRules(rules...)
+		re.Equal([]*metapb.Peer{orphan}, fit(basic, promoted).OrphanPeers)
+		checkTarget(fourPeers, 4, false, reject)
+	}
+	checkTarget(promoted, 2, false, plan.StatusOK)
+	setRules(rule(placement.Leader, 1, "host", "h7"), rule(placement.Voter, 2, "host", "h7"))
+	for _, region := range []*core.RegionInfo{fourPeers, promoted} {
+		re.ElementsMatch(region.GetPeers(), fit(basic, region).OrphanPeers)
+	}
+	checkTarget(fourPeers, 4, false, plan.StatusOK)
+
+	setRules(rule(placement.Leader, 1, "host", "h1", "h4"), voterOn2Or4, followerOn3)
+	re.Equal([]*metapb.Peer{orphan}, fit(basic, fourPeers).OrphanPeers)
+	re.Equal([]*metapb.Peer{orphan}, fit(basic, promoted).RuleFits[0].Peers)
+	checkTarget(fourPeers, 4, false, plan.StatusOK)
+	healthy := store(4)
+	for _, unhealthy := range []core.StoreCreateOption{
+		core.SetStoreState(metapb.StoreState_Offline, false),
+		core.SetLastHeartbeatTS(time.Now().Add(-time.Minute)),
+	} {
+		testCluster.PutStore(healthy.Clone(unhealthy))
+		checkTarget(fourPeers, 4, false, reject)
+	}
+	testCluster.PutStore(healthy)
+	checkTarget(fourPeers.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: orphan}})), 4, false, reject)
+	checkTarget(fourPeers.Clone(core.WithPendingPeers([]*metapb.Peer{orphan})), 4, false, reject)
+
+	source := store(1)
+	testCluster.SetStoreOffline(1)
+	re.True(store(1).IsRemoving())
+	re.False(store(1).IsDisconnected())
+	setRules(leader, &placement.Rule{Role: placement.Follower, Count: 2})
+	re.True(fit(basic, baseRegion.Clone(core.WithLeader(baseRegion.GetStorePeer(2)))).IsSatisfied())
+	checkTarget(baseRegion, 2, false, plan.StatusOK)
+	setRules(leader, rule(placement.Follower, 1, "host", "h1", "h2"), rule(placement.Follower, 1, "host", "h2", "h3"))
+	before, after := fit(basic, baseRegion), fit(basic, baseRegion.Clone(core.WithLeader(baseRegion.GetStorePeer(3))))
+	re.True(before.IsSatisfied())
+	re.True(after.IsSatisfied())
+	for i, id := range []uint64{3, 1, 2} {
+		re.Equal([]*metapb.Peer{baseRegion.GetStorePeer(uint64(i + 1))}, before.RuleFits[i].Peers)
+		re.Equal([]*metapb.Peer{baseRegion.GetStorePeer(id)}, after.RuleFits[i].Peers)
+	}
+	checkTarget(baseRegion, 3, false, plan.StatusOK)
+	testCluster.PutStore(source)
+
+	testCluster.SetEnableWitness(true)
+	testCluster.SetPlacementRulesCacheEnabled(true)
+	testCluster.UpdateWitnessCount(3, 2)
+	setRules(leader, follower, &placement.Rule{Role: placement.Follower, Count: 1, IsWitness: true})
+	witness := baseRegion.Clone(core.WithWitness(baseRegion.GetStorePeer(3).GetId()), core.SetRegionConfVer(1))
+	testCluster.PutRegion(witness)
+	cached := ruleManager.FitRegion(basic, witness)
+	re.True(cached.IsSatisfied())
+	ruleManager.SetRegionFitCache(basic, witness, cached)
+	for range 12 {
+		cached = ruleManager.FitRegion(basic, witness)
+	}
+	re.Equal(2, cached.RuleFits[2].WitnessScore)
+	testCluster.UpdateWitnessCount(3, 9)
+	re.Same(cached, ruleManager.FitRegion(basic, witness))
+	re.Equal(9, fit(basic, witness).RuleFits[2].WitnessScore)
+	safeguard := NewPlacementLeaderSafeguardWithFit("", opt, basic, ruleManager, witness, store(1), cached, false)
+	re.Equal(plan.StatusOK, safeguard.Target(opt, store(2)).StatusCode)
 }
 
 func TestSendStateFilter(t *testing.T) {

@@ -16,6 +16,7 @@ package placement
 
 import (
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -35,7 +36,8 @@ type RegionFit struct {
 	rules        []*Rule
 }
 
-// Replace return true if the replacement store is fit all constraints and isolation score is not less than the origin.
+// Replace checks whether replacing the source store matches the rule's constraints
+// and preserves its required isolation and isolation score.
 func (f *RegionFit) Replace(srcStoreID uint64, dstStore *core.StoreInfo) bool {
 	if dstStore == nil {
 		return false
@@ -63,9 +65,9 @@ func (f *RegionFit) Replace(srcStoreID uint64, dstStore *core.StoreInfo) bool {
 		return false
 	}
 
-	score := isolationStoreScore(srcStoreID, dstStore, fit.Stores, fit.Rule.LocationLabels)
-	// restore the source store.
-	return fit.IsolationScore <= score
+	prefix, _ := fit.Rule.isolationPrefix()
+	score, isolation := isolationStoreScore(srcStoreID, dstStore, fit.Stores, fit.Rule.LocationLabels, len(prefix), fit.Rule.Count)
+	return score >= fit.IsolationScore && isolation.preserves(fit.isolation)
 }
 
 func (f *RegionFit) getRuleFitByStoreID(storeID uint64) *RuleFit {
@@ -91,6 +93,112 @@ func (f *RegionFit) IsSatisfied() bool {
 		}
 	}
 	return len(f.OrphanPeers) == 0
+}
+
+// canCompareRuleFits checks the rule order and protects healthy, strictly
+// matched peers from becoming orphans outside a swap for a Leader rule.
+func (f *RegionFit) canCompareRuleFits(previous *RegionFit, region *core.RegionInfo, target *metapb.Peer) bool {
+	if !slices.EqualFunc(f.RuleFits, previous.RuleFits, func(after, before *RuleFit) bool {
+		return after.Rule == before.Rule
+	}) {
+		return false
+	}
+	for _, peer := range f.OrphanPeers {
+		before := previous.GetRuleFit(peer.GetId())
+		if before == nil || slices.ContainsFunc(before.PeersWithDifferentRole, func(p *metapb.Peer) bool {
+			return p.GetId() == peer.GetId()
+		}) {
+			continue
+		}
+		// An orphan can take over the same Leader rule as the outgoing leader.
+		if before.Rule.Role == Leader && peer.GetId() == region.GetLeader().GetId() && previous.GetRuleFit(target.GetId()) == nil {
+			if after := f.GetRuleFit(target.GetId()); after != nil && after.Rule == before.Rule && after.IsSatisfied() {
+				continue
+			}
+		}
+		if isHealthyPeer(region, peer, getStoreByID(before.Stores, peer.GetStoreId())) {
+			return false
+		}
+	}
+	return true
+}
+
+// AllowsLeaderRuleRepair reports whether transferring leadership to peer satisfies
+// targetRule directly or improves the first differing earlier rule as a fallback.
+// Both paths protect healthy matches, required isolation, and witness scores.
+func (f *RegionFit) AllowsLeaderRuleRepair(previous *RegionFit, region *core.RegionInfo, targetRule *Rule, peer *metapb.Peer) (direct, fallback bool) {
+	if !f.canCompareRuleFits(previous, region, peer) || f.matchedHealthyPeers(region) < previous.matchedHealthyPeers(region) {
+		return false, false
+	}
+	comparison, foundTarget, fallbackOK := 0, false, false
+	for i, before := range previous.RuleFits {
+		after := f.RuleFits[i]
+		if !after.isolation.preserves(before.isolation) ||
+			(len(after.Peers) == len(before.Peers) && after.WitnessScore > before.WitnessScore) {
+			return false, false
+		}
+		if before.Rule == targetRule {
+			foundTarget = true
+			direct = after.IsSatisfied() && after.contain(peer.GetStoreId())
+			continue
+		}
+		if !foundTarget && comparison == 0 {
+			comparison = compareRuleFit(before, after)
+			fallbackOK = comparison < 0 && after.IsIsolationSatisfied()
+		}
+	}
+	return direct && comparison <= 0, !direct && foundTarget && fallbackOK
+}
+
+// PreservesRuleFits reports whether transferring leadership to target preserves
+// each rule's fit, including soft isolation, and keeps healthy peers and a
+// matched leader in the fit.
+func (f *RegionFit) PreservesRuleFits(previous *RegionFit, region *core.RegionInfo, target *metapb.Peer) bool {
+	return f.preservesRuleFitsAfterTransfer(previous, region, target, -1)
+}
+
+// AllowsFollowerRuleRepair reports whether transferring leadership to target
+// improves role satisfaction for the follower rule at rfIndex. Soft isolation
+// scores on earlier rules are protected only during partial repairs.
+func (f *RegionFit) AllowsFollowerRuleRepair(previous *RegionFit, region *core.RegionInfo, rfIndex int, target *metapb.Peer) bool {
+	return f.preservesRuleFitsAfterTransfer(previous, region, target, rfIndex)
+}
+
+func (f *RegionFit) preservesRuleFitsAfterTransfer(previous *RegionFit, region *core.RegionInfo, target *metapb.Peer, followerRuleIndex int) bool {
+	if !f.canCompareRuleFits(previous, region, target) || f.matchedHealthyPeers(region) < previous.matchedHealthyPeers(region) {
+		return false
+	}
+	if leader := region.GetLeader(); leader != nil && previous.GetRuleFit(leader.GetId()) != nil && f.GetRuleFit(target.GetId()) == nil {
+		return false
+	}
+	for i, before := range previous.RuleFits {
+		after := f.RuleFits[i]
+		beforeCount, afterCount := len(before.Peers), len(after.Peers)
+		beforeMatched := beforeCount - len(before.PeersWithDifferentRole)
+		afterMatched := afterCount - len(after.PeersWithDifferentRole)
+		if afterCount < beforeCount || afterMatched < beforeMatched ||
+			(i == followerRuleIndex && afterMatched == beforeMatched) ||
+			!after.isolation.preserves(before.isolation) ||
+			((followerRuleIndex < 0 || (!f.IsSatisfied() && i < followerRuleIndex && afterMatched == beforeMatched)) &&
+				after.IsolationScore < before.IsolationScore &&
+				(before.IsIsolationSatisfied() || !after.IsIsolationSatisfied())) ||
+			(afterCount == beforeCount && after.WitnessScore > before.WitnessScore) {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *RegionFit) matchedHealthyPeers(region *core.RegionInfo) int {
+	count := 0
+	for _, rf := range f.RuleFits {
+		for j, peer := range rf.Peers {
+			if isHealthyPeer(region, peer, rf.Stores[j]) {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 // ExtraCount return the extra count.
@@ -139,11 +247,33 @@ type RuleFit struct {
 	WitnessScore   int     `json:"witness-score"`
 	// Stores is the stores that the peers are placed in.
 	Stores []*core.StoreInfo `json:"-"`
+
+	isolation requiredIsolation
+}
+
+type requiredIsolation struct {
+	distinctGroups int
+	collidingPairs int
+}
+
+func (i requiredIsolation) preserves(before requiredIsolation) bool {
+	return i.distinctGroups >= before.distinctGroups && i.collidingPairs <= before.collidingPairs
 }
 
 // IsSatisfied returns if the rule is properly satisfied.
 func (f *RuleFit) IsSatisfied() bool {
 	return len(f.Peers) == f.Rule.Count && len(f.PeersWithDifferentRole) == 0
+}
+
+// IsIsolationSatisfied reports whether the peers meet the rule's required isolation.
+func (f *RuleFit) IsIsolationSatisfied() bool {
+	return f.isolation.collidingPairs == 0
+}
+
+func isHealthyPeer(region *core.RegionInfo, peer *metapb.Peer, store *core.StoreInfo) bool {
+	id := peer.GetId()
+	return store != nil && store.IsUp() && !store.IsDisconnected() &&
+		region.GetDownPeer(id) == nil && region.GetPendingPeer(id) == nil
 }
 
 func (f *RuleFit) contain(storeID uint64) bool {
@@ -164,6 +294,10 @@ func compareRuleFit(a, b *RuleFit) int {
 	case len(a.PeersWithDifferentRole) > len(b.PeersWithDifferentRole):
 		return -1
 	case len(a.PeersWithDifferentRole) < len(b.PeersWithDifferentRole):
+		return 1
+	case !a.IsIsolationSatisfied() && b.IsIsolationSatisfied():
+		return -1
+	case a.IsIsolationSatisfied() && !b.IsIsolationSatisfied():
 		return 1
 	case a.IsolationScore < b.IsolationScore:
 		return -1
@@ -235,6 +369,14 @@ func newFitWorker(stores []*core.StoreInfo, region *core.RegionInfo, rules []*Ru
 func (w *fitWorker) run() {
 	w.fitRule(0)
 	w.updateOrphanPeers(0) // All peers go to orphanList when RuleList is empty.
+	// Only the winning fits need group counts. Candidate ranking uses pair collisions.
+	for _, rf := range w.bestFit.RuleFits {
+		prefix, _ := rf.Rule.isolationPrefix()
+		if len(prefix) == 0 {
+			continue
+		}
+		_, rf.isolation = isolationStoreScore(0, nil, rf.Stores, rf.Rule.LocationLabels, len(prefix), rf.Rule.Count)
+	}
 }
 
 // Pick the most suitable peer combination for the rule.
@@ -541,7 +683,8 @@ func (w *fitWorker) updateOrphanPeers(index int) {
 }
 
 func newRuleFit(rule *Rule, peers []*fitPeer, supportWitness bool) *RuleFit {
-	rf := &RuleFit{Rule: rule, IsolationScore: isolationScore(peers, rule.LocationLabels), WitnessScore: witnessScore(peers, supportWitness && rule.IsWitness)}
+	prefix, _ := rule.isolationPrefix()
+	rf := &RuleFit{Rule: rule, WitnessScore: witnessScore(peers, supportWitness && rule.IsWitness)}
 	for _, p := range peers {
 		rf.Peers = append(rf.Peers, p.Peer)
 		rf.Stores = append(rf.Stores, p.store)
@@ -551,6 +694,7 @@ func newRuleFit(rule *Rule, peers []*fitPeer, supportWitness bool) *RuleFit {
 			rf.PeersWithDifferentRole = append(rf.PeersWithDifferentRole, p.Peer)
 		}
 	}
+	rf.IsolationScore, rf.isolation = isolationStoreScore(0, nil, rf.Stores, rule.LocationLabels, len(prefix), 0)
 	return rf
 }
 
@@ -575,47 +719,51 @@ func (p *fitPeer) matchRoleStrict(role PeerRoleType) bool {
 	return false
 }
 
-func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*core.StoreInfo, labels []string) float64 {
-	var score float64
-	if len(labels) == 0 || len(stores) <= 1 {
-		return 0
-	}
-	for i := range stores {
-		store1 := stores[i]
-		if store1.GetID() == srcStoreID {
-			store1 = dstStore
-		}
-		for _, store2 := range stores[i+1:] {
-			if store2.GetID() == srcStoreID {
-				store2 = dstStore
-			}
-			if index := store1.CompareLocation(store2, labels); index != -1 {
-				score += math.Pow(replicaBaseScore, float64(len(labels)-index-1))
-			}
+func hasMissingIsolationLabel(store *core.StoreInfo, labels []string) bool {
+	for _, label := range labels {
+		if store.GetLabelValue(label) == "" {
+			return true
 		}
 	}
-	return score
+	return false
 }
 
-func isolationScore(peers []*fitPeer, labels []string) float64 {
-	var score float64
-	if len(labels) == 0 || len(peers) <= 1 {
-		return 0
+// A zero ruleCount skips group counting while ranking candidate fits.
+func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*core.StoreInfo, labels []string, prefixLen, ruleCount int) (score float64, isolation requiredIsolation) {
+	if len(labels) == 0 {
+		return score, isolation
 	}
-	// NOTE: following loop is partially duplicated with `core.DistinctScore`.
-	// The reason not to call it directly is that core.DistinctScore only
-	// accepts `[]StoreInfo` not `[]*fitPeer` and I don't want alloc slice
-	// here because it is kind of hot path.
-	// After Go supports generics, we will be enable to do some refactor and
-	// reuse `core.DistinctScore`.
-	for i, p1 := range peers {
-		for _, p2 := range peers[i+1:] {
-			if index := p1.store.CompareLocation(p2.store, labels); index != -1 {
+	at := func(store *core.StoreInfo) *core.StoreInfo {
+		if dstStore != nil && store.GetID() == srcStoreID {
+			return dstStore
+		}
+		return store
+	}
+	countGroups := ruleCount > 0 && prefixLen > 0
+	prefix := labels[:prefixLen]
+	for i, raw := range stores {
+		store := at(raw)
+		storeComplete := countGroups && !hasMissingIsolationLabel(store, prefix)
+		hasLaterCompleteMatch := false
+		for _, otherRaw := range stores[i+1:] {
+			other := at(otherRaw)
+			index := store.CompareLocation(other, labels)
+			if index >= 0 {
 				score += math.Pow(replicaBaseScore, float64(len(labels)-index-1))
 			}
+			if prefixLen > 0 && (index < 0 || index >= prefixLen) {
+				isolation.collidingPairs++
+				if storeComplete && !hasMissingIsolationLabel(other, prefix) {
+					hasLaterCompleteMatch = true
+				}
+			}
+		}
+		// Count each complete prefix at its last store.
+		if storeComplete && !hasLaterCompleteMatch {
+			isolation.distinctGroups++
 		}
 	}
-	return score
+	return score, isolation
 }
 
 func needIsolation(rules []*Rule) bool {

@@ -17,6 +17,7 @@ package placement
 import (
 	"fmt"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -108,6 +109,9 @@ func makeRule(def string) (*Rule, error) {
 		})
 	}
 	rule.LocationLabels = strings.Split(splits[3], ",")
+	if len(splits) == 5 {
+		rule.IsolationLevel = splits[4]
+	}
 	return &rule, nil
 }
 
@@ -146,6 +150,8 @@ func TestReplace(t *testing.T) {
 		{"1111,2111,3111", []string{"3/voter/zone=zone1+zone2+zone3/zone"}, 1111, 4111, false},
 		// replace failed when the isolation level decrease.
 		{"1111,2111,3111", []string{"3/voter//zone"}, 1111, 2113, false},
+		// Zone score improves and the number of racks stays the same, but a third pair shares a rack.
+		{"1111_leader,1121,1211,1311,2111,2121", []string{"6/voter//zone,rack/rack"}, 1121, 2131, false},
 		{"1111,2111,3111,1115_learner", []string{"3/voter//zone", "1/learner/engine=tiflash/host"}, 1115, 2115, true},
 		// replace failed when the target store is not tiflash
 		{"1111,2111,3111,1115_learner", []string{"3/voter//zone", "1/learner/engine=tiflash/host"}, 1115, 1112, false},
@@ -176,6 +182,106 @@ func TestReplace(t *testing.T) {
 		rf.regionStores = stores.GetStores()
 		re.Equal(rf.Replace(tc.srcStoreID, stores.GetStore(tc.dstStoreID)), tc.ok)
 	}
+}
+
+func TestLeaderTransferIsolationAndRuleFits(t *testing.T) {
+	full := makeStores().GetStores()
+	zones := []string{"zone", "rack"}
+	racks := storesWithLocations(zones, "dc1/A", "dc1/B", "dc1/C", "dc2/A", "dc2/a", "dc1/A")
+	racks[4] = core.NewStoreInfoWithLabel(5, map[string]string{"ZONE": "DC2", "RACK": "a"})
+	const fourRacks = "4/follower//zone,rack/rack"
+	for _, tc := range []struct {
+		name, peers, rule   string
+		stores              []*core.StoreInfo
+		target              uint64
+		before, after       float64
+		groups, collisions  [2]int
+		preserves, replaces bool
+	}{
+		{"same zone", "1111_leader,1211,2111", "2/voter//zone", full, 1211, 1, 1, [2]int{}, [2]int{}, true, true},
+		{"other zone", "1111_leader,1211,2111", "2/voter//zone", full, 2111, 1, 0, [2]int{}, [2]int{}, false, false},
+		{"introduce collision", "5_leader,1,2,3,4", fourRacks, racks, 3, 303, 401, [2]int{4, 3}, [2]int{0, 1}, false, false},
+		{"unchanged collision", "3_leader,1,2,4,5", fourRacks, racks, 2, 401, 401, [2]int{3, 3}, [2]int{1, 1}, true, true},
+		{"lower score with collision", "3_leader,1,6,4,5", fourRacks, racks, 4, 400, 302, [2]int{2, 3}, [2]int{2, 1}, false, false},
+		{"lower score fixes collision", "3_leader,1,2,4,5", fourRacks, racks, 5, 401, 303, [2]int{3, 4}, [2]int{1, 0}, true, false},
+		{"more collisions above host", "2121_leader,1111,1121,1211,1311,2111", "5/follower//zone,rack,host/rack", full, 1311, 40501, 60202, [2]int{4, 3}, [2]int{1, 2}, false, false},
+		{"missing rack", "5_leader,1,2,3,4", fourRacks, storesWithLocations(zones, "A/1", "A/2", "B/1", "A/", "B/"), 1, 301, 400, [2]int{3, 2}, [2]int{2, 2}, false, false},
+		{"missing zone", "5_leader,1,2,3,4", fourRacks, storesWithLocations(zones, "A/1", "A/2", "B/1", "B/", "/"), 1, 401, 200, [2]int{3, 2}, [2]int{1, 4}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			region, err := makeRegion(tc.peers)
+			re.NoError(err)
+			follower, err := makeRule(tc.rule)
+			re.NoError(err)
+			rules := []*Rule{{Role: Leader, Count: 1}, follower}
+			target := region.GetStorePeer(tc.target)
+			before := fitRegion(tc.stores, region, rules, false)
+			after := fitRegion(tc.stores, region.Clone(core.WithLeader(target)), rules, false)
+			for i, fit := range []*RegionFit{before, after} {
+				re.True(fit.IsSatisfied())
+				re.Equal(requiredIsolation{tc.groups[i], tc.collisions[i]}, fit.RuleFits[1].isolation)
+				re.Equal([2]float64{tc.before, tc.after}[i], fit.RuleFits[1].IsolationScore)
+			}
+			re.Equal(tc.preserves, after.PreservesRuleFits(before, region, target))
+			moving := region.Clone(core.WithLeader(target), core.WithRemoveStorePeer(region.GetLeader().GetStoreId()))
+			follower.Role = Voter
+			moveFit := fitRegion(tc.stores, moving, []*Rule{follower}, false)
+			re.Equal(tc.replaces, moveFit.Replace(moving.GetLeader().GetStoreId(), getStoreByID(tc.stores, region.GetLeader().GetStoreId())))
+			if tc.name == "introduce collision" {
+				best := fitRegion(tc.stores, region, []*Rule{follower}, false).RuleFits[0]
+				re.True(best.IsIsolationSatisfied())
+				re.Equal(tc.before, best.IsolationScore)
+			}
+		})
+	}
+}
+
+func TestAllowsLeaderRuleRepairUsesRuleOrder(t *testing.T) {
+	re := require.New(t)
+	region, err := makeRegion("2111_leader,1111,1211,1312")
+	re.NoError(err)
+	follower, err := makeRule("2/follower/id=id1/zone")
+	re.NoError(err)
+	leader := &Rule{Role: Leader, Count: 1}
+	rules := []*Rule{follower, {Role: Voter, Count: 2, LocationLabels: []string{"zone"}}, leader}
+	stores, target := makeStores().GetStores(), region.GetStorePeer(1111)
+	before := fitRegion(stores, region, rules, false)
+	after := fitRegion(stores, region.Clone(core.WithLeader(target)), rules, false)
+	re.Greater(after.RuleFits[0].IsolationScore, before.RuleFits[0].IsolationScore)
+	re.Less(after.RuleFits[1].IsolationScore, before.RuleFits[1].IsolationScore)
+	direct, fallback := after.AllowsLeaderRuleRepair(before, region, leader, target)
+	re.Equal([2]bool{false, true}, [2]bool{direct, fallback})
+	direct, fallback = before.AllowsLeaderRuleRepair(after, region, leader, target)
+	re.Equal([2]bool{}, [2]bool{direct, fallback})
+
+	firstLeader, err := makeRule("1/leader/zone=zone2/")
+	re.NoError(err)
+	secondLeader, err := makeRule("1/leader/rack=rack1,zone=zone1/")
+	re.NoError(err)
+	rules = []*Rule{firstLeader, secondLeader, {Role: Voter, Count: 2}}
+	before = fitRegion(stores, region, rules, false)
+	after = fitRegion(stores, region.Clone(core.WithLeader(target)), rules, false)
+	re.True(before.RuleFits[0].IsSatisfied() && after.RuleFits[1].IsSatisfied())
+	direct, fallback = after.AllowsLeaderRuleRepair(before, region, secondLeader, target)
+	re.Equal([2]bool{}, [2]bool{direct, fallback})
+
+	follower.LabelConstraints, follower.Count, follower.IsolationLevel = nil, 3, "zone"
+	rules = []*Rule{follower, leader}
+	before = fitRegion(stores, region, rules, false)
+	after = fitRegion(stores, region.Clone(core.WithLeader(target)), rules, false)
+	re.Equal([2]int{3, 1}, [2]int{before.RuleFits[0].isolation.collidingPairs, after.RuleFits[0].isolation.collidingPairs})
+	direct, fallback = after.AllowsLeaderRuleRepair(before, region, leader, target)
+	re.Equal([2]bool{true, false}, [2]bool{direct, fallback})
+
+	leaderIndex := slices.IndexFunc(stores, func(store *core.StoreInfo) bool { return store.GetID() == 2111 })
+	stores[leaderIndex] = stores[leaderIndex].Clone(core.SetWitnessCount(1))
+	rules = []*Rule{leader, {Role: Voter, Count: 3, IsWitness: true}}
+	before = fitRegion(stores, region, rules, true)
+	after = fitRegion(stores, region.Clone(core.WithLeader(target)), rules, true)
+	re.Greater(after.RuleFits[1].WitnessScore, before.RuleFits[1].WitnessScore)
+	direct, fallback = after.AllowsLeaderRuleRepair(before, region, leader, target)
+	re.Equal([2]bool{}, [2]bool{direct, fallback})
 }
 
 func TestFitRegion(t *testing.T) {
@@ -248,22 +354,65 @@ func TestIsolationScore(t *testing.T) {
 		{as.Greater, []uint64{1111, 1211, 2111, 2211, 3111}, []uint64{1111, 1121, 2111, 2211, 3111}},
 	}
 
-	makePeers := func(ids []uint64) []*fitPeer {
-		var peers []*fitPeer
-		for _, id := range ids {
-			peers = append(peers, &fitPeer{
-				Peer:  &metapb.Peer{StoreId: id},
-				store: stores.GetStore(id),
-			})
+	labels := []string{"zone", "rack", "host"}
+	score := func(ids []uint64) float64 {
+		selected := make([]*core.StoreInfo, len(ids))
+		for i, id := range ids {
+			selected[i] = stores.GetStore(id)
 		}
-		return peers
+		score, _ := isolationStoreScore(0, nil, selected, labels, 0, 0)
+		return score
 	}
 
 	for _, testCase := range testCases {
-		peers1, peers2 := makePeers(testCase.peers1), makePeers(testCase.peers2)
-		score1 := isolationScore(peers1, []string{"zone", "rack", "host"})
-		score2 := isolationScore(peers2, []string{"zone", "rack", "host"})
-		testCase.checker(score1, score2)
+		testCase.checker(score(testCase.peers1), score(testCase.peers2))
+	}
+}
+
+func storesWithLocations(labels []string, locations ...string) []*core.StoreInfo {
+	stores := make([]*core.StoreInfo, len(locations))
+	for i, location := range locations {
+		values := make(map[string]string, len(labels))
+		for j, value := range strings.Split(location, "/") {
+			values[labels[j]] = value
+		}
+		stores[i] = core.NewStoreInfoWithLabel(uint64(i+1), values)
+	}
+	return stores
+}
+
+func TestCompletePrefixRequiredIsolation(t *testing.T) {
+	labels := []string{"zone", "rack", "host"}
+	_, empty := isolationStoreScore(0, nil, nil, labels, 2, 1)
+	require.Zero(t, empty)
+	for _, tc := range []struct {
+		name      string
+		locations []string // The final location replaces the preceding one.
+		want      requiredIsolation
+		allowed   bool
+	}{
+		{"case-insensitive prefixes", []string{"B/R1", "A/R1/h1", "a/r1/h2", "A/r1/h3"}, requiredIsolation{2, 1}, true},
+		{"fill a missing rack without collisions", []string{"B/", "A/", "A/2"}, requiredIsolation{0, 0}, true},
+		{"fill a missing rack with a collision", []string{"B/1", "A/1", "A/", "A/2"}, requiredIsolation{2, 1}, true},
+		{"drop a complete rack", []string{"B/1", "A/2", "A/"}, requiredIsolation{2, 0}, false},
+		{"17 replicas", append(slices.Repeat([]string{"A/1"}, 16), "B/1", "C/1"), requiredIsolation{2, 120}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			all := storesWithLocations(labels, tc.locations...)
+			count := len(all) - 1
+			stores, target := all[:count], all[count]
+			rules := []*Rule{{Role: Voter, Count: count, LocationLabels: labels, IsolationLevel: "rack"}}
+			fit := fitRegion(stores, mockRegion(count, 0), rules, false)
+			require.True(t, fit.IsSatisfied())
+			require.Equal(t, tc.want, fit.RuleFits[0].isolation)
+			require.Equal(t, tc.allowed, fit.Replace(uint64(count), target))
+			slices.Reverse(stores)
+			_, reversed := isolationStoreScore(0, nil, stores, labels, 2, count)
+			require.Equal(t, tc.want, reversed)
+			require.Zero(t, testing.AllocsPerRun(10, func() {
+				isolationStoreScore(uint64(count), target, stores, labels, 2, count)
+			}))
+		})
 	}
 }
 

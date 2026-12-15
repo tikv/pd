@@ -15,6 +15,7 @@
 package filter
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -667,12 +668,9 @@ func (f labelConstraintFilter) Target(_ config.SharedConfigProvider, store *core
 }
 
 type ruleFitFilter struct {
-	scope       string
-	cluster     *core.BasicCluster
-	ruleManager *placement.RuleManager
-	region      *core.RegionInfo
-	oldFit      *placement.RegionFit
-	srcStore    uint64
+	scope    string
+	oldFit   *placement.RegionFit
+	srcStore uint64
 }
 
 // newRuleFitFilter creates a filter that ensures after replace a peer with new
@@ -684,12 +682,9 @@ func newRuleFitFilter(scope string, cluster *core.BasicCluster, ruleManager *pla
 		oldFit = ruleManager.FitRegion(cluster, region)
 	}
 	return &ruleFitFilter{
-		scope:       scope,
-		cluster:     cluster,
-		ruleManager: ruleManager,
-		region:      region,
-		oldFit:      oldFit,
-		srcStore:    oldStoreID,
+		scope:    scope,
+		oldFit:   oldFit,
+		srcStore: oldStoreID,
 	}
 }
 
@@ -726,12 +721,14 @@ type ruleLeaderFitFilter struct {
 	ruleManager      *placement.RuleManager
 	region           *core.RegionInfo
 	oldFit           *placement.RegionFit
+	baselineFit      *placement.RegionFit
 	srcLeaderStoreID uint64
 	allowMoveLeader  bool
+	refitLeader      bool
 }
 
-// newRuleLeaderFitFilter creates a filter that ensures after transfer leader with new store,
-// the isolation level will not decrease.
+// newRuleLeaderFitFilter checks that a leader transfer preserves ordered rule fits, healthy matched peers,
+// and required isolation. Moving the leader peer checks the replacement against the source rule.
 func newRuleLeaderFitFilter(scope string, cluster *core.BasicCluster, ruleManager *placement.RuleManager,
 	region *core.RegionInfo, oldFit *placement.RegionFit, srcLeaderStoreID uint64, allowMoveLeader bool) Filter {
 	if oldFit == nil {
@@ -745,6 +742,9 @@ func newRuleLeaderFitFilter(scope string, cluster *core.BasicCluster, ruleManage
 		oldFit:           oldFit,
 		srcLeaderStoreID: srcLeaderStoreID,
 		allowMoveLeader:  allowMoveLeader,
+		refitLeader: slices.ContainsFunc(oldFit.GetRules(), func(rule *placement.Rule) bool {
+			return rule.Role == placement.Leader || rule.Role == placement.Follower || rule.IsWitness
+		}),
 	}
 }
 
@@ -767,26 +767,40 @@ func (*ruleLeaderFitFilter) Source(config.SharedConfigProvider, *core.StoreInfo)
 func (f *ruleLeaderFitFilter) Target(_ config.SharedConfigProvider, store *core.StoreInfo) *plan.Status {
 	targetStoreID := store.GetID()
 	targetPeer := f.region.GetStorePeer(targetStoreID)
-	if targetPeer == nil && !f.allowMoveLeader {
-		log.Warn("ruleLeaderFitFilter couldn't find peer on target Store", zap.Uint64("target-store", store.GetID()))
+	if targetPeer == nil {
+		if !f.allowMoveLeader {
+			log.Warn("ruleLeaderFitFilter couldn't find peer on target Store", zap.Uint64("target-store", targetStoreID))
+		} else if f.oldFit.Replace(f.srcLeaderStoreID, store) {
+			return statusOK
+		}
 		return statusStoreNotMatchRule
 	}
-	if targetPeer != nil && targetPeer.IsWitness {
+	if !core.IsVoterOrIncomingVoter(targetPeer) || targetPeer.IsWitness {
 		return statusStoreNotMatchRule
 	}
-	if f.oldFit.Replace(f.srcLeaderStoreID, store) {
+	if !f.refitLeader {
+		srcPeer, targetFit := f.region.GetStorePeer(f.srcLeaderStoreID), f.oldFit.GetRuleFit(targetPeer.GetId())
+		if f.oldFit.Replace(f.srcLeaderStoreID, store) ||
+			srcPeer != nil && f.oldFit.GetRuleFit(srcPeer.GetId()) == nil && targetFit != nil && targetFit.Rule.Role == placement.Voter {
+			return statusOK
+		}
+		return statusStoreNotMatchRule
+	}
+	if f.baselineFit == nil {
+		f.baselineFit = f.ruleManager.FitRegionWithoutCache(f.cluster, f.region)
+	}
+	newFit := f.ruleManager.FitRegionWithoutCache(f.cluster, f.region.Clone(core.WithLeader(targetPeer)))
+	if newFit.PreservesRuleFits(f.baselineFit, f.region, targetPeer) {
 		return statusOK
 	}
 	return statusStoreNotMatchRule
 }
 
 type ruleWitnessFitFilter struct {
-	scope       string
-	cluster     *core.BasicCluster
-	ruleManager *placement.RuleManager
-	region      *core.RegionInfo
-	oldFit      *placement.RegionFit
-	srcStore    uint64
+	scope    string
+	region   *core.RegionInfo
+	oldFit   *placement.RegionFit
+	srcStore uint64
 }
 
 func newRuleWitnessFitFilter(scope string, cluster *core.BasicCluster, ruleManager *placement.RuleManager,
@@ -795,12 +809,10 @@ func newRuleWitnessFitFilter(scope string, cluster *core.BasicCluster, ruleManag
 		oldFit = ruleManager.FitRegion(cluster, region)
 	}
 	return &ruleWitnessFitFilter{
-		scope:       scope,
-		cluster:     cluster,
-		ruleManager: ruleManager,
-		region:      region,
-		oldFit:      oldFit,
-		srcStore:    oldStoreID,
+		scope:    scope,
+		region:   region,
+		oldFit:   oldFit,
+		srcStore: oldStoreID,
 	}
 }
 

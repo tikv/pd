@@ -37,6 +37,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
+	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/utils/operatorutil"
@@ -523,6 +524,52 @@ func (suite *ruleCheckerTestSuite) TestFixRoleLeader() {
 	op = suite.rc.Check(suite.cluster.GetRegion(1))
 	re.NotNil(op)
 	re.Equal(uint64(3), op.Step(0).(operator.TransferLeader).ToStore)
+
+	suite.addRuleStores(5, "A", "B", "A", "A", "A")
+	suite.setOrderedRules(ruleForStores(placement.Follower, 2, "1", "2"), &placement.Rule{Role: placement.Leader, Count: 1})
+	suite.ruleTransfer(suite.cluster.GetRegion(1), "fix-follower-role", 3)
+
+	// The target follower rule can lose soft isolation as its role is repaired.
+	first := ruleForStores(placement.Follower, 2, "1", "2", "5")
+	second := ruleForStores(placement.Follower, 2, "1", "2", "4", "5")
+	first.LocationLabels, second.LocationLabels = []string{"zone"}, []string{"zone"}
+	suite.setOrderedRules(ruleForStores(placement.Voter, 1, "3"), first, second)
+	region := suite.cluster.AddLeaderRegion(1, 2, 1, 3, 4, 5)
+	after := suite.ruleTransfer(region, "fix-follower-role", 3)
+	re.Greater(suite.fit(region).RuleFits[2].IsolationScore, suite.fit(after).RuleFits[2].IsolationScore)
+	re.True(suite.fit(after).IsSatisfied())
+
+	suite.Run("partial repair preserves earlier soft score", func() {
+		suite.addRuleStores(5, "z1", "", "", "", "z2")
+		suite.restrictLeader(3, 4)
+		first := ruleForStores(placement.Follower, 2, "1", "3", "4", "5")
+		first.LocationLabels = []string{"zone"}
+		suite.setOrderedRules(first, ruleForStores(placement.Follower, 1, "2", "5"),
+			ruleForStores(placement.Voter, 1, "1", "3"), ruleForStores(placement.Leader, 1, "2", "4"))
+		// Allocate store 5's peer before store 2's to break the initial fit tie.
+		region := suite.cluster.AddLeaderRegion(1, 1, 3, 4, 5, 2)
+		after := suite.ruleTransfer(region, "fix-leader-role", 2)
+		re := suite.Require()
+		re.Greater(suite.fit(after).RuleFits[0].IsolationScore, suite.fit(region).RuleFits[0].IsolationScore)
+		re.Equal([]*metapb.Peer{after.GetLeader()}, suite.fit(after).RuleFits[1].PeersWithDifferentRole)
+		re.Nil(suite.rc.Check(after))
+	})
+
+	// A full repair can reduce the earlier rule's soft score and must preserve rack isolation.
+	for i, rack := range []string{"r0", "r1", "r2", "r3"} {
+		suite.cluster.SetStoreLabel(uint64(i+1), map[string]string{"store": strconv.Itoa(i + 1), "dc": []string{"dc1", "dc1", "dc2", "dc2"}[i], "rack": rack})
+	}
+	suite.restrictLeader(4, 0)
+	rackFollowers := ruleForStores(placement.Follower, 2, "2", "3", "4")
+	rackFollowers.LocationLabels, rackFollowers.IsolationLevel = []string{"dc", "rack"}, "rack"
+	suite.setOrderedRules(rackFollowers, ruleForStores(placement.Follower, 1, "1"), ruleForStores(placement.Leader, 1, "2", "4"))
+	region = suite.cluster.AddLeaderRegion(1, 1, 2, 3, 4)
+	after = suite.ruleTransfer(region, "fix-follower-role", 2)
+	re.Greater(suite.fit(region).RuleFits[0].IsolationScore, suite.fit(after).RuleFits[0].IsolationScore)
+	re.True(suite.fit(after).IsSatisfied())
+	suite.cluster.SetStoreLabel(4, map[string]string{"store": "4", "dc": "dc2", "rack": "r2"})
+	re.False(suite.fit(after).RuleFits[0].IsIsolationSatisfied())
+	re.Nil(suite.rc.Check(region))
 }
 
 func (suite *ruleCheckerTestSuite) TestFixRoleLeaderIssue3130() {
@@ -557,6 +604,182 @@ func (suite *ruleCheckerTestSuite) TestFixRoleLeaderIssue3130() {
 	re.NotNil(op)
 	re.Equal("remove-orphan-peer", op.Desc())
 	re.Equal(uint64(1), op.Step(0).(operator.RemovePeer).FromStore)
+}
+
+func ruleForStores(role placement.PeerRoleType, count int, stores ...string) *placement.Rule {
+	return &placement.Rule{Role: role, Count: count,
+		LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: stores}}}
+}
+
+func (suite *ruleCheckerTestSuite) setOrderedRules(rules ...*placement.Rule) {
+	suite.T().Helper()
+	ordered := make([]*placement.Rule, len(rules))
+	for i, rule := range rules {
+		ordered[i] = rule.Clone()
+		ordered[i].ID, ordered[i].Index = strconv.Itoa(i), i
+	}
+	suite.Require().NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{ID: placement.DefaultGroupID, Rules: ordered}))
+}
+
+func (suite *ruleCheckerTestSuite) addRuleStores(count int, zones ...string) {
+	for i := range count {
+		labels := map[string]string{"store": strconv.Itoa(i + 1)}
+		if i < len(zones) {
+			labels["zone"] = zones[i]
+		}
+		suite.cluster.AddLabelsStore(uint64(i+1), 1, labels)
+	}
+}
+
+func (suite *ruleCheckerTestSuite) fit(region *core.RegionInfo) *placement.RegionFit {
+	return suite.ruleManager.FitRegionWithoutCache(suite.cluster, region)
+}
+
+func (suite *ruleCheckerTestSuite) restrictLeader(evict, reject uint64) {
+	if evict != 0 {
+		suite.cluster.SetStoreEvictLeader(evict, true)
+		suite.T().Cleanup(func() { suite.cluster.SetStoreEvictLeader(evict, false) })
+	}
+	if reject != 0 {
+		tag := strconv.FormatUint(reject, 10)
+		suite.cluster.SetLabelProperty(config.RejectLeader, "store", tag)
+		suite.T().Cleanup(func() { suite.cluster.DeleteLabelProperty(config.RejectLeader, "store", tag) })
+	}
+}
+
+func (suite *ruleCheckerTestSuite) ruleOperator(region *core.RegionInfo, description string) *operator.Operator {
+	suite.T().Helper()
+	op := suite.rc.Check(region)
+	re := suite.Require()
+	re.NotNil(op)
+	re.Equal(description, op.Desc())
+	return op
+}
+
+func (suite *ruleCheckerTestSuite) ruleTransfer(region *core.RegionInfo, desc string, target uint64) *core.RegionInfo {
+	suite.T().Helper()
+	operatorutil.CheckTransferLeader(suite.Require(), suite.ruleOperator(region, desc), 0, region.GetLeader().GetStoreId(), target)
+	return region.Clone(core.WithLeader(region.GetStoreVoter(target)))
+}
+
+func (suite *ruleCheckerTestSuite) removeRuleOrphan(region *core.RegionInfo, store uint64) *core.RegionInfo {
+	suite.T().Helper()
+	op := suite.ruleOperator(region, "remove-orphan-peer")
+	suite.Require().Equal(1, op.Len())
+	suite.Require().Equal(store, op.Step(0).(operator.RemovePeer).FromStore)
+	return region.Clone(core.WithRemoveStorePeer(store))
+}
+
+func (suite *ruleCheckerTestSuite) TestFixLeaderRoleAlternativeAndOrderedRules() {
+	suite.addRuleStores(5, "z1", "z2", "z2", "z1")
+	re := suite.Require()
+	region := suite.cluster.AddLeaderRegion(1, 4, 1, 2)
+	// Keep store 2's peer ID below store 4's for the follower fit tie.
+	withVoter := suite.cluster.MockRegionInfo(2, 0, []uint64{1, 2, 3, 4}, nil, nil).Clone(core.WithReplaceLeaderStore(4))
+	withRemoving := suite.cluster.AddLeaderRegion(3, 5, 1, 2, 3, 4)
+	orphanLeader := suite.cluster.MockRegionInfo(4, 0, []uint64{2, 3, 4, 1}, nil, nil).Clone(core.WithReplaceLeaderStore(4))
+	firstPeer := withVoter.GetStorePeer(1)
+	leader := ruleForStores(placement.Leader, 1, "1", "2")
+	zoneFollowers := ruleForStores(placement.Follower, 2, "2", "3")
+	zoneFollowers.LocationLabels, zoneFollowers.IsolationLevel = []string{"zone"}, "zone"
+	voters := []*placement.Rule{leader, ruleForStores(placement.Voter, 2, "1", "2", "4")}
+	zoneVoters := voters[1].Clone()
+	zoneVoters.LocationLabels = []string{"zone"}
+	fallbackRules := []*placement.Rule{leader, ruleForStores(placement.Follower, 1, "2", "4"), ruleForStores(placement.Voter, 1, "3")}
+	for _, tc := range []struct {
+		name           string
+		region         *core.RegionInfo
+		evict, reject  uint64
+		target, orphan uint64
+		rules          []*placement.Rule
+	}{
+		{"evict-leader", region, 1, 0, 2, 0, voters},
+		{"reject-leader", region, 0, 1, 2, 0, voters},
+		{"orphan candidate", region, 1, 0, 2, 0, []*placement.Rule{leader, ruleForStores(placement.Voter, 1, "4")}},
+		{"reassign across voter rules", region, 1, 0, 2, 0, []*placement.Rule{leader, ruleForStores(placement.Voter, 1, "2", "4"), ruleForStores(placement.Voter, 1, "1", "4")}},
+		{"voter loses a peer", region, 1, 0, 0, 0, []*placement.Rule{leader, ruleForStores(placement.Voter, 2, "2", "4")}},
+		{"voter loses isolation", region, 1, 0, 0, 0, []*placement.Rule{leader, zoneVoters}},
+		{"available fitted peer", withVoter, 0, 0, 1, 0, fallbackRules},
+		{"existing isolation violation", withVoter, 0, 0, 1, 0, []*placement.Rule{ruleForStores(placement.Leader, 1, "1"), zoneFollowers, ruleForStores(placement.Voter, 1, "4")}},
+		{"pending fitted peer", withVoter.Clone(core.WithPendingPeers([]*metapb.Peer{firstPeer})), 0, 0, 2, 0, fallbackRules},
+		{"down fitted peer", withVoter.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: firstPeer}})), 0, 0, 2, 0, fallbackRules},
+		{"earlier voter claims alternative", withVoter, 1, 0, 0, 0, []*placement.Rule{ruleForStores(placement.Voter, 1, "2"), leader, {Role: placement.Voter, Count: 2}}},
+		{"skip reject-leader candidate", withVoter, 1, 2, 3, 0, []*placement.Rule{ruleForStores(placement.Leader, 1, "1", "2", "3"), {Role: placement.Voter, Count: 3}}},
+		{"keep healthy peer over removing peer", withRemoving, 1, 0, 4, 3, []*placement.Rule{
+			ruleForStores(placement.Leader, 1, "1", "2", "4"), ruleForStores(placement.Follower, 1, "2", "3"),
+			ruleForStores(placement.Follower, 1, "1", "4"), ruleForStores(placement.Voter, 1, "5"),
+		}},
+		{"evicted peer and orphan leader", orphanLeader, 3, 0, 1, 4, []*placement.Rule{ruleForStores(placement.Leader, 1, "1", "3"), ruleForStores(placement.Follower, 2, "1", "2", "3")}},
+	} {
+		suite.Run(tc.name, func() {
+			suite.restrictLeader(tc.evict, tc.reject)
+			suite.setOrderedRules(tc.rules...)
+			if tc.region == withRemoving {
+				suite.cluster.SetStoreOffline(3)
+				defer suite.cluster.SetStoreUp(3)
+			}
+			if tc.region == orphanLeader {
+				defer suite.cluster.SetLeaderScheduleLimit(int(suite.cluster.GetLeaderScheduleLimit()))
+				suite.cluster.SetLeaderScheduleLimit(0)
+			}
+			if tc.target == 0 {
+				suite.Require().Nil(suite.rc.Check(tc.region))
+				return
+			}
+			after := suite.ruleTransfer(tc.region, "fix-leader-role", tc.target)
+			if tc.orphan != 0 {
+				suite.removeRuleOrphan(after, tc.orphan)
+			}
+		})
+	}
+	witness := ruleForStores(placement.Voter, 1, "3", "4")
+	witness.IsWitness, witness.LocationLabels = true, []string{"store"}
+	suite.setOrderedRules(ruleForStores(placement.Leader, 1, "1"), ruleForStores(placement.Voter, 1, "2"), witness)
+	region = suite.cluster.AddLeaderRegionWithWitness(1, 2, []uint64{1, 3, 4}, 3)
+	region = region.Clone(core.WithWitness(region.GetStorePeer(4).GetId()))
+	suite.cluster.UpdateWitnessCount(4, 2)
+	stale := suite.fit(region)
+	suite.cluster.UpdateWitnessCount(3, 3)
+	re.NotEqual(stale.OrphanPeers, suite.fit(region).OrphanPeers)
+	operatorutil.CheckTransferLeader(re, suite.rc.CheckWithFit(region, stale), 0, 2, 1)
+
+	followers := ruleForStores(placement.Follower, 2, "2", "3", "4")
+	followers.LocationLabels = []string{"zone"}
+	suite.addRuleStores(5, "z1", "z1", "z2", "z1", "z2")
+	suite.setOrderedRules(ruleForStores(placement.Voter, 1, "1", "3"), followers, leader)
+	region = suite.cluster.AddLeaderRegion(1, 3, 1, 2, 4)
+	suite.ruleTransfer(region, "fix-leader-role", 2)
+
+	// A fallback may improve an earlier rule while leaving the leader rule short.
+	suite.addRuleStores(5, "z1", "z1", "z1", "z2", "z2")
+	suite.cluster.SetStoreOffline(3)
+	voter, fallbackLeader := ruleForStores(placement.Voter, 1, "1", "4"), ruleForStores(placement.Leader, 1, "1", "5")
+	fallbackLeader.LocationLabels, fallbackLeader.IsolationLevel = []string{"zone"}, "zone"
+	suite.setOrderedRules(voter, followers, fallbackLeader)
+	region = suite.cluster.AddLeaderRegion(1, 4, 1, 2, 3)
+	proposed := region.Clone(core.WithLeader(region.GetStorePeer(1)))
+	re.Greater(suite.fit(proposed).RuleFits[1].IsolationScore, suite.fit(region).RuleFits[1].IsolationScore)
+	re.Nil(suite.rc.Check(region))
+
+	fallbackLeader.IsolationLevel = ""
+	suite.setOrderedRules(voter, followers, fallbackLeader)
+	proposed = suite.ruleTransfer(region, "fix-leader-role", 1)
+	add := suite.ruleOperator(proposed, "add-rule-peer").Step(0).(operator.AddLearner)
+	re.Equal(uint64(5), add.ToStore)
+	proposed = proposed.Clone(core.WithAddPeer(&metapb.Peer{Id: add.PeerID, StoreId: 5}))
+	suite.removeRuleOrphan(suite.ruleTransfer(proposed, "fix-leader-role", 5), 3)
+
+	// Improving the first follower fit would create a collision in the last rule.
+	late := ruleForStores(placement.Follower, 2, "2", "3", "4", "5")
+	late.LocationLabels, late.IsolationLevel = []string{"zone"}, "zone"
+	suite.addRuleStores(5, "z1", "z1", "z1", "z2", "z1")
+	suite.setOrderedRules(followers, ruleForStores(placement.Leader, 1, "1"), late)
+	region = suite.cluster.AddLeaderRegion(1, 4, 1, 2, 3, 5)
+	projectedFit := suite.fit(region.Clone(core.WithLeader(region.GetStorePeer(1))))
+	re.True(suite.fit(region).RuleFits[2].IsIsolationSatisfied())
+	re.True(projectedFit.RuleFits[1].IsSatisfied())
+	re.False(projectedFit.RuleFits[2].IsIsolationSatisfied())
+	re.Nil(suite.rc.Check(region))
 }
 
 func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithUnhealthyRegion() {
@@ -598,6 +821,121 @@ func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithUnhealthyRegion() {
 	r := suite.cluster.GetRegion(1)
 	op := suite.rc.Check(r)
 	re.Nil(op)
+	r = r.Clone(core.WithLeader(r.GetStorePeer(1)))
+	re.Nil(suite.rc.Check(r.Clone(core.WithPendingPeers([]*metapb.Peer{r.GetStorePeer(3)}))))
+	suite.ruleTransfer(r, "fix-follower-role", 3)
+}
+
+func (suite *ruleCheckerTestSuite) TestFixLeaderRoleOrphanRemoval() {
+	suite.addRuleStores(6)
+	follower, voter := ruleForStores(placement.Follower, 1, "2", "3"), ruleForStores(placement.Voter, 1, "2", "4")
+	leader := ruleForStores(placement.Leader, 1, "1")
+	re := suite.Require()
+	suite.setOrderedRules(leader, follower, voter)
+	region := suite.cluster.AddLeaderRegion(1, 2, 1, 3, 4)
+	pending := core.WithPendingPeers([]*metapb.Peer{region.GetStorePeer(1)})
+	re.Nil(suite.rc.Check(region.Clone(pending)))
+	suite.cluster.SetStoreDisconnect(2)
+	re.Nil(suite.rc.Check(region), "survivors cannot form old quorum")
+	suite.cluster.SetStoreUp(2)
+	suite.ruleTransfer(suite.removeRuleOrphan(region, 4), "fix-leader-role", 1)
+
+	region = suite.cluster.AddLeaderRegion(1, 2, 1, 3, 4, 5)
+	suite.cluster.SetStoreOffline(4)
+	suite.setOrderedRules(ruleForStores(placement.Leader, 1, "1", "5"), follower, voter, ruleForStores(placement.Voter, 1, "1", "5"))
+	suite.cluster.SetStoreEvictLeader(1, true)
+	pending = core.WithPendingPeers([]*metapb.Peer{region.GetStorePeer(1)})
+	re.Nil(suite.rc.Check(region.Clone(pending)), "removal would lose the spare vote")
+	suite.ruleTransfer(suite.removeRuleOrphan(region, 4), "fix-leader-role", 5)
+	suite.cluster.SetStoreEvictLeader(1, false)
+
+	suite.setOrderedRules(leader, follower, voter, ruleForStores(placement.Voter, 1, "5", "6"))
+	suite.cluster.SetEnableWitness(false)
+	suite.cluster.SetStoreDown(5)
+	down := region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(5), DownSeconds: 60000}}))
+	operatorutil.CheckTransferPeer(re, suite.ruleOperator(down, "replace-rule-down-peer"), operator.OpReplica, 5, 6)
+	suite.ruleTransfer(suite.removeRuleOrphan(region.Clone(core.WithReplacePeerStore(5, 6)), 4), "fix-leader-role", 1)
+	suite.cluster.SetStoreUp(4)
+
+	suite.setOrderedRules(ruleForStores(placement.Leader, 1, "3"), ruleForStores(placement.Follower, 1, "1", "2"), ruleForStores(placement.Follower, 1, "4"))
+	region = suite.cluster.AddLeaderRegion(1, 1, 2, 4, 3)
+	for _, joint := range []bool{false, true} {
+		suite.cluster.SetEnableUseJointConsensus(joint)
+		repair := suite.ruleOperator(region, "remove-orphan-peer")
+		operatorutil.CheckRemovePeer(re, repair, 1)
+		re.Equal(operator.TransferLeader{FromStore: 1, ToStore: 3}, repair.Step(0))
+	}
+}
+
+func (suite *ruleCheckerTestSuite) TestFixLeaderRoleLearnerAndWitness() {
+	re := suite.Require()
+	suite.addRuleStores(4)
+	region := suite.cluster.AddRegionWithLearner(1, 3, []uint64{2, 4}, []uint64{1})
+	learner := region.GetStoreLearner(1)
+	pending := core.WithPendingPeers([]*metapb.Peer{learner})
+	followers := ruleForStores(placement.Follower, 2, "2", "3", "4")
+	suite.setOrderedRules(ruleForStores(placement.Leader, 1, "1", "2"), followers, ruleForStores(placement.Learner, 1, "1"))
+	suite.ruleTransfer(region, "fix-leader-role", 2)
+	suite.cluster.SetStoreEvictLeader(1, true)
+	suite.ruleTransfer(region.Clone(pending), "fix-leader-role", 2)
+
+	suite.setOrderedRules(ruleForStores(placement.Leader, 1, "1"), followers)
+	region = region.Clone(core.WithRemoveStorePeer(4))
+	re.Nil(suite.rc.Check(region.Clone(pending)))
+	re.Nil(suite.rc.Check(region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: learner}}))))
+	checkPromotion := func(candidate *core.RegionInfo) {
+		op := suite.ruleOperator(candidate, "fix-peer-role")
+		re.Equal(1, op.Len())
+		re.Equal(operator.PromoteLearner{ToStore: 1, PeerID: learner.GetId(), IsWitness: candidate.GetStorePeer(1).GetIsWitness()}, op.Step(0))
+	}
+	witness := region.Clone(core.WithWitness(learner.GetId()))
+	checkPromotion(region)
+	checkPromotion(witness)
+	suite.cluster.SetStoreEvictLeader(1, false)
+	suite.ruleTransfer(region.Clone(core.WithRole(learner.GetId(), metapb.PeerRole_Voter)), "fix-leader-role", 1)
+
+	suite.setOrderedRules(ruleForStores(placement.Leader, 1, "1"), ruleForStores(placement.Follower, 1, "2"))
+	suite.cluster.SetStoreEvictLeader(1, true)
+	suite.cluster.SetStoreOffline(3)
+	checkPromotion(witness)
+}
+
+func (suite *ruleCheckerTestSuite) TestFixLeaderRoleVoterWitness() {
+	re := suite.Require()
+	suite.addRuleStores(4)
+	leader := ruleForStores(placement.Leader, 1, "2")
+	region := suite.cluster.AddLeaderRegionWithWitness(1, 1, []uint64{2, 3}, 2)
+	witness := region.GetStoreVoter(2)
+	followers := ruleForStores(placement.Voter, 2, "1", "4")
+	suite.setOrderedRules(leader, followers)
+	down := core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(3)}})
+	for _, unavailable := range []core.RegionCreateOption{
+		core.WithDownPeers([]*pdpb.PeerStats{{Peer: witness}}),
+		core.WithPendingPeers([]*metapb.Peer{witness}),
+		down,
+	} {
+		add := suite.ruleOperator(region.Clone(unavailable), "add-rule-peer").Step(0).(operator.AddLearner)
+		re.Equal(uint64(4), add.ToStore)
+		re.False(add.IsWitness)
+	}
+	suite.setOrderedRules(leader, ruleForStores(placement.Voter, 1, "1"))
+	re.Nil(suite.rc.Check(region.Clone(down)))
+	re.Nil(suite.rc.Check(region.Clone(core.WithRemoveStorePeer(3), core.WithPendingPeers([]*metapb.Peer{region.GetLeader()}))))
+	suite.setOrderedRules(leader, followers)
+	region = suite.cluster.AddLeaderRegionWithWitness(1, 1, []uint64{2, 3, 4}, 2)
+	region = region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(3)}}))
+	witness = region.GetStoreVoter(2)
+	for _, joint := range []bool{false, true} {
+		suite.cluster.SetEnableUseJointConsensus(joint)
+		op := suite.ruleOperator(region, "fix-non-witness-peer")
+		if joint {
+			re.Equal([]operator.DemoteVoter{{ToStore: 2, PeerID: witness.GetId(), IsWitness: true}}, op.Step(0).(operator.ChangePeerV2Enter).DemoteVoters)
+		} else {
+			re.Equal(uint64(2), op.Step(0).(operator.RemovePeer).FromStore)
+		}
+	}
+	converted := region.Clone(func(r *core.RegionInfo) { r.GetStorePeer(2).IsWitness = false })
+	suite.removeRuleOrphan(suite.ruleTransfer(converted, "fix-leader-role", 2), 3)
 }
 
 func (suite *ruleCheckerTestSuite) TestFixRuleWitness() {
