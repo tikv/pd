@@ -378,6 +378,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		leaderSwitched <-chan struct{}
 	)
 
+	previousConnection := c.conCtxMgr.RandomlyPick()
 	timer := time.NewTimer(constants.RetryInterval)
 	defer timer.Stop()
 	// Retry several times before falling back to the follower when the network problem happens
@@ -386,7 +387,10 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		// switches, so a slow attempt does not add a full interval on top of itself.
 		timer.Reset(constants.RetryInterval)
 		c.svcDiscovery.ScheduleCheckMemberChanged()
-		leaderSwitched = c.leaderSwitched()
+		if current := c.leaderSwitched(); current != leaderSwitched {
+			leaderSwitched = current
+			networkErrNum = 0
+		}
 		cc, url = c.getTSOLeaderClientConn()
 		reused := false
 		if !c.updateStreamsForLeader(leaderSwitched, func() {
@@ -448,11 +452,13 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 	}
 
 	if networkErrNum == constants.MaxRetryTimes {
-		// Keep fallback in the generation of the direct attempt that exhausted the retries.
 		backupClientConn, backupURL := c.backupClientConn()
 		if backupClientConn != nil {
 			log.Info("[tso] fall back to use follower to forward tso stream", zap.String("follower-url", backupURL))
-			forwardedHost := url
+			// Start fallback in the current generation, including when the last dial
+			// crossed an A-to-B-to-A change without publishing a replacement.
+			leaderSwitched = c.leaderSwitched()
+			forwardedHost := c.getLeaderURL()
 			if len(forwardedHost) == 0 {
 				return errors.Errorf("cannot find the tso leader")
 			}
@@ -466,7 +472,12 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 				addr := tlsutil.TrimHTTPPrefix(backupURL)
 				stored := false
 				c.updateStreamsForLeader(leaderSwitched, func() {
-					stored = c.conCtxMgr.CleanAllAndStore(cctx, cancel, backupURL, stream)
+					// Preserve routes published since this refresh began. A preexisting
+					// route to a previous leader may still need replacement.
+					currentConnection := c.conCtxMgr.RandomlyPick()
+					if currentConnection == nil || (currentConnection == previousConnection && c.conCtxMgr.Size() == 1) {
+						stored = c.conCtxMgr.CleanAllAndStore(cctx, cancel, backupURL, stream)
+					}
 				})
 				if !stored {
 					cancel()
@@ -474,7 +485,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 				}
 				// the goroutine is used to check the network and change back to the original stream
 				c.wg.Add(1)
-				go c.checkLeader(ctx, stream, cancel, leaderSwitched, forwardedHostTrim, addr, forwardedHost)
+				go c.checkLeader(ctx, stream, cancel, leaderSwitched, forwardedHostTrim, backupURL, forwardedHost)
 				metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(1)
 				return nil
 			}
@@ -489,16 +500,21 @@ func (c *Cli) checkLeader(
 	forwardStream *tsoStream,
 	forwardCancel context.CancelFunc,
 	leaderSwitched <-chan struct{},
-	forwardedHostTrim, addr, url string,
+	forwardedHostTrim, backupURL, url string,
 ) {
 	defer c.wg.Done()
 	defer func() {
+		c.leaderSwitchedMu.Lock()
 		// Keep recovery-driven cancellation retryable while preserving caller cancellation.
 		if ctx.Err() == nil {
 			forwardStream.markEvicted()
 		}
 		forwardCancel()
-		metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(0)
+		if current := c.conCtxMgr.GetConnectionCtx(backupURL); current != nil && current.Stream == forwardStream {
+			c.conCtxMgr.Release(backupURL)
+		}
+		c.leaderSwitchedMu.Unlock()
+		metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, tlsutil.TrimHTTPPrefix(backupURL)).Set(0)
 	}()
 	cc, u := c.getTSOLeaderClientConn()
 	var healthCli healthpb.HealthClient

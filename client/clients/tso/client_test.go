@@ -29,11 +29,13 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/tikv/pd/client/constants"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
+	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 	sd "github.com/tikv/pd/client/servicediscovery"
 )
 
@@ -64,13 +66,17 @@ func (s *publicationServiceDiscovery) GetServingURL() string    { return s.leade
 func (*publicationServiceDiscovery) GetBackupURLs() []string    { return []string{"backup"} }
 
 func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
-	for _, path := range []string{"direct", "forwarding", "late-direct-failure", "recovery", "proxy"} {
+	for _, path := range []string{"direct", "forwarding", "late-direct-failure", "mixed-generation-failure", "recovery", "proxy"} {
 		transitions := []string{"new-leader", "same-url-new-generation"}
 		switch path {
 		case "direct":
 			transitions = append(transitions, "unchanged-leader")
 		case "recovery":
 			transitions = append(transitions, "before-new-stream")
+		case "late-direct-failure":
+			transitions = append(transitions, "same-url-without-stream", "new-leader-with-old-stream", "unchanged-leader")
+		case "mixed-generation-failure":
+			transitions = []string{"new-leader"}
 		}
 		for _, transition := range transitions {
 			t.Run(path+"/"+transition, func(t *testing.T) {
@@ -116,25 +122,35 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				releaseBuild := make(chan struct{})
 				release := sync.OnceFunc(func() { close(releaseBuild) })
 				var buildBlocked, failDirect atomic.Bool
-				forwarding := path == "forwarding" || path == "late-direct-failure"
+				forwarding := path == "forwarding" || path == "late-direct-failure" || path == "mixed-generation-failure"
 				failDirect.Store(forwarding)
 				directAttempts := 0
 				blockedURL := "old"
 				if path == "forwarding" {
 					blockedURL = "backup"
 				}
+				var cli *Cli
 				factory := publicationStreamBuilderFactory(func(cc *grpc.ClientConn) tsoStreamBuilder {
 					url := endpoints[cc]
 					return publicationStreamBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
-						if url == "old" && failDirect.Load() {
+						if failDirect.Load() && (url == "old" || transition == "new-leader-with-old-stream" && url == "new") {
 							directAttempts++
+							if path == "mixed-generation-failure" && directAttempts == constants.MaxRetryTimes-1 {
+								re.NoError(cli.updateTSOLeaderURL("new"))
+							}
 							if path == "late-direct-failure" && directAttempts == constants.MaxRetryTimes {
 								// Publish the new route before the final old dial fails and starts fallback.
+								buildBlocked.Store(true)
 								blocked <- builtStream{ctx: ctx}
 								<-releaseBuild
-								buildBlocked.Store(true)
 							}
 							return nil, status.Error(codes.Unavailable, "direct connection unavailable")
+						}
+						if path == "mixed-generation-failure" && url == "new" && failDirect.Load() {
+							buildBlocked.Store(true)
+							blocked <- builtStream{ctx: ctx}
+							<-releaseBuild
+							return nil, status.Error(codes.Unavailable, "transient new leader failure")
 						}
 						stream := newTSOStream(ctx, url, newMockTSOStreamImpl(ctx, resultModeGenerated))
 						built := builtStream{ctx: ctx, stream: stream}
@@ -151,11 +167,17 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				})
 				option := opt.NewOption()
 				option.EnableForwarding = forwarding
-				cli := NewClient(ctx, option, discovery, factory)
+				cli = NewClient(ctx, option, discovery, factory)
 				// Drive recovery explicitly so only the controlled attempts can publish.
 				cli.dispatcher.Store(&tsoDispatcher{})
 				discovery.leader = cli.getLeaderURL
 				re.NoError(cli.updateTSOLeaderURL("old"))
+				if transition == "new-leader-with-old-stream" {
+					staleCtx, staleCancel := context.WithCancel(ctx)
+					stale := newTSOStream(staleCtx, "previous", newMockTSOStreamImpl(staleCtx, resultModeGenerated))
+					re.True(cli.conCtxMgr.Store(staleCtx, staleCancel, "previous", stale))
+					streams = append(streams, builtStream{ctx: staleCtx, stream: stale})
+				}
 				leaderSwitched := cli.leaderSwitched()
 				var forwardStream *tsoStream
 				var forwardCancel context.CancelFunc
@@ -201,20 +223,21 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("old stream build did not reach the publication barrier")
 				}
-				failDirect.Store(false)
+				withoutStream := transition == "same-url-without-stream" || transition == "new-leader-with-old-stream"
+				failDirect.Store(withoutStream)
 				if transition != "unchanged-leader" {
 					re.NoError(cli.updateTSOLeaderURL("new"))
 				}
-				if transition != "before-new-stream" {
+				if transition != "before-new-stream" && !withoutStream {
 					re.NoError(cli.tryConnectToTSO(ctx))
 				}
 				freshURL := cli.getLeaderURL()
 				fresh := cli.conCtxMgr.GetConnectionCtx(freshURL)
-				if transition != "before-new-stream" {
+				if transition != "before-new-stream" && !withoutStream {
 					re.NotNil(fresh)
 					re.NoError(fresh.Ctx.Err())
 				}
-				if transition == "same-url-new-generation" {
+				if transition == "same-url-new-generation" || transition == "same-url-without-stream" {
 					re.NoError(cli.updateTSOLeaderURL("old"))
 				}
 				release()
@@ -223,7 +246,14 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("obsolete recovery attempt did not finish")
 				}
-				re.NoError(connectErr)
+				if path == "mixed-generation-failure" {
+					re.Equal(codes.Unavailable, status.Code(connectErr))
+					for _, built := range streams {
+						re.NotEqual("backup", built.stream.serverURL, "a new leader must not inherit the old leader's failure count")
+					}
+				} else {
+					re.NoError(connectErr)
+				}
 				if path == "recovery" {
 					select {
 					case err := <-forwardResult:
@@ -233,12 +263,18 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 					}
 				}
 				re.ErrorIs(old.ctx.Err(), context.Canceled, "obsolete builds must release their streams")
-				if transition == "new-leader" || transition == "unchanged-leader" || path == "late-direct-failure" {
+				if withoutStream {
+					fallback := cli.conCtxMgr.GetConnectionCtx("backup")
+					re.NotNil(fallback, "a leader transition without a replacement must retain forwarding availability")
+					re.NoError(fallback.Ctx.Err())
+					re.Equal(cli.getLeaderURL(), grpcutil.GetForwardedHost(fallback.Ctx, metadata.FromOutgoingContext))
+				} else if transition == "new-leader" || transition == "unchanged-leader" || path == "late-direct-failure" {
 					re.Same(fresh, cli.conCtxMgr.GetConnectionCtx(freshURL))
 					re.NoError(fresh.Ctx.Err(), "old recovery must preserve the usable route")
 				}
 
 				// Finish recovery for the latest generation and allocate a timestamp through it.
+				failDirect.Store(false)
 				re.NoError(cli.tryConnectToTSO(ctx))
 				active := cli.conCtxMgr.GetConnectionCtx(cli.getLeaderURL())
 				re.NotNil(active)
@@ -263,7 +299,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 }
 
 func TestCheckLeaderCancellation(t *testing.T) {
-	for _, transition := range []string{"new-leader", "same-url-new-generation", "same-url-callback", "caller-canceled"} {
+	for _, transition := range []string{"new-leader", "same-url-new-generation", "same-url-callback", "caller-canceled", "replacement-forward"} {
 		t.Run(transition, func(t *testing.T) {
 			re := require.New(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -273,16 +309,21 @@ func TestCheckLeaderCancellation(t *testing.T) {
 			cli.dispatcher.Store(&tsoDispatcher{})
 			re.NoError(cli.updateTSOLeaderURL("old"))
 			leaderSwitched := cli.leaderSwitched()
+			const backupURL = "http://backup"
 			forwardCtx, forwardCancel := context.WithCancel(ctx)
 			transport := newMockTSOStreamImpl(forwardCtx, resultModeManual)
-			stream := newTSOStream(forwardCtx, "backup", transport)
+			stream := newTSOStream(forwardCtx, backupURL, transport)
+			var replacement *tsoStream
 			t.Cleanup(func() {
 				cancel()
 				cli.wg.Wait()
 				cli.conCtxMgr.ReleaseAll()
 				stream.WaitForClosed()
+				if replacement != nil {
+					replacement.WaitForClosed()
+				}
 			})
-			re.True(cli.conCtxMgr.CleanAllAndStore(forwardCtx, forwardCancel, "backup", stream))
+			re.True(cli.conCtxMgr.CleanAllAndStore(forwardCtx, forwardCancel, backupURL, stream))
 			result := make(chan error, 1)
 			re.NoError(stream.processRequests(0, 0, 0, 1, time.Now(), func(_ tsoRequestResult, _ uint32, err error) {
 				result <- err
@@ -300,10 +341,15 @@ func TestCheckLeaderCancellation(t *testing.T) {
 				if transition == "same-url-new-generation" {
 					re.NoError(cli.updateTSOLeaderURL("old"))
 				}
+				if transition == "replacement-forward" {
+					replacementCtx, replacementCancel := context.WithCancel(ctx)
+					replacement = newTSOStream(replacementCtx, backupURL, newMockTSOStreamImpl(replacementCtx, resultModeManual))
+					re.True(cli.conCtxMgr.Store(replacementCtx, replacementCancel, backupURL, replacement, true))
+				}
 			}
 			// Start recovery after the transition, before any replacement stream is published.
 			cli.wg.Add(1)
-			go cli.checkLeader(ctx, stream, forwardCancel, leaderSwitched, "old", "backup", "old")
+			go cli.checkLeader(ctx, stream, forwardCancel, leaderSwitched, "old", backupURL, "old")
 			if transition == "same-url-callback" {
 				transport.returnResult(1, 1, 1)
 			}
@@ -313,7 +359,7 @@ func TestCheckLeaderCancellation(t *testing.T) {
 				case "same-url-callback":
 					re.NoError(err)
 					re.NoError(forwardCtx.Err(), "same-leader discovery must preserve the forwarded stream")
-					re.Same(stream, cli.conCtxMgr.GetConnectionCtx("backup").Stream)
+					re.Same(stream, cli.conCtxMgr.GetConnectionCtx(backupURL).Stream)
 				case "caller-canceled":
 					re.ErrorIs(err, context.Canceled)
 				default:
@@ -321,6 +367,17 @@ func TestCheckLeaderCancellation(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("forwarded request did not finish")
+			}
+			if transition != "same-url-callback" {
+				cli.wg.Wait()
+				if replacement == nil {
+					re.Nil(cli.conCtxMgr.GetConnectionCtx(backupURL), "recovery must release its canceled forwarding entry")
+				} else {
+					current := cli.conCtxMgr.GetConnectionCtx(backupURL)
+					re.NotNil(current)
+					re.Same(replacement, current.Stream)
+					re.NoError(current.Ctx.Err(), "old recovery must preserve a replacement at the same URL")
+				}
 			}
 		})
 	}
