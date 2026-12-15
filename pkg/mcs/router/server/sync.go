@@ -276,10 +276,9 @@ func (s *RegionSyncer) sync(ctx context.Context, leaderAddr string) {
 		}
 
 		stream, err := s.syncRegion(ctx, conn)
-		// Eval stays active without a failpoint-ctl rewrite. Inject does not.
-		if _, fpErr := failpoint.Eval("github.com/tikv/pd/pkg/mcs/router/server/disableClientStreaming"); fpErr == nil {
+		failpoint.Inject("disableClientStreaming", func() {
 			err = errors.Errorf("no stream")
-		}
+		})
 		if err != nil {
 			if ev, ok := status.FromError(err); ok {
 				if ev.Code() == codes.Canceled {
