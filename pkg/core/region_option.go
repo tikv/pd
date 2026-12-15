@@ -246,6 +246,13 @@ func SetBuckets(buckets *metapb.Buckets) RegionCreateOption {
 	}
 }
 
+// WithoutReportBuckets clears reportBuckets on a newly created or cloned region.
+func WithoutReportBuckets() RegionCreateOption {
+	return func(region *RegionInfo) {
+		region.reportBuckets = nil
+	}
+}
+
 // SetReadBytes sets the read bytes for the region.
 func SetReadBytes(v uint64) RegionCreateOption {
 	return func(region *RegionInfo) {

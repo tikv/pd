@@ -1899,6 +1899,49 @@ func TestGetBucketMeta(t *testing.T) {
 	re.Equal(uint64(1), region.GetBuckets().GetVersion())
 }
 
+func TestCompareAndSetReportBuckets(t *testing.T) {
+	re := require.New(t)
+	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("z"))
+	re.False(region.HasBucketMeta())
+
+	// Nil buckets should be a no-op without retry or update.
+	done, updated := region.CompareAndSetReportBuckets(nil)
+	re.True(done)
+	re.False(updated)
+	re.Nil(region.GetBuckets())
+
+	bucketV2 := &metapb.Buckets{RegionId: 1, Version: 2, Keys: [][]byte{[]byte("a"), []byte("z")}}
+	done, updated = region.CompareAndSetReportBuckets(bucketV2)
+	re.True(done)
+	re.True(updated)
+	re.Equal(bucketV2, region.GetBuckets())
+
+	// Stale and unchanged versions finish without retry and report no update.
+	bucketV1 := &metapb.Buckets{RegionId: 1, Version: 1, Keys: [][]byte{[]byte("a"), []byte("z")}}
+	done, updated = region.CompareAndSetReportBuckets(bucketV1)
+	re.True(done)
+	re.False(updated)
+	re.Equal(bucketV2, region.GetBuckets())
+
+	bucketV2Dup := &metapb.Buckets{RegionId: 1, Version: 2, Keys: [][]byte{[]byte("a"), []byte("z")}}
+	done, updated = region.CompareAndSetReportBuckets(bucketV2Dup)
+	re.True(done)
+	re.False(updated)
+	re.Equal(bucketV2, region.GetBuckets())
+
+	// Higher version updates reportBuckets.
+	bucketV3 := &metapb.Buckets{RegionId: 1, Version: 3, Keys: [][]byte{[]byte("a"), []byte("m"), []byte("z")}}
+	done, updated = region.CompareAndSetReportBuckets(bucketV3)
+	re.True(done)
+	re.True(updated)
+	re.Equal(bucketV3, region.GetBuckets())
+
+	withMeta := region.Clone(SetBuckets(bucketV2))
+	re.True(withMeta.HasBucketMeta())
+	withoutMeta := withMeta.Clone(SetBuckets(nil))
+	re.False(withoutMeta.HasBucketMeta())
+}
+
 func BenchmarkQueryRegions(b *testing.B) {
 	regionSizes := []int{100, 1000, 10000, 100000}
 	querySizes := []int{10, 50, 100, 500, 1000}
