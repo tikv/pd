@@ -30,6 +30,7 @@ import (
 
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
@@ -49,6 +50,10 @@ func newMetadataWatcherTestManager(store storage.Storage) *Manager {
 		krgms:            make(map[uint32]*keyspaceResourceGroupManager),
 		controllerConfig: &ControllerConfig{},
 	}
+}
+
+func applyMetadataWatchPut(m *Manager, key, value string) error {
+	return m.handleMetadataWatchPut(&mvccpb.KeyValue{Key: []byte(key), Value: []byte(value)})
 }
 
 func newMetadataWatcherResourceGroup(name string, priority uint32, fillRate uint64, burstLimit int64) *rmpb.ResourceGroup {
@@ -155,6 +160,77 @@ func TestParseResourceGroupWatchPath(t *testing.T) {
 }
 
 func TestMetadataWatcherHandlePut(t *testing.T) {
+	t.Run("unchanged_settings_preserve_outstanding_loan", func(t *testing.T) {
+		re := require.New(t)
+		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
+		group := newMetadataWatcherResourceGroup("test_group", 5, 2000, 20000000)
+		group.RUSettings.RU.Tokens = 200000
+		key := "resource_group/keyspace/settings/10/test_group"
+		settings := mustMarshalResourceGroup(t, group)
+		re.NoError(applyMetadataWatchPut(m, key, settings))
+		krgm := m.getKeyspaceResourceGroupManager(10)
+		live := krgm.getMutableResourceGroup(group.Name)
+		tracker := krgm.getOrCreateGroupRUTracker(group.Name)
+		now := time.Now()
+		for _, tokens := range []float64{190000, 11000} {
+			grant := live.RequestRU(now, tokens, 10000, 0, tracker, krgm.serviceLimiter)
+			re.NotNil(grant)
+			re.Equal(tokens, grant.GrantedTokens.Tokens)
+		}
+		debt := live.getRUToken()
+		re.Negative(debt)
+		re.NoError(applyMetadataWatchPut(m, key, settings))
+		grant := live.RequestRU(now, 1, 10000, 0, tracker, krgm.serviceLimiter)
+		re.NotNil(grant)
+		re.Equal(debt-grant.GrantedTokens.Tokens, live.getRUToken(), "replaying unchanged limits must not forgive the loan")
+	})
+
+	t.Run("recreated_settings_replace_live_generation", func(t *testing.T) {
+		for _, role := range []ResourceGroupWriteRole{ResourceGroupWriteRoleLegacyAll, ResourceGroupWriteRoleRMTokenOnly, ResourceGroupWriteRolePDMetaOnly} {
+			re := require.New(t)
+			m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
+			m.writeRole = role
+			group := newMetadataWatcherResourceGroup("test_group", 5, 2000, 20000000)
+			group.RUSettings.RU.Tokens = 200000
+			kv := &mvccpb.KeyValue{
+				Key:   []byte("resource_group/keyspace/settings/10/test_group"),
+				Value: []byte(mustMarshalResourceGroup(t, group)), CreateRevision: 10,
+			}
+			re.NoError(applyMetadataWatchPut(m, string(kv.Key), string(kv.Value)))
+			krgm := m.getKeyspaceResourceGroupManager(10)
+			original := krgm.getMutableResourceGroup(group.Name)
+			tracker := krgm.getOrCreateGroupRUTracker(group.Name)
+			now := time.Now()
+			re.NotNil(original.RequestRU(now, 10000, 10000, 1, tracker, krgm.serviceLimiter))
+			original.UpdateRUConsumption(&rmpb.Consumption{RRU: 100})
+			balance := original.getRUToken()
+			re.NoError(m.handleMetadataWatchPut(kv))
+			re.Same(original, krgm.getMutableResourceGroup(group.Name))
+			re.Same(tracker, krgm.getGroupRUTracker(group.Name))
+			re.Equal(balance, original.getRUToken())
+			re.Len(original.RUSettings.RU.tokenSlots, 1)
+
+			// A snapshot can contain the same name after an unobserved delete/create.
+			kv.CreateRevision = 20
+			group.RUSettings.RU.Tokens = 50000
+			kv.Value = []byte(mustMarshalResourceGroup(t, group))
+			re.NoError(m.handleMetadataWatchPut(kv))
+			recreated := krgm.getMutableResourceGroup(group.Name)
+			re.NotSame(original, recreated)
+			re.Empty(recreated.RUSettings.RU.tokenSlots)
+			re.NotSame(tracker, krgm.getOrCreateGroupRUTracker(group.Name))
+			re.Zero(recreated.Clone(true).RUConsumption.GetRRU())
+			snapshot, err := json.Marshal(&GroupStates{
+				RU:            &GroupTokenBucketState{Tokens: 40000, LastUpdate: &now, Initialized: true},
+				RUConsumption: &rmpb.Consumption{RRU: 3},
+			})
+			re.NoError(err)
+			re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/states/10/test_group", string(snapshot)))
+			re.Equal(40000., recreated.getRUToken())
+			re.Equal(3., recreated.Clone(true).RUConsumption.GetRRU())
+		}
+	})
+
 	t.Run("state_writers_preserve_grants_after_snapshot_replay", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
@@ -170,13 +246,13 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 				group := newMetadataWatcherResourceGroup("test_group", 5, 10000, 5000000)
 				group.RUSettings.RU.Tokens = 100000
 				settings := mustMarshalResourceGroup(t, group)
-				re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/settings/10/test_group", settings))
+				re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/settings/10/test_group", settings))
 				now := time.Now()
 				snapshot, err := json.Marshal(&GroupStates{RU: &GroupTokenBucketState{
 					Tokens: 100000, LastUpdate: &now, Initialized: true,
 				}})
 				re.NoError(err)
-				re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/states/10/test_group", string(snapshot)))
+				re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/states/10/test_group", string(snapshot)))
 				krgm := m.getKeyspaceResourceGroupManager(10)
 				live := krgm.getMutableResourceGroup("test_group")
 				re.Equal(100000., live.getRUToken(), "bootstrap must restore persisted tokens")
@@ -185,7 +261,7 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 				re.Equal(30000., grant.GrantedTokens.Tokens)
 				remaining := live.getRUToken()
 				re.Less(remaining, 100000.)
-				re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/states/10/test_group", string(snapshot)))
+				re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/states/10/test_group", string(snapshot)))
 				re.Equal(remaining, live.getRUToken(), "snapshot replay must not overwrite granted tokens")
 
 				// A new manager still restores the latest persisted balance on restart.
@@ -193,8 +269,8 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 				re.NoError(err)
 				restarted := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
 				restarted.writeRole = tc.role
-				re.NoError(restarted.handleMetadataWatchPut("resource_group/keyspace/settings/10/test_group", settings))
-				re.NoError(restarted.handleMetadataWatchPut("resource_group/keyspace/states/10/test_group", string(persisted)))
+				re.NoError(applyMetadataWatchPut(restarted, "resource_group/keyspace/settings/10/test_group", settings))
+				re.NoError(applyMetadataWatchPut(restarted, "resource_group/keyspace/states/10/test_group", string(persisted)))
 				re.Equal(remaining, restarted.getKeyspaceResourceGroupManager(10).getResourceGroup(group.Name, false).getRUToken())
 			})
 		}
@@ -205,14 +281,14 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
 		m.writeRole = ResourceGroupWriteRolePDMetaOnly
 		group := newMetadataWatcherResourceGroup("test_group", 5, 10000, 5000000)
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/settings/10/test_group", mustMarshalResourceGroup(t, group)))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/settings/10/test_group", mustMarshalResourceGroup(t, group)))
 		now := time.Now()
 		for _, tokens := range []float64{100000, 70000} {
 			snapshot, err := json.Marshal(&GroupStates{RU: &GroupTokenBucketState{
 				Tokens: tokens, LastUpdate: &now, Initialized: true,
 			}})
 			re.NoError(err)
-			re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/states/10/test_group", string(snapshot)))
+			re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/states/10/test_group", string(snapshot)))
 			re.Equal(tokens, m.getKeyspaceResourceGroupManager(10).getResourceGroup(group.Name, false).getRUToken())
 		}
 	})
@@ -222,7 +298,7 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 
 		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
 		group := newMetadataWatcherResourceGroup("test_group", 5, 100, 200)
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/settings/10/test_group", mustMarshalResourceGroup(t, group)))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/settings/10/test_group", mustMarshalResourceGroup(t, group)))
 
 		krgm := m.getKeyspaceResourceGroupManager(10)
 		re.NotNil(krgm)
@@ -240,7 +316,7 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 			RUConsumption: &rmpb.Consumption{RRU: 11, WRU: 22},
 		})
 		re.NoError(err)
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/states/10/test_group", string(rawStates)))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/states/10/test_group", string(rawStates)))
 
 		cachedGroup = krgm.getResourceGroup("test_group", true)
 		re.NotNil(cachedGroup)
@@ -250,13 +326,13 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 
 		krgm.getMutableResourceGroup("test_group").UpdateRUConsumption(&rmpb.Consumption{RRU: 1})
 		for range 2 {
-			re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/states/10/test_group", string(rawStates)))
+			re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/states/10/test_group", string(rawStates)))
 			cachedGroup = krgm.getResourceGroup("test_group", true)
 			re.Equal(12.0, cachedGroup.RUConsumption.RRU)
 			re.Equal(22.0, cachedGroup.RUConsumption.WRU)
 		}
 
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/states/99/ghost", string(rawStates)))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/states/99/ghost", string(rawStates)))
 
 		rawControllerConfig, err := json.Marshal(&ControllerConfig{
 			RequestUnit: RequestUnitConfig{
@@ -265,11 +341,11 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 			},
 		})
 		re.NoError(err)
-		re.NoError(m.handleMetadataWatchPut("resource_group/controller", string(rawControllerConfig)))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/controller", string(rawControllerConfig)))
 		re.InDelta(0.5, m.GetControllerConfig().RequestUnit.ReadBaseCost, 0.00001)
 		re.InDelta(2.0, m.GetControllerConfig().RequestUnit.WriteBaseCost, 0.00001)
 
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/service_limits/10", "123.5"))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/service_limits/10", "123.5"))
 		re.InDelta(123.5, m.GetKeyspaceServiceLimiter(10).ServiceLimit, 0.00001)
 	})
 
@@ -308,7 +384,7 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 				re := require.New(t)
 				m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
 
-				re.NoError(m.handleMetadataWatchPut(tc.key, tc.rawValue))
+				re.NoError(applyMetadataWatchPut(m, tc.key, tc.rawValue))
 				tc.check(re, m)
 			})
 		}
@@ -318,10 +394,10 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 		re := require.New(t)
 
 		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/service_limits/10", "123.5"))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/service_limits/10", "123.5"))
 
 		group := newMetadataWatcherResourceGroup("burstable_group", 5, 100, -1)
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/settings/10/burstable_group", mustMarshalResourceGroup(t, group)))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/settings/10/burstable_group", mustMarshalResourceGroup(t, group)))
 
 		krgm := m.getKeyspaceResourceGroupManager(10)
 		re.NotNil(krgm)
@@ -340,7 +416,7 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 		rawDefaultGroup := mustMarshalResourceGroup(t, defaultGroup)
 		re.NoError(memStorage.Save(keypath.KeyspaceResourceGroupSettingPath(10, DefaultResourceGroupName), rawDefaultGroup))
 
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/settings/10/default", rawDefaultGroup))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/settings/10/default", rawDefaultGroup))
 
 		stored, err := memStorage.Load(keypath.KeyspaceResourceGroupSettingPath(10, DefaultResourceGroupName))
 		re.NoError(err)
@@ -361,7 +437,7 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 		memStorage := storage.NewStorageWithMemoryBackend()
 		m := newMetadataWatcherTestManager(memStorage)
 
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/service_limits/10", "123.5"))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/service_limits/10", "123.5"))
 
 		storedSettings, err := memStorage.Load(keypath.KeyspaceResourceGroupSettingPath(10, DefaultResourceGroupName))
 		re.NoError(err)
@@ -373,14 +449,44 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 	})
 }
 
+func TestMetadataWatcherRejectsCorruptInitialSettings(t *testing.T) {
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	key := "resource_group/keyspace/settings/10/test_group"
+	_, err := client.Put(t.Context(), key, "invalid protobuf")
+	re.NoError(err)
+	load := func() (*Manager, error) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		defer func() { cancel(); wg.Wait() }()
+		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
+		noEvents := func([]*clientv3.Event) error { return nil }
+		watcher := newMetadataLoopWatcher(ctx, &wg, client, "resource-manager-corrupt-settings", resourceGroupWatchPrefix,
+			noEvents, m.handleMetadataWatchPut, func(kv *mvccpb.KeyValue) error {
+				return m.handleMetadataWatchDelete(string(kv.Key))
+			}, noEvents, true)
+		watcher.StartWatchLoop()
+		return m, watcher.WaitLoad()
+	}
+	_, err = load()
+	re.Error(err, "a malformed quota must not be accepted as a complete snapshot")
+	group := newMetadataWatcherResourceGroup("test_group", 5, 2000, 20000000)
+	_, err = client.Put(t.Context(), key, mustMarshalResourceGroup(t, group))
+	re.NoError(err)
+	m, err := load()
+	re.NoError(err)
+	re.NotNil(m.getKeyspaceResourceGroupManager(10).getResourceGroup(group.Name, false))
+}
+
 func TestMetadataWatcherHandleDelete(t *testing.T) {
 	t.Run("removes_group_and_service_limit", func(t *testing.T) {
 		re := require.New(t)
 
 		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
 		group := newMetadataWatcherResourceGroup("test_group", 5, 100, 200)
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/settings/10/test_group", mustMarshalResourceGroup(t, group)))
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/service_limits/10", "123.5"))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/settings/10/test_group", mustMarshalResourceGroup(t, group)))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/service_limits/10", "123.5"))
 
 		krgm := m.getKeyspaceResourceGroupManager(10)
 		re.NotNil(krgm)
@@ -397,7 +503,7 @@ func TestMetadataWatcherHandleDelete(t *testing.T) {
 
 		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
 		defaultGroup := newMetadataWatcherResourceGroup(DefaultResourceGroupName, middlePriority, 1000, -1)
-		re.NoError(m.handleMetadataWatchPut("resource_group/keyspace/settings/10/default", mustMarshalResourceGroup(t, defaultGroup)))
+		re.NoError(applyMetadataWatchPut(m, "resource_group/keyspace/settings/10/default", mustMarshalResourceGroup(t, defaultGroup)))
 
 		krgm := m.getKeyspaceResourceGroupManager(10)
 		re.NotNil(krgm)

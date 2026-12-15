@@ -47,6 +47,9 @@ type ResourceGroup struct {
 	Background *rmpb.BackgroundSettings `json:"background_settings,omitempty"`
 	// total ru consumption
 	RUConsumption *rmpb.Consumption `json:"ru_consumption,omitempty"`
+	// settingsCreateRevision identifies the persisted group generation. The
+	// containing keyspace manager's lock protects it; it is not persisted.
+	settingsCreateRevision int64
 }
 
 // RequestUnitSettings is the definition of the RU settings.

@@ -160,7 +160,7 @@ func (m *Manager) initializeMetadataWatcher(ctx context.Context) error {
 	m.Unlock()
 
 	putFn := func(kv *mvccpb.KeyValue) error {
-		return m.handleMetadataWatchPut(string(kv.Key), string(kv.Value))
+		return m.handleMetadataWatchPut(kv)
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
 		return m.handleMetadataWatchDelete(string(kv.Key))
@@ -186,16 +186,17 @@ func (m *Manager) initializeMetadataWatcher(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) handleMetadataWatchPut(key, rawValue string) error {
-	target, ok := parseResourceGroupWatchPath(key)
+func (m *Manager) handleMetadataWatchPut(kv *mvccpb.KeyValue) error {
+	target, ok := parseResourceGroupWatchPath(string(kv.Key))
 	if !ok {
 		return nil
 	}
+	rawValue := string(kv.Value)
 	switch target.entryType {
 	case resourceGroupWatchEntryController:
 		return m.applyControllerConfigFromRaw(rawValue)
 	case resourceGroupWatchEntrySettings:
-		return m.applyResourceGroupSettingFromRaw(target.keyspaceID, target.groupName, rawValue)
+		return m.applyResourceGroupSettingFromRaw(target.keyspaceID, target.groupName, rawValue, kv.CreateRevision)
 	case resourceGroupWatchEntryStates:
 		return m.applyResourceGroupStatesFromRaw(target.keyspaceID, target.groupName, rawValue)
 	case resourceGroupWatchEntryServiceLimit:

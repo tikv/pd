@@ -144,7 +144,7 @@ func (krgm *keyspaceResourceGroupManager) addResourceGroupFromRaw(name string, r
 	return nil
 }
 
-func (krgm *keyspaceResourceGroupManager) upsertResourceGroupFromRaw(name string, rawValue string) error {
+func (krgm *keyspaceResourceGroupManager) upsertResourceGroupFromRaw(name string, rawValue string, createRevision int64) error {
 	group, err := krgm.parseResourceGroupFromRaw(name, rawValue)
 	if err != nil {
 		return err
@@ -153,22 +153,27 @@ func (krgm *keyspaceResourceGroupManager) upsertResourceGroupFromRaw(name string
 		return err
 	}
 
-	krgm.RLock()
+	krgm.Lock()
 	existing := krgm.groups[group.Name]
-	krgm.RUnlock()
-	if existing != nil {
+	if existing != nil && (createRevision == 0 || existing.settingsCreateRevision == 0 || existing.settingsCreateRevision == createRevision) {
 		if err := existing.ApplySettings(group); err != nil {
+			krgm.Unlock()
 			log.Error("failed to apply the keyspace resource group settings from raw value",
 				zap.Uint32("keyspace-id", krgm.keyspaceID), zap.String("name", name), zap.String("raw-value", rawValue), zap.Error(err))
 			return err
 		}
+		if createRevision != 0 {
+			existing.settingsCreateRevision = createRevision
+		}
+		krgm.Unlock()
 		krgm.syncBurstabilityWithServiceLimit(existing)
 		return nil
 	}
 
 	resourceGroup := FromProtoResourceGroup(group)
-	krgm.Lock()
+	resourceGroup.settingsCreateRevision = createRevision
 	krgm.groups[group.Name] = resourceGroup
+	delete(krgm.groupRUTrackers, group.Name)
 	krgm.Unlock()
 	krgm.syncBurstabilityWithServiceLimit(resourceGroup)
 	return nil

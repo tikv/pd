@@ -445,10 +445,10 @@ func (m *Manager) applyControllerConfigFromRaw(rawValue string) error {
 	return nil
 }
 
-func (m *Manager) applyResourceGroupSettingFromRaw(keyspaceID uint32, name, rawValue string) error {
+func (m *Manager) applyResourceGroupSettingFromRaw(keyspaceID uint32, name, rawValue string, createRevision int64) error {
 	krgm := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, false)
 	krgm.ensureReservedDefaultGroupInCache()
-	if err := krgm.upsertResourceGroupFromRaw(name, rawValue); err != nil {
+	if err := krgm.upsertResourceGroupFromRaw(name, rawValue, createRevision); err != nil {
 		log.Error("failed to apply resource group settings from watcher",
 			zap.Uint32("keyspace-id", keyspaceID),
 			zap.String("group-name", name),

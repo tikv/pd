@@ -168,10 +168,10 @@ func TestResourceGroupRejectsUnsupportedModes(t *testing.T) {
 				return krgm.addResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group))
 			}},
 			{name: "watch_insert", apply: func(krgm *keyspaceResourceGroupManager, group *rmpb.ResourceGroup) error {
-				return krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group))
+				return krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group), 0)
 			}},
 			{name: "watch_update", existing: true, apply: func(krgm *keyspaceResourceGroupManager, group *rmpb.ResourceGroup) error {
-				return krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group))
+				return krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group), 0)
 			}},
 			{name: "modify", existing: true, apply: (*keyspaceResourceGroupManager).modifyResourceGroup},
 		} {
@@ -476,7 +476,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 		mutableGroup.RUConsumption = &rmpb.Consumption{RRU: 12, WRU: 34}
 
 		updatedGroup := newTestResourceGroup(group.Name, 9, 500, 600)
-		re.NoError(krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, updatedGroup)))
+		re.NoError(krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, updatedGroup), 0))
 
 		current := krgm.getMutableResourceGroup(group.Name)
 		re.NotNil(current)
@@ -493,7 +493,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 		group := newTestResourceGroup("new_group", 3, 111, 222)
-		re.NoError(krgm.upsertResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group)))
+		re.NoError(krgm.upsertResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group), 0))
 		re.NotNil(krgm.getMutableResourceGroup(group.GetName()))
 	})
 
@@ -501,7 +501,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 		re := require.New(t)
 
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
-		err := krgm.upsertResourceGroupFromRaw("test_group", "invalid_data")
+		err := krgm.upsertResourceGroupFromRaw("test_group", "invalid_data", 0)
 		re.Error(err)
 	})
 
@@ -510,7 +510,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 		group := newTestResourceGroup("payload_name", 1, 100, 200)
-		err := krgm.upsertResourceGroupFromRaw("key_name", mustMarshalResourceGroup(t, group))
+		err := krgm.upsertResourceGroupFromRaw("key_name", mustMarshalResourceGroup(t, group), 0)
 		re.Error(err)
 		re.Nil(krgm.getMutableResourceGroup("key_name"))
 		re.Nil(krgm.getMutableResourceGroup(group.GetName()))
@@ -521,7 +521,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 		group := newTestResourceGroup("invalid_priority_group", maxPriority+1, 100, 200)
-		err := krgm.upsertResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group))
+		err := krgm.upsertResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group), 0)
 		re.ErrorIs(err, errs.ErrInvalidGroup)
 		re.Nil(krgm.getMutableResourceGroup(group.GetName()))
 	})

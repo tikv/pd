@@ -464,7 +464,7 @@ func (gtb *GroupTokenBucket) applySettings(tb *rmpb.TokenBucket) {
 	if tb == nil {
 		return
 	}
-	if settings := tb.GetSettings(); settings != nil {
+	if settings := tb.GetSettings(); settings != nil && !proto.Equal(gtb.Settings, settings) {
 		setting := proto.Clone(settings).(*rmpb.TokenLimitSettings)
 		gtb.Settings = setting
 		gtb.settingChanged = true
