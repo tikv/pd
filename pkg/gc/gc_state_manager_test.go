@@ -556,7 +556,7 @@ func TestGCStateLeadershipClearsCacheBeforeEnablingReads(t *testing.T) {
 			}
 
 			// Cache reads must remain disabled while the stale snapshot is present.
-			safePoint, err := manager.CompatibleLoadGCSafePoint(constant.NullKeyspaceID)
+			safePoint, err := manager.CompatibleLoadGCSafePoint(t.Context(), constant.NullKeyspaceID)
 			re.NoError(err)
 			re.Equal(uint64(200), safePoint)
 			release()
@@ -566,7 +566,7 @@ func TestGCStateLeadershipClearsCacheBeforeEnablingReads(t *testing.T) {
 				t.Fatal("leadership initialization did not finish")
 			}
 			re.True(manager.nodeIsLeader())
-			safePoint, err = manager.CompatibleLoadGCSafePoint(constant.NullKeyspaceID)
+			safePoint, err = manager.CompatibleLoadGCSafePoint(t.Context(), constant.NullKeyspaceID)
 			re.NoError(err)
 			re.Equal(uint64(200), safePoint)
 		})
@@ -703,12 +703,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchInitialFailureTerminatesWatche
 	re.NoError(err)
 	_, err = w.RecvBatch(1)
 	re.ErrorContains(err, errorMessage)
-	re.Eventually(func() bool {
-		s.manager.mu.RLock()
-		defer s.manager.mu.RUnlock()
-		_, ok := s.manager.watchers[w.id]
-		return !ok
-	}, 5*time.Second, 10*time.Millisecond)
+	re.NotContains(registeredGCStateWatchers(s.manager), w.id)
 }
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchFullInitChannelDoesNotHoldManagerMutex() {
@@ -745,12 +740,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchFullInitChannelDoesNotHoldMana
 		re.FailNow("leadership teardown blocked behind the initial state loader")
 	}
 	w.Close()
-	re.Eventually(func() bool {
-		s.manager.mu.RLock()
-		defer s.manager.mu.RUnlock()
-		_, ok := s.manager.watchers[w.id]
-		return !ok
-	}, 5*time.Second, 10*time.Millisecond)
+	re.NotContains(registeredGCStateWatchers(s.manager), w.id)
 }
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchConcurrentCloseIsIdempotent() {
@@ -775,10 +765,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchConcurrentCloseIsIdempotent() 
 	}()
 	wg.Wait()
 	re.Error(w.Err())
-	s.manager.mu.RLock()
-	_, ok := s.manager.watchers[w.id]
-	s.manager.mu.RUnlock()
-	re.False(ok)
+	re.NotContains(registeredGCStateWatchers(s.manager), w.id)
 }
 
 func (s *gcStateManagerTestSuite) trackGCStateCacheAccessCounters() *gcStateCacheAccessCounters {
@@ -1046,7 +1033,7 @@ func (s *gcStateManagerTestSuite) testCompatibleGCSafePointUpdateSequentiallyImp
 		re.Equal(curGCSafePoint, newGCSafePoint)
 	}
 
-	gcSafePoint, err := s.manager.CompatibleLoadGCSafePoint(keyspaceID)
+	gcSafePoint, err := s.manager.CompatibleLoadGCSafePoint(s.T().Context(), keyspaceID)
 	re.NoError(err)
 	re.Equal(curGCSafePoint, gcSafePoint)
 	// Update with smaller value should be failed.
@@ -1054,7 +1041,7 @@ func (s *gcStateManagerTestSuite) testCompatibleGCSafePointUpdateSequentiallyImp
 	re.NoError(err)
 	re.Equal(gcSafePoint, oldGCSafePoint)
 	re.Equal(gcSafePoint, newGCSafePoint)
-	curGCSafePoint, err = s.manager.CompatibleLoadGCSafePoint(keyspaceID)
+	curGCSafePoint, err = s.manager.CompatibleLoadGCSafePoint(s.T().Context(), keyspaceID)
 	re.NoError(err)
 	// Current GC safe point should not change since the update value was smaller
 	re.Equal(gcSafePoint, curGCSafePoint)
@@ -1065,7 +1052,7 @@ func (s *gcStateManagerTestSuite) TestCompatibleUpdateGCSafePointSequentiallyWit
 
 	for _, keyspaceID := range s.keyspacePresets.manageable {
 		s.testCompatibleGCSafePointUpdateSequentiallyImpl(keyspaceID, func(keyspaceID uint32) (uint64, error) {
-			return s.manager.CompatibleLoadGCSafePoint(keyspaceID)
+			return s.manager.CompatibleLoadGCSafePoint(s.T().Context(), keyspaceID)
 		})
 	}
 
@@ -1077,13 +1064,19 @@ func (s *gcStateManagerTestSuite) TestCompatibleUpdateGCSafePointSequentiallyWit
 	re.NoError(err)
 	re.Equal(uint64(100), newGCSafePoint)
 
-	gcSafePoint, err := s.manager.CompatibleLoadGCSafePoint(keyspaceID)
+	gcSafePoint, err := s.manager.CompatibleLoadGCSafePoint(s.T().Context(), keyspaceID)
 	re.NoError(err)
 	re.Equal(uint64(100), gcSafePoint)
 
 	cachedState, ok := s.manager.gcStateCache.load(keyspaceID)
 	re.True(ok)
 	re.Equal(uint64(100), cachedState.GCSafePoint)
+
+	ctx, cancel := context.WithCancel(s.T().Context())
+	cancel()
+	gcSafePoint, err = s.manager.CompatibleLoadGCSafePoint(ctx, keyspaceID)
+	re.ErrorIs(err, context.Canceled)
+	re.Zero(gcSafePoint)
 
 	err = s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
 		return wb.SetGCSafePoint(keyspaceID, 101)
@@ -1092,7 +1085,7 @@ func (s *gcStateManagerTestSuite) TestCompatibleUpdateGCSafePointSequentiallyWit
 	oldGeneration := s.manager.activeGeneration.Swap(nil)
 	defer s.manager.activeGeneration.Store(oldGeneration)
 
-	gcSafePoint, err = s.manager.CompatibleLoadGCSafePoint(keyspaceID)
+	gcSafePoint, err = s.manager.CompatibleLoadGCSafePoint(s.T().Context(), keyspaceID)
 	re.NoError(err)
 	re.Equal(uint64(101), gcSafePoint)
 }
@@ -1160,7 +1153,7 @@ func (s *gcStateManagerTestSuite) testCompatibleGCSafePointUpdateConcurrentlyImp
 		re.NoError(err)
 	default:
 	}
-	gcSafePoint, err := s.manager.CompatibleLoadGCSafePoint(keyspaceID)
+	gcSafePoint, err := s.manager.CompatibleLoadGCSafePoint(ctx, keyspaceID)
 	re.NoError(err)
 	re.Equal(maxGCSafePoint, gcSafePoint)
 }
@@ -3352,8 +3345,9 @@ func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesDifferentParameters
 		var executionCount atomic.Int64
 		finishFailpointEnabled := true
 
-		fullExecBefore := s.manager.allKeyspacesGCStatesSingleFlight.ExecCount()
-		excludeExecBefore := s.manager.allKeyspacesGCStatesExcludeGCBarriersSingleFlight.ExecCount()
+		g := s.manager.activeGeneration.Load()
+		fullExecBefore := g.scanWithBarriers.ExecCount()
+		excludeExecBefore := g.scanWithoutBarriers.ExecCount()
 
 		re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/gc/onGetAllKeyspacesGCStatesFinish", "pause"))
 		re.NoError(failpoint.EnableCall("github.com/tikv/pd/pkg/gc/onGetAllKeyspacesGCStatesStart", func() {
@@ -3445,8 +3439,8 @@ func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesDifferentParameters
 		}
 		re.Equal(expectedFullCalls, fullCallCount)
 		re.Equal(expectedExcludeCalls, excludeCallCount)
-		re.Equal(expectedFullExecs, s.manager.allKeyspacesGCStatesSingleFlight.ExecCount())
-		re.Equal(expectedExcludeExecs, s.manager.allKeyspacesGCStatesExcludeGCBarriersSingleFlight.ExecCount())
+		re.Equal(expectedFullExecs, g.scanWithBarriers.ExecCount())
+		re.Equal(expectedExcludeExecs, g.scanWithoutBarriers.ExecCount())
 	}
 
 	runScenario(false)
@@ -3544,9 +3538,10 @@ func benchmarkGetAllKeyspacesGCStatesImpl(b *testing.B, excludeGCBarriers bool, 
 		})
 	}
 	b.StopTimer()
-	execCount := gcStateManager.allKeyspacesGCStatesSingleFlight.ExecCount()
+	g := gcStateManager.activeGeneration.Load()
+	execCount := g.scanWithBarriers.ExecCount()
 	if excludeGCBarriers {
-		execCount = gcStateManager.allKeyspacesGCStatesExcludeGCBarriersSingleFlight.ExecCount()
+		execCount = g.scanWithoutBarriers.ExecCount()
 	}
 	b.ReportMetric(float64(execCount), "exec/op")
 	b.ReportMetric(1-float64(execCount)/float64(b.N), "reusing_rate")

@@ -530,6 +530,28 @@ func TestGCStateTransactionACID(t *testing.T) {
 	re.Equal(strconv.FormatInt(addCount.Load()+transferCount.Load()+1, 10), revision)
 }
 
+func TestGCReadWithContextFallback(t *testing.T) {
+	re := require.New(t)
+	store := NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	provider := store.GetGCStateProvider()
+	re.NoError(store.Save(keypath.GCSafePointPath(constant.NullKeyspaceID), "2a"))
+	re.NoError(store.Save(keypath.GlobalGCBarrierPath("a"), `{"barrier_id":"a","barrier_ts":50}`))
+
+	point, err := provider.LoadGCSafePointWithContext(t.Context(), constant.NullKeyspaceID)
+	re.NoError(err)
+	re.Equal(uint64(42), point)
+	barriers, err := provider.LoadAllGlobalGCBarriersWithContext(t.Context())
+	re.NoError(err)
+	re.Equal([]*GlobalGCBarrier{NewGlobalGCBarrier("a", 50, nil)}, barriers)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = provider.LoadGCSafePointWithContext(ctx, constant.NullKeyspaceID)
+	re.ErrorIs(err, context.Canceled)
+	_, err = provider.LoadAllGlobalGCBarriersWithContext(ctx)
+	re.ErrorIs(err, context.Canceled)
+}
+
 func TestGCSafePoint(t *testing.T) {
 	re := require.New(t)
 	se, clean := newEtcdStorageEndpoint(t)
@@ -542,6 +564,9 @@ func TestGCSafePoint(t *testing.T) {
 		res, err := provider.LoadGCSafePoint(keyspaceID)
 		re.NoError(err)
 		re.Equal(uint64(0), res)
+		res, err = provider.LoadGCSafePointWithContext(t.Context(), keyspaceID)
+		re.NoError(err)
+		re.Zero(res)
 		for _, gcSafePoint := range testData {
 			// For checking physical data representation.
 			expectedKey := "/pd/0/gc/safe_point"
@@ -565,6 +590,9 @@ func TestGCSafePoint(t *testing.T) {
 			newGCSafePoint, err := provider.LoadGCSafePoint(keyspaceID)
 			re.NoError(err)
 			re.Equal(newGCSafePoint, gcSafePoint)
+			got, err := provider.LoadGCSafePointWithContext(t.Context(), keyspaceID)
+			re.NoError(err)
+			re.Equal(gcSafePoint, got)
 		}
 	}
 }
@@ -691,6 +719,9 @@ func TestGlobalGCBarrier(t *testing.T) {
 	loadedBarriers, err := provider.LoadAllGlobalGCBarriers()
 	re.NoError(err)
 	re.Empty(loadedBarriers)
+	got, err := provider.LoadAllGlobalGCBarriersWithContext(t.Context())
+	re.NoError(err)
+	re.Empty(got)
 
 	// Loading not existing GC barrier results in nils.
 	for _, gcBarrier := range gcBarriers {
@@ -719,6 +750,9 @@ func TestGlobalGCBarrier(t *testing.T) {
 	loadedBarriers, err = provider.LoadAllGlobalGCBarriers()
 	re.NoError(err)
 	re.Len(loadedBarriers, 3)
+	got, err = provider.LoadAllGlobalGCBarriersWithContext(t.Context())
+	re.NoError(err)
+	re.Equal(loadedBarriers, got)
 	for i, barrier := range loadedBarriers {
 		re.Equal(gcBarriers[i].BarrierID, barrier.BarrierID)
 		re.Equal(gcBarriers[i].BarrierTS, barrier.BarrierTS)

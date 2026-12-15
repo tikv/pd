@@ -27,6 +27,8 @@ import (
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/failpoint"
 
@@ -786,6 +788,103 @@ func TestGetGCStateCancelsKeyspaceMetadataReadOnCacheHit(t *testing.T) {
 	}
 }
 
+func TestGCReadCancellationReachesStorage(t *testing.T) {
+	const id = 2
+	type blockReadKey struct{}
+	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		read, ok := req.(*etcdserverpb.RangeRequest)
+		if block, tagged := ctx.Value(blockReadKey{}).(func(context.Context) error); ok && tagged {
+			switch string(read.Key) {
+			case keypath.KeyspaceMetaPath(id), keypath.GCSafePointPath(constant.NullKeyspaceID), keypath.GlobalGCBarrierPrefix():
+				return block(ctx)
+			}
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+	m.gcStateCache.store(id, gcStateCacheEntry{TxnSafePoint: 100, GCSafePoint: 50})
+	for _, tc := range []struct {
+		name string
+		read func(context.Context) error
+	}{
+		{"legacy metadata on cache hit", func(ctx context.Context) error {
+			_, err := m.CompatibleLoadGCSafePoint(ctx, id)
+			return err
+		}},
+		{"legacy safe point", func(ctx context.Context) error {
+			_, err := m.CompatibleLoadGCSafePoint(ctx, constant.NullKeyspaceID)
+			return err
+		}},
+		{"global barriers", func(ctx context.Context) error {
+			_, err := m.LoadAllGlobalGCBarriers(ctx)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered := make(chan struct{})
+			storageErr := make(chan error, 1)
+			ctx = context.WithValue(ctx, blockReadKey{}, func(storageCtx context.Context) error {
+				close(entered)
+				<-storageCtx.Done()
+				storageErr <- storageCtx.Err()
+				return storageCtx.Err()
+			})
+			read := func(ctx context.Context) <-chan error {
+				done := make(chan error, 1)
+				go func() { done <- tc.read(ctx) }()
+				return done
+			}
+			caller := read(ctx)
+			gcWarmupWait(t, entered)
+			other := read(t.Context())
+			cancel()
+			requireGCStateReadResult(t, "storage", storageErr, context.Canceled)
+			requireGCStateReadResult(t, "canceled reader", caller, context.Canceled)
+			requireGCStateReadResult(t, "independent reader", other, nil)
+		})
+	}
+}
+
+func TestGCReadRetriesTransientUnavailable(t *testing.T) {
+	type retryKey string
+	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		// Inject the same fault if a point or prefix read is wrapped in a transaction.
+		read, _ := req.(*etcdserverpb.RangeRequest)
+		if txn, ok := req.(*etcdserverpb.TxnRequest); ok && len(txn.Success) == 1 {
+			read = txn.Success[0].GetRequestRange()
+		}
+		if attempts, ok := ctx.Value(retryKey(read.GetKey())).(*atomic.Int32); ok && attempts.Add(1) == 1 {
+			return status.Error(codes.Unavailable, "transport is closing")
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+	barrier := endpoint.NewGlobalGCBarrier("backup", 100, nil)
+	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+		if err := wb.SetGCSafePoint(constant.NullKeyspaceID, 50); err != nil {
+			return err
+		}
+		return wb.SetGlobalGCBarrier(barrier)
+	}))
+
+	t.Run("legacy safe point", func(t *testing.T) {
+		var attempts atomic.Int32
+		ctx := context.WithValue(t.Context(), retryKey(keypath.GCSafePointPath(constant.NullKeyspaceID)), &attempts)
+		safePoint, err := m.CompatibleLoadGCSafePoint(ctx, constant.NullKeyspaceID)
+		require.NoError(t, err)
+		require.Equal(t, uint64(50), safePoint)
+		require.Equal(t, int32(2), attempts.Load())
+	})
+	t.Run("global barriers", func(t *testing.T) {
+		var attempts atomic.Int32
+		ctx := context.WithValue(t.Context(), retryKey(keypath.GlobalGCBarrierPrefix()), &attempts)
+		barriers, err := m.LoadAllGlobalGCBarriers(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []*endpoint.GlobalGCBarrier{barrier}, barriers)
+		require.Equal(t, int32(2), attempts.Load())
+	})
+}
+
 func TestGetGCStateCancelsDedicatedSnapshotAndReleasesReadLock(t *testing.T) {
 	id := constant.NullKeyspaceID
 	entered := make(chan struct{})
@@ -1472,7 +1571,7 @@ func TestGCStateLeadershipResetDisablesFastReads(t *testing.T) {
 	go func() { reset <- m.OnNodeBecomesLeader() }()
 	<-resetting
 	// Legacy reads can finish without manager.mu and must bypass the old cache.
-	safePoint, err := m.CompatibleLoadGCSafePoint(2)
+	safePoint, err := m.CompatibleLoadGCSafePoint(t.Context(), 2)
 	require.NoError(t, err)
 	require.Zero(t, safePoint)
 	states := make(chan GCState, 1)

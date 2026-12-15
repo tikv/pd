@@ -1533,7 +1533,7 @@ func TestIterateKeyspaces(t *testing.T) {
 		it := manager.IterateKeyspaces()
 		i := 0
 		for ; ; i++ {
-			meta, ok, err := it.Next()
+			meta, ok, err := it.Next(ctx)
 			re.NoError(err)
 			if !ok {
 				break
@@ -1545,6 +1545,10 @@ func TestIterateKeyspaces(t *testing.T) {
 			}
 		}
 		re.Equal(len(keyspaceIDs), i)
+		cancel()
+		_, ok, err := it.Next(ctx)
+		re.NoError(err)
+		re.False(ok)
 		re.Equal(expectedLoadRangeCount, loadRangeCounter)
 	}
 
@@ -1573,6 +1577,53 @@ func TestIterateKeyspaces(t *testing.T) {
 
 	testWithNKeyspaces(1, 999, 1, 11)
 	testWithNKeyspaces(1, 1000, 10, 12)
+}
+
+type iteratorPageStorage struct {
+	endpoint.KeyspaceStorage
+	onLoad func(context.Context) error
+}
+
+func (s *iteratorPageStorage) RunInTxn(ctx context.Context, _ func(kv.Txn) error) error {
+	return s.onLoad(ctx)
+}
+
+func TestIterateKeyspacesCancellation(t *testing.T) {
+	for _, source := range []string{"caller", "manager"} {
+		t.Run(source, func(t *testing.T) {
+			ctx, cancelCaller := context.WithCancel(t.Context())
+			defer cancelCaller()
+			managerCtx, cancelManager := context.WithCancel(t.Context())
+			defer cancelManager()
+			loads := 0
+			store := &iteratorPageStorage{onLoad: func(pageCtx context.Context) error {
+				loads++
+				require.NoError(t, pageCtx.Err())
+				if source == "caller" {
+					cancelCaller()
+				} else {
+					cancelManager()
+				}
+				select {
+				case <-pageCtx.Done():
+					return pageCtx.Err()
+				case <-time.After(3 * time.Second):
+					t.Fatal("page transaction did not receive cancellation")
+					return nil
+				}
+			}}
+			manager := &Manager{ctx: managerCtx, store: store}
+			it := manager.IterateKeyspaces()
+			meta, ok, err := it.Next(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, ok)
+			require.Nil(t, meta)
+			_, ok, err = it.Next(t.Context())
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, ok)
+			require.Equal(t, 1, loads)
+		})
+	}
 }
 
 // Benchmark the keyspace assignment patrol.
