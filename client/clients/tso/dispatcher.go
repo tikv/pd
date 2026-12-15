@@ -105,11 +105,13 @@ func newTSODispatcher(
 		deadlineWatcher: deadline.NewWatcher(dispatcherCtx, tokenChCapacity, "tso"),
 		batchBufferPool: &sync.Pool{
 			New: func() any {
-				return batch.NewController[*Request](
+				controller := batch.NewController[*Request](
 					defaultMaxTSOBatchSize*2,
 					tsoRequestFinisher(0, 0, invalidStreamID),
 					metrics.TSOBestBatchSize,
 				)
+				controller.SetRequestFilter(filterCanceledTSORequest)
+				return controller
 			},
 		},
 		tokenCh: tokenCh,
@@ -170,12 +172,16 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 		svcDiscovery       = provider.getServiceDiscovery()
 		conCtxMgr          = provider.getConnectionCtxMgr()
 		tsoBatchController *batch.Controller[*Request]
+		retryTimer         *time.Timer
 	)
 
 	log.Info("[tso] tso dispatcher created")
 	// Clean up the connectionCtxs when the dispatcher exits.
 	defer func() {
 		log.Info("[tso] exit tso dispatcher")
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
 		// Cancel all connections.
 		conCtxMgr.ReleaseAll()
 		if tsoBatchController != nil && tsoBatchController.GetCollectedRequestCount() != 0 {
@@ -249,6 +255,7 @@ tsoBatchLoop:
 		if maxBatchWaitInterval >= 0 {
 			tsoBatchController.AdjustBestBatchSize()
 		}
+		retryPending := false
 		streamLoopTimer.Reset(option.Timeout)
 		// Choose a stream to send the TSO gRPC request.
 	streamChoosingLoop:
@@ -267,26 +274,50 @@ tsoBatchLoop:
 					return
 				case <-streamLoopTimer.C:
 					cancelOnStreamTimeout()
+					if retryPending {
+						retryTimer.Stop()
+					}
 					continue tsoBatchLoop
 				default:
 				}
-				log.Info("[tso] tso stream is not ready")
-				if provider.updateConnectionCtxs(ctx) {
+				if conCtxMgr.Size() > 0 {
 					continue streamChoosingLoop
 				}
-				timer := time.NewTimer(constants.RetryInterval)
+				if !retryPending {
+					log.Info("[tso] tso stream is not ready")
+					if provider.updateConnectionCtxs(ctx) {
+						continue streamChoosingLoop
+					}
+					if retryTimer == nil {
+						retryTimer = time.NewTimer(constants.RetryInterval)
+					} else {
+						retryTimer.Reset(constants.RetryInterval)
+					}
+					retryPending = true
+				}
+				// Subscribe before checking availability so a concurrent publication
+				// cannot be missed while waiting to retry.
+				updated := conCtxMgr.Updated()
+				if conCtxMgr.Size() > 0 {
+					continue streamChoosingLoop
+				}
+				failpoint.InjectCall("beforeTSOStreamRetryWait")
 				select {
 				case <-ctx.Done():
 					// Finish the collected requests if the context is canceled.
 					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(ctx.Err()))
-					timer.Stop()
+					retryTimer.Stop()
 					return
 				case <-streamLoopTimer.C:
 					cancelOnStreamTimeout()
-					timer.Stop()
+					retryTimer.Stop()
 					continue tsoBatchLoop
-				case <-timer.C:
-					timer.Stop()
+				case <-updated:
+					// A publication only prompts another stream check. Keep the
+					// pending retry if the stream has already become unusable.
+					continue streamChoosingLoop
+				case <-retryTimer.C:
+					retryPending = false
 					continue streamChoosingLoop
 				}
 			}
@@ -311,6 +342,9 @@ tsoBatchLoop:
 				continue
 			}
 
+			if retryPending {
+				retryTimer.Stop()
+			}
 			break streamChoosingLoop
 		}
 
@@ -364,6 +398,13 @@ tsoBatchLoop:
 			}
 		}
 
+		// Requests can be canceled while waiting for a token, a stream, or more requests.
+		tsoBatchController.FilterCollectedRequests()
+		if tsoBatchController.GetCollectedRequestCount() == 0 {
+			td.tokenCh <- struct{}{}
+			continue tsoBatchLoop
+		}
+
 		done := td.deadlineWatcher.Start(ctx, option.Timeout, cancel)
 		if done == nil {
 			// Finish the collected requests if the context is canceled.
@@ -374,14 +415,8 @@ tsoBatchLoop:
 		err = td.processRequests(stream, tsoBatchController, done)
 		// If error happens during tso stream handling, reset stream and run the next trial.
 		if err == nil {
-			// A nil error returned by `processRequests` indicates that the request batch is started successfully.
-			// In this case, the `tsoBatchController` will be put back to the pool when the request is finished
-			// asynchronously (either successful or not). This infers that the current `tsoBatchController` object will
-			// be asynchronously accessed after the `processRequests` call. As a result, we need to use another
-			// `tsoBatchController` for collecting the next batch. Do to this, we set the `tsoBatchController` to nil so that
-			// another one will be fetched from the pool at the beginning of the batching loop.
-			// Otherwise, the `tsoBatchController` won't be processed in other goroutines concurrently, and it can be
-			// reused in the next loop safely.
+			// processRequests has taken ownership of the controller and returns it to the pool when the RPC
+			// finishes. Get another controller for the next batch. On error, no asynchronous work was started.
 			tsoBatchController = nil
 		} else {
 			exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, connectionCtx, err)
@@ -517,6 +552,18 @@ func (td *tsoDispatcher) processRequests(
 		return err
 	}
 	return nil
+}
+
+func filterCanceledTSORequest(req *Request) bool {
+	err := req.requestCtx.Err()
+	if err == nil {
+		err = req.clientCtx.Err()
+	}
+	if err != nil {
+		req.TryDone(err)
+		return false
+	}
+	return true
 }
 
 func tsoRequestFinisher(physical, firstLogical int64, streamID string) batch.FinisherFunc[*Request] {

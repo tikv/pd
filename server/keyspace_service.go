@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -86,13 +87,13 @@ func (s *KeyspaceServer) LoadKeyspace(_ context.Context, request *keyspacepb.Loa
 // Request must specify keyspace ID.
 // On Error, keyspaceMeta in response will be nil,
 // error information will be encoded in response header with corresponding error type.
-func (s *KeyspaceServer) LoadKeyspaceByID(_ context.Context, request *keyspacepb.LoadKeyspaceByIDRequest) (*keyspacepb.LoadKeyspaceResponse, error) {
+func (s *KeyspaceServer) LoadKeyspaceByID(ctx context.Context, request *keyspacepb.LoadKeyspaceByIDRequest) (*keyspacepb.LoadKeyspaceResponse, error) {
 	if err := s.validateRequest(request.GetHeader()); err != nil {
 		return nil, err
 	}
 
 	manager := s.GetKeyspaceManager()
-	meta, err := manager.LoadKeyspaceByID(request.GetId())
+	meta, err := manager.LoadKeyspaceByID(ctx, request.GetId())
 	if err != nil {
 		return &keyspacepb.LoadKeyspaceResponse{Header: getErrorHeader(err)}, nil
 	}
@@ -111,8 +112,14 @@ func (s *KeyspaceServer) WatchKeyspaces(request *keyspacepb.WatchKeyspacesReques
 	if err := s.validateRequest(request.GetHeader()); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(s.Context())
-	defer cancel()
+	ctx, cancel := context.WithCancel(s.LoopContext())
+	var watchWG sync.WaitGroup
+	defer func() {
+		cancel()
+		watchWG.Wait()
+	}()
+	stop := context.AfterFunc(stream.Context(), cancel)
+	defer stop()
 	startKey := keypath.KeyspaceMetaPrefix()
 
 	keyspaces := make([]*keyspacepb.KeyspaceMeta, 0)
@@ -133,10 +140,7 @@ func (s *KeyspaceServer) WatchKeyspaces(request *keyspacepb.WatchKeyspacesReques
 			return nil
 		}
 		defer func() {
-			for i := range keyspaces {
-				keyspaces[i] = nil // avoid memory leak
-			}
-			keyspaces = keyspaces[:0]
+			keyspaces = nil
 		}()
 		err := stream.Send(&keyspacepb.WatchKeyspacesResponse{
 			Header:    grpcutil.WrapHeader(),
@@ -150,7 +154,7 @@ func (s *KeyspaceServer) WatchKeyspaces(request *keyspacepb.WatchKeyspacesReques
 
 	watcher := etcdutil.NewLoopWatcher(
 		ctx,
-		&s.serverLoopWg,
+		&watchWG,
 		s.client,
 		"keyspace-server-watcher",
 		startKey,
