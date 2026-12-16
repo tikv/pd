@@ -699,6 +699,77 @@ func TestAcquireTokenBucketsRetriesDefaultInit(t *testing.T) {
 	re.Equal(2, store.attempts)
 }
 
+func TestCSEGroupLookupOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		placeholder         bool
+	}{
+		{"default_first", DefaultResourceGroupName, "100", false},
+		{"numeric_first", "100", DefaultResourceGroupName, false},
+		{"watcher_first", DefaultResourceGroupName, "100", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			store := storage.NewStorageWithMemoryBackend()
+			m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
+			m.storage = store
+			m.srv = &testBasicServer{}
+			svc := &Service{manager: m}
+			id := &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 100}}
+			legacy := newTestResourceGroup("100", 5, 300, 600)
+			legacy.RUSettings.RU.Tokens = 17
+			legacy.RUStats = &rmpb.Consumption{RRU: 50}
+			re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, legacy.Name, legacy))
+			if tc.placeholder {
+				re.NoError(m.applyServiceLimitFromRaw(100, "1000"))
+			}
+			for _, name := range []string{tc.first, tc.second} {
+				resp, err := svc.GetResourceGroup(t.Context(), &rmpb.GetResourceGroupRequest{
+					KeyspaceId: id, ResourceGroupName: name, WithRuStats: true,
+				})
+				re.NoError(err)
+				group := resp.GetGroup()
+				re.Equal(name, group.GetName())
+				re.Equal(uint64(300), group.GetRUSettings().GetRU().GetSettings().GetFillRate())
+				re.Equal(uint32(5), group.GetPriority())
+				re.Zero(group.GetRUSettings().GetRU().GetTokens())
+				re.Zero(group.GetRUStats().GetRRU())
+			}
+			raw, err := store.Load(keypath.KeyspaceResourceGroupSettingPath(100, DefaultResourceGroupName))
+			re.NoError(err)
+			stored, err := parseResourceGroupFromRaw(100, DefaultResourceGroupName, raw)
+			re.NoError(err)
+			re.Equal(id, stored.GetKeyspaceId())
+			re.Equal(legacy.GetRUSettings().GetRU().GetSettings(), stored.GetRUSettings().GetRU().GetSettings())
+			re.Nil(stored.GetRUStats())
+			re.Zero(stored.GetRUSettings().GetRU().GetTokens())
+			raw, err = store.Load(keypath.KeyspaceResourceGroupStatePath(100, DefaultResourceGroupName))
+			re.NoError(err)
+			re.Empty(raw)
+		})
+	}
+}
+
+func TestCSEDefaultInitializationPrecedence(t *testing.T) {
+	re := require.New(t)
+	store := storage.NewStorageWithMemoryBackend()
+	for _, name := range []string{"100", "0101", strconv.FormatUint(uint64(constant.NullKeyspaceID), 10)} {
+		re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, name, newTestResourceGroup(name, 5, 300, 0)))
+	}
+	scoped := newTestResourceGroup(DefaultResourceGroupName, 7, 700, 0)
+	re.NoError(store.SaveResourceGroupSetting(100, scoped.Name, scoped))
+
+	// A persisted default wins. Neither a padded name nor the null keyspace
+	// itself identifies a legacy group to migrate.
+	for id, want := range map[uint32]float64{100: 700, 101: UnlimitedRate, constant.NullKeyspaceID: UnlimitedRate} {
+		krgm := newKeyspaceResourceGroupManager(id, store)
+		krgm.initDefaultResourceGroup()
+		group := krgm.getResourceGroup(DefaultResourceGroupName, false)
+		re.NotNil(group)
+		re.Equal(want, group.getFillRate(), "keyspace %d", id)
+	}
+}
+
 func TestResolveCSEGroup(t *testing.T) {
 	re := require.New(t)
 	core, logs := observer.New(zap.InfoLevel)

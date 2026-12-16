@@ -368,9 +368,9 @@ func TestModifyDefaultDuringCSELookup(t *testing.T) {
 
 			// The migration has committed, but hasn't published its result yet.
 			_, version := krgm.groupSnapshot(legacy.Name)
-			resolved, rebuilt, err := resolveResourceGroupSettings(t.Context(), store, 100, legacy.Name, krgm.writeRole)
+			resolved, err := resolveResourceGroupSettings(t.Context(), store, 100, legacy.Name, krgm.writeRole)
 			re.NoError(err)
-			re.True(rebuilt)
+			re.Equal(300.0, resolved.getFillRate())
 			store.beforeSave = func() error {
 				re.True(krgm.TryLock(), "Modify held the keyspace lock during storage I/O")
 				krgm.Unlock()

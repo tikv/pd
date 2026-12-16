@@ -44,19 +44,12 @@ func (m *Manager) resolveCSEGroup(ctx context.Context, keyspaceID uint32, name s
 		if group != nil {
 			return group.Clone(withStats), nil
 		}
-		resolved, rebuilt, err := resolveResourceGroupSettings(ctx, m.storage, keyspaceID, name, m.writeRole)
+		resolved, err := resolveResourceGroupSettings(ctx, m.storage, keyspaceID, name, m.writeRole)
 		if err != nil {
 			return nil, err
 		}
 		if resolved == nil {
 			return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(name)
-		}
-		if rebuilt {
-			log.Info("rebuilt keyspace default resource group from legacy settings",
-				zap.Uint32("keyspace-id", keyspaceID),
-				zap.String("legacy-settings-key", keypath.KeyspaceResourceGroupSettingPath(constant.NullKeyspaceID, name)),
-				zap.String("legacy-states-key", keypath.KeyspaceResourceGroupStatePath(constant.NullKeyspaceID, name)),
-				zap.String("default-settings-key", keypath.KeyspaceResourceGroupSettingPath(keyspaceID, DefaultResourceGroupName)))
 		}
 		current := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, false)
 		if krgm != nil && current != krgm {
@@ -69,72 +62,98 @@ func (m *Manager) resolveCSEGroup(ctx context.Context, keyspaceID uint32, name s
 	return nil, ctx.Err()
 }
 
+type groupSettingsSource uint8
+
+const (
+	persistedSettings groupSettingsSource = iota
+	newDefaultSettings
+	legacySettings
+)
+
 // resolveResourceGroupSettings shares conditional default creation between
 // normal initialization and CSE lookups. Both check persisted settings rather
 // than the synthetic default in memory.
 func resolveResourceGroupSettings(
 	ctx context.Context, storage endpoint.ResourceGroupStorage, keyspaceID uint32, name string, role ResourceGroupWriteRole,
-) (*ResourceGroup, bool, error) {
+) (*ResourceGroup, error) {
 	for ctx.Err() == nil {
 		var group *ResourceGroup
-		var created bool
+		source := newDefaultSettings
 		err := storage.RunInTxn(ctx, func(txn kv.Txn) error {
 			if role.AllowsMetadataWrite() {
-				settings, createdDefault, err := loadOrCreateGroupSettings(txn, keyspaceID, name)
+				settings, origin, err := loadOrCreateGroupSettings(txn, keyspaceID, name)
 				if err != nil || settings == nil {
 					return err
 				}
 				group = FromProtoResourceGroup(settings)
-				created = createdDefault
+				source = origin
 			} else {
 				group = newDefaultResourceGroup()
-				created = true
 			}
 			// Only ordinary initialization owns initial state. CSE migration
 			// copies settings alone and leaves both state keys untouched.
-			if name == DefaultResourceGroupName && role.AllowsStateWrite() {
-				return loadOrInitDefaultGroupState(txn, keyspaceID, group, created)
+			if name == DefaultResourceGroupName && source != legacySettings && role.AllowsStateWrite() {
+				return loadOrInitDefaultGroupState(txn, keyspaceID, group, source == newDefaultSettings)
 			}
 			return nil
 		})
-		if !errors.Is(err, errs.ErrEtcdTxnConflict) {
-			return group, created && name != DefaultResourceGroupName, err
+		if errors.Is(err, errs.ErrEtcdTxnConflict) {
+			continue
 		}
+		if err == nil && source == legacySettings {
+			legacyName := cseGroupName(keyspaceID)
+			log.Info("rebuilt keyspace default resource group from legacy settings",
+				zap.Uint32("keyspace-id", keyspaceID),
+				zap.String("legacy-settings-key", keypath.KeyspaceResourceGroupSettingPath(constant.NullKeyspaceID, legacyName)),
+				zap.String("legacy-states-key", keypath.KeyspaceResourceGroupStatePath(constant.NullKeyspaceID, legacyName)),
+				zap.String("default-settings-key", keypath.KeyspaceResourceGroupSettingPath(keyspaceID, DefaultResourceGroupName)))
+		}
+		return group, err
 	}
-	return nil, false, ctx.Err()
+	return nil, ctx.Err()
 }
 
-func loadOrCreateGroupSettings(txn kv.Txn, keyspaceID uint32, name string) (*rmpb.ResourceGroup, bool, error) {
-	group, err := loadResourceGroupSettings(txn, keyspaceID, name)
-	if err != nil || group != nil {
-		return group, false, err
-	}
-	if name == DefaultResourceGroupName {
-		group = newDefaultResourceGroup().IntoProtoResourceGroup(keyspaceID)
-	} else {
-		group, err = loadResourceGroupSettings(txn, keyspaceID, DefaultResourceGroupName)
+func loadOrCreateGroupSettings(txn kv.Txn, keyspaceID uint32, name string) (*rmpb.ResourceGroup, groupSettingsSource, error) {
+	if name != DefaultResourceGroupName {
+		group, err := loadResourceGroupSettings(txn, keyspaceID, name)
 		if err != nil || group != nil {
-			return group, false, err
+			return group, persistedSettings, err
 		}
-		group, err = loadResourceGroupSettings(txn, constant.NullKeyspaceID, name)
-		if err != nil || group == nil {
-			return nil, false, err
+	}
+	group, err := loadResourceGroupSettings(txn, keyspaceID, DefaultResourceGroupName)
+	if err != nil || group != nil {
+		return group, persistedSettings, err
+	}
+	// Both request names must check the same legacy quota before creating
+	// a scoped default, regardless of which client arrives first.
+	if legacyName := cseGroupName(keyspaceID); legacyName != "" {
+		group, err = loadResourceGroupSettings(txn, constant.NullKeyspaceID, legacyName)
+		if err != nil {
+			return nil, legacySettings, err
 		}
+	}
+	source := legacySettings
+	if group != nil {
 		bucket := group.GetRUSettings().GetRU()
 		if bucket.GetSettings() == nil {
-			return nil, false, errs.ErrInvalidGroup.FastGenByArgs("the RU settings of legacy group " + name)
+			return nil, source, errs.ErrInvalidGroup.FastGenByArgs("the RU settings of legacy group " + group.Name)
 		}
 		group.Name = DefaultResourceGroupName
 		group.KeyspaceId = &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}
 		group.RUStats = nil
 		bucket.Tokens = 0
+	} else if name == DefaultResourceGroupName {
+		source = newDefaultSettings
+		group = newDefaultResourceGroup().IntoProtoResourceGroup(keyspaceID)
+	} else {
+		return nil, source, nil
 	}
 	raw, err := proto.Marshal(group)
 	if err != nil {
-		return nil, false, err
+		return nil, source, err
 	}
 	key := keypath.KeyspaceResourceGroupSettingPath(keyspaceID, DefaultResourceGroupName)
-	return group, true, txn.Save(key, string(raw))
+	return group, source, txn.Save(key, string(raw))
 }
 
 // A synthetic default may already have persisted consumption. Restore it

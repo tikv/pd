@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -190,9 +191,19 @@ func (krgm *keyspaceResourceGroupManager) setRawStatesIntoResourceGroup(name str
 	return nil
 }
 
+func (krgm *keyspaceResourceGroupManager) defaultGroupInitialized() (bool, uint64) {
+	krgm.RLock()
+	defer krgm.RUnlock()
+	// A watcher-created placeholder must not hide a scoped keyspace's legacy quota.
+	if krgm.keyspaceID != constant.NullKeyspaceID && krgm.writeRole.AllowsMetadataWrite() {
+		return krgm.defaultSettingsLoaded, krgm.settingsVersion
+	}
+	return krgm.groups[DefaultResourceGroupName] != nil, krgm.settingsVersion
+}
+
 func (krgm *keyspaceResourceGroupManager) initDefaultResourceGroup() {
-	group, version := krgm.groupSnapshot(DefaultResourceGroupName)
-	if group != nil {
+	initialized, version := krgm.defaultGroupInitialized()
+	if initialized {
 		return
 	}
 
@@ -200,8 +211,8 @@ func (krgm *keyspaceResourceGroupManager) initDefaultResourceGroup() {
 	// keyspace is waiting for storage. Only lock to snapshot and publish.
 	ctx, cancel := context.WithTimeout(context.Background(), etcdutil.DefaultRequestTimeout)
 	defer cancel()
-	for group == nil {
-		resolved, _, err := resolveResourceGroupSettings(ctx, krgm.storage, krgm.keyspaceID, DefaultResourceGroupName, krgm.writeRole)
+	for !initialized {
+		resolved, err := resolveResourceGroupSettings(ctx, krgm.storage, krgm.keyspaceID, DefaultResourceGroupName, krgm.writeRole)
 		if err != nil {
 			log.Warn("init default group failed", zap.Uint32("keyspace-id", krgm.keyspaceID), zap.Error(err))
 			return
@@ -209,7 +220,7 @@ func (krgm *keyspaceResourceGroupManager) initDefaultResourceGroup() {
 		if krgm.cacheResolvedGroup(resolved, version) != nil {
 			return
 		}
-		group, version = krgm.groupSnapshot(DefaultResourceGroupName)
+		initialized, version = krgm.defaultGroupInitialized()
 	}
 }
 

@@ -35,6 +35,12 @@ func isCSEGroupName(keyspace *rmpb.KeyspaceIDValue, name string) bool {
 	if _, ok := keyspace.GetKeyspace().(*rmpb.KeyspaceIDValue_KeyspaceIdentity); ok {
 		return false
 	}
-	keyspaceID := ExtractKeyspaceID(keyspace)
-	return keyspaceID != constant.NullKeyspaceID && name == strconv.FormatUint(uint64(keyspaceID), 10)
+	return name != "" && name == cseGroupName(ExtractKeyspaceID(keyspace))
+}
+
+func cseGroupName(keyspaceID uint32) string {
+	if keyspaceID == constant.NullKeyspaceID {
+		return ""
+	}
+	return strconv.FormatUint(uint64(keyspaceID), 10)
 }
