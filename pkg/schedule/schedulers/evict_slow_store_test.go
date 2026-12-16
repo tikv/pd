@@ -25,6 +25,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -725,21 +726,30 @@ func (suite *evictSlowStoreTestSuite) TestNetworkSlowStoreLimitGaugeCannotRepubl
 	re.False(slowStoreTriggerLimitGauge.DeleteLabelValues(strconv.FormatUint(storeID1, 10), string(networkSlowStore)))
 }
 
-// TestAddNetworkSlowStoreLockedSkipsGaugeOnPersistFailure guards against
-// addNetworkSlowStoreLocked publishing evictedSlowStoreStatusGauge when the
-// persist that's supposed to back it failed and was rolled back -- the pause
-// never actually took effect (PauseLeaderTransfer is undone and
-// networkSlowStoreRecoverStartAts doesn't get the entry), so publishing the
-// gauge anyway would misreport an unpaused store as evicted, with nothing to
-// ever clean it up: tryRecoverNetworkSlowStores only iterates
-// networkSlowStoreRecoverStartAts, which this store was never added to.
-func (suite *evictSlowStoreTestSuite) TestAddNetworkSlowStoreLockedSkipsGaugeOnPersistFailure() {
-	re := suite.Require()
-	defer evictedSlowStoreStatusGauge.Reset()
+func failEvictionPersist(t *testing.T, expression string) {
+	t.Helper()
+	const name = "github.com/tikv/pd/pkg/schedule/schedulers/persistFail"
+	require.NoError(t, failpoint.Enable(name, expression))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(name)) })
+}
 
+func (suite *evictSlowStoreTestSuite) TestNetworkSlowStorePersistFailure() {
+	re := suite.Require()
 	es, ok := suite.es.(*evictSlowStoreScheduler)
 	re.True(ok)
-
+	tc := suite.tc
+	conf, gauge := es.conf, evictedSlowStoreStatusGauge
+	gauge.Reset()
+	defer gauge.Reset()
+	id := []uint64{storeID1}
+	paused, evicted := conf.getPausedNetworkSlowStores, conf.getEvictNetworkSlowStores
+	store := func() *core.StoreInfo { return tc.GetStore(storeID1) }
+	tick := func() {
+		ops, _ := es.Schedule(tc, false)
+		re.Empty(ops)
+	}
+	tc.SetLeaderScheduleLimit(0)
+	conf.RecoverySec = 0
 	suite.tc.PutStore(suite.tc.GetStore(storeID1).Clone(func(store *core.StoreInfo) {
 		store.GetStoreStats().NetworkSlowScores = map[uint64]uint64{
 			storeID2: 10,
@@ -747,20 +757,87 @@ func (suite *evictSlowStoreTestSuite) TestAddNetworkSlowStoreLockedSkipsGaugeOnP
 			storeID4: 100,
 		}
 	}))
+	failEvictionPersist(suite.T(), "1*return(true)")
+	es.detectAndHandleNetworkSlowStores(tc)
+	re.NotContains(conf.networkSlowStoreRecoverStartAts, uint64(storeID1))
+	re.True(store().AllowLeaderTransferIn())
+	re.Zero(promtestutil.CollectAndCount(gauge))
 
-	const persistFailFP = "github.com/tikv/pd/pkg/schedule/schedulers/persistFail"
-	re.NoError(failpoint.Enable(persistFailFP, "return(true)"))
-	es.detectAndHandleNetworkSlowStores(suite.tc)
-	re.NoError(failpoint.Disable(persistFailFP))
+	es.detectAndHandleNetworkSlowStores(tc)
+	re.Contains(conf.networkSlowStoreRecoverStartAts, uint64(storeID1))
+	re.Equal(1, promtestutil.CollectAndCount(gauge))
+	re.Equal(float64(1), promtestutil.ToFloat64(gauge.WithLabelValues("1", string(networkSlowStore))))
+	tc.PutStore(store().Clone(core.SetNetworkSlowTriggers(maxNetworkEvictThresholdTriggerCount)))
+	failEvictionPersist(suite.T(), "1*return(true)")
+	es.tryEvictLeaderFromNetworkSlowStores(tc)
+	re.Empty(evicted())
+	re.False(store().EvictedAsSlowStore())
+	re.False(gauge.DeleteLabelValues("1", string(networkEvictedStore)))
+	es.tryEvictLeaderFromNetworkSlowStores(tc)
+	re.Equal(id, evicted())
+	re.True(store().EvictedAsSlowStore())
+	re.False(store().AllowLeaderTransferIn())
+	re.Equal(2, promtestutil.CollectAndCount(gauge))
 
-	re.NotContains(es.conf.networkSlowStoreRecoverStartAts, uint64(storeID1))
-	re.False(evictedSlowStoreStatusGauge.DeleteLabelValues(strconv.FormatUint(storeID1, 10), string(networkSlowStore)))
+	tc.PutStore(store().Clone(func(s *core.StoreInfo) {
+		s.GetStoreStats().NetworkSlowScores = nil
+		s.GetStoreStats().SlowScore = 100
+	}))
+	ops, _ := es.Schedule(tc, false)
+	re.NotEmpty(ops)
+	recoveryStart := conf.networkSlowStoreRecoverStartAts[storeID1]
+	re.NotNil(recoveryStart)
+	failEvictionPersist(suite.T(), "2*return(true)")
+	checkNetworkRollback := func() {
+		re.Equal(id, paused())
+		re.Equal(id, evicted())
+		re.Equal(recoveryStart, conf.networkSlowStoreRecoverStartAts[storeID1])
+		re.False(store().AllowLeaderTransferIn())
+		re.True(store().EvictedAsSlowStore())
+	}
+	ops, _ = es.Schedule(tc, false)
+	re.NotEmpty(ops)
+	re.Equal(id, conf.evictedStores())
+	checkNetworkRollback()
 
-	// Retrying once persistence works must succeed normally.
-	es.detectAndHandleNetworkSlowStores(suite.tc)
-	re.Contains(es.conf.networkSlowStoreRecoverStartAts, uint64(storeID1))
-	re.True(evictedSlowStoreStatusGauge.DeleteLabelValues(strconv.FormatUint(storeID1, 10), string(networkSlowStore)),
-		"the gauge must exist by now, so DeleteLabelValues should find and remove it")
+	conf.EnableNetworkSlowStore = false
+	conf.networkSlowStoreRecoverStartAts[storeID2] = nil
+	setStoreSlowScore(tc, storeID1, 1)
+	re.Zero(suite.oc.OperatorCount(operator.OpLeader))
+	tick()
+	re.Empty(conf.evictedStores())
+	checkNetworkRollback()
+	re.NotContains(conf.networkSlowStoreRecoverStartAts, uint64(storeID2))
+
+	tick()
+	re.Empty(conf.evictedStores())
+	re.Empty(paused())
+	re.Empty(evicted())
+	re.Empty(conf.networkSlowStoreRecoverStartAts)
+	re.True(store().AllowLeaderTransferIn())
+	requireSlowMarkCleared(re, tc, storeID1)
+
+	// Process the failed removal, successful removal, and score check in ID order.
+	conf.EnableNetworkSlowStore = true
+	const failed, recovered, stillSlow = storeID1, storeID2, storeID3
+	conf.addNetworkSlowStoreLocked(failed, tc)
+	conf.addNetworkSlowStoreLocked(stillSlow, tc)
+	now := time.Now()
+	for _, id := range []uint64{failed, recovered, stillSlow} {
+		conf.networkSlowStoreRecoverStartAts[id] = &now
+	}
+	tc.PutStore(tc.GetStore(stillSlow).Clone(func(s *core.StoreInfo) {
+		// Including the recovered store and excluding the failed store gives 2.
+		// Including both or excluding both would wrongly give a recoverable score.
+		s.GetStoreStats().NetworkSlowScores = map[uint64]uint64{failed: 0, recovered: 4, storeID4: 0}
+	}))
+	failEvictionPersist(suite.T(), "1*return(true)")
+	tick()
+	re.Equal(map[uint64]*time.Time{failed: &now, stillSlow: nil}, conf.networkSlowStoreRecoverStartAts)
+	re.ElementsMatch([]uint64{failed, stillSlow}, paused())
+	re.False(tc.GetStore(failed).AllowLeaderTransferIn())
+	re.True(tc.GetStore(recovered).AllowLeaderTransferIn())
+	re.False(tc.GetStore(stillSlow).AllowLeaderTransferIn())
 }
 
 func (suite *evictSlowStoreTestSuite) TestNetworkSlowStoreSwitchEnableToDisable() {
@@ -885,18 +962,29 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanConfigReleasesMarks
 	const persistFail = "github.com/tikv/pd/pkg/schedule/schedulers/persistFail"
 
 	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{999, 1, 2}))
-	re.NoError(failpoint.Enable(persistFail, "return(true)"))
+	es2.conf.PausedNetworkSlowStores = []uint64{1}
+	es2.conf.EvictedNetworkSlowStores = []uint64{1}
+	gauge := evictedSlowStoreStatusGauge
+	gauge.Reset()
+	defer gauge.Reset()
+	gauge.WithLabelValues("1", string(networkSlowStore)).Set(1)
+	gauge.WithLabelValues("1", string(networkEvictedStore)).Set(1)
+	failEvictionPersist(suite.T(), "return(true)")
 	// Pruning 999 cannot be persisted, so 999 stays in the set and prepare fails; 1 and 2
 	// are still marked and CleanConfig, as run by the controller, must release them.
 	re.Error(suite.es.PrepareConfig(suite.tc))
 	re.True(suite.tc.GetStore(1).EvictedAsSlowStore())
 	re.True(suite.tc.GetStore(2).EvictedAsSlowStore())
-	suite.es.CleanConfig(suite.tc)
-	re.Empty(es2.conf.evictedStores())
-	requireSlowMarkCleared(re, suite.tc, 1, 2)
-	// A repeated final cleanup is a no-op.
-	suite.es.CleanConfig(suite.tc)
-	requireSlowMarkCleared(re, suite.tc, 1, 2)
+	for range 2 {
+		suite.es.CleanConfig(suite.tc)
+		re.Empty(es2.conf.evictedStores())
+		re.Empty(es2.conf.getPausedNetworkSlowStores())
+		re.Empty(es2.conf.getEvictNetworkSlowStores())
+		re.Empty(es2.conf.networkSlowStoreRecoverStartAts)
+		re.True(suite.tc.GetStore(1).AllowLeaderTransferIn())
+		re.Zero(promtestutil.CollectAndCount(gauge))
+		requireSlowMarkCleared(re, suite.tc, 1, 2)
+	}
 	re.NoError(failpoint.Disable(persistFail))
 
 	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{1}))
@@ -1747,6 +1835,75 @@ func TestEvictSlowStoreRemovedMidDrain(t *testing.T) {
 	re.ElementsMatch([]uint64{2}, conf.evictedStores())
 	re.False(tc.GetStore(1).EvictedAsSlowStore())
 	re.True(tc.GetStore(2).EvictedAsSlowStore())
+}
+
+func TestEvictSlowStoreHotLeaderLimit(t *testing.T) {
+	synctest.Test(t, checkSlowStoreRecoveryWithLeaderLimit)
+}
+
+func checkSlowStoreRecoveryWithLeaderLimit(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest(true)
+	defer cancel()
+	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
+	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
+	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
+	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "host": "h4"})
+	tc.AddLabelsStore(5, 0, map[string]string{"zone": "z1", "host": "h5"})
+	tc.AddLeaderRegion(1, 1, 3, 4)
+
+	es := createTestEvictSlowStoreScheduler(re, oc)
+	enableGroupEviction(re, tc, es, "zone", "zone", "host")
+	conf := es.(*evictSlowStoreScheduler).conf
+	conf.RecoverySec = 1
+	conf.EnableNetworkSlowStore = true
+	conf.PausedNetworkSlowStores, conf.EvictedNetworkSlowStores = []uint64{1}, []uint64{1}
+	setStoreSlowScore(tc, 1, 100)
+	setStoreSlowScore(tc, 2, 100)
+	setStoreSlowScore(tc, 5, 100)
+	tc.SetLeaderScheduleLimit(1)
+	ctx, stop := context.WithCancel(t.Context())
+	controller := NewController(ctx, tc, tc.GetStorage(), oc)
+	defer controller.Wait()
+	defer stop()
+	re.NoError(controller.AddScheduler(es))
+	synctest.Wait()
+	synctest.Sleep(MinScheduleInterval)
+	re.ElementsMatch([]uint64{1, 2, 5}, conf.evictedStores())
+	re.Equal([]uint64{1}, conf.getEvictNetworkSlowStores())
+	re.False(tc.GetStore(1).AllowLeaderTransferIn())
+	op := oc.GetOperator(1)
+	re.NotNil(op)
+	re.Equal(es.GetName(), op.Desc())
+
+	tc.SetLeaderScheduleLimit(0)
+	tc.DeleteStore(tc.GetStore(2))
+	tc.PutStore(tc.GetStore(5).Clone(core.SetStoreState(metapb.StoreState_Tombstone)))
+	synctest.Sleep(MinScheduleInterval)
+	re.Equal([]*operator.Operator{op}, oc.GetOperatorsOfKind(operator.OpLeader))
+	re.Equal([]uint64{1}, conf.evictedStores())
+	re.False(tc.GetStore(5).EvictedAsSlowStore())
+	re.True(tc.GetStore(1).EvictedAsSlowStore())
+
+	synctest.Sleep(time.Second + MaxScheduleInterval)
+	re.Empty(conf.getPausedNetworkSlowStores())
+	re.Empty(conf.getEvictNetworkSlowStores())
+	re.True(tc.GetStore(1).AllowLeaderTransferIn())
+	re.True(tc.GetStore(1).EvictedAsSlowStore())
+	setStoreSlowScore(tc, 1, 1)
+	synctest.Sleep(500 * time.Millisecond)
+	re.True(tc.GetStore(1).EvictedAsSlowStore())
+	synctest.Sleep(time.Second + MaxScheduleInterval)
+	re.False(tc.GetStore(1).EvictedAsSlowStore())
+	re.Empty(conf.evictedStores())
+	re.True(oc.RemoveOperator(op))
+	re.Empty(oc.GetOperatorsOfKind(operator.OpLeader))
+	re.Empty(oc.GetWaitingOperators())
+	var persisted evictSlowStoreSchedulerConfig
+	re.NoError(conf.load(&persisted))
+	re.Empty(persisted.evictedStores())
+	re.Empty(persisted.getPausedNetworkSlowStores())
+	re.Empty(persisted.getEvictNetworkSlowStores())
 }
 
 // TestEvictSlowStoreGroupIdempotent: repeated reconcile cycles never double-mark a
