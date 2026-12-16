@@ -25,9 +25,14 @@ Set PD_NATIVE_JSON_DIR to a fresh directory per invocation. Only modules run
 produce client.jsonl/client.status.json or tools.jsonl/tools.status.json;
 existing JSONL files are never overwritten. Sidecars expose state, test_exit,
 bytes (actual final size, or null when unknown), and error. Capture failures
-and SIGINT/SIGTERM leave state incomplete without changing the child's result
-(including handled signals returning 0/1/7; negative exits map to 128 + signal
-at the CLI). Signals reach only the direct child, not its process group.
+and SIGINT/SIGTERM before the status commit leave state incomplete without
+changing the child's result (including handled signals returning 0/1/7;
+negative exits map to 128 + signal at the CLI). The commit checks cancellation
+after staging, with both signals briefly blocked through atomic publication.
+Signals pending at that check cancel completion; later signals do not roll back
+a committed capture. Both handlers remain active through cleanup and output,
+then the caller's handlers and signal mask are restored. Signals reach only
+the direct child, not its process group.
 """
 import collections
 import contextlib
@@ -62,6 +67,7 @@ class NativeJSONCapture:
         self.error = None
         self.test_exit = None
         self.interrupted = None
+        self.committed = False
 
     def fail(self, message):
         if self.error is None:
@@ -88,17 +94,30 @@ class NativeJSONCapture:
                 temporary = output.name
                 json.dump(status, output)
                 output.write("\n")
-            os.replace(temporary, destination)
+            cancelled = False
+            if status["state"] == "complete":
+                numbers = {signal.SIGINT, signal.SIGTERM}
+                previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
+                try:
+                    pending = signal.sigpending() & numbers
+                    if pending and not self.interrupted:
+                        self.interrupted = min(pending)
+                    # Commit boundary: cancellation before this check must never
+                    # publish complete, even if all subsequent writes/deletes fail.
+                    cancelled = bool(self.interrupted)
+                    if not cancelled:
+                        os.replace(temporary, destination)
+                        self.committed = True
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            else:
+                os.replace(temporary, destination)
+            if cancelled:
+                # Restage current exit/size as incomplete, outside the signal mask.
+                # If this fails, the initial incomplete snapshot is still safe.
+                self.status()
         except OSError as error:
-            message = "status write failed: " + str(error)
-            # A failed update must not leave an earlier complete snapshot trusted.
-            try:
-                destination.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as invalidation_error:
-                message += "; status invalidation failed: " + str(invalidation_error)
-            self.fail(message)
+            self.fail("status write failed: " + str(error))
         finally:
             if temporary:
                 try:
@@ -180,7 +199,8 @@ def run_native_tests(command, directory, environment):
 
         def forward_signal(signum, _frame):
             nonlocal pending_signal
-            capture.interrupted = signum
+            if not capture.committed and not capture.interrupted:
+                capture.interrupted = signum
             if process is None:
                 pending_signal = signum
                 return
@@ -198,7 +218,7 @@ def run_native_tests(command, directory, environment):
                 if pending_signal is not None:
                     forward_signal(pending_signal, None)
                     pending_signal = None
-                with io.TextIOWrapper(io.BufferedReader(NativeOutputReader(process.stdout, capture)), encoding="utf-8") as decoded:
+                with io.TextIOWrapper(io.BufferedReader(NativeOutputReader(process.stdout, capture)), encoding="utf-8", errors="replace") as decoded:
                     for line in decoded:
                         try:
                             event = json.loads(line)
@@ -228,12 +248,10 @@ def run_native_tests(command, directory, environment):
                                 print("".join(messages), end="", flush=True)
                 returncode = process.wait()
                 capture.test_exit = returncode
-    if capture.interrupted:
-        # Reconcile signals recorded even during the handler restoration handoff.
-        capture.status()
-    if returncode or capture.interrupted:
-        for messages in output.values():
-            print("".join(messages), end="", flush=True)
+        if returncode or capture.interrupted:
+            for messages in output.values():
+                print("".join(messages), end="", flush=True)
+        # No artifact or diagnostic I/O after restoring the caller's handlers.
     return returncode
 
 

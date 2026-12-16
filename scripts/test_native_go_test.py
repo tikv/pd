@@ -456,6 +456,21 @@ raise SystemExit(result)
                 self.assertEqual(json.loads((root / "capture/client.status.json").read_text())["bytes"], len(raw))
                 self.assertEqual(output.getvalue(), "launcher banner\n" + message + "FAIL package\n")
 
+    def test_invalid_launcher_bytes_only_replace_display_not_raw_or_exit(self):
+        raw = b'caf\xe9\r\n' + b'{"Action":"output","Package":"example/client","Output":"valid event\\n"}\n'
+        for code in (0, 7):
+            with self.subTest(child_exit=code), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "client").mkdir()
+                replay = root / "replay.py"
+                replay.write_text("import sys\nsys.stdout.buffer.write(" + repr(raw) + ")\nraise SystemExit(" + str(code) + ")\n")
+                result = subprocess.run([sys.executable, str(Path(SHARD.__file__)), "client", "--", sys.executable, str(replay)], cwd=root / "client", env=dict(os.environ, PD_NATIVE_JSON_DIR=str(root / "capture")), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout.decode("utf-8"), "caf\ufffd\nvalid event\n")
+                self.assertEqual((root / "capture/client.jsonl").read_bytes(), raw)
+                status = json.loads((root / "capture/client.status.json").read_text())
+                self.assertEqual((status["state"], status["test_exit"], status["bytes"]), ("complete", code, len(raw)))
+
     def test_native_json_is_utf8_even_with_an_ascii_locale(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -581,34 +596,44 @@ class ReleaseMakefileTests(unittest.TestCase):
                         with contextlib.suppress(OSError):
                             os.close(descriptor)
 
-    def test_finalization_signals_preserve_child_exit_and_fail_closed_status(self):
+    def test_finalization_signals_respect_the_status_commit_boundary(self):
         original_stat, original_dump, original_replace = Path.stat, json.dump, os.replace
-        original_signal, original_temporary = signal.signal, tempfile.NamedTemporaryFile
-        cases = [(phase, None) for phase in ("stat", "serialize", "replace", "after-replace", "handoff")]
-        cases.extend(("serialize", failure) for failure in ("create", "serialize", "replace"))
-        for phase, failure in cases:
+        original_signal, original_unlink = signal.signal, os.unlink
+        original_mask, original_temporary = signal.pthread_sigmask, tempfile.NamedTemporaryFile
+        raw = b'{"Action":"output","Package":"example/client","Test":"TestPending","Output":"nonempty diagnostic\\n"}\r\n'
+        phases = ("stat", "serialize", "staged", "pending", "replace", "after-replace", "cleanup", "handoff")
+        for phase in phases:
             for signum in (signal.SIGINT, signal.SIGTERM):
                 for child_exit in (0, 7):
-                    with self.subTest(phase=phase, signal=signum, repair_failure=failure, child_exit=child_exit), tempfile.TemporaryDirectory() as directory:
+                    with self.subTest(phase=phase, signal=signum, child_exit=child_exit), tempfile.TemporaryDirectory() as directory:
                         root = Path(directory)
                         (root / "client").mkdir()
                         child = root / "finished.py"
-                        child.write_text("raise SystemExit(" + str(child_exit) + ")\n")
-                        previous = signal.getsignal(signum)
+                        child.write_text("import sys\nsys.stdout.buffer.write(" + repr(raw) + ")\nraise SystemExit(" + str(child_exit) + ")\n")
+                        numbers = (signal.SIGINT, signal.SIGTERM)
+                        previous = {number: signal.getsignal(number) for number in numbers}
+                        previous_mask = original_mask(signal.SIG_BLOCK, set())
+                        # A caller's unrelated blocked signal must survive the commit.
+                        original_mask(signal.SIG_BLOCK, {signal.SIGUSR1})
+                        expected_mask = previous_mask | {signal.SIGUSR1}
                         def unhandled(number, frame):
-                            raise AssertionError("cancellation handler ended before capture finalization")
-                        signal.signal(signum, unhandled)
-                        triggered, repairing, previous_status, previous_raw = [], [], [], []
-                        def temporary(*args, **kwargs):
-                            if failure and triggered and signal.getsignal(signum) is unhandled:
-                                repairing.append(True)
-                                previous_status.append(json.loads((root / "capture/client.status.json").read_text()))
-                                previous_raw.append((root / "capture/client.jsonl").read_bytes())
-                                if failure == "create":
-                                    raise OSError(errno.ENOSPC, "injected reconciliation create failure")
-                            return original_temporary(*args, **kwargs)
+                            raise AssertionError("cancellation handler ended before final I/O")
+                        for number in numbers:
+                            original_signal(number, unhandled)
+                        triggered, snapshots = [], []
+                        staged = [None]
+                        def protected():
+                            self.assertTrue(all(signal.getsignal(number) is not unhandled for number in numbers))
+                        class ProtectedOutput(io.StringIO):
+                            def write(self, message):
+                                protected()
+                                return super().write(message)
+                            def flush(self):
+                                protected()
+                                return super().flush()
                         def interrupt():
                             if not triggered:
+                                protected()
                                 triggered.append(True)
                                 os.kill(os.getpid(), signum)
                         def stat(path, *args, **kwargs):
@@ -616,62 +641,170 @@ class ReleaseMakefileTests(unittest.TestCase):
                                 interrupt()
                             return original_stat(path, *args, **kwargs)
                         def dump(value, stream, *args, **kwargs):
-                            if repairing and failure == "serialize":
-                                raise OSError(errno.ENOSPC, "injected reconciliation serialization failure")
-                            if phase == "serialize" and value.get("test_exit") == child_exit:
+                            staged[0] = value
+                            result = original_dump(value, stream, *args, **kwargs)
+                            if phase == "serialize" and value["test_exit"] == child_exit:
                                 interrupt()
-                            return original_dump(value, stream, *args, **kwargs)
+                            return result
+                        @contextlib.contextmanager
+                        def temporary(*args, **kwargs):
+                            with original_temporary(*args, **kwargs) as stream:
+                                yield stream
+                            if phase == "staged" and staged[0]["test_exit"] == child_exit:
+                                interrupt()
+                        def mask(how, signals):
+                            result = original_mask(how, signals)
+                            if phase == "pending" and how == signal.SIG_BLOCK and staged[0] and staged[0]["test_exit"] == child_exit:
+                                interrupt()
+                            return result
                         def replace(source, destination):
-                            if repairing and failure == "replace":
-                                raise OSError(errno.ENOSPC, "injected reconciliation replacement failure")
-                            if phase in ("replace", "after-replace") and json.loads(Path(source).read_text()).get("test_exit") == child_exit:
-                                if phase == "replace":
-                                    interrupt()
-                                result = original_replace(source, destination)
-                                if phase == "after-replace":
-                                    interrupt()
-                                return result
-                            return original_replace(source, destination)
+                            protected()
+                            value = json.loads(Path(source).read_text())
+                            if value["test_exit"] == child_exit and phase == "replace":
+                                interrupt()
+                            result = original_replace(source, destination)
+                            snapshots.append(value)
+                            if value["test_exit"] == child_exit and phase == "after-replace":
+                                interrupt()
+                            return result
+                        def unlink(path, *args, **kwargs):
+                            protected()
+                            if phase == "cleanup" and snapshots and snapshots[-1]["test_exit"] == child_exit:
+                                interrupt()
+                            return original_unlink(path, *args, **kwargs)
                         def install(number, handler):
                             if phase == "handoff" and number == signum and handler is unhandled:
-                                interrupt()
+                                # Restoration itself performs no artifact/output I/O;
+                                # the other handler may already have been restored.
+                                self.assertIsNot(signal.getsignal(signum), unhandled)
+                                triggered.append(True)
+                                os.kill(os.getpid(), signum)
                             return original_signal(number, handler)
                         try:
-                            with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(root / "capture")}), patch.object(Path, "stat", stat), patch.object(SHARD.json, "dump", dump), patch.object(SHARD.os, "replace", replace), patch.object(SHARD.signal, "signal", install), patch.object(SHARD.tempfile, "NamedTemporaryFile", temporary), contextlib.redirect_stdout(io.StringIO()):
+                            with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(root / "capture")}), patch.object(Path, "stat", stat), patch.object(SHARD.json, "dump", dump), patch.object(SHARD.os, "replace", replace), patch.object(SHARD.os, "unlink", unlink), patch.object(SHARD.signal, "signal", install), patch.object(SHARD.signal, "pthread_sigmask", mask), patch.object(SHARD.tempfile, "NamedTemporaryFile", temporary), contextlib.redirect_stdout(ProtectedOutput()):
                                 code = SHARD.run_native_tests([sys.executable, str(child)], root / "client", dict(os.environ))
                             self.assertEqual(triggered, [True])
                             self.assertEqual(code, child_exit)
-                            status_path = root / "capture/client.status.json"
-                            if failure:
-                                self.assertEqual(repairing, [True])
-                                self.assertEqual((previous_status[0]["state"], previous_status[0]["test_exit"]), ("complete", child_exit))
-                                self.assertFalse(status_path.exists(), "failed reconciliation retained a trusted complete sidecar")
-                                self.assertEqual((root / "capture/client.jsonl").read_bytes(), previous_raw[0])
-                                self.assertEqual(sorted(path.name for path in (root / "capture").iterdir()), ["client.jsonl"])
-                            else:
-                                status = json.loads(status_path.read_text())
-                                self.assertEqual((status["state"], status["test_exit"]), ("incomplete", child_exit))
-                                self.assertEqual(status["bytes"], (root / "capture/client.jsonl").stat().st_size)
+                            status = json.loads((root / "capture/client.status.json").read_text())
+                            cancelled = phase in ("stat", "serialize", "staged", "pending")
+                            self.assertEqual((status["state"], status["test_exit"], status["bytes"]), ("incomplete" if cancelled else "complete", child_exit, len(raw)))
+                            self.assertEqual([value["state"] for value in snapshots], ["incomplete", status["state"]], "never publish complete and repair it later")
+                            if cancelled:
                                 self.assertIn("signal " + str(int(signum)), status["error"])
-                            self.assertIs(signal.getsignal(signum), unhandled)
+                            else:
+                                self.assertIsNone(status["error"])
+                            self.assertEqual((root / "capture/client.jsonl").read_bytes(), raw)
+                            self.assertTrue(all(signal.getsignal(number) is unhandled for number in numbers))
+                            self.assertEqual(original_mask(signal.SIG_BLOCK, set()), expected_mask)
                         finally:
-                            signal.signal(signum, previous)
+                            original_mask(signal.SIG_SETMASK, previous_mask)
+                            for number, handler in previous.items():
+                                original_signal(number, handler)
 
-    def test_status_write_errors_do_not_raise_when_invalidation_also_fails(self):
-        for blocked in (False, True):
-            with self.subTest(invalidation_blocked=blocked), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": directory}), contextlib.ExitStack() as cleanup:
-                capture = SHARD.NativeJSONCapture("client")
-                capture.test_exit = 7
-                cleanup.enter_context(patch.object(SHARD.tempfile, "NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "injected status write failure")))
-                if blocked:
-                    cleanup.enter_context(patch.object(Path, "unlink", side_effect=PermissionError(errno.EACCES, "injected invalidation failure")))
-                warning = cleanup.enter_context(patch.object(SHARD.os, "write"))
+    def test_cancelled_status_update_and_cleanup_keep_both_handlers_active(self):
+        original_dump, original_replace = json.dump, os.replace
+        original_temporary, original_unlink = tempfile.NamedTemporaryFile, os.unlink
+        raw = b'{"Action":"output","Package":"example/client","Output":"retained bytes\\n"}\n'
+        cases = [(stage, False) for stage in ("create", "serialize", "replace", "cleanup")]
+        cases += [(stage, True) for stage in ("create", "serialize", "replace")]
+        for stage, blocked in cases:
+            for first in (signal.SIGINT, signal.SIGTERM):
+                for child_exit in (0, 7):
+                    with self.subTest(second_signal_stage=stage, writes_and_deletes_blocked=blocked, first_signal=first, child_exit=child_exit), tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory)
+                        (root / "client").mkdir()
+                        child = root / "finished.py"
+                        child.write_text("import sys\nsys.stdout.buffer.write(" + repr(raw) + ")\nraise SystemExit(" + str(child_exit) + ")\n")
+                        numbers = (signal.SIGINT, signal.SIGTERM)
+                        previous = {number: signal.getsignal(number) for number in numbers}
+                        def unhandled(number, frame):
+                            raise AssertionError("second signal escaped the capture handlers")
+                        for number in numbers:
+                            signal.signal(number, unhandled)
+                        cancelled, updating, second, snapshots = [], [], [], []
+                        deny, denied_operations = [], []
+                        def protected():
+                            self.assertTrue(all(signal.getsignal(number) is not unhandled for number in numbers))
+                        def inject_second():
+                            if not second:
+                                protected()
+                                second.append(True)
+                                os.kill(os.getpid(), numbers[1] if first == numbers[0] else numbers[0])
+                                if blocked:
+                                    deny.append(True)
+                        def temporary(*args, **kwargs):
+                            protected()
+                            if cancelled:
+                                updating.append(True)
+                                if stage == "create":
+                                    inject_second()
+                            if deny:
+                                denied_operations.append("create")
+                                raise PermissionError(errno.EACCES, "injected status create denial")
+                            return original_temporary(*args, **kwargs)
+                        def dump(value, stream, *args, **kwargs):
+                            protected()
+                            if updating and stage == "serialize":
+                                inject_second()
+                            if deny:
+                                denied_operations.append("serialize")
+                                raise PermissionError(errno.EACCES, "injected status serialization denial")
+                            result = original_dump(value, stream, *args, **kwargs)
+                            if value["state"] == "complete" and not cancelled:
+                                cancelled.append(True)
+                                os.kill(os.getpid(), first)
+                            return result
+                        def replace(source, destination):
+                            protected()
+                            value = json.loads(Path(source).read_text())
+                            if updating and stage == "replace":
+                                inject_second()
+                            if deny:
+                                denied_operations.append("replace")
+                                raise PermissionError(errno.EACCES, "injected status replace denial")
+                            result = original_replace(source, destination)
+                            snapshots.append(value)
+                            return result
+                        def unlink(path, *args, **kwargs):
+                            protected()
+                            if updating and stage == "cleanup":
+                                inject_second()
+                            if deny:
+                                denied_operations.append("cleanup")
+                                raise PermissionError(errno.EACCES, "injected status cleanup denial")
+                            return original_unlink(path, *args, **kwargs)
+                        try:
+                            with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(root / "capture")}), patch.object(SHARD.tempfile, "NamedTemporaryFile", temporary), patch.object(SHARD.json, "dump", dump), patch.object(SHARD.os, "replace", replace), patch.object(SHARD.os, "unlink", unlink), patch.object(Path, "unlink", side_effect=AssertionError("must not rely on invalidating a published complete sidecar")), patch.object(SHARD.os, "write"), contextlib.redirect_stdout(io.StringIO()):
+                                code = SHARD.run_native_tests([sys.executable, str(child)], root / "client", dict(os.environ))
+                            self.assertEqual((cancelled, updating, second), ([True], [True], [True]))
+                            self.assertEqual(code, child_exit)
+                            status = json.loads((root / "capture/client.status.json").read_text())
+                            self.assertEqual(status["state"], "incomplete")
+                            self.assertTrue(all(value["state"] == "incomplete" for value in snapshots))
+                            self.assertEqual((status["test_exit"], status["bytes"]), (None, 0) if blocked else (child_exit, len(raw)))
+                            if blocked:
+                                self.assertIn(stage, denied_operations)
+                                self.assertIn("cleanup", denied_operations)
+                            else:
+                                self.assertEqual(status["error"], "interrupted by signal " + str(int(first)), "second signal must not overwrite the original interruption")
+                            self.assertEqual((root / "capture/client.jsonl").read_bytes(), raw)
+                            self.assertTrue(all(signal.getsignal(number) is unhandled for number in numbers))
+                        finally:
+                            for number, handler in previous.items():
+                                signal.signal(number, handler)
+
+    def test_failed_status_update_preserves_initial_incomplete(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": directory}):
+            capture = SHARD.NativeJSONCapture("client")
+            capture.status()
+            capture.test_exit = 7
+            with patch.object(SHARD.tempfile, "NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "injected status write failure")), patch.object(Path, "unlink", side_effect=AssertionError("initial incomplete must remain")), patch.object(SHARD.os, "write") as warning:
                 capture.status()
-                self.assertEqual(capture.test_exit, 7)
-                self.assertFalse((Path(directory) / "client.status.json").exists())
-                self.assertIn("status write failed", capture.error)
-                self.assertEqual("status invalidation failed" in capture.error, blocked)
-                warning.assert_called_once_with(2, ("WARNING: incomplete native Go JSON: " + capture.error + "\n").encode("utf-8"))
+            self.assertEqual(capture.test_exit, 7)
+            status = json.loads((Path(directory) / "client.status.json").read_text())
+            self.assertEqual((status["state"], status["test_exit"]), ("incomplete", None))
+            self.assertIn("status write failed", capture.error)
+            warning.assert_called_once_with(2, ("WARNING: incomplete native Go JSON: " + capture.error + "\n").encode("utf-8"))
 
     def test_pending_signal_and_launch_error_restore_handlers(self):
         handlers = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
