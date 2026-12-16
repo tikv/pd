@@ -482,8 +482,15 @@ func (c *Cli) checkLeader(
 		forwardCancel()
 		metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(0)
 	}()
-	// A failed dial is retried on the next tick.
-	cc, u, _ := c.getTSOLeaderClientConn()
+	dialLeader := func() (*grpc.ClientConn, string) {
+		cc, url, err := c.getTSOLeaderClientConn()
+		if err != nil {
+			log.Warn("[tso] failed to get tso leader client connection",
+				zap.String("serving-url", url), errs.ZapError(err))
+		}
+		return cc, url
+	}
+	cc, u := dialLeader()
 	var healthCli healthpb.HealthClient
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -523,7 +530,7 @@ func (c *Cli) checkLeader(
 			return
 		case <-ticker.C:
 			// To ensure we can get the latest tso leader and once it's changed, we can exit this function.
-			cc, u, _ = c.getTSOLeaderClientConn()
+			cc, u = dialLeader()
 		}
 	}
 }

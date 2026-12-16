@@ -440,30 +440,8 @@ func (td *tsoDispatcher) handleProcessRequestError(
 	case errs.IsLeaderChange(err):
 		// If the leader changed, we better call `CheckMemberChanged` blockingly to
 		// ensure the next round of TSO requests can be sent to the new leader.
-		start := time.Now()
-		var attempts int
-		var lastErr error
-		checkErr := bo.Exec(ctx, func() error {
-			attempts++
-			err := svcDiscovery.CheckMemberChanged()
-			if err != nil {
-				lastErr = err
-			}
-			return err
-		})
-		elapsed := time.Since(start)
-		if checkErr != nil || attempts > 1 || elapsed >= sd.UpdateMemberTimeout {
-			fields := []zap.Field{
-				zap.String("stream-url", streamURL),
-				zap.Int("attempts", attempts),
-				zap.Duration("elapsed", elapsed),
-				zap.NamedError("last-attempt-error", lastErr),
-			}
-			if checkErr != nil {
-				log.Error("[tso] check member changed error after the leader changed", append(fields, zap.Error(checkErr))...)
-			} else {
-				log.Info("[tso] completed member check after a leader change error", fields...)
-			}
+		if err := bo.Exec(ctx, svcDiscovery.CheckMemberChanged); err != nil {
+			log.Error("[tso] check member changed error after the leader changed", zap.Error(err))
 		}
 	default:
 		// For other errors, we can just schedule a member change check asynchronously.

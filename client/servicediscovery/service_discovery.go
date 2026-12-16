@@ -51,8 +51,6 @@ import (
 const (
 	// MemberUpdateInterval is the interval to update the member list.
 	MemberUpdateInterval = time.Minute
-	// slowMemberCheckThreshold is when a successful member check is worth logging.
-	slowMemberCheckThreshold = 500 * time.Millisecond
 	// UpdateMemberMaxBackoffTime is the max time to back off when updating the member list.
 	UpdateMemberMaxBackoffTime = 100 * time.Millisecond
 	// UpdateMemberBackOffBaseTime is the base time to back off when updating the member list.
@@ -567,34 +565,9 @@ func (c *serviceDiscovery) updateMemberLoop() {
 		case <-ticker.C:
 		case <-c.checkMembershipCh:
 		}
-		start := time.Now()
-		oldLeader := c.getLeaderURL()
-		var attempts int
-		var lastErr error
-		err := bo.Exec(ctx, func() error {
-			attempts++
-			err := c.updateMember()
-			if err != nil {
-				lastErr = err
-			}
-			return err
-		})
-		elapsed := time.Since(start)
+		err := bo.Exec(ctx, c.updateMember)
 		if err != nil {
-			log.Warn("[pd] failed to update member",
-				zap.Strings("sorted-urls", c.GetServiceURLs()),
-				zap.String("old-url", oldLeader),
-				zap.String("new-url", c.getLeaderURL()),
-				zap.Int("attempts", attempts),
-				zap.Duration("elapsed", elapsed),
-				zap.Error(lastErr))
-		} else if attempts > 1 || elapsed >= slowMemberCheckThreshold {
-			log.Info("[pd] completed member discovery",
-				zap.String("old-url", oldLeader),
-				zap.String("new-url", c.getLeaderURL()),
-				zap.Int("attempts", attempts),
-				zap.Duration("elapsed", elapsed),
-				zap.NamedError("last-attempt-error", lastErr))
+			log.Warn("[pd] failed to update member", zap.Strings("sorted-urls", c.GetServiceURLs()), errs.ZapError(err))
 		}
 	}
 }

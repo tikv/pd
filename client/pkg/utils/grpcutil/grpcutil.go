@@ -187,8 +187,8 @@ func getValueFromMetadata(ctx context.Context, key string, f func(context.Contex
 	if !ok {
 		return "", false
 	}
-	vs, ok := md[key]
-	if !ok {
+	vs := md[key]
+	if len(vs) == 0 {
 		return "", false
 	}
 	return vs[0], true
