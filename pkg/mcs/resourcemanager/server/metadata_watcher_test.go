@@ -46,6 +46,21 @@ func (s *countingServiceLimitLoadStorage) LoadServiceLimits(f func(keyspaceID ui
 	return s.Storage.LoadServiceLimits(f)
 }
 
+type pausedMetadataWriteStorage struct {
+	storage.Storage
+	beforeWrite func()
+}
+
+func (s *pausedMetadataWriteStorage) SaveResourceGroupSetting(keyspaceID uint32, name string, group proto.Message) error {
+	s.beforeWrite()
+	return s.Storage.SaveResourceGroupSetting(keyspaceID, name, group)
+}
+
+func (s *pausedMetadataWriteStorage) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	s.beforeWrite()
+	return s.Storage.RunInTxn(ctx, f)
+}
+
 func newMetadataWatcherTestManager(store storage.Storage) *Manager {
 	return &Manager{
 		storage:          store,
@@ -595,31 +610,43 @@ func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
 				re.Zero(krgm.calculateDemandInfo([]*ResourceGroup{replacement}).totalBasicRUDemand)
 				return
 			}
-			begin()
 			if scenario == "modify" || scenario == "delete" {
 				re.NoError(store.Save(key, string(settings.Value)))
-				re.NoError(put(settings))
-				started := make(chan struct{})
+				entered, proceed := make(chan struct{}), make(chan struct{})
+				krgm.storage = &pausedMetadataWriteStorage{Storage: store, beforeWrite: func() {
+					close(entered)
+					<-proceed
+				}}
 				done := make(chan error, 1)
 				go func() {
-					close(started)
 					if scenario == "modify" {
 						done <- m.ModifyResourceGroup(newMetadataWatcherResourceGroup(group.Name, 5, 3000, 20000000))
 					} else {
 						done <- m.DeleteResourceGroup(10, group.Name)
 					}
 				}()
-				<-started
 				select {
+				case <-entered:
 				case err := <-done:
-					finish()
-					t.Fatalf("local mutation completed during snapshot recovery: %v", err)
-				case <-time.After(100 * time.Millisecond):
+					t.Fatalf("local mutation returned before persistence: %v", err)
 				}
-				finish()
+				// Persistence is paused inside the mutation, so this attempt cannot
+				// run before the worker reaches the snapshot exclusion boundary.
+				acquired := m.metadataSnapshotMu.TryLock()
+				if acquired {
+					m.metadataSnapshotMu.Unlock()
+				}
+				close(proceed)
 				re.NoError(<-done)
+				re.False(acquired, "snapshot loading must exclude an in-flight mutation")
 				stored, err := store.Load(key)
 				re.NoError(err)
+				begin()
+				if stored != "" {
+					settings.Value = []byte(stored)
+					re.NoError(put(settings))
+				}
+				finish()
 				if scenario == "modify" {
 					persisted := &rmpb.ResourceGroup{}
 					re.NoError(proto.Unmarshal([]byte(stored), persisted))
@@ -631,6 +658,7 @@ func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
 				}
 				return
 			}
+			begin()
 			settings.CreateRevision = 20
 			re.NoError(put(settings))
 			duringLoad := krgm.getMutableResourceGroup(group.Name)
