@@ -202,17 +202,42 @@ func (rg *ResourceGroup) overrideFillRateAndBurstLimit(fillRate float64, burstLi
 // Only used to patch the resource group when updating.
 // Note: the tokens is the delta value to patch.
 func (rg *ResourceGroup) PatchSettings(metaGroup *rmpb.ResourceGroup) error {
-	rg.Lock()
-	defer rg.Unlock()
-	return rg.patchSettingsLocked(metaGroup, true)
+	return rg.updateSettings(metaGroup, true)
 }
 
 // ApplySettings applies the resource group settings only.
 // It does not patch token delta.
 func (rg *ResourceGroup) ApplySettings(metaGroup *rmpb.ResourceGroup) error {
+	return rg.updateSettings(metaGroup, false)
+}
+
+func (rg *ResourceGroup) updateSettings(metaGroup *rmpb.ResourceGroup, patchTokens bool) error {
 	rg.Lock()
 	defer rg.Unlock()
-	return rg.patchSettingsLocked(metaGroup, false)
+	if err := rg.patchSettingsLocked(metaGroup, patchTokens); err != nil {
+		return err
+	}
+	log.Info("patch resource group settings", zap.String("name", rg.Name), zap.String("settings", rg.String()))
+	return nil
+}
+
+// patchedSettings stages a Modify with the existing bucket and consumption,
+// without copying runtime state such as per-client token slots.
+func (rg *ResourceGroup) patchedSettings(patch *rmpb.ResourceGroup) (*ResourceGroup, error) {
+	rg.RLock()
+	bucket := &GroupTokenBucket{Tokens: rg.RUSettings.RU.Tokens}
+	bucket.applySettings(rg.RUSettings.RU.GetTokenBucket())
+	snapshot := &ResourceGroup{
+		Name:       rg.Name,
+		Mode:       rg.Mode,
+		RUSettings: &RequestUnitSettings{RU: bucket},
+	}
+	if rg.RUConsumption != nil {
+		consumption := *rg.RUConsumption
+		snapshot.RUConsumption = &consumption
+	}
+	rg.RUnlock()
+	return snapshot, snapshot.patchSettingsLocked(patch, true)
 }
 
 func (rg *ResourceGroup) patchSettingsLocked(metaGroup *rmpb.ResourceGroup, patchTokens bool) error {
@@ -239,7 +264,6 @@ func (rg *ResourceGroup) patchSettingsLocked(metaGroup *rmpb.ResourceGroup, patc
 	case rmpb.GroupMode_RawMode:
 		panic("no implementation")
 	}
-	log.Info("patch resource group settings", zap.String("name", rg.Name), zap.String("settings", rg.String()))
 	return nil
 }
 

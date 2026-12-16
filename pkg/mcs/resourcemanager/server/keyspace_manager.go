@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"math"
 	"sort"
 	"time"
@@ -289,10 +290,8 @@ func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.Resour
 	if group == nil || group.Name == "" {
 		return errs.ErrInvalidGroup.FastGenByArgs("the group name")
 	}
-	krgm.RLock()
-	curGroup, ok := krgm.groups[group.Name]
-	krgm.RUnlock()
-	if !ok {
+	curGroup, version := krgm.groupSnapshot(group.Name)
+	if curGroup == nil {
 		return errs.ErrResourceGroupNotExists.FastGenByArgs(group.Name)
 	}
 	if !krgm.writeRole.AllowsMetadataWrite() {
@@ -301,11 +300,58 @@ func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.Resour
 	if err := validateResourceGroupProto(group); err != nil {
 		return err
 	}
-	err := curGroup.PatchSettings(group)
+	// A lookup can promote the synthetic default while the write is in flight.
+	// Persist a private snapshot, not the shared group that it may update.
+	updated, err := curGroup.patchedSettings(group)
 	if err != nil {
 		return err
 	}
-	return curGroup.persistSettings(krgm.keyspaceID, krgm.storage)
+	if err := updated.persistSettings(krgm.keyspaceID, krgm.storage); err != nil {
+		return err
+	}
+	return krgm.publishModification(curGroup, version, group)
+}
+
+func (krgm *keyspaceResourceGroupManager) publishModification(curGroup *ResourceGroup, version uint64, patch *rmpb.ResourceGroup) error {
+	ctx, cancel := context.WithTimeout(context.Background(), etcdutil.DefaultRequestTimeout)
+	defer cancel()
+	delta := patch.GetRUSettings().GetRU().GetTokens()
+	for ctx.Err() == nil {
+		krgm.Lock()
+		if krgm.groups[curGroup.Name] != curGroup {
+			krgm.Unlock()
+			return nil
+		}
+		if krgm.settingsVersion == version {
+			err := curGroup.PatchSettings(patch)
+			if err == nil {
+				krgm.storeGroupLocked(curGroup, true)
+			}
+			krgm.Unlock()
+			return err
+		}
+		// A concurrent publication may precede or follow our write in storage.
+		// Re-read the winning settings without repeating the write or token delta.
+		observed := krgm.settingsVersion
+		krgm.Unlock()
+		var latest *rmpb.ResourceGroup
+		err := krgm.storage.RunInTxn(ctx, func(txn kv.Txn) error {
+			var err error
+			latest, err = loadResourceGroupSettings(txn, krgm.keyspaceID, curGroup.Name)
+			return err
+		})
+		if stderrors.Is(err, errs.ErrEtcdTxnConflict) {
+			continue
+		}
+		if err != nil || latest == nil {
+			return err
+		}
+		if bucket := latest.GetRUSettings().GetRU(); bucket != nil {
+			bucket.Tokens = delta
+		}
+		patch, version = latest, observed
+	}
+	return ctx.Err()
 }
 
 func (krgm *keyspaceResourceGroupManager) deleteResourceGroup(name string) error {
