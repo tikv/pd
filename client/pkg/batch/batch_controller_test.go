@@ -145,6 +145,32 @@ func TestFetchPendingRequests(t *testing.T) {
 	<-requestCh
 }
 
+func TestFetchPendingRequestsFillsBatchBeforeToken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bc := NewController[int](testMaxBatchSize, nil, nil)
+		requestCh := make(chan int, testMaxBatchSize)
+		tokenCh := make(chan struct{}, 1)
+
+		// Use the same controller twice to verify that the timestamp is refreshed on reuse.
+		for range 2 {
+			for i := range testMaxBatchSize {
+				requestCh <- i
+			}
+			tokenReadyAt := time.Now().Add(time.Millisecond)
+			go func() {
+				// Fake time advances only after the collector fills the batch and blocks on the token.
+				time.Sleep(time.Millisecond)
+				tokenCh <- struct{}{}
+			}()
+
+			require.NoError(t, bc.FetchPendingRequests(t.Context(), requestCh, tokenCh, 0))
+			require.Equal(t, testMaxBatchSize, bc.GetCollectedRequestCount())
+			require.Equal(t, tokenReadyAt, bc.GetExtraBatchingStartTime())
+			bc.FinishCollectedRequests(nil, nil)
+		}
+	})
+}
+
 func TestFetchPendingRequestsWithFilter(t *testing.T) {
 	for _, withToken := range []bool{false, true} {
 		name := "without token"
