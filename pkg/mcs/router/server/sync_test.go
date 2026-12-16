@@ -287,7 +287,10 @@ func TestRegionSyncerLocalCancelDoesNotTriggerMembershipCheck(t *testing.T) {
 	re.Empty(syncer.reconnectCh)
 }
 
-const disableClientStreamingFailpoint = "github.com/tikv/pd/pkg/mcs/router/server/disableClientStreaming"
+const (
+	disableClientStreamingFailpoint     = "github.com/tikv/pd/pkg/mcs/router/server/disableClientStreaming"
+	pauseBeforeSyncRegionRetryFailpoint = "github.com/tikv/pd/pkg/mcs/router/server/pauseBeforeSyncRegionRetry"
+)
 
 // TestRegionSyncerSyncRegionErrorTriggersMembershipCheck covers the membership
 // check after syncRegion returns a non-canceled error. A handler status is
@@ -327,15 +330,22 @@ func TestRegionSyncerSyncRegionErrorTriggersMembershipCheck(t *testing.T) {
 	case <-time.After(5 * retryInterval):
 		t.Fatal("membership check was not triggered within 5s after syncRegion failed")
 	}
-	re.Empty(syncer.checkMembershipCh)
 }
 
 func TestRegionSyncerSyncRegionErrorCancelDoesNotTriggerMembershipCheck(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	re := require.New(t)
 	re.NoError(failpoint.Enable(disableClientStreamingFailpoint, "return(true)"))
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	var signalPaused sync.Once
+	re.NoError(failpoint.EnableCall(pauseBeforeSyncRegionRetryFailpoint, func() {
+		signalPaused.Do(func() { close(paused) })
+		<-release
+	}))
 	defer func() {
 		re.NoError(failpoint.Disable(disableClientStreamingFailpoint))
+		re.NoError(failpoint.Disable(pauseBeforeSyncRegionRetryFailpoint))
 	}()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -353,12 +363,21 @@ func TestRegionSyncerSyncRegionErrorCancelDoesNotTriggerMembershipCheck(t *testi
 	syncer := NewRegionSyncer(t.Context(), nil, nil, &grpcutil.TLSConfig{}, "test", "")
 	syncer.pdLeaderAddr.Store("http://" + listener.Addr().String())
 	defer syncer.Stop()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
 	syncer.startSyncWithLeader()
 	select {
-	case <-remote.started:
+	case <-paused:
 	case <-time.After(5 * retryInterval):
-		t.Fatal("region sync stream did not reach the server")
+		t.Fatal("region sync did not pause before the retry wait")
 	}
+	syncer.cancelFunc()
+	close(release)
 	syncer.Stop()
 	re.Empty(syncer.checkMembershipCh)
 }

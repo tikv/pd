@@ -286,6 +286,7 @@ func (s *RegionSyncer) sync(ctx context.Context, leaderAddr string) {
 				}
 			}
 			log.Warn("server failed to establish sync stream with leader", zap.String("server", s.name), zap.String("leader", leaderAddr), errs.ZapError(err))
+			failpoint.InjectCall("pauseBeforeSyncRegionRetry")
 			select {
 			case <-ctx.Done():
 				log.Info("stop synchronizing with leader due to context canceled")
