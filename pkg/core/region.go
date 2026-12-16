@@ -2411,9 +2411,12 @@ func (r *RegionsInfo) GetRegionSizesBySplitKeys(startKey, endKey []byte, splitKe
 				effStart = cursor
 			}
 			if segIdx < len(splitKeys) && bytes.Compare(effStart, splitKeys[segIdx]) >= 0 {
-				segIdx += sort.Search(len(splitKeys)-segIdx, func(i int) bool {
-					return bytes.Compare(effStart, splitKeys[segIdx+i]) < 0
-				})
+				segIdx++
+				if segIdx < len(splitKeys) && bytes.Compare(effStart, splitKeys[segIdx]) >= 0 {
+					segIdx += sort.Search(len(splitKeys)-segIdx, func(i int) bool {
+						return bytes.Compare(effStart, splitKeys[segIdx+i]) < 0
+					})
+				}
 			}
 
 			rSize := region.GetApproximateSize()
