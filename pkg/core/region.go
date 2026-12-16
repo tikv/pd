@@ -2378,6 +2378,8 @@ func (r *RegionsInfo) GetRegionSizeByRange(startKey, endKey []byte) int64 {
 
 // GetRegionSizesBySplitKeys scans regions intersecting [startKey, endKey) in a single
 // pass and returns the approximate size of each sub-range split by splitKeys.
+// The split keys must be strictly increasing and lie strictly within (startKey, endKey).
+// An empty endKey means the range is unbounded above.
 // Like GetRegionSizeByRange, it releases the read lock every ScanRegionLimit regions
 // to let region heartbeats proceed between batches.
 func (r *RegionsInfo) GetRegionSizesBySplitKeys(startKey, endKey []byte, splitKeys [][]byte) []int64 {
