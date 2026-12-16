@@ -102,6 +102,43 @@ print(json.dumps({"status":json.loads((root/"client.status.json").read_text()),"
                 self.assertEqual(observed["status"]["bytes"], observed["actual"])
                 self.assertEqual((observed["status"]["state"], observed["status"]["test_exit"]), ("incomplete", 7))
 
+    def test_final_size_mismatch_is_incomplete_even_for_valid_json_prefix(self):
+        prefix = (b'{"Action":"fail","Package":"github.com/tikv/pd/client/a","Test":"TestA"}\n'
+                  b'{"Action":"fail","Package":"github.com/tikv/pd/client/a"}\n')
+        suffix = (b'{"Action":"fail","Package":"github.com/tikv/pd/client/b","Test":"TestB"}\n'
+                  b'{"Action":"fail","Package":"github.com/tikv/pd/client/b"}\n')
+        raw = prefix + suffix
+        for retained in (None, 0, len(prefix)):
+            for code in (0, 7):
+                for capped in (False, True):
+                    with self.subTest(retained=retained, test_exit=code, capped=capped), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": directory}), patch.object(SHARD.os, "write") as warning:
+                        path = Path(directory) / "client.jsonl"
+                        with SHARD.NativeJSONCapture("client", limit=len(raw)) as capture:
+                            capture.write(prefix)
+                            capture.write(suffix)
+                            if capped:
+                                capture.write(b"over cap")
+                            capture.stream.flush()
+                            if retained is not None:
+                                with path.open("r+b") as artifact:
+                                    artifact.truncate(retained)
+                            capture.test_exit = code
+                        status = json.loads(path.with_name("client.status.json").read_text())
+                        actual = raw if retained is None else raw[:retained]
+                        self.assertEqual(path.read_bytes(), actual)
+                        for line in actual.splitlines():
+                            json.loads(line)
+                        self.assertEqual((status["bytes"], status["test_exit"]), (len(actual), code))
+                        incomplete = capped or retained is not None
+                        self.assertEqual(status["state"], "incomplete" if incomplete else "complete")
+                        if capped:
+                            self.assertEqual(status["error"], "capture write failed: per-module capture limit exceeded")
+                        elif retained is not None:
+                            self.assertEqual(status["error"], "capture size mismatch: expected " + str(len(raw)) + " bytes, got " + str(retained))
+                        else:
+                            self.assertIsNone(status["error"])
+                        self.assertEqual(warning.call_count, int(incomplete))
+
     def test_unobservable_final_size_is_unknown_and_incomplete(self):
         original_stat = Path.stat
         def stat(path, *args, **kwargs):
@@ -568,7 +605,7 @@ raise SystemExit(code)
                             signal.signal(number, unhandled)
                         child = root / "quiet.py"
                         action = "signal.SIG_DFL" if code is None else "lambda *args: sys.exit(" + str(code) + ")"
-                        child.write_text("import os,signal,sys,time\nsignal.signal(" + str(signum) + "," + action + ")\nos.write(" + str(writer) + ",b'1')\nos.close(" + str(writer) + ")\ntime.sleep(10)\n")
+                        child.write_text("import os,signal,sys,time\nsignal.signal(" + str(int(signum)) + "," + action + ")\nos.write(" + str(writer) + ",b'1')\nos.close(" + str(writer) + ")\ntime.sleep(10)\n")
 
                         class ReadBoundary:
                             def __init__(self, stream):
@@ -613,7 +650,7 @@ raise SystemExit(code)
                         self.assertEqual(children[0].poll(), child_exit, "runner left a live child")
                         status = json.loads((root / "capture/client.status.json").read_text())
                         self.assertEqual((status["state"], status["test_exit"]), ("incomplete", child_exit))
-                        self.assertIn("signal " + str(signum), status["error"])
+                        self.assertIn("signal " + str(int(signum)), status["error"])
                         self.assertTrue(all(signal.getsignal(number) is unhandled for number in original_handlers))
 
     def test_signal_handlers_restore_after_normal_read_and_launch_failures(self):
@@ -751,7 +788,7 @@ for event in [{'Action':'pass','Package':package,'Test':'TestPass','Elapsed':2},
                             status = json.loads(status_path.read_text())
                             self.assertEqual((status["state"], status["test_exit"]), ("incomplete", 0))
                             self.assertEqual(status["bytes"], (root / "capture/client.jsonl").stat().st_size)
-                            self.assertIn("signal " + str(signum), status["error"])
+                            self.assertIn("signal " + str(int(signum)), status["error"])
                         self.assertEqual(list(SHARD.successful_test_timings(root / "junitfile")), [(2, "github.com/tikv/pd/client/a", "TestPass")])
                         self.assertFalse((root / "tools.ran").exists())
                         self.assertIs(signal.getsignal(signum), unhandled)

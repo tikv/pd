@@ -277,6 +277,8 @@ class NativeJSONCapture:
                 self.fail("capture close failed: " + str(error))
             try:
                 self.file_size = (Path(self.directory) / (self.module + ".jsonl")).stat().st_size
+                if self.file_size != self.size:
+                    self.fail(f"capture size mismatch: expected {self.size} bytes, got {self.file_size}")
             except OSError as error:
                 self.file_size = None
                 self.fail("capture size unavailable: " + str(error))
