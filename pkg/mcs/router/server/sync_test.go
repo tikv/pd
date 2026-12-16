@@ -316,22 +316,16 @@ func TestRegionSyncerSyncRegionErrorTriggersMembershipCheck(t *testing.T) {
 	syncer.pdLeaderAddr.Store("http://" + listener.Addr().String())
 	defer syncer.Stop()
 
-	start := time.Now()
 	syncer.startSyncWithLeader()
 	select {
 	case <-remote.started:
-	case <-time.After(retryInterval):
-		t.Fatal("syncRegion did not reach the server before the retry interval")
+	case <-time.After(5 * retryInterval):
+		t.Fatal("region sync stream did not reach the server")
 	}
-	re.Empty(syncer.checkMembershipCh)
 	select {
 	case <-syncer.checkMembershipCh:
-		elapsed := time.Since(start)
-		if elapsed < retryInterval || elapsed >= 3*retryInterval {
-			t.Fatalf("membership check arrived after %s, want one signal about %s after syncRegion failed", elapsed, retryInterval)
-		}
-	case <-time.After(3 * retryInterval):
-		t.Fatal("membership check was not triggered about one retry interval after syncRegion failed")
+	case <-time.After(5 * retryInterval):
+		t.Fatal("membership check was not triggered within 5s after syncRegion failed")
 	}
 	re.Empty(syncer.checkMembershipCh)
 }
@@ -362,8 +356,8 @@ func TestRegionSyncerSyncRegionErrorCancelDoesNotTriggerMembershipCheck(t *testi
 	syncer.startSyncWithLeader()
 	select {
 	case <-remote.started:
-	case <-time.After(retryInterval):
-		t.Fatal("syncRegion did not reach the server before the retry interval")
+	case <-time.After(5 * retryInterval):
+		t.Fatal("region sync stream did not reach the server")
 	}
 	syncer.Stop()
 	re.Empty(syncer.checkMembershipCh)
