@@ -42,6 +42,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/errs"
 	gcmanager "github.com/tikv/pd/pkg/gc"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -1442,6 +1443,28 @@ func TestGCReadRequestContextAtAPIEntryPoints(t *testing.T) {
 	require.Nil(t, resp)
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 
+	check := func(ctx context.Context, code codes.Code) {
+		t.Run(code.String(), func(t *testing.T) {
+			//nolint:staticcheck
+			legacy, err := grpcServer.GetGCSafePoint(ctx, &pdpb.GetGCSafePointRequest{Header: req.Header})
+			require.Nil(t, legacy)
+			require.Equal(t, code, status.Code(err))
+			//nolint:staticcheck
+			v2, err := grpcServer.GetGCSafePointV2(ctx, &pdpb.GetGCSafePointV2Request{Header: req.Header})
+			require.Nil(t, v2)
+			require.Equal(t, code, status.Code(err))
+			//nolint:staticcheck
+			allV2, err := grpcServer.GetAllGCSafePointV2(ctx, &pdpb.GetAllGCSafePointV2Request{Header: req.Header})
+			require.Nil(t, allV2)
+			require.Equal(t, code, status.Code(err))
+			all, err := grpcServer.GetAllKeyspacesGCStates(ctx, &pdpb.GetAllKeyspacesGCStatesRequest{Header: req.Header})
+			require.Nil(t, all)
+			require.Equal(t, code, status.Code(err))
+		})
+	}
+	check(ctx, codes.Canceled)
+	check(expired, codes.DeadlineExceeded)
+
 	v1, _, err := api.NewHandler(t.Context(), svr)
 	require.NoError(t, err)
 	v2, _, err := apiv2.NewV2Handler(t.Context(), svr)
@@ -1462,24 +1485,68 @@ func TestGCReadRequestContextAtAPIEntryPoints(t *testing.T) {
 	}
 }
 
-func TestGetGCStateGRPCCancelsInFlightSnapshot(t *testing.T) {
+func newGCReadServerWithInterceptor(t *testing.T, interceptor grpc.UnaryClientInterceptor) (*server.GrpcServer, *pdpb.RequestHeader) {
+	t.Helper()
 	const hook = "github.com/tikv/pd/pkg/utils/etcdutil/configureEtcdClient"
-	type onSnapshotTxnKey struct{}
 	require.NoError(t, failpoint.EnableCall(hook, func(cfg *clientv3.Config) {
-		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-			txn, ok := req.(*etcdserverpb.TxnRequest)
-			onTxn, tagged := ctx.Value(onSnapshotTxnKey{}).(func(context.Context))
-			if ok && tagged && slices.ContainsFunc(txn.Success, func(op *etcdserverpb.RequestOp) bool {
-				return string(op.GetRequestRange().GetKey()) == keypath.TxnSafePointPath(constant.NullKeyspaceID)
-			}) {
-				onTxn(ctx)
-			}
-			return invoke(ctx, method, req, reply, cc, opts...)
-		}))
+		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(interceptor))
 	}))
 	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
 	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
-	grpcServer := &server.GrpcServer{Server: leader.GetServer()}
+	return &server.GrpcServer{Server: leader.GetServer()}, testutil.NewRequestHeader(leader.GetClusterID())
+}
+
+func TestGCReadGRPCStorageTimeout(t *testing.T) {
+	type timeoutKey struct{}
+	grpcServer, header := newGCReadServerWithInterceptor(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		read, ok := req.(*etcdserverpb.RangeRequest)
+		key, tagged := ctx.Value(timeoutKey{}).(string)
+		if ok && tagged && string(read.Key) == key {
+			return context.DeadlineExceeded
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+
+	// An etcd timeout while the RPC is still live must keep each API's error mapping.
+	// Unknown below is the status of the handler error. The gRPC transport can
+	// translate the wrapped context deadline into DeadlineExceeded on the wire.
+	ctx := context.WithValue(t.Context(), timeoutKey{}, keypath.GCSafePointPath(constant.NullKeyspaceID))
+	//nolint:staticcheck
+	legacy, err := grpcServer.GetGCSafePoint(ctx, &pdpb.GetGCSafePointRequest{Header: header})
+	require.Nil(t, legacy)
+	require.ErrorIs(t, err, errs.ErrEtcdKVGet)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, codes.Unknown, status.Code(err))
+	//nolint:staticcheck
+	v2, err := grpcServer.GetGCSafePointV2(ctx, &pdpb.GetGCSafePointV2Request{
+		Header: header, Keyspace: &pdpb.GetGCSafePointV2Request_KeyspaceId{KeyspaceId: constant.NullKeyspaceID},
+	})
+	require.ErrorIs(t, err, errs.ErrEtcdKVGet)
+	require.Equal(t, codes.Unknown, status.Code(err))
+	require.Equal(t, pdpb.ErrorType_UNKNOWN, v2.GetHeader().GetError().GetType())
+	require.Equal(t, err.Error(), v2.GetHeader().GetError().GetMessage())
+
+	ctx = context.WithValue(t.Context(), timeoutKey{}, keypath.GlobalGCBarrierPrefix())
+	all, err := grpcServer.GetAllKeyspacesGCStates(ctx, &pdpb.GetAllKeyspacesGCStatesRequest{Header: header})
+	require.NoError(t, err)
+	require.Equal(t, pdpb.ErrorType_UNKNOWN, all.GetHeader().GetError().GetType())
+	require.Contains(t, all.GetHeader().GetError().GetMessage(), string(errs.ErrEtcdKVGet.RFCCode()))
+	require.Contains(t, all.GetHeader().GetError().GetMessage(), context.DeadlineExceeded.Error())
+	require.Empty(t, all.GetGcStates())
+}
+
+func TestGetGCStateGRPCCancelsInFlightSnapshot(t *testing.T) {
+	type onSnapshotTxnKey struct{}
+	grpcServer, header := newGCReadServerWithInterceptor(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		txn, ok := req.(*etcdserverpb.TxnRequest)
+		onTxn, tagged := ctx.Value(onSnapshotTxnKey{}).(func(context.Context))
+		if ok && tagged && slices.ContainsFunc(txn.Success, func(op *etcdserverpb.RequestOp) bool {
+			return string(op.GetRequestRange().GetKey()) == keypath.TxnSafePointPath(constant.NullKeyspaceID)
+		}) {
+			onTxn(ctx)
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
 
 	for _, tc := range []struct {
 		name          string
@@ -1499,7 +1566,7 @@ func TestGetGCStateGRPCCancelsInFlightSnapshot(t *testing.T) {
 				storageErr = storageCtx.Err()
 			})
 			resp, err := grpcServer.GetGCState(ctx, &pdpb.GetGCStateRequest{
-				Header:                  testutil.NewRequestHeader(leader.GetClusterID()),
+				Header:                  header,
 				KeyspaceScope:           makeKeyspaceScope(constant.NullKeyspaceID),
 				ExcludeGcBarriers:       tc.excludeLocal,
 				IncludeGlobalGcBarriers: tc.includeGlobal,

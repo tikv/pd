@@ -1401,6 +1401,10 @@ func (manager *Manager) cacheKeyspaceState(meta *keyspacepb.KeyspaceMeta) {
 // LoadRangeKeyspace load up to limit keyspaces starting from keyspace with startID.
 // It will not load the NullKeyspace meta data.
 func (manager *Manager) LoadRangeKeyspace(startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error) {
+	return manager.loadRangeKeyspaceWithContext(manager.ctx, startID, limit)
+}
+
+func (manager *Manager) loadRangeKeyspaceWithContext(ctx context.Context, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error) {
 	// Load Start should fall within acceptable ID range.
 	if startID > constant.MaxValidKeyspaceID {
 		return nil, errors.Errorf("startID of the scan %d exceeds spaceID Max %d", startID, constant.MaxValidKeyspaceID)
@@ -1409,7 +1413,7 @@ func (manager *Manager) LoadRangeKeyspace(startID uint32, limit int) ([]*keyspac
 		keyspaces []*keyspacepb.KeyspaceMeta
 		err       error
 	)
-	err = manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
+	err = manager.store.RunInTxn(ctx, func(txn kv.Txn) error {
 		keyspaces, err = manager.store.LoadRangeKeyspace(txn, startID, limit)
 		return err
 	})
@@ -1882,21 +1886,23 @@ func newKeyspaceIterator(manager *Manager) *Iterator {
 	}
 }
 
-// Next advances the iterator to the next item. On a new iterator, Next returns the first item.
-// Returns the next keyspace (if any), and a bool value that indicates whether the next item exists (if false, it means
-// the iteration is ended).
-// Once the iteration is ended, all subsequent calls to Next will result in a false indicates there's no more items.
-// Once an error occurs during the iteration, all subsequent calls to Next will get the same error.
-func (it *Iterator) Next() (*keyspacepb.KeyspaceMeta, bool, error) {
+// Next returns the next keyspace and whether one was available. Once exhausted,
+// the iterator keeps returning false. Errors, including cancellation, are final.
+func (it *Iterator) Next(ctx context.Context) (*keyspacepb.KeyspaceMeta, bool, error) {
 	if it.err != nil {
 		return nil, false, it.err
 	}
 	if it.isDrained {
 		return nil, false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		it.err = err
+		return nil, false, err
+	}
 
 	if it.currentBatch == nil || it.currentIndex >= len(it.currentBatch) {
-		if err := it.loadBatch(); err != nil {
+		if err := it.loadBatch(ctx); err != nil {
+			it.err = err
 			return nil, false, err
 		}
 		if it.isDrained {
@@ -1909,29 +1915,31 @@ func (it *Iterator) Next() (*keyspacepb.KeyspaceMeta, bool, error) {
 	return result, true, nil
 }
 
-func (it *Iterator) loadBatch() error {
+func (it *Iterator) loadBatch(ctx context.Context) error {
 	nextID := uint32(0)
 	if it.currentBatch != nil {
 		nextID = it.currentBatch[len(it.currentBatch)-1].GetId() + 1
 	}
 
-	var err error
-	it.currentIndex = 0
 	batchSize := IteratorLoadingBatchSize
 	failpoint.Inject("keyspaceIteratorLoadingBatchSize", func(val failpoint.Value) {
 		batchSize = val.(int)
 	})
 	failpoint.InjectCall("keyspaceIteratorOnLoadRange")
-	it.currentBatch, err = it.manager.LoadRangeKeyspace(nextID, batchSize)
-	if err != nil {
-		err = errors.AddStack(err)
-		it.err = err
+	ctx, cancel := it.manager.newLoadContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	if len(it.currentBatch) == 0 {
-		it.isDrained = true
+	batch, err := it.manager.loadRangeKeyspaceWithContext(ctx, nextID, batchSize)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-
+	if err != nil {
+		return errors.AddStack(err)
+	}
+	it.currentIndex = 0
+	it.currentBatch = batch
+	it.isDrained = len(batch) == 0
 	return nil
 }

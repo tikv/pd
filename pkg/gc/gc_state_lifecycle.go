@@ -40,6 +40,10 @@ type gcStateGeneration struct {
 	// Foreground callers can join a load without waiting for batch assembly under mu.
 	foregroundLoads sync.Map // map[uint32]*gcStateLoadFlight
 
+	// A new leader can scan immediately, even while an old scan is unwinding.
+	scanWithBarriers    *syncutil.OrderedSingleFlight[map[uint32]GCState]
+	scanWithoutBarriers *syncutil.OrderedSingleFlight[map[uint32]GCState]
+
 	// Lifecycle ownership is established before publishing this generation.
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -103,10 +107,12 @@ func (m *GCStateManager) OnNodeBecomesLeader() func() {
 	m.terminateAllGCStateWatchersLocked(errs.ErrNotLeader, watcherTerminationLeaderLost)
 	ctx, cancel := context.WithCancel(context.Background())
 	generation := &gcStateGeneration{
-		done:    make(chan struct{}),
-		flights: make(map[uint32]*gcStateLoadFlight),
-		ctx:     ctx,
-		cancel:  cancel,
+		done:                make(chan struct{}),
+		flights:             make(map[uint32]*gcStateLoadFlight),
+		scanWithBarriers:    syncutil.NewOrderedSingleFlight[map[uint32]GCState](),
+		scanWithoutBarriers: syncutil.NewOrderedSingleFlight[map[uint32]GCState](),
+		ctx:                 ctx,
+		cancel:              cancel,
 	}
 	if m.etcdClient != nil {
 		if concurrency := m.getConfig().GCStateCacheWarmupConcurrency; concurrency > 0 {
