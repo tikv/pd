@@ -586,8 +586,8 @@ func TestNeedSync(t *testing.T) {
 		{"legacy cpu_usage", legacyBefore, legacyAfter, false, false},
 		{"unified read cpu", readBefore, readAfter, true, false},
 		{"scheduler cpu only", readBefore, []RegionCreateOption{withCPUStats(80, 40)}, false, false},
-		{"cpu and pending peer", legacyBefore, append(legacyAfter, pendingPeer), true, true},
-		{"cpu and down peer", legacyBefore, append(legacyAfter, downPeer), true, true},
+		{"cpu_stats and pending peer", readBefore, append(readAfter, pendingPeer), true, true},
+		{"cpu_stats and down peer", readBefore, append(readAfter, downPeer), true, true},
 		{"cpu_stats and flow", readBefore, append(readAfter, SetWrittenBytes(100000)), true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

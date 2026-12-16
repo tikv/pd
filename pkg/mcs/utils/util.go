@@ -296,6 +296,7 @@ func Register(s server, serviceName string) (*discovery.ServiceRegistryEntry, *d
 		DeployPath:     deployPath,
 		StartTimestamp: s.StartTimestamp(),
 		Name:           s.Name(),
+		MaxRecvMsgSize: DefaultGRPCMaxRecvMsgSize,
 	}
 	serializedEntry, err := serviceID.Serialize()
 	if err != nil {

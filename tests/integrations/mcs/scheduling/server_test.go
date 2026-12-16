@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -44,7 +45,9 @@ import (
 	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/mcs/discovery"
 	scheduling "github.com/tikv/pd/pkg/mcs/scheduling/server"
+	mcsutils "github.com/tikv/pd/pkg/mcs/utils"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/schedule/operator"
@@ -658,7 +661,22 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
 	defer tc.Destroy()
-	tc.WaitForPrimaryServing(re)
+	primary := tc.WaitForPrimaryServing(re)
+	schedulingCluster := primary.GetCluster()
+
+	etcdClient := suite.pdLeader.GetEtcdClient()
+	registryKey := keypath.RegistryPath(constant.SchedulingServiceName, primary.GetAdvertiseListenAddr())
+	resp, err := etcdClient.Get(suite.ctx, registryKey)
+	re.NoError(err)
+	re.Len(resp.Kvs, 1)
+	var entry discovery.ServiceRegistryEntry
+	re.NoError(entry.Deserialize(resp.Kvs[0].Value))
+	re.Equal(mcsutils.DefaultGRPCMaxRecvMsgSize, entry.MaxRecvMsgSize)
+	entry.MaxRecvMsgSize = 0
+	legacyEntry, err := entry.Serialize()
+	re.NoError(err)
+	_, err = etcdClient.Put(suite.ctx, registryKey, legacyEntry, clientv3.WithIgnoreLease())
+	re.NoError(err)
 
 	s := &server.GrpcServer{Server: suite.pdLeader.GetServer()}
 	for i := uint64(1); i <= 3; i++ {
@@ -690,6 +708,9 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 		{Id: 33, StoreId: 3},
 	}
 	leaderPeer := peers[0]
+	testutil.Eventually(re, func() bool {
+		return schedulingCluster.GetStore(leaderPeer.GetStoreId()) != nil
+	})
 	queryStats := &pdpb.QueryStats{
 		Get:                    5,
 		Coprocessor:            6,
@@ -736,25 +757,66 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	err = stream.Send(regionReq)
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
-		region := tc.GetPrimaryServer().GetCluster().GetRegion(regionReq.Region.Id)
-		buckets := region.GetBuckets()
+		region := schedulingCluster.GetRegion(regionReq.Region.Id)
 		return region != nil && region.GetBytesRead() == 20 && region.GetBytesWritten() == 10 &&
 			region.GetKeysRead() == 200 && region.GetKeysWritten() == 100 && region.GetTerm() == 1 &&
 			region.GetApproximateKeys() == 300 && region.GetApproximateSize() == 30 &&
-			reflect.DeepEqual(region.GetLeader(), leaderPeer) &&
+			reflect.DeepEqual(region.GetPeers(), peers) && reflect.DeepEqual(region.GetLeader(), leaderPeer) &&
 			reflect.DeepEqual(region.GetInterval(), interval) && region.GetReadQueryNum() == 18 && region.GetWriteQueryNum() == 77 &&
 			reflect.DeepEqual(region.GetDownPeers(), downPeers) && reflect.DeepEqual(region.GetPendingPeers(), pendingPeers) &&
-			buckets.GetRegionId() == regionReq.Region.Id && buckets.GetVersion() == 1 &&
-			reflect.DeepEqual(buckets.GetKeys(), bucketKeys) && region.GetReadCPUUsage() == 80
+			region.GetBuckets() == nil && region.GetReadCPUUsage() == 80
 	})
 
+	// Even if etcd later advertises a larger limit before the connected forwarding
+	// stream is replaced, the existing stream stays bound to the legacy 4 MiB limit.
+	_, err = etcdClient.Put(suite.ctx, registryKey, string(resp.Kvs[0].Value), clientv3.WithIgnoreLease())
+	re.NoError(err)
 	followup := *regionReq
 	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 90}
 	re.NoError(stream.Send(&followup))
 	testutil.Eventually(re, func() bool {
-		region := tc.GetPrimaryServer().GetCluster().GetRegion(regionReq.Region.Id)
-		return region != nil && region.GetBytesRead() == 20 && region.GetReadCPUUsage() == 90
+		region := schedulingCluster.GetRegion(regionReq.Region.Id)
+		return region != nil && region.GetBytesRead() == 20 && region.GetReadCPUUsage() == 90 && region.GetBuckets() == nil
 	})
+
+	// Replace the scheduling instance in place at the same address while keeping
+	// the TiKV-to-PD stream open. Revoke its registry lease first so the reconnected
+	// forwarding stream starts while the registry key is absent, then recovers full
+	// BucketMeta forwarding once ServiceRegister automatically renews the entry.
+	primaryAddr := primary.GetAdvertiseListenAddr()
+	tc.DestroyServer(primaryAddr)
+	re.NoError(tc.AddServer(primaryAddr))
+	primary = tc.WaitForPrimaryServing(re)
+	schedulingCluster = primary.GetCluster()
+	testutil.Eventually(re, func() bool {
+		return schedulingCluster.GetStore(leaderPeer.GetStoreId()) != nil
+	})
+	resp, err = etcdClient.Get(suite.ctx, registryKey)
+	re.NoError(err)
+	re.Len(resp.Kvs, 1)
+	_, err = etcdClient.Revoke(suite.ctx, clientv3.LeaseID(resp.Kvs[0].Lease))
+	re.NoError(err)
+	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 92}
+	re.NoError(stream.Send(&followup))
+	testutil.Eventually(re, func() bool {
+		region := schedulingCluster.GetRegion(regionReq.Region.Id)
+		return region != nil && region.GetReadCPUUsage() == 92 && region.GetBuckets() == nil
+	})
+	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 95}
+	re.EventuallyWithT(func(c *assert.CollectT) {
+		if !assert.NoError(c, stream.Send(&followup)) {
+			return
+		}
+		region := schedulingCluster.GetRegion(regionReq.Region.Id)
+		if !assert.NotNil(c, region) || !assert.Equal(c, uint64(95), region.GetReadCPUUsage()) {
+			return
+		}
+		buckets := region.GetBuckets()
+		if assert.Equal(c, uint64(1), buckets.GetVersion()) {
+			assert.Equal(c, regionReq.Region.Id, buckets.GetRegionId())
+			assert.Equal(c, bucketKeys, buckets.GetKeys())
+		}
+	}, 20*time.Second, 500*time.Millisecond)
 }
 
 func (suite *serverTestSuite) TestForwardReportBuckets() {
