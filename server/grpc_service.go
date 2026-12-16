@@ -64,8 +64,7 @@ const (
 	getMinTSFromTSOServerTimeout  = 1 * time.Second
 	defaultGRPCDialTimeout        = 3 * time.Second
 
-	legacyGRPCMaxRecvMsgSize         = 4 * units.MiB
-	schedulingRecvLimitRetryInterval = 2 * time.Second
+	legacyGRPCMaxRecvMsgSize = 4 * units.MiB
 
 	gRPCServiceName = "pdpb.PD"
 )
@@ -1297,8 +1296,6 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 		forwardSchedulingStream     schedulingpb.Scheduling_RegionHeartbeatClient
 		lastForwardedSchedulingHost string
 		schedulingMaxRecvMsgSize    = legacyGRPCMaxRecvMsgSize
-		schedulingRecvLimitResolved bool
-		nextRecvLimitCheck          time.Time
 		metadataForwardedHost       = grpcutil.GetForwardedHost(stream.Context())
 		forwardedHostChecked        = metadataForwardedHost == ""
 	)
@@ -1461,7 +1458,13 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 				if cancel != nil {
 					cancel()
 				}
+				forwardSchedulingStream = nil
 
+				recvLimit, ready := s.getSchedulingRecvLimit(stream.Context(), forwardedSchedulingHost)
+				if !ready {
+					log.Debug("scheduling receive limit is not ready", zap.String("forwarded-host", forwardedSchedulingHost))
+					continue
+				}
 				client, err := s.getDelegateClient(s.ctx, forwardedSchedulingHost)
 				if err != nil {
 					errRegionHeartbeatClient.Inc()
@@ -1476,10 +1479,7 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 					continue
 				}
 				lastForwardedSchedulingHost = forwardedSchedulingHost
-				schedulingMaxRecvMsgSize, schedulingRecvLimitResolved = s.getSchedulingRecvLimit(stream.Context(), forwardedSchedulingHost)
-				if !schedulingRecvLimitResolved {
-					nextRecvLimitCheck = time.Now().Add(schedulingRecvLimitRetryInterval)
-				}
+				schedulingMaxRecvMsgSize = recvLimit
 				forwardErrCh = make(chan error, 1)
 				go forwardRegionHeartbeatToScheduling(rc, forwardSchedulingStream, server, forwardErrCh)
 			}
@@ -1504,24 +1504,12 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 				BucketMeta:      request.GetBucketMeta(),
 				CpuStats:        request.GetCpuStats(),
 			}
-			if schedulingpbReq.BucketMeta != nil {
-				if size := schedulingpbReq.Size(); size > legacyGRPCMaxRecvMsgSize {
-					// Only retry transient etcd lookup failures; once resolved for this
-					// forwarding stream, keep the limit bound to the connected peer instance.
-					if !schedulingRecvLimitResolved && time.Now().After(nextRecvLimitCheck) {
-						schedulingMaxRecvMsgSize, schedulingRecvLimitResolved = s.getSchedulingRecvLimit(stream.Context(), forwardedSchedulingHost)
-						if !schedulingRecvLimitResolved {
-							nextRecvLimitCheck = time.Now().Add(schedulingRecvLimitRetryInterval)
-						}
-					}
-					if size > schedulingMaxRecvMsgSize {
-						schedulingpbReq.BucketMeta = nil
-						if size := schedulingpbReq.Size(); size > schedulingMaxRecvMsgSize {
-							log.Warn("region heartbeat exceeds scheduling receive limit without bucket metadata",
-								zap.Int("size", size), zap.Int("limit", schedulingMaxRecvMsgSize))
-							continue
-						}
-					}
+			if schedulingpbReq.BucketMeta != nil && schedulingpbReq.Size() > schedulingMaxRecvMsgSize {
+				schedulingpbReq.BucketMeta = nil
+				if size := schedulingpbReq.Size(); size > schedulingMaxRecvMsgSize {
+					log.Warn("region heartbeat exceeds scheduling receive limit without bucket metadata",
+						zap.Int("size", size), zap.Int("limit", schedulingMaxRecvMsgSize))
+					continue
 				}
 			}
 			if err := forwardSchedulingStream.Send(schedulingpbReq); err != nil {
@@ -1556,7 +1544,7 @@ func (s *GrpcServer) getSchedulingRecvLimit(ctx context.Context, addr string) (i
 	key := keypath.RegistryPath(constant.SchedulingServiceName, addr)
 	resp, err := etcdutil.EtcdKVGetWithContext(ctx, client, key)
 	if err != nil || len(resp.Kvs) == 0 {
-		return legacyGRPCMaxRecvMsgSize, false
+		return 0, false
 	}
 	var entry discovery.ServiceRegistryEntry
 	if err := entry.Deserialize(resp.Kvs[0].Value); err != nil {

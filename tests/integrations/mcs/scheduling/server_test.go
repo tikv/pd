@@ -780,9 +780,7 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	})
 
 	// Replace the scheduling instance in place at the same address while keeping
-	// the TiKV-to-PD stream open. Revoke its registry lease first so the reconnected
-	// forwarding stream starts while the registry key is absent, then recovers full
-	// BucketMeta forwarding once ServiceRegister automatically renews the entry.
+	// the TiKV-to-PD stream open; PD reconnects its forwarding stream and sends full BucketMeta.
 	primaryAddr := primary.GetAdvertiseListenAddr()
 	tc.DestroyServer(primaryAddr)
 	re.NoError(tc.AddServer(primaryAddr))
@@ -790,17 +788,6 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	schedulingCluster = primary.GetCluster()
 	testutil.Eventually(re, func() bool {
 		return schedulingCluster.GetStore(leaderPeer.GetStoreId()) != nil
-	})
-	resp, err = etcdClient.Get(suite.ctx, registryKey)
-	re.NoError(err)
-	re.Len(resp.Kvs, 1)
-	_, err = etcdClient.Revoke(suite.ctx, clientv3.LeaseID(resp.Kvs[0].Lease))
-	re.NoError(err)
-	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 92}
-	re.NoError(stream.Send(&followup))
-	testutil.Eventually(re, func() bool {
-		region := schedulingCluster.GetRegion(regionReq.Region.Id)
-		return region != nil && region.GetReadCPUUsage() == 92 && region.GetBuckets() == nil
 	})
 	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 95}
 	re.EventuallyWithT(func(c *assert.CollectT) {
