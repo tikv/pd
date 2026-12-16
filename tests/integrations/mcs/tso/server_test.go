@@ -1054,6 +1054,80 @@ func TestMonolithicRestartPreservesSingleTSOIssuer(t *testing.T) {
 	re.Positive(tsoutil.CompareTimestamp(&after, &before))
 }
 
+func TestTSODuplicateAddressDoesNotDisturbPrimary(t *testing.T) {
+	runTSODuplicateAddress(t, true)
+}
+
+func TestTSOReusedAddressPreservesPrimaryAfterRegistryLoss(t *testing.T) {
+	runTSODuplicateAddress(t, false)
+}
+
+func runTSODuplicateAddress(t *testing.T, registered bool) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	defer tc.Destroy()
+	re.NoError(tc.RunInitialServers())
+	pdServer := tc.GetServer(tc.WaitLeader())
+	tsoCluster, err := tests.NewTestTSOCluster(ctx, 1, pdServer.GetAddr())
+	re.NoError(err)
+	defer tsoCluster.Destroy()
+	primary := tsoCluster.WaitForDefaultPrimaryServing(re)
+	allocator, err := primary.GetTSOAllocator(0)
+	re.NoError(err)
+	before, err := allocator.GenerateTSO(ctx, 1)
+	re.NoError(err)
+	client := pdServer.GetServer().GetClient()
+	primaryKey := keypath.ElectionPath(&keypath.MsParam{ServiceName: mcs.TSOServiceName})
+	oldPrimary, err := client.Get(ctx, primaryKey)
+	re.NoError(err)
+	re.Len(oldPrimary.Kvs, 1)
+
+	cfg := tso.NewConfig()
+	cfg.BackendEndpoints = pdServer.GetAddr()
+	cfg.ListenAddr = tempurl.Alloc()
+	cfg.AdvertiseListenAddr = primary.GetAdvertiseListenAddr()
+	cfg.Name = cfg.ListenAddr
+	cfg, err = tso.GenerateConfig(cfg)
+	re.NoError(err)
+	duplicate := tso.CreateServer(ctx, cfg)
+	defer duplicate.Close()
+	if registered {
+		// Registration retries while the incumbent remains live; election reads
+		// must stay gated throughout that wait.
+		re.ErrorContains(duplicate.Run(), "service registry key is occupied by another live instance")
+	} else {
+		_, err = client.Delete(ctx, keypath.RegistryPath(mcs.TSOServiceName, primary.GetAdvertiseListenAddr()))
+		re.NoError(err)
+		re.NoError(duplicate.Run())
+		replacement, err := duplicate.GetTSOAllocator(0)
+		re.NoError(err)
+		testutil.Eventually(re, func() bool {
+			return replacement.GetMember().(*member.Participant).GetPrimaryID() == allocator.GetMember().ID()
+		})
+		_, err = replacement.GenerateTSO(ctx, 1)
+		re.Error(err, "a reused address must not issue while the old primary lease is live")
+	}
+	currentPrimary, err := client.Get(ctx, primaryKey)
+	re.NoError(err)
+	re.Equal(oldPrimary.Kvs, currentPrimary.Kvs, "a rejected duplicate must not replace the incumbent's primary term")
+	after, err := allocator.GenerateTSO(ctx, 1)
+	re.NoError(err)
+	re.Positive(tsoutil.CompareTimestamp(&after, &before))
+	if !registered {
+		tsoCluster.Destroy()
+		replacement, err := duplicate.GetTSOAllocator(0)
+		re.NoError(err)
+		testutil.Eventually(re, replacement.GetMember().IsServing)
+		_, err = allocator.GenerateTSO(ctx, 1)
+		re.Error(err)
+		next, err := replacement.GenerateTSO(ctx, 1)
+		re.NoError(err)
+		re.Positive(tsoutil.CompareTimestamp(&next, &after))
+	}
+}
+
 func runTSOServiceSwitch(t *testing.T, apiMode, fallback bool) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode", `return(true)`))

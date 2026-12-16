@@ -171,15 +171,20 @@ func (s *Server) Run() (err error) {
 	}
 
 	s.cgMonitor.StartMonitor(s.Context())
-	if err = s.startServer(); err != nil {
+	registrationReady := make(chan struct{})
+	if err = s.startServer(registrationReady); err != nil {
 		return err
 	}
 	// Registration makes embedded PD yield the shared primary. Publish only
 	// after group initialization and listener startup have completed.
 	if err = s.serviceRegister.Register(); err != nil {
 		s.Close()
+		return err
 	}
-	return err
+	// An address-derived participant ID must not inspect or delete an existing
+	// primary until registration has excluded another live owner of that address.
+	close(registrationReady)
+	return nil
 }
 
 // Close closes the server.
@@ -358,7 +363,7 @@ func (s *Server) GetTLSConfig() *grpcutil.TLSConfig {
 	return &s.cfg.Security.TLSConfig
 }
 
-func (s *Server) startServer() (err error) {
+func (s *Server) startServer(registrationReady <-chan struct{}) (err error) {
 	clusterID := keypath.ClusterID()
 	// It may lose accuracy if use float64 to store uint64. So we store the cluster id in label.
 	metaDataGauge.WithLabelValues(fmt.Sprintf("cluster%d", clusterID)).Set(0)
@@ -372,6 +377,7 @@ func (s *Server) startServer() (err error) {
 	s.keyspaceGroupManager = tso.NewKeyspaceGroupManager(
 		s.serverLoopCtx, s.serviceID, s.GetClient(), s.GetHTTPClient(),
 		s.cfg.AdvertiseListenAddr, s.cfg)
+	s.keyspaceGroupManager.SetPrimaryElectionReady(registrationReady)
 	if err := s.keyspaceGroupManager.Initialize(); err != nil {
 		return err
 	}

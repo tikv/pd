@@ -275,15 +275,27 @@ func (a *Allocator) resetAllocatorLocked(resetLeadership bool) {
 // StartPrimaryElectionLoop starts primary election for a Participant-backed
 // allocator. Embedded PD TSO and independent TSO use the same election.
 func (a *Allocator) StartPrimaryElectionLoop() {
+	a.startPrimaryElectionLoopWhenReady(nil)
+}
+
+func (a *Allocator) startPrimaryElectionLoopWhenReady(ready <-chan struct{}) {
 	a.wg.Add(1)
-	go a.primaryElectionLoop()
+	go a.primaryElectionLoop(ready)
 }
 
 // primaryElectionLoop is used to maintain the TSO primary election and TSO's
 // running allocator for PD and independent TSO.
-func (a *Allocator) primaryElectionLoop() {
+func (a *Allocator) primaryElectionLoop(ready <-chan struct{}) {
 	defer logutil.LogPanic()
 	defer a.wg.Done()
+
+	if ready != nil {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-ready:
+		}
+	}
 
 	for {
 		select {

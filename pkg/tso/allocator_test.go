@@ -61,6 +61,23 @@ func TestIneligibleAllocatorWatchesPrimary(t *testing.T) {
 	re.False(follower.IsServing())
 }
 
+func TestAllocatorCloseBeforePrimaryElectionReady(t *testing.T) {
+	a := NewAllocator(t.Context(), 0, &staleUpdateElection{}, &staleUpdateStorage{}, &TestServiceConfig{
+		TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: time.Hour,
+	})
+	a.startPrimaryElectionLoopWhenReady(make(chan struct{}))
+	closed := make(chan struct{})
+	go func() {
+		a.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("allocator shutdown waited for startup admission")
+	}
+}
+
 type staleUpdateElection struct {
 	mockElection
 	serving  atomic.Bool
