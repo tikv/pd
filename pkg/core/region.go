@@ -2380,29 +2380,16 @@ func (r *RegionsInfo) GetRegionSizeByRange(startKey, endKey []byte) int64 {
 // pass and returns the approximate size of each sub-range split by splitKeys.
 // The split keys must be strictly increasing and lie strictly within (startKey, endKey).
 // An empty endKey means the range is unbounded above.
-// Like GetRegionSizeByRange, it releases the read lock every ScanRegionLimit regions
-// to let region heartbeats proceed between batches.
+// Each read-lock batch counts one step per region and one per additional segment
+// that region intersects. It releases the lock after at most ScanRegionLimit steps
+// to let region heartbeats proceed.
 func (r *RegionsInfo) GetRegionSizesBySplitKeys(startKey, endKey []byte, splitKeys [][]byte) []int64 {
 	if len(splitKeys) == 0 {
 		return []int64{r.GetRegionSizeByRange(startKey, endKey)}
 	}
 	sizes := make([]int64, len(splitKeys)+1)
-	segStart := func(i int) []byte {
-		if i == 0 {
-			return startKey
-		}
-		return splitKeys[i-1]
-	}
-	segEnd := func(i int) []byte {
-		if i == len(splitKeys) {
-			return endKey
-		}
-		return splitKeys[i]
-	}
-
 	cursor := startKey
 	segIdx := 0
-	resumed := false
 	for {
 		r.t.RLock()
 		var cnt int
@@ -2420,38 +2407,38 @@ func (r *RegionsInfo) GetRegionSizesBySplitKeys(startKey, endKey []byte, splitKe
 
 			// A merge between batches may extend this region behind the scan cursor.
 			effStart := rStart
-			if resumed && bytes.Compare(effStart, cursor) < 0 {
+			if bytes.Compare(effStart, cursor) < 0 {
 				effStart = cursor
 			}
-			cursor = region.GetEndKey()
-
-			for segIdx < len(sizes) {
-				se := segEnd(segIdx)
-				if len(se) == 0 || bytes.Compare(effStart, se) < 0 {
-					break
-				}
-				segIdx++
+			if segIdx < len(splitKeys) && bytes.Compare(effStart, splitKeys[segIdx]) >= 0 {
+				segIdx += sort.Search(len(splitKeys)-segIdx, func(i int) bool {
+					return bytes.Compare(effStart, splitKeys[segIdx+i]) < 0
+				})
 			}
 
 			rSize := region.GetApproximateSize()
 			rEnd := region.GetEndKey()
-			for j := segIdx; j < len(sizes); j++ {
-				if len(rEnd) > 0 && bytes.Compare(rEnd, segStart(j)) <= 0 {
+			for {
+				sizes[segIdx] += rSize
+				if segIdx == len(splitKeys) {
 					break
 				}
-				sizes[j] += rSize
-				se := segEnd(j)
-				if len(rEnd) > 0 && (len(se) == 0 || bytes.Compare(rEnd, se) <= 0) {
+				nextStart := splitKeys[segIdx]
+				if len(rEnd) > 0 && bytes.Compare(rEnd, nextStart) <= 0 {
 					break
 				}
-				if j > segIdx {
-					segIdx = j
+				segIdx++
+				if cnt == ScanRegionLimit {
+					// Resume at the first uncounted segment, even for an unbounded region.
+					cursor = nextStart
+					return false
 				}
+				cnt++
 			}
+			cursor = rEnd
 			return true
 		})
 		r.t.RUnlock()
-		resumed = true
 		if done || cnt == 0 || len(cursor) == 0 {
 			break
 		}
