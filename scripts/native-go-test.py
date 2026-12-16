@@ -20,8 +20,17 @@ arguments and exit status and normally prints only failed test/package output.
 After 1 MiB of pending test output, flush and stream all output to keep memory
 bounded without discarding diagnostics. Captures are capped at 128 MiB per
 module, with explicit status.
+
+Set PD_NATIVE_JSON_DIR to a fresh directory per invocation. Only modules run
+produce client.jsonl/client.status.json or tools.jsonl/tools.status.json;
+existing JSONL files are never overwritten. Sidecars expose state, test_exit,
+bytes (actual final size, or null when unknown), and error. Capture failures
+and SIGINT/SIGTERM leave state incomplete without changing the child's result
+(including handled signals returning 0/1/7; negative exits map to 128 + signal
+at the CLI). Signals reach only the direct child, not its process group.
 """
 import collections
+import contextlib
 import io
 import json
 import os
@@ -48,6 +57,8 @@ class NativeJSONCapture:
         self.limit = limit
         self.stream = None
         self.size = 0
+        # Buffered-write cap accounting is not the final on-disk artifact size.
+        self.file_size = None
         self.error = None
         self.test_exit = None
         self.interrupted = None
@@ -67,18 +78,27 @@ class NativeJSONCapture:
         status = {
             "version": 1, "module": self.module,
             "state": "complete" if self.test_exit is not None and self.test_exit >= 0 and not self.error and not self.interrupted else "incomplete",
-            "test_exit": self.test_exit, "bytes": self.size,
-            "error": self.error or ("interrupted by signal " + str(self.interrupted) if self.interrupted else None),
+            "test_exit": self.test_exit, "bytes": self.file_size,
+            "error": self.error or ("interrupted by signal " + str(int(self.interrupted)) if self.interrupted else None),
         }
+        destination = Path(self.directory) / (self.module + ".status.json")
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as output:
                 temporary = output.name
                 json.dump(status, output)
                 output.write("\n")
-            os.replace(temporary, Path(self.directory) / (self.module + ".status.json"))
+            os.replace(temporary, destination)
         except OSError as error:
-            self.fail("status write failed: " + str(error))
+            message = "status write failed: " + str(error)
+            # A failed update must not leave an earlier complete snapshot trusted.
+            try:
+                destination.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as invalidation_error:
+                message += "; status invalidation failed: " + str(invalidation_error)
+            self.fail(message)
         finally:
             if temporary:
                 try:
@@ -93,15 +113,15 @@ class NativeJSONCapture:
             try:
                 Path(self.directory).mkdir(parents=True, exist_ok=True)
                 self.stream = open(Path(self.directory) / (self.module + ".jsonl"), "xb")
+                self.file_size = 0
             except OSError as error:
                 self.fail("capture open failed: " + str(error))
             self.status()
         return self
 
-    def write(self, line):
+    def write(self, raw):
         if self.stream is None or self.error:
             return
-        raw = line.encode("utf-8")
         try:
             if self.size + len(raw) > self.limit:
                 raise OSError("per-module capture limit exceeded")
@@ -116,7 +136,36 @@ class NativeJSONCapture:
                 self.stream.close()
             except OSError as error:
                 self.fail("capture close failed: " + str(error))
+            try:
+                self.file_size = (Path(self.directory) / (self.module + ".jsonl")).stat().st_size
+                if self.file_size != self.size:
+                    self.fail(f"capture size mismatch: expected {self.size} bytes, got {self.file_size}")
+            except OSError as error:
+                self.file_size = None
+                self.fail("capture size unavailable: " + str(error))
         self.status()
+
+
+class NativeOutputReader(io.RawIOBase):
+    """Capture bounded pipe chunks before stdlib UTF-8/newline decoding.
+
+    The subprocess context, not this wrapper, owns the underlying pipe.
+    """
+
+    def __init__(self, pipe, capture):
+        super().__init__()
+        self.pipe = pipe
+        self.capture = capture
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        raw = self.pipe.read1(min(len(buffer), io.DEFAULT_BUFFER_SIZE))
+        if raw:
+            self.capture.write(raw)
+            buffer[:len(raw)] = raw
+        return len(raw)
 
 
 def run_native_tests(command, directory, environment):
@@ -124,7 +173,8 @@ def run_native_tests(command, directory, environment):
     buffered = 0
     streaming = False
     command = [*command[:2], "-json", *command[2:]]
-    with NativeJSONCapture(directory.name) as capture:
+    with contextlib.ExitStack() as cleanup:
+        capture = NativeJSONCapture(directory.name)
         process = None
         pending_signal = None
 
@@ -140,45 +190,47 @@ def run_native_tests(command, directory, environment):
                 pass
 
         handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
-        try:
-            for signum in handlers:
-                signal.signal(signum, forward_signal)
-            with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE, encoding="utf-8") as process:
+        for signum, handler in handlers.items():
+            cleanup.callback(signal.signal, signum, handler)
+            signal.signal(signum, forward_signal)
+        with capture:
+            with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE) as process:
                 if pending_signal is not None:
                     forward_signal(pending_signal, None)
-                for line in process.stdout:
-                    capture.write(line)
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        print(line, end="", flush=True)
-                        continue
-                    package, test = event.get("Package", ""), event.get("Test", "")
-                    key = (package, test.split("/", 1)[0])
-                    message = event.get("Output", "")
-                    if message:
-                        if test and not streaming:
-                            if buffered + len(message.encode("utf-8")) > OUTPUT_LIMIT:
-                                for messages in output.values():
-                                    print("".join(messages), end="", flush=True)
-                                output.clear()
-                                buffered = 0
-                                streaming = True
-                            else:
-                                output[key].append(message)
-                                buffered += len(message.encode("utf-8"))
-                        if not test or streaming:
-                            print(message, end="", flush=True)
-                    if test and "/" not in test and event.get("Action") in ("pass", "fail", "skip"):
-                        messages = output.pop(key, [])
-                        buffered -= sum(len(message.encode("utf-8")) for message in messages)
-                        if event["Action"] == "fail":
-                            print("".join(messages), end="", flush=True)
+                    pending_signal = None
+                with io.TextIOWrapper(io.BufferedReader(NativeOutputReader(process.stdout, capture)), encoding="utf-8") as decoded:
+                    for line in decoded:
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            print(line, end="", flush=True)
+                            continue
+                        package, test = event.get("Package", ""), event.get("Test", "")
+                        key = (package, test.split("/", 1)[0])
+                        message = event.get("Output", "")
+                        if message:
+                            if test and not streaming:
+                                if buffered + len(message.encode("utf-8")) > OUTPUT_LIMIT:
+                                    for messages in output.values():
+                                        print("".join(messages), end="", flush=True)
+                                    output.clear()
+                                    buffered = 0
+                                    streaming = True
+                                else:
+                                    output[key].append(message)
+                                    buffered += len(message.encode("utf-8"))
+                            if not test or streaming:
+                                print(message, end="", flush=True)
+                        if test and "/" not in test and event.get("Action") in ("pass", "fail", "skip"):
+                            messages = output.pop(key, [])
+                            buffered -= sum(len(message.encode("utf-8")) for message in messages)
+                            if event["Action"] == "fail":
+                                print("".join(messages), end="", flush=True)
                 returncode = process.wait()
                 capture.test_exit = returncode
-        finally:
-            for signum, handler in handlers.items():
-                signal.signal(signum, handler)
+    if capture.interrupted:
+        # Reconcile signals recorded even during the handler restoration handoff.
+        capture.status()
     if returncode or capture.interrupted:
         for messages in output.values():
             print("".join(messages), end="", flush=True)
