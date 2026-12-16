@@ -289,27 +289,43 @@ func (c *RuleChecker) addRulePeerWithOptions(region *core.RegionInfo, fit *place
 //
 // This is an opportunistic fast path. It only removes an orphan voter that
 // fixOrphanPeers would remove once rf is satisfied, and it returns nil, so the
-// caller adds the peer as before, when joint consensus is unavailable, the
-// region is short of peers, another rule is unsatisfied, a peer is down, or no
-// swap can be built.
+// caller adds the peer as before, when joint consensus is unavailable, rf has
+// no location labels, the region is short of peers or voters, another rule is
+// unsatisfied, a peer is down or pending, a fitted peer's store is
+// disconnected, or no joint swap can be built.
 func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, newPeer *metapb.Peer) *operator.Operator {
 	cfg := c.cluster.GetSharedConfig()
-	if len(fit.OrphanPeers) == 0 || !core.IsVoter(newPeer) || core.IsWitness(newPeer) ||
+	labels := rf.Rule.LocationLabels
+	if len(fit.OrphanPeers) == 0 || len(labels) == 0 || !core.IsVoter(newPeer) || core.IsWitness(newPeer) ||
 		!cfg.IsUseJointConsensus() || !versioninfo.IsFeatureSupported(cfg.GetClusterVersion(), versioninfo.ConfChangeV2) ||
-		fit.ExtraCount() < 0 || len(region.GetDownPeers()) > 0 {
+		fit.ExtraCount() < 0 || len(region.GetDownPeers()) > 0 || len(region.GetPendingPeers()) > 0 {
 		return nil
 	}
+	// The same health gate as fixOrphanPeers, and the swap must not leave the
+	// region with fewer voters than its rules need, for example while a
+	// fitted learner still waits to be promoted.
+	wantVoters := 0
 	for _, other := range fit.RuleFits {
 		if other != rf && !other.IsSatisfied() {
 			return nil
 		}
+		if other.Rule.Role != placement.Learner {
+			wantVoters += other.Rule.Count
+		}
+		for _, p := range other.Peers {
+			if s := c.cluster.GetStore(p.GetStoreId()); s == nil || s.IsDisconnected() {
+				return nil
+			}
+		}
+	}
+	if len(region.GetVoters()) < wantVoters {
+		return nil
 	}
 	target := c.cluster.GetStore(newPeer.GetStoreId())
 	if target == nil {
 		return nil
 	}
 	// Prefer the orphan that shares the most location labels with target.
-	labels := rf.Rule.LocationLabels
 	type candidate struct {
 		peer   *metapb.Peer
 		shared int
@@ -321,7 +337,7 @@ func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *pl
 			continue
 		}
 		shared := sharedLocationLabels(s, target, labels)
-		if len(labels) > 0 && shared == 0 {
+		if shared == 0 {
 			continue
 		}
 		candidates = append(candidates, candidate{p, shared})
@@ -334,10 +350,27 @@ func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *pl
 				zap.Uint64("orphan-store-id", cand.peer.GetStoreId()), zap.Uint64("target-store-id", target.GetID()), errs.ZapError(err))
 			continue
 		}
+		// The builder falls back to separate steps if joint consensus was
+		// turned off meanwhile, which would add the voter first anyway.
+		if !isJointSwap(op, newPeer.GetStoreId(), cand.peer.GetStoreId()) {
+			return nil
+		}
 		op.SetPriorityLevel(constant.High)
 		return op
 	}
 	return nil
+}
+
+// isJointSwap reports whether op promotes the learner on addStore and demotes
+// the voter on removeStore in the same ChangePeerV2Enter step.
+func isJointSwap(op *operator.Operator, addStore, removeStore uint64) bool {
+	for i := range op.Len() {
+		if s, ok := op.Step(i).(operator.ChangePeerV2Enter); ok {
+			return slices.ContainsFunc(s.PromoteLearners, func(p operator.PromoteLearner) bool { return p.ToStore == addStore }) &&
+				slices.ContainsFunc(s.DemoteVoters, func(d operator.DemoteVoter) bool { return d.ToStore == removeStore })
+		}
+	}
+	return false
 }
 
 // sharedLocationLabels returns how many of the leading location labels both

@@ -2888,6 +2888,7 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 	testCases := []struct {
 		name     string
 		noJoint  bool
+		noLabels bool
 		oldTiers []string // hot and warm when nil
 		storeIDs []uint64 // the first one is the leader
 		setup    func()
@@ -2912,6 +2913,13 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 		}, descs: []string{add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
 		{name: "without joint consensus", noJoint: true, storeIDs: []uint64{4, 2, 3},
 			descs: []string{add, "remove-orphan-peer", add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
+		// Without location labels there is no failure domain to keep.
+		{name: "no location labels", noLabels: true, storeIDs: []uint64{4, 5, 3},
+			descs: []string{add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
+		// Store 5 is a learner fitted to the rule, so the region has only two
+		// voters, and swapping store 3 for store 6 would keep it at two.
+		{name: "fitted learner", storeIDs: []uint64{4, 3}, prepare: withPeer(5, metapb.PeerRole_Learner),
+			descs: []string{add, "fix-peer-role", "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
 		{name: "no orphan peer", storeIDs: []uint64{4, 5}, descs: []string{add}, voters: []uint64{4, 5, 6}},
 		{name: "learner orphan", storeIDs: []uint64{4, 5}, prepare: withPeer(3, metapb.PeerRole_Learner),
 			descs: []string{add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
@@ -2961,6 +2969,9 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 				Role: placement.Voter, Count: 3, LocationLabels: []string{"zone"},
 				LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: tc.oldTiers}},
 			}
+			if tc.noLabels {
+				rule.LocationLabels = nil
+			}
 			if tc.oldTiers == nil {
 				rule.LabelConstraints[0].Values = []string{"hot", "warm"}
 			}
@@ -2988,7 +2999,13 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 					region = operator.ApplyOperatorStep(region, op)
 				}
 				re.Equal(operator.SUCCESS, op.Status(), "%v", op)
-				region = region.Clone(core.WithDownPeers(nil))
+				var down []*pdpb.PeerStats
+				for _, d := range region.GetDownPeers() {
+					if region.GetPeer(d.GetPeer().GetId()) != nil {
+						down = append(down, d)
+					}
+				}
+				region = region.Clone(core.WithDownPeers(down))
 			}
 			re.Equal(tc.descs, descs)
 			if tc.voters != nil {
@@ -3020,6 +3037,9 @@ func (suite *ruleCheckerTestSuite) checkReplaceOrphanSteps(region *core.RegionIn
 			re.Equal(added, s.PromoteLearners[0].ToStore, "%v", op)
 			removed = s.DemoteVoters[0].ToStore
 		case operator.TransferLeader:
+			// Only the incoming voter may take the leadership in the joint
+			// state; an existing voter takes it before.
+			re.True(removed == 0 || s.ToStore == added, "%v", op)
 			leader = s.ToStore
 		case operator.ChangePeerV2Leave:
 			re.NotEqual(removed, leader, "%v", op)

@@ -65,7 +65,12 @@ func ApplyOperatorStep(region *core.RegionInfo, op *Operator) *core.RegionInfo {
 			}
 			region = region.Clone(core.WithRemoveStorePeer(s.ToStore), core.WithAddPeer(peer))
 		case ChangePeerV2Enter:
-			region = setPeerRoles(region, s.PromoteLearners, metapb.PeerRole_IncomingVoter, s.DemoteVoters, metapb.PeerRole_DemotingVoter)
+			if len(s.PromoteLearners)+len(s.DemoteVoters) == 1 {
+				// A single change does not enter the joint state.
+				region = setPeerRoles(region, s.PromoteLearners, metapb.PeerRole_Voter, s.DemoteVoters, metapb.PeerRole_Learner)
+			} else {
+				region = setPeerRoles(region, s.PromoteLearners, metapb.PeerRole_IncomingVoter, s.DemoteVoters, metapb.PeerRole_DemotingVoter)
+			}
 		case ChangePeerV2Leave:
 			region = setPeerRoles(region, s.PromoteLearners, metapb.PeerRole_Voter, s.DemoteVoters, metapb.PeerRole_Learner)
 		default:
@@ -82,7 +87,11 @@ func setPeerRoles(region *core.RegionInfo, promoted []PromoteLearner, promotedRo
 			panic("Change the role of a peer that doesn't exist")
 		}
 		np := &metapb.Peer{Id: p.GetId(), StoreId: storeID, Role: role, IsWitness: p.GetIsWitness()}
-		region = region.Clone(core.WithRemoveStorePeer(storeID), core.WithAddPeer(np))
+		opts := []core.RegionCreateOption{core.WithRemoveStorePeer(storeID), core.WithAddPeer(np)}
+		if region.GetLeader().GetStoreId() == storeID {
+			opts = append(opts, core.WithLeader(np))
+		}
+		region = region.Clone(opts...)
 	}
 	for _, pl := range promoted {
 		set(pl.ToStore, promotedRole)
