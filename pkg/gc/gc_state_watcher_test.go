@@ -779,8 +779,9 @@ func TestGCStateWatcherDonePublishesFirstCause(t *testing.T) {
 func TestGCStateWatcherRemovesDisabledKeyspace(t *testing.T) {
 	var client *clientv3.Client
 	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-		useEnabledKeyspaceIndex: true,
-		beforeLeader:            func(c *clientv3.Client) { client = c },
+		useNextGenGC:      true,
+		warmupConcurrency: 1,
+		beforeLeader:      func(c *clientv3.Client) { client = c },
 	})
 	defer clean()
 	defer cancel()
@@ -788,11 +789,6 @@ func TestGCStateWatcherRemovesDisabledKeyspace(t *testing.T) {
 	defer stop()
 	index := manager.generation.index
 	require.NoError(t, index.waitReady(ctx))
-	select {
-	case <-manager.generation.warmup.done:
-	case <-ctx.Done():
-		t.Fatal("initial warmup did not finish")
-	}
 	w, err := manager.WatchGCStates(ctx, true)
 	require.NoError(t, err)
 	defer w.Close()
@@ -842,7 +838,7 @@ func TestGCStateWatcherRemovesDisabledKeyspace(t *testing.T) {
 }
 
 func TestGCStateWatcherIgnoresOldRemovalCallback(t *testing.T) {
-	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useEnabledKeyspaceIndex: true})
+	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useNextGenGC: true, warmupConcurrency: 1})
 	defer clean()
 	defer cancel()
 	oldCallback := manager.generation.index.onRemoved
@@ -859,7 +855,7 @@ func TestGCStateWatcherIgnoresOldRemovalCallback(t *testing.T) {
 }
 
 func TestGCStateWatcherUsesEnabledMetadataIndex(t *testing.T) {
-	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useEnabledKeyspaceIndex: true})
+	storage, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useNextGenGC: true, warmupConcurrency: 1})
 	defer clean()
 	defer cancel()
 	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -867,7 +863,7 @@ func TestGCStateWatcherUsesEnabledMetadataIndex(t *testing.T) {
 	require.NoError(t, manager.generation.index.waitReady(ctx))
 
 	id := uint32(19)
-	_, err := manager.keyspaceManager.CreateKeyspaceByID(&keyspace.CreateKeyspaceByIDRequest{
+	_, err := createHistoricalGCKeyspaceByID(t, storage, manager.keyspaceManager, &keyspace.CreateKeyspaceByIDRequest{
 		ID: &id, Name: "watch-cache-created", Config: map[string]string{keyspace.GCManagementType: keyspace.KeyspaceLevelGC}, CreateTime: time.Now().Unix(),
 	})
 	require.NoError(t, err)
@@ -892,7 +888,7 @@ func TestGCStateWatcherUsesEnabledMetadataIndex(t *testing.T) {
 
 func TestGCStateWatcherWaitsForCommittedMetadataRevision(t *testing.T) {
 	var client *clientv3.Client
-	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
+	storage, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
 		beforeLeader: func(c *clientv3.Client) { client = c },
 	})
 	defer clean()
@@ -931,7 +927,7 @@ func TestGCStateWatcherWaitsForCommittedMetadataRevision(t *testing.T) {
 	}
 
 	id := uint32(19)
-	_, err := manager.keyspaceManager.CreateKeyspaceByID(&keyspace.CreateKeyspaceByIDRequest{
+	_, err := createHistoricalGCKeyspaceByID(t, storage, manager.keyspaceManager, &keyspace.CreateKeyspaceByIDRequest{
 		ID: &id, Name: "watch-cache-lagged", Config: map[string]string{keyspace.GCManagementType: keyspace.KeyspaceLevelGC}, CreateTime: time.Now().Unix(),
 	})
 	require.NoError(t, err)
@@ -979,7 +975,8 @@ func TestGCStateWatcherWaitsForCommittedMetadataRevision(t *testing.T) {
 
 func TestGCStateWatcherWaitReadyStopsOnCancelAndLeaderLoss(t *testing.T) {
 	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-		useEnabledKeyspaceIndex: true,
+		useNextGenGC:      true,
+		warmupConcurrency: 1,
 		beforeLeader: func(c *clientv3.Client) {
 			_, err := c.Put(context.Background(), keypath.KeyspaceMetaPath(19), "invalid protobuf")
 			require.NoError(t, err)
@@ -1024,7 +1021,7 @@ func TestGCStateWatcherWaitReadyStopsOnCancelAndLeaderLoss(t *testing.T) {
 }
 
 func TestGCStateWatcherIndexedInitialMergesConcurrentGCWrite(t *testing.T) {
-	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useEnabledKeyspaceIndex: true})
+	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useNextGenGC: true, warmupConcurrency: 1})
 	defer clean()
 	defer cancel()
 	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1079,7 +1076,7 @@ func TestGCStateWatcherIndexedInitialMergesConcurrentGCWrite(t *testing.T) {
 }
 
 func TestGCStateWatcherIndexedPostRegistrationErrorCleansUp(t *testing.T) {
-	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useEnabledKeyspaceIndex: true})
+	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useNextGenGC: true, warmupConcurrency: 1})
 	defer clean()
 	defer cancel()
 	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)

@@ -19,9 +19,11 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 )
@@ -59,13 +61,26 @@ func (g *gcStateGeneration) retire() {
 	}
 }
 
-// SetEtcdClient enables metadata discovery and initial GC warmup. NextGen
-// configures it before the first leadership generation; other deployments leave
-// it unset and retain passive cache loading.
-func (m *GCStateManager) SetEtcdClient(client *clientv3.Client) {
-	m.lifecycleMu.Lock()
-	defer m.lifecycleMu.Unlock()
-	m.etcdClient = client
+// LoadMigrationCutoff returns the creation revision of the GC migration cutoff,
+// or zero if it is absent. During a Starter upgrade, the upgrade process creates
+// this key before upgraded PD starts. PD uses the revision to identify legacy
+// per-keyspace transaction safe points that may need migration.
+func LoadMigrationCutoff(ctx context.Context, client *clientv3.Client) (int64, error) {
+	key := keypath.GCMigrationCutoffPath()
+	resp, err := etcdutil.EtcdKVGetWithContext(ctx, client, key)
+	if err != nil {
+		return 0, errors.Annotate(err, "read GC migration cutoff")
+	}
+	if len(resp.Kvs) == 0 {
+		return 0, nil
+	}
+	entry := resp.Kvs[0]
+	if string(entry.Value) != "1" || entry.Version != 1 || entry.Lease != 0 ||
+		entry.CreateRevision <= 0 || entry.CreateRevision != entry.ModRevision {
+		return 0, errors.Errorf("invalid GC migration cutoff %s (version %d, create revision %d, mod revision %d, lease %d)",
+			key, entry.Version, entry.CreateRevision, entry.ModRevision, entry.Lease)
+	}
+	return entry.CreateRevision, nil
 }
 
 // OnNodeBecomesLeader starts a unique leadership generation and returns its
@@ -90,11 +105,13 @@ func (m *GCStateManager) OnNodeBecomesLeader() func() {
 		cancel:  cancel,
 	}
 	if m.etcdClient != nil {
-		generation.workDone = make(chan struct{})
-		generation.index = newEnabledKeyspaceIndex(m.etcdClient, keypath.KeyspaceMetaPrefix())
-		generation.index.getLoadConcurrency = func() int { return m.getConfig().GCKeyspaceIndexLoadConcurrency }
-		generation.index.onRemoved = func(ids []uint32) { m.publishGCStateRemovals(generation, ids) }
-		generation.warmup = newGCStateWarmup(m, generation, generation.index)
+		if concurrency := m.getConfig().GCStateCacheWarmupConcurrency; concurrency > 0 {
+			generation.workDone = make(chan struct{})
+			generation.index = newEnabledKeyspaceIndex(m.etcdClient, keypath.KeyspaceMetaPrefix())
+			generation.index.loadConcurrency = concurrency
+			generation.index.onRemoved = func(ids []uint32) { m.publishGCStateRemovals(generation, ids) }
+			generation.warmup = newGCStateWarmup(m, generation, generation.index, concurrency)
+		}
 	}
 	failpoint.InjectCall("beforeLeaderGCStateCacheReset")
 	m.gcStateCache.clearAll()
@@ -106,12 +123,13 @@ func (m *GCStateManager) OnNodeBecomesLeader() func() {
 	if generation.workDone != nil {
 		go func() {
 			defer close(generation.workDone)
-			go generation.warmup.run(generation.ctx)
+			warmup := generation.warmup
+			go warmup.run(generation.ctx)
 			generation.index.run(generation.ctx, enabledKeyspaceLoadHooks{
-				onPage:            generation.warmup.onPage,
-				onInitialSnapshot: generation.warmup.onInitialSnapshot,
+				onPage:            warmup.onPage,
+				onInitialSnapshot: warmup.onInitialSnapshot,
 			})
-			<-generation.warmup.done
+			<-warmup.done
 		}()
 	}
 	return func() { m.stopGCStateGeneration(generation) }
