@@ -73,7 +73,7 @@ func TestMigrateNativeBRBarrier(t *testing.T) {
 			ctx := t.Context()
 			re.NoError(store.Save(source, fmt.Sprintf(`{"service_id":"native_br","safe_point":100,"expired_at":%d}`, tc.expiresAt)))
 			if tc.existing {
-				re.NoError(p.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+				re.NoError(p.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 					return wb.SetGlobalGCBarrier(NewGlobalGCBarrier(id, 200, nil))
 				}))
 			}
@@ -81,7 +81,7 @@ func TestMigrateNativeBRBarrier(t *testing.T) {
 			old, err := store.Load(source)
 			re.NoError(err)
 			re.Empty(old)
-			barrier, err := p.LoadGlobalGCBarrier(id)
+			barrier, err := p.LoadGlobalGCBarrier(ctx, id)
 			re.NoError(err)
 			switch {
 			case tc.existing:
@@ -104,6 +104,51 @@ func TestMigrateNativeBRBarrier(t *testing.T) {
 			after, err := store.Load(keypath.GCStateRevisionPath())
 			re.NoError(err)
 			re.Equal(before, after)
+		})
+	}
+}
+
+func TestMigrateNativeBRBarrierCancellation(t *testing.T) {
+	const id = keypath.NativeBRServiceSafePointID
+	const record = `{"service_id":"native_br","safe_point":100,"expired_at":9223372036854775807}`
+	source, target := keypath.ServiceGCSafePointPath(id), keypath.GlobalGCBarrierPath(id)
+	for _, tc := range []struct {
+		name   string
+		commit bool
+	}{
+		{name: "destination read"},
+		{name: "migration commit", commit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var storageErr error
+			client := newTestEtcdClientWithInterceptor(t, func(rpcCtx context.Context, method string, req, reply any,
+				cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				read, _ := req.(*etcdserverpb.RangeRequest)
+				txn, _ := req.(*etcdserverpb.TxnRequest)
+				if ctx.Err() == nil && ((!tc.commit && string(read.GetKey()) == target) || (tc.commit && len(txn.GetCompare()) > 0)) {
+					cancel()
+					storageErr = rpcCtx.Err()
+					return context.Canceled
+				}
+				return invoke(rpcCtx, method, req, reply, cc, opts...)
+			})
+			store := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+			re.NoError(store.Save(source, record))
+			err := store.GetGCStateProvider().MigrateNativeBRBarrier(ctx, client)
+			re.ErrorIs(storageErr, context.Canceled)
+			re.ErrorIs(err, context.Canceled)
+			if tc.commit {
+				re.ErrorIs(err, errs.ErrEtcdTxnInternal)
+			} else {
+				re.NotErrorIs(err, errs.ErrEtcdTxnInternal)
+			}
+			// The interceptor stopped the migration before etcd received the write.
+			re.JSONEq(record, loadValue(re, store, source))
+			re.Empty(loadValue(re, store, target))
+			re.Empty(loadValue(re, store, keypath.GCStateRevisionPath()))
 		})
 	}
 }
@@ -139,7 +184,7 @@ func TestMigrateNativeBRBarrierConflictsWithV1Renewal(t *testing.T) {
 	value, err := store.Load(source)
 	re.NoError(err)
 	re.Equal(renewed, value)
-	global, err := provider.LoadGlobalGCBarrier(id)
+	global, err := provider.LoadGlobalGCBarrier(t.Context(), id)
 	re.NoError(err)
 	re.Nil(global)
 }
@@ -153,17 +198,17 @@ func TestMigrateNativeBRBarrierLeavesScopedBarrier(t *testing.T) {
 	ctx := t.Context()
 	const id = keypath.NativeBRServiceSafePointID
 	// A scoped barrier created by new PD uses the same key and encoding as the Starter record.
-	re.NoError(p.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+	re.NoError(p.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 		return wb.SetGCBarrier(constant.NullKeyspaceID, NewGCBarrier(id, 101, nil))
 	}))
-	re.NoError(p.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+	re.NoError(p.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 		return wb.SetTxnSafePoint(2, 150)
 	}))
 	re.NoError(p.MigrateNativeBRBarrier(ctx, client))
-	scoped, err := p.LoadGCBarrier(constant.NullKeyspaceID, id)
+	scoped, err := p.LoadGCBarrier(ctx, constant.NullKeyspaceID, id)
 	re.NoError(err)
 	re.Equal(NewGCBarrier(id, 101, nil), scoped)
-	global, err := p.LoadGlobalGCBarrier(id)
+	global, err := p.LoadGlobalGCBarrier(ctx, id)
 	re.NoError(err)
 	re.Nil(global)
 }
@@ -259,7 +304,7 @@ func TestGCStateJSONUtil(t *testing.T) {
 	re := require.New(t)
 
 	writeJSON := func(key string, value any) {
-		err := p.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+		err := p.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 			return wb.writeJSON(key, value)
 		})
 		re.NoError(err)
@@ -279,12 +324,12 @@ func TestGCStateJSONUtil(t *testing.T) {
 	vint, err = loadJSON[int64](se, "dir1/k2")
 	re.NoError(err)
 	re.Equal(int64(2), vint)
-	keys, vints, err := loadJSONByPrefix[int64](se, "dir1/", 0)
+	keys, vints, err := loadJSONByPrefix[int64](t.Context(), se, "dir1/", 0)
 	re.NoError(err)
 	re.Equal([]string{"dir1/k1", "dir1/k2"}, keys)
 	re.Equal([]int64{1, 2}, vints)
 	// Non-zero limit takes effect
-	keys, vints, err = loadJSONByPrefix[int64](se, "dir1/", 1)
+	keys, vints, err = loadJSONByPrefix[int64](t.Context(), se, "dir1/", 1)
 	re.NoError(err)
 	re.Equal([]string{"dir1/k1"}, keys)
 	re.Equal([]int64{1}, vints)
@@ -305,7 +350,7 @@ func TestGCStateJSONUtil(t *testing.T) {
 	vpint, err = loadJSON[*int64](se, "dir3/k2")
 	re.NoError(err)
 	re.Nil(vpint)
-	keys, vpints, err := loadJSONByPrefix[*int64](se, "dir3/", 0)
+	keys, vpints, err := loadJSONByPrefix[*int64](t.Context(), se, "dir3/", 0)
 	re.NoError(err)
 	re.Equal([]string{"dir3/k1", "dir3/k2"}, keys)
 	re.Equal([]*int64{new(int64), nil}, vpints)
@@ -321,10 +366,57 @@ func TestGCStateJSONUtil(t *testing.T) {
 	loadedSsp, err := loadJSON[*ServiceSafePoint](se, "dir4/k1")
 	re.NoError(err)
 	re.Equal(ssp, loadedSsp)
-	keys, loadedSsps, err := loadJSONByPrefix[*ServiceSafePoint](se, "dir4/", 0)
+	keys, loadedSsps, err := loadJSONByPrefix[*ServiceSafePoint](t.Context(), se, "dir4/", 0)
 	re.NoError(err)
 	re.Equal([]string{"dir4/k1"}, keys)
 	re.Equal([]*ServiceSafePoint{ssp}, loadedSsps)
+}
+
+func TestGCStateTransactionCancellation(t *testing.T) {
+	committing := make(chan struct{}, 1)
+	store := newGCBatchTestStorage(t, func(ctx context.Context, method string, req, reply any,
+		cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if txn, ok := req.(*etcdserverpb.TxnRequest); ok && len(txn.GetCompare()) > 0 {
+			committing <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+	provider := store.GetGCStateProvider()
+	// A canceled batch must stop before creating a transaction, even if the
+	// callback has already staged writes and returns successfully.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := provider.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
+		cancel()
+		return wb.SetTxnSafePoint(1, 100)
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, errs.ErrEtcdTxnInternal)
+	require.Empty(t, committing)
+
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- provider.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
+			return wb.SetTxnSafePoint(1, 100)
+		})
+	}()
+	select {
+	case <-committing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("commit did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, errs.ErrEtcdTxnInternal, "the write outcome is unknown")
+	case <-time.After(3 * time.Second):
+		t.Fatal("commit did not stop after cancellation")
+	}
 }
 
 func TestGCStateTransactionACID(t *testing.T) {
@@ -337,7 +429,7 @@ func TestGCStateTransactionACID(t *testing.T) {
 	allKeys := []string{prefix + "k1", prefix + "k2", prefix + "k3", prefix + "k4", prefix + "k5"}
 
 	// Set initial values
-	re.NoError(provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+	re.NoError(provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 		for _, key := range allKeys {
 			err := wb.writeJSON(key, 0)
 			if err != nil {
@@ -356,8 +448,8 @@ func TestGCStateTransactionACID(t *testing.T) {
 				return nil
 			default:
 			}
-			err := provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
-				_, values, err1 := loadJSONByPrefix[int](se, prefix, 0)
+			err := provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
+				_, values, err1 := loadJSONByPrefix[int](t.Context(), se, prefix, 0)
 				if err1 != nil {
 					return err1
 				}
@@ -393,7 +485,7 @@ func TestGCStateTransactionACID(t *testing.T) {
 			if to >= from {
 				to++
 			}
-			err := provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+			err := provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 				v1, err1 := loadJSON[int](se, allKeys[from])
 				if err1 != nil {
 					return err1
@@ -432,8 +524,8 @@ func TestGCStateTransactionACID(t *testing.T) {
 			default:
 			}
 			// Check by range read
-			err := provider.RunInGCStateTransaction(func(_ *GCStateWriteBatch) error {
-				_, values, err1 := loadJSONByPrefix[int](se, prefix, 0)
+			err := provider.RunInGCStateTransaction(t.Context(), func(_ *GCStateWriteBatch) error {
+				_, values, err1 := loadJSONByPrefix[int](t.Context(), se, prefix, 0)
 				if err1 != nil {
 					return err1
 				}
@@ -453,7 +545,7 @@ func TestGCStateTransactionACID(t *testing.T) {
 			}
 			// Check by single-key reads
 			checkBySingleKeySum := 0
-			err = provider.RunInGCStateTransaction(func(_ *GCStateWriteBatch) error {
+			err = provider.RunInGCStateTransaction(t.Context(), func(_ *GCStateWriteBatch) error {
 				for _, key := range allKeys {
 					v, err1 := loadJSON[int](se, key)
 					if err1 != nil {
@@ -471,7 +563,7 @@ func TestGCStateTransactionACID(t *testing.T) {
 				return errors.Errorf("invariant check: unexpected sum %v", checkBySingleKeySum)
 			}
 			// A single range read that's out of transaction should also read atomically.
-			_, values, err := loadJSONByPrefix[int](se, prefix, 0)
+			_, values, err := loadJSONByPrefix[int](t.Context(), se, prefix, 0)
 			if err != nil {
 				return err
 			}
@@ -487,7 +579,10 @@ func TestGCStateTransactionACID(t *testing.T) {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// Stop between transactions. Interrupting a commit can lose its response,
+	// leaving the success counters behind the revision checked below.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	errCh := make(chan error, 3)
 	goroutines := []func(ctx context.Context) error{adder, transferrer, checker}
 	for _, f := range goroutines {
@@ -514,7 +609,7 @@ func TestGCStateTransactionACID(t *testing.T) {
 	}
 
 	// Check the final sum
-	keys, values, err := loadJSONByPrefix[int](se, prefix, 0)
+	keys, values, err := loadJSONByPrefix[int](t.Context(), se, prefix, 0)
 	re.NoError(err)
 	re.Equal(allKeys, keys)
 	sum := 0
@@ -537,18 +632,18 @@ func TestGCReadWithContextFallback(t *testing.T) {
 	re.NoError(store.Save(keypath.GCSafePointPath(constant.NullKeyspaceID), "2a"))
 	re.NoError(store.Save(keypath.GlobalGCBarrierPath("a"), `{"barrier_id":"a","barrier_ts":50}`))
 
-	point, err := provider.LoadGCSafePointWithContext(t.Context(), constant.NullKeyspaceID)
+	point, err := provider.LoadGCSafePoint(t.Context(), constant.NullKeyspaceID)
 	re.NoError(err)
 	re.Equal(uint64(42), point)
-	barriers, err := provider.LoadAllGlobalGCBarriersWithContext(t.Context())
+	barriers, err := provider.LoadAllGlobalGCBarriers(t.Context())
 	re.NoError(err)
 	re.Equal([]*GlobalGCBarrier{NewGlobalGCBarrier("a", 50, nil)}, barriers)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = provider.LoadGCSafePointWithContext(ctx, constant.NullKeyspaceID)
+	_, err = provider.LoadGCSafePoint(ctx, constant.NullKeyspaceID)
 	re.ErrorIs(err, context.Canceled)
-	_, err = provider.LoadAllGlobalGCBarriersWithContext(ctx)
+	_, err = provider.LoadAllGlobalGCBarriers(ctx)
 	re.ErrorIs(err, context.Canceled)
 }
 
@@ -561,12 +656,9 @@ func TestGCSafePoint(t *testing.T) {
 	keyspaceIDs := []uint32{constant.NullKeyspaceID, 0, 1000}
 
 	for _, keyspaceID := range keyspaceIDs {
-		res, err := provider.LoadGCSafePoint(keyspaceID)
+		res, err := provider.LoadGCSafePoint(t.Context(), keyspaceID)
 		re.NoError(err)
 		re.Equal(uint64(0), res)
-		res, err = provider.LoadGCSafePointWithContext(t.Context(), keyspaceID)
-		re.NoError(err)
-		re.Zero(res)
 		for _, gcSafePoint := range testData {
 			// For checking physical data representation.
 			expectedKey := "/pd/0/gc/safe_point"
@@ -579,7 +671,7 @@ func TestGCSafePoint(t *testing.T) {
 			// Check data representation before updating (to ensure not incorrectly updated when updating other keyspaces).
 			re.NotEqual(expectedValue, loadValue(re, se, expectedKey))
 
-			err = provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+			err = provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 				return wb.SetGCSafePoint(keyspaceID, gcSafePoint)
 			})
 			re.NoError(err)
@@ -587,12 +679,9 @@ func TestGCSafePoint(t *testing.T) {
 			// Check data representation after updating.
 			re.Equal(expectedValue, loadValue(re, se, expectedKey))
 
-			newGCSafePoint, err := provider.LoadGCSafePoint(keyspaceID)
+			newGCSafePoint, err := provider.LoadGCSafePoint(t.Context(), keyspaceID)
 			re.NoError(err)
-			re.Equal(newGCSafePoint, gcSafePoint)
-			got, err := provider.LoadGCSafePointWithContext(t.Context(), keyspaceID)
-			re.NoError(err)
-			re.Equal(gcSafePoint, got)
+			re.Equal(gcSafePoint, newGCSafePoint)
 		}
 	}
 }
@@ -612,19 +701,19 @@ func TestGCBarrier(t *testing.T) {
 
 	for _, keyspaceID := range []uint32{constant.NullKeyspaceID, 0, 1000} {
 		// Empty.
-		loadedBarriers, err := provider.LoadAllGCBarriers(keyspaceID)
+		loadedBarriers, err := provider.LoadAllGCBarriers(t.Context(), keyspaceID)
 		re.NoError(err)
 		re.Empty(loadedBarriers)
 
 		// Loading not existing GC barrier results in nils.
 		for _, gcBarrier := range gcBarriers {
-			loadedBarrier, err := provider.LoadGCBarrier(keyspaceID, gcBarrier.BarrierID)
+			loadedBarrier, err := provider.LoadGCBarrier(t.Context(), keyspaceID, gcBarrier.BarrierID)
 			re.NoError(err)
 			re.Nil(loadedBarrier)
 		}
 
 		for _, gcBarrier := range gcBarriers {
-			err := provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+			err := provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 				return wb.SetGCBarrier(keyspaceID, gcBarrier)
 			})
 			re.NoError(err)
@@ -647,7 +736,7 @@ func TestGCBarrier(t *testing.T) {
 			loadValue(re, se, pathPrefix+"/3"))
 
 		// Check with the GC barrier API.
-		loadedBarriers, err = provider.LoadAllGCBarriers(keyspaceID)
+		loadedBarriers, err = provider.LoadAllGCBarriers(t.Context(), keyspaceID)
 		re.NoError(err)
 		re.Len(loadedBarriers, 3)
 		for i, barrier := range loadedBarriers {
@@ -656,14 +745,14 @@ func TestGCBarrier(t *testing.T) {
 			re.Equal(gcBarriers[i].ExpirationTime, barrier.ExpirationTime)
 
 			// Check key matches.
-			b, err := provider.LoadGCBarrier(keyspaceID, barrier.BarrierID)
+			b, err := provider.LoadGCBarrier(t.Context(), keyspaceID, barrier.BarrierID)
 			re.NoError(err)
 			re.Equal(barrier.BarrierID, b.BarrierID)
 		}
 
 		if keyspaceID == constant.NullKeyspaceID {
 			// Check by the legacy service safe point API for null keyspace.
-			keys, ssps, err := provider.CompatibleLoadAllServiceGCSafePoints(keyspaceID)
+			keys, ssps, err := provider.CompatibleLoadAllServiceGCSafePoints(t.Context(), keyspaceID)
 			re.NoError(err)
 			re.Len(keys, 3)
 			re.Len(ssps, 3)
@@ -684,19 +773,19 @@ func TestGCBarrier(t *testing.T) {
 
 		// Test deletion
 		for _, gcBarrier := range gcBarriers {
-			err = provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+			err = provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 				return wb.DeleteGCBarrier(keyspaceID, gcBarrier.BarrierID)
 			})
 			re.NoError(err)
 
 			// Not exist anymore.
-			loadedBarrier, err := provider.LoadGCBarrier(keyspaceID, gcBarrier.BarrierID)
+			loadedBarrier, err := provider.LoadGCBarrier(t.Context(), keyspaceID, gcBarrier.BarrierID)
 			re.NoError(err)
 			re.Nil(loadedBarrier)
 		}
 
 		// After deletion, reading range returns empty again.
-		loadedBarriers, err = provider.LoadAllGCBarriers(keyspaceID)
+		loadedBarriers, err = provider.LoadAllGCBarriers(t.Context(), keyspaceID)
 		re.NoError(err)
 		re.Empty(loadedBarriers)
 	}
@@ -716,22 +805,19 @@ func TestGlobalGCBarrier(t *testing.T) {
 	}
 
 	// Empty.
-	loadedBarriers, err := provider.LoadAllGlobalGCBarriers()
+	loadedBarriers, err := provider.LoadAllGlobalGCBarriers(t.Context())
 	re.NoError(err)
 	re.Empty(loadedBarriers)
-	got, err := provider.LoadAllGlobalGCBarriersWithContext(t.Context())
-	re.NoError(err)
-	re.Empty(got)
 
 	// Loading not existing GC barrier results in nils.
 	for _, gcBarrier := range gcBarriers {
-		loadedBarrier, err := provider.LoadGlobalGCBarrier(gcBarrier.BarrierID)
+		loadedBarrier, err := provider.LoadGlobalGCBarrier(t.Context(), gcBarrier.BarrierID)
 		re.NoError(err)
 		re.Nil(loadedBarrier)
 	}
 
 	for _, gcBarrier := range gcBarriers {
-		err := provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+		err := provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 			return wb.SetGlobalGCBarrier(gcBarrier)
 		})
 		re.NoError(err)
@@ -747,38 +833,35 @@ func TestGlobalGCBarrier(t *testing.T) {
 		loadValue(re, se, pathPrefix+"3"))
 
 	// Check with the GC barrier API.
-	loadedBarriers, err = provider.LoadAllGlobalGCBarriers()
+	loadedBarriers, err = provider.LoadAllGlobalGCBarriers(t.Context())
 	re.NoError(err)
 	re.Len(loadedBarriers, 3)
-	got, err = provider.LoadAllGlobalGCBarriersWithContext(t.Context())
-	re.NoError(err)
-	re.Equal(loadedBarriers, got)
 	for i, barrier := range loadedBarriers {
 		re.Equal(gcBarriers[i].BarrierID, barrier.BarrierID)
 		re.Equal(gcBarriers[i].BarrierTS, barrier.BarrierTS)
 		re.Equal(gcBarriers[i].ExpirationTime, barrier.ExpirationTime)
 
 		// Check key matches.
-		b, err := provider.LoadGlobalGCBarrier(barrier.BarrierID)
+		b, err := provider.LoadGlobalGCBarrier(t.Context(), barrier.BarrierID)
 		re.NoError(err)
 		re.Equal(barrier.BarrierID, b.BarrierID)
 	}
 
 	// Test deletion
 	for _, gcBarrier := range gcBarriers {
-		err = provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+		err = provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 			return wb.DeleteGlobalGCBarrier(gcBarrier.BarrierID)
 		})
 		re.NoError(err)
 
 		// Not exist anymore.
-		loadedBarrier, err := provider.LoadGlobalGCBarrier(gcBarrier.BarrierID)
+		loadedBarrier, err := provider.LoadGlobalGCBarrier(t.Context(), gcBarrier.BarrierID)
 		re.NoError(err)
 		re.Nil(loadedBarrier)
 	}
 
 	// After deletion, reading range returns empty again.
-	loadedBarriers, err = provider.LoadAllGlobalGCBarriers()
+	loadedBarriers, err = provider.LoadAllGlobalGCBarriers(t.Context())
 	re.NoError(err)
 	re.Empty(loadedBarriers)
 }
@@ -821,7 +904,7 @@ func TestTxnSafePoint(t *testing.T) {
 	keyspaceIDs := []uint32{constant.NullKeyspaceID, 0, 1000}
 
 	for _, keyspaceID := range keyspaceIDs {
-		res, err := provider.LoadTxnSafePoint(keyspaceID)
+		res, err := provider.LoadTxnSafePoint(t.Context(), keyspaceID)
 		re.NoError(err)
 		re.Equal(uint64(0), res)
 
@@ -836,7 +919,7 @@ func TestTxnSafePoint(t *testing.T) {
 			// Check data representation before updating (to ensure not incorrectly updated when updating other keyspaces).
 			re.NotEqual(expectedValue, loadValue(re, se, expectedKey))
 
-			err = provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+			err = provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 				return wb.SetTxnSafePoint(keyspaceID, txnSafePoint)
 			})
 			re.NoError(err)
@@ -844,7 +927,7 @@ func TestTxnSafePoint(t *testing.T) {
 			// Check data representation after updating.
 			re.Equal(expectedValue, loadValue(re, se, expectedKey))
 
-			newTxnSafePoint, err := provider.LoadTxnSafePoint(keyspaceID)
+			newTxnSafePoint, err := provider.LoadTxnSafePoint(t.Context(), keyspaceID)
 			re.NoError(err)
 			re.Equal(newTxnSafePoint, txnSafePoint, "keyspaceID: %d, testData: %d", keyspaceID, txnSafePoint)
 		}
@@ -877,7 +960,7 @@ func TestTiDBMinStartTS(t *testing.T) {
 	keyspaceIDs := []uint32{constant.NullKeyspaceID, 0, 1000}
 
 	checkResult := func(keyspaceID uint32, expectedInstanceKey string, expectedValue uint64) {
-		key, res, err := provider.CompatibleLoadTiDBMinStartTS(keyspaceID)
+		key, res, err := provider.CompatibleLoadTiDBMinStartTS(t.Context(), keyspaceID)
 		re.NoError(err)
 		re.Equal(expectedInstanceKey, key)
 		re.Equal(expectedValue, res)
@@ -928,7 +1011,7 @@ func TestDataPhysicalRepresentation(t *testing.T) {
 		se, clean := newEtcdStorageEndpoint(t)
 		defer clean()
 		provider := se.GetGCStateProvider()
-		err := provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+		err := provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 			re.NoError(wb.SetGCSafePoint(constant.NullKeyspaceID, 456139133457530880))
 			re.NoError(wb.SetGCSafePoint(1111, 456139133457530881))
 			re.NoError(wb.SetTxnSafePoint(constant.NullKeyspaceID, 456139133457530882))
@@ -990,39 +1073,39 @@ func TestDataPhysicalRepresentation(t *testing.T) {
 			re.NoError(err)
 		}
 
-		gcSafePoint, err := provider.LoadGCSafePoint(constant.NullKeyspaceID)
+		gcSafePoint, err := provider.LoadGCSafePoint(t.Context(), constant.NullKeyspaceID)
 		re.NoError(err)
 		re.Equal(uint64(456139133457530880), gcSafePoint)
-		gcSafePoint, err = provider.LoadGCSafePoint(1111)
+		gcSafePoint, err = provider.LoadGCSafePoint(t.Context(), 1111)
 		re.NoError(err)
 		re.Equal(uint64(456139133457530881), gcSafePoint)
-		txnSafePoint, err := provider.LoadTxnSafePoint(constant.NullKeyspaceID)
+		txnSafePoint, err := provider.LoadTxnSafePoint(t.Context(), constant.NullKeyspaceID)
 		re.NoError(err)
 		re.Equal(uint64(456139133457530882), txnSafePoint)
-		txnSafePoint, err = provider.LoadTxnSafePoint(2222)
+		txnSafePoint, err = provider.LoadTxnSafePoint(t.Context(), 2222)
 		re.NoError(err)
 		re.Equal(uint64(456139133457530883), txnSafePoint)
-		gcBarrier, err := provider.LoadGCBarrier(constant.NullKeyspaceID, "gc_worker")
+		gcBarrier, err := provider.LoadGCBarrier(t.Context(), constant.NullKeyspaceID, "gc_worker")
 		re.NoError(err)
 		re.Equal(NewGCBarrier("gc_worker", 456139133457530884, nil), gcBarrier)
-		gcBarrier, err = provider.LoadGCBarrier(constant.NullKeyspaceID, "svc1")
+		gcBarrier, err = provider.LoadGCBarrier(t.Context(), constant.NullKeyspaceID, "svc1")
 		re.NoError(err)
 		expirationTime := time.Unix(1740127928, 0)
 		re.Equal(NewGCBarrier("svc1", 456139133457530885, &expirationTime), gcBarrier)
-		gcBarrier, err = provider.LoadGCBarrier(3333, "svc2")
+		gcBarrier, err = provider.LoadGCBarrier(t.Context(), 3333, "svc2")
 		re.NoError(err)
 		re.Equal(NewGCBarrier("svc2", 456139133457530886, &expirationTime), gcBarrier)
 
-		key, minStartTS, err := provider.CompatibleLoadTiDBMinStartTS(constant.NullKeyspaceID)
+		key, minStartTS, err := provider.CompatibleLoadTiDBMinStartTS(t.Context(), constant.NullKeyspaceID)
 		re.NoError(err)
 		re.Equal("instance1", key)
 		re.Equal(uint64(456139133457530887), minStartTS)
-		key, minStartTS, err = provider.CompatibleLoadTiDBMinStartTS(4444)
+		key, minStartTS, err = provider.CompatibleLoadTiDBMinStartTS(t.Context(), 4444)
 		re.NoError(err)
 		re.Equal("instance2", key)
 		re.Equal(uint64(456139133457530888), minStartTS)
 
-		keys, ssps, err := provider.CompatibleLoadAllServiceGCSafePoints(constant.NullKeyspaceID)
+		keys, ssps, err := provider.CompatibleLoadAllServiceGCSafePoints(t.Context(), constant.NullKeyspaceID)
 		re.NoError(err)
 		re.Equal([]string{
 			"/pd/0/gc/safe_point/service/gc_worker",
