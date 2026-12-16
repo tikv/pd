@@ -99,16 +99,19 @@ func (conf *evictStoppingStoreSchedulerConfig) setStoreAndPersist(id uint64) err
 	})
 }
 
-func (conf *evictStoppingStoreSchedulerConfig) clearEvictedAndPersist() (oldID uint64, err error) {
-	oldID = conf.evictStore()
+func (conf *evictStoppingStoreSchedulerConfig) clearEvictedAndPersist(final bool) (uint64, error) {
 	conf.Lock()
 	defer conf.Unlock()
-	if oldID > 0 {
-		err = conf.persistLocked(func() {
-			conf.EvictedStores = []uint64{}
-		})
+	if len(conf.EvictedStores) == 0 || conf.EvictedStores[0] == 0 {
+		return 0, nil
 	}
-	return
+	oldStores := conf.EvictedStores
+	conf.EvictedStores = []uint64{}
+	err := conf.save()
+	if err != nil && !final {
+		conf.EvictedStores = oldStores
+	}
+	return oldStores[0], err
 }
 
 type evictStoppingStoreHandler struct {
@@ -220,7 +223,7 @@ func (s *evictStoppingStoreScheduler) PrepareConfig(cluster sche.SchedulerCluste
 
 // CleanConfig implements the Scheduler interface.
 func (s *evictStoppingStoreScheduler) CleanConfig(cluster sche.SchedulerCluster) {
-	s.cleanupEvictLeader(cluster)
+	s.cleanupEvictLeader(cluster, true)
 }
 
 func (s *evictStoppingStoreScheduler) prepareEvictLeader(cluster sche.SchedulerCluster, storeID uint64) error {
@@ -238,10 +241,13 @@ func (s *evictStoppingStoreScheduler) prepareEvictLeader(cluster sche.SchedulerC
 	return nil
 }
 
-func (s *evictStoppingStoreScheduler) cleanupEvictLeader(cluster sche.SchedulerCluster) {
-	evictStoppingStore, err := s.conf.clearEvictedAndPersist()
+func (s *evictStoppingStoreScheduler) cleanupEvictLeader(cluster sche.SchedulerCluster, final bool) {
+	evictStoppingStore, err := s.conf.clearEvictedAndPersist(final)
 	if err != nil {
-		log.Warn("evict-stopping-store-scheduler persist config failed", zap.Uint64("store-id", evictStoppingStore))
+		log.Warn("evict-stopping-store-scheduler persist config failed", zap.Uint64("store-id", evictStoppingStore), zap.Error(err))
+		if !final {
+			return
+		}
 	}
 	if evictStoppingStore == 0 {
 		return
@@ -259,19 +265,8 @@ func (s *evictStoppingStoreScheduler) cleanupEvictLeader(cluster sche.SchedulerC
 	}
 }
 
-func (s *evictStoppingStoreScheduler) schedulerEvictLeader(cluster sche.SchedulerCluster) []*operator.Operator {
-	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf)
-}
-
 // IsScheduleAllowed implements the Scheduler interface.
-func (s *evictStoppingStoreScheduler) IsScheduleAllowed(cluster sche.SchedulerCluster) bool {
-	if s.conf.evictStore() != 0 {
-		allowed := s.OpController.OperatorCount(operator.OpLeader) < cluster.GetSchedulerConfig().GetLeaderScheduleLimit()
-		if !allowed {
-			operator.IncOperatorLimitCounter(s.GetType(), operator.OpLeader)
-		}
-		return allowed
-	}
+func (*evictStoppingStoreScheduler) IsScheduleAllowed(sche.SchedulerCluster) bool {
 	return true
 }
 
@@ -279,7 +274,14 @@ func (s *evictStoppingStoreScheduler) IsScheduleAllowed(cluster sche.SchedulerCl
 func (s *evictStoppingStoreScheduler) Schedule(cluster sche.SchedulerCluster, _ bool) ([]*operator.Operator, []plan.Plan) {
 	evictStoppingStoreCounter.Inc()
 	s.scheduleStoppingStore(cluster)
-	return s.schedulerEvictLeader(cluster), nil
+	if s.conf.evictStore() == 0 {
+		return nil, nil
+	}
+	if s.OpController.OperatorCount(operator.OpLeader) >= cluster.GetSchedulerConfig().GetLeaderScheduleLimit() {
+		operator.IncOperatorLimitCounter(s.GetType(), operator.OpLeader)
+		return nil, nil
+	}
+	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf, maxScheduleRetries), nil
 }
 
 func (s *evictStoppingStoreScheduler) scheduleStoppingStore(cluster sche.SchedulerCluster) {
@@ -288,14 +290,14 @@ func (s *evictStoppingStoreScheduler) scheduleStoppingStore(cluster sche.Schedul
 		if store == nil || store.IsRemoved() {
 			// Previous stopping store had been removed, remove the scheduler and check next time.
 			log.Info("stopping store has been removed", zap.Uint64("store-id", s.conf.evictStore()))
-			s.cleanupEvictLeader(cluster)
+			s.cleanupEvictLeader(cluster, false)
 			return
 		}
 
 		// recover stopping store if it's no longer in stopping state.
 		if !store.IsStopping() {
 			log.Info("stopping store has been recovered", zap.Uint64("store-id", store.GetID()))
-			s.cleanupEvictLeader(cluster)
+			s.cleanupEvictLeader(cluster, false)
 			return
 		}
 		return

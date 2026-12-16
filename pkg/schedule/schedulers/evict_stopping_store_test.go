@@ -25,6 +25,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
+	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
@@ -113,13 +114,39 @@ func (suite *evictStoppingStoreTestSuite) TestEvictStoppingStoreRecovery() {
 	})
 	suite.tc.PutStore(newStoreInfo)
 
-	// Should not generate evict leader operator after recovery
-	ops, _ = suite.es.Schedule(suite.tc, false)
+	es, tc := suite.es.(*evictStoppingStoreScheduler), suite.tc
+	target := &filter.StoreStateFilter{TransferLeader: true}
+	check := func(id uint64) {
+		re.Equal(id, es.conf.evictStore())
+		re.Equal(id != 0, tc.GetStore(1).EvictedAsStoppingStore())
+		re.Equal(id == 0, target.Target(tc.GetSchedulerConfig(), tc.GetStore(1)).IsOK())
+	}
+	tc.SetLeaderScheduleLimit(0)
+	failEvictionPersist(suite.T(), "1*return(true)")
+	for _, id := range []uint64{1, 0} {
+		ops, _ = suite.es.Schedule(suite.tc, false)
+		re.Empty(ops)
+		check(id)
+	}
+	re.True(tc.GetStore(1).AllowLeaderTransferIn())
+	tc.SetLeaderScheduleLimit(4)
+	ops, _ = es.Schedule(tc, false)
 	re.Empty(ops)
 
-	// Balance leader scheduler should work normally
+	// Balance leader scheduler should work normally.
+	tc.SetLeaderScheduleLimit(1)
 	ops, _ = suite.bs.Schedule(suite.tc, false)
 	re.NotEmpty(ops)
+
+	tc.SetLeaderScheduleLimit(0)
+	tc.PutStore(tc.GetStore(1).Clone(func(store *core.StoreInfo) { store.GetStoreStats().IsStopping = true }))
+	ops, _ = es.Schedule(tc, false)
+	re.Empty(ops)
+	check(1)
+	failEvictionPersist(suite.T(), "return(true)")
+	es.CleanConfig(tc)
+	es.CleanConfig(tc)
+	check(0)
 }
 
 func (suite *evictStoppingStoreTestSuite) TestRemovedStoppingStore() {
@@ -205,7 +232,7 @@ func (suite *evictStoppingStoreTestSuite) TestEvictionCleanupDoesNotRepublishAft
 				deleteRecord:     state == "deleted",
 			}
 
-			es.cleanupEvictLeader(racingCluster)
+			es.cleanupEvictLeader(racingCluster, false)
 
 			re.True(racingCluster.buried)
 			re.Zero(promtestutil.CollectAndCount(gauge))

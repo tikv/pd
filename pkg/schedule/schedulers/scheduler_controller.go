@@ -683,12 +683,10 @@ retry:
 		if diagnosable {
 			s.diagnosticRecorder.SetResultFromPlans(ops, plans)
 		}
-		if len(ops) == 0 {
-			continue
+		if len(ops) > 0 {
+			// If we have schedule, reset interval to the minimal interval.
+			s.nextInterval = s.GetMinInterval()
 		}
-
-		// If we have schedule, reset interval to the minimal interval.
-		s.nextInterval = s.GetMinInterval()
 		for i := 0; i < len(ops); i++ {
 			region := s.cluster.GetRegion(ops[i].RegionID())
 			if region == nil {
@@ -708,6 +706,11 @@ retry:
 			}
 		}
 		if len(ops) == 0 {
+			switch s.GetType() {
+			case types.EvictSlowStoreScheduler, types.EvictStoppingStoreScheduler, types.EvictSlowTrendScheduler:
+				// These schedulers already processed their store state in this tick.
+				break retry
+			}
 			continue
 		}
 		return ops

@@ -337,7 +337,7 @@ func (s *evictLeaderScheduler) IsScheduleAllowed(cluster sche.SchedulerCluster) 
 // Schedule implements the Scheduler interface.
 func (s *evictLeaderScheduler) Schedule(cluster sche.SchedulerCluster, _ bool) ([]*operator.Operator, []plan.Plan) {
 	evictLeaderCounter.Inc()
-	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf), nil
+	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf, 1), nil
 }
 
 func uniqueAppendOperator(dst []*operator.Operator, src ...*operator.Operator) []*operator.Operator {
@@ -361,12 +361,15 @@ type evictLeaderStoresConf interface {
 	getBatch() int
 }
 
-func scheduleEvictLeaderBatch(name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf) []*operator.Operator {
+func scheduleEvictLeaderBatch(name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf, maxAttempts int) []*operator.Operator {
 	var ops []*operator.Operator
 	batchSize := conf.getBatch()
 	for range batchSize {
 		once := scheduleEvictLeaderOnce(name, cluster, conf)
-		// no more regions
+		// Retry empty samples only before the batch has any operators.
+		for attempt := 1; len(once) == 0 && len(ops) == 0 && attempt < maxAttempts; attempt++ {
+			once = scheduleEvictLeaderOnce(name, cluster, conf)
+		}
 		if len(once) == 0 {
 			break
 		}
@@ -380,6 +383,14 @@ func scheduleEvictLeaderBatch(name string, cluster sche.SchedulerCluster, conf e
 }
 
 func scheduleEvictLeaderOnce(name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf) []*operator.Operator {
+	manual := name == types.EvictLeaderScheduler.String()
+	healthyFilters := []filter.RegionFilter{filter.NewRegionPendingFilter(), filter.NewRegionDownFilter()}
+	var regionFilters []filter.RegionFilter
+	if !manual {
+		labelFilter := filter.NewRegionLabelFilter(cluster.GetRegionLabeler())
+		healthyFilters = []filter.RegionFilter{labelFilter, healthyFilters[0], healthyFilters[1]}
+		regionFilters = []filter.RegionFilter{labelFilter}
+	}
 	stores := conf.getStores()
 	ops := make([]*operator.Operator, 0, len(stores))
 	for _, storeID := range stores {
@@ -388,14 +399,20 @@ func scheduleEvictLeaderOnce(name string, cluster sche.SchedulerCluster, conf ev
 			continue
 		}
 		var filters []filter.Filter
-		pendingFilter := filter.NewRegionPendingFilter()
-		downFilter := filter.NewRegionDownFilter()
-		region := filter.SelectOneRegion(cluster.RandLeaderRegions(storeID, ranges), nil, pendingFilter, downFilter)
+		sampled := cluster.RandLeaderRegions(storeID, ranges)
+		region := filter.SelectOneRegion(sampled, nil, healthyFilters...)
 		if region == nil {
-			// try to pick unhealthy region
-			region = filter.SelectOneRegion(cluster.RandLeaderRegions(storeID, ranges), nil)
+			// Automatic eviction already retries empty passes within its sampling budget.
+			if manual {
+				sampled = cluster.RandLeaderRegions(storeID, ranges)
+			}
+			region = filter.SelectOneRegion(sampled, nil, regionFilters...)
 			if region == nil {
-				evictLeaderNoLeaderCounter.Inc()
+				if len(sampled) == 0 {
+					evictLeaderNoLeaderCounter.Inc()
+				} else if !manual {
+					denySchedulersByLabelerCounter.Inc()
+				}
 				continue
 			}
 			evictLeaderPickUnhealthyCounter.Inc()
