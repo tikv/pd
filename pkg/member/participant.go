@@ -232,20 +232,9 @@ func (p *Participant) CheckPrimary() (*Primary, bool) {
 		return nil, false
 	}
 
-	if p.isSamePrimary(primary) {
-		// oh, we are already the primary, which indicates we may meet something wrong
-		// in previous Campaign. We should delete the leadership and campaign again.
-		log.Warn("the primary has not changed, delete and campaign again", zap.Stringer("old-primary", primary))
-		// Delete the primary itself and let others start a new election again.
-		if err = p.leadership.DeleteLeaderKeyByRevision(revision); err != nil {
-			log.Error("deleting the primary key meets error", errs.ZapError(err))
-			time.Sleep(200 * time.Millisecond)
-			return nil, true
-		}
-		// Return nil and false to make sure the campaign will start immediately.
-		return nil, false
-	}
-
+	// Participant IDs can be reused by a restarted process at the same address.
+	// Matching our ID does not prove that we own this primary's lease. Watch it
+	// until the owner resigns or its lease expires, just like any other primary.
 	return &Primary{
 		wrapper:     p,
 		participant: primary,
@@ -271,11 +260,6 @@ func (p *Participant) WatchLeader(ctx context.Context, primary participant, revi
 func (p *Participant) Resign() {
 	p.unsetPrimary()
 	p.leadership.Reset()
-}
-
-// isSamePrimary checks whether a server is the primary itself.
-func (p *Participant) isSamePrimary(primary participant) bool {
-	return primary.GetId() == p.ID()
 }
 
 func (p *Participant) campaignCheck() bool {
