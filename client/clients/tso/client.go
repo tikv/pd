@@ -550,8 +550,13 @@ func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
 		return !ok
 	})
 	// Update the missing one.
-	var attempts, failures int
-	var lastFailedURL, lastForwardedTo string
+	type endpointError struct {
+		Addr        string `json:"addr"`
+		ForwardedTo string `json:"forwarded-to"`
+		Error       string `json:"error"`
+	}
+	var attempts int
+	var endpointErrors []endpointError
 	var lastErr error
 	for addr, tsoStreamBuilder := range tsoStreamBuilders {
 		if c.conCtxMgr.Exist(addr) {
@@ -578,19 +583,25 @@ func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
 			}
 			continue
 		}
-		failures++
-		lastFailedURL, lastForwardedTo, lastErr = addr, forwardedTo, err
+		endpointErrors = append(endpointErrors, endpointError{
+			Addr:        addr,
+			ForwardedTo: forwardedTo,
+			Error:       err.Error(),
+		})
+		lastErr = err
 		cancel()
 	}
-	if failures > 0 {
+	if len(endpointErrors) > 0 {
+		lastFailure := endpointErrors[len(endpointErrors)-1]
 		log.Error("[tso] create the tso stream failed",
-			zap.String("addr", lastFailedURL),
+			zap.String("addr", lastFailure.Addr),
 			zap.String("leader-url", leaderAddr),
-			zap.String("forwarded-to", lastForwardedTo),
+			zap.String("forwarded-to", lastFailure.ForwardedTo),
 			zap.Int("attempts", attempts),
-			zap.Int("failures", failures),
+			zap.Int("failures", len(endpointErrors)),
 			zap.Duration("elapsed", time.Since(start)),
-			zap.Error(lastErr))
+			zap.Error(lastErr),
+			zap.Any("endpoint-errors", endpointErrors))
 	}
 	return nil
 }
