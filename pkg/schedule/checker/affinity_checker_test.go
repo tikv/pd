@@ -454,6 +454,9 @@ func TestAffinityAvailabilityCheck(t *testing.T) {
 }
 
 func TestAffinityMergeCheck(t *testing.T) {
+	withIA := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.SetApproximateIAKvSize(1))
+	}
 	down := func(r *core.RegionInfo) *core.RegionInfo {
 		return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2)}}))
 	}
@@ -470,10 +473,11 @@ func TestAffinityMergeCheck(t *testing.T) {
 		size, neighborSize                                     int64
 		affinityMax                                            int
 		configure                                              func(*testing.T, *mockcluster.Cluster)
-		source, neighbor                                       func(*core.RegionInfo) *core.RegionInfo
+		source, neighbor, previous                             func(*core.RegionInfo) *core.RegionInfo
 		noNeighbor, differentGroups, bothDirections, fromCheck bool
 		rejections                                             prometheus.Counter
 		wantMove, wantMerge                                    bool
+		wantTarget                                             uint64
 	}{
 		{name: "same group", wantMerge: true},
 		{name: "through checker", fromCheck: true, size: 5, neighborSize: 5, wantMerge: true},
@@ -495,7 +499,13 @@ func TestAffinityMergeCheck(t *testing.T) {
 		{name: "source not aligned", source: otherLeader, fromCheck: true, size: 5, neighborSize: 5, wantMove: true},
 		{name: "unhealthy source", source: down, fromCheck: true, size: 5, neighborSize: 5, rejections: affinityCheckerUnhealthyRegionCounter},
 		{name: "unhealthy neighbor", neighbor: down},
-		{name: "both directions", bothDirections: true, wantMerge: true},
+		{name: "IA source with non-IA neighbor", source: withIA},
+		{name: "non-IA source with IA neighbor", neighbor: withIA},
+		{name: "IA source with IA neighbor", source: withIA, neighbor: withIA, wantMerge: true},
+		{name: "both directions", bothDirections: true, wantMerge: true, wantTarget: 3},
+		{name: "skip smaller IA neighbor", bothDirections: true, previous: withIA, wantMerge: true, wantTarget: 2},
+		{name: "both neighbors have incompatible IA data", bothDirections: true, neighbor: withIA, previous: withIA},
+		{name: "both neighbors have matching IA data", bothDirections: true, source: withIA, neighbor: withIA, previous: withIA, wantMerge: true, wantTarget: 3},
 		{name: "peer store mismatch", neighbor: extraLearner, rejections: affinityMergeCheckerAdjAbnormalPeerStoreCounter},
 		{name: "abnormal replica", neighbor: extraLearner, rejections: affinityMergeCheckerAdjAbnormalReplicaCounter,
 			configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
@@ -538,7 +548,7 @@ func TestAffinityMergeCheck(t *testing.T) {
 				put(2, "b", "c", tt.neighborSize, tt.neighbor)
 			}
 			if tt.bothDirections {
-				put(3, "0", "a", 5, nil)
+				put(3, "0", "a", 5, tt.previous)
 			}
 
 			manager := cluster.GetAffinityManager()
@@ -572,14 +582,16 @@ func TestAffinityMergeCheck(t *testing.T) {
 				return
 			}
 			re.Len(ops, 2)
+			if tt.wantTarget != 0 {
+				re.Equal(tt.wantTarget, ops[0].GetRelatedMergeRegion())
+			}
 			re.Contains(ops[0].Desc(), "merge")
 			re.Zero(ops[0].Kind() & operator.OpMerge)
 			for _, op := range ops {
 				re.Equal(operator.OpAffinity, op.Kind()&operator.OpAffinity)
 				re.Equal(operator.OpAffinity, op.SchedulerKind())
 			}
-			switch tt.name {
-			case "same group":
+			if tt.name == "same group" {
 				// The source can hold a stale target while its neighbor has already aligned.
 				_, err := manager.UpdateAffinityGroupPeers("test_group", 2, []uint64{1, 2, 3})
 				re.NoError(err)
@@ -588,8 +600,6 @@ func TestAffinityMergeCheck(t *testing.T) {
 				_, aligned := manager.GetRegionAffinityGroupState(neighbor)
 				re.True(aligned)
 				re.Empty(checker.mergeCheck(source, state))
-			case "both directions":
-				re.Equal(uint64(3), ops[0].GetRelatedMergeRegion())
 			}
 		})
 	}

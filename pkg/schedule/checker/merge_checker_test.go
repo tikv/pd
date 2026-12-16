@@ -29,6 +29,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
@@ -939,4 +940,32 @@ func newRegionInfoWithBytes(id uint64, startKey, endKey []byte) *core.RegionInfo
 		},
 		peer,
 	)
+}
+
+func (suite *mergeCheckerTestSuite) TestMergeIAData() {
+	re := suite.Require()
+	suite.cluster.SetSplitMergeInterval(0)
+	for _, sourceIA := range []uint64{0, 1, 1024 * 1024} {
+		for _, targetIA := range []uint64{0, 1, 1024 * 1024} {
+			source := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+				Region: suite.regions[2].GetMeta(), Leader: suite.regions[2].GetLeader(),
+				ApproximateSize: 1, ApproximateKeys: 1, ApproximateIaKvSize: sourceIA,
+			}, 1)
+			target := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+				Region: suite.regions[1].GetMeta(), Leader: suite.regions[1].GetLeader(),
+				ApproximateSize: 10 * 1024 * 1024, ApproximateKeys: 10, ApproximateIaKvSize: targetIA,
+			}, 1)
+			suite.cluster.PutRegion(source)
+			suite.cluster.PutRegion(target)
+			allowed := (sourceIA > 0) == (targetIA > 0)
+			re.Equal(allowed, AllowMerge(suite.cluster, source, target))
+			re.Equal(allowed, AllowMerge(suite.cluster, target, source))
+			ops := suite.mc.Check(source)
+			if allowed {
+				re.Len(ops, 2)
+			} else {
+				re.Empty(ops)
+			}
+		}
+	}
 }

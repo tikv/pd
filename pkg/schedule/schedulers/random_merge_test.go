@@ -19,9 +19,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/versioninfo"
 )
 
@@ -60,4 +62,25 @@ func checkRandomMergeSchedule(re *require.Assertions, enablePlacementRules bool)
 
 	oc.AddWaitingOperator(ops...)
 	re.False(mb.IsScheduleAllowed(tc))
+}
+
+func TestRandomMergeIAData(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest(true)
+	defer cancel()
+	tc.SetEnablePlacementRules(false)
+	tc.SetMaxReplicasWithLabel(false, 1)
+	tc.SetEnableOneWayMerge(true)
+	tc.AddRegionStore(1, 2)
+	tc.AddLeaderRegionWithRange(1, "a", "b", 1)
+	tc.AddLeaderRegionWithRange(2, "b", "c", 1)
+	scheduler, err := CreateScheduler(types.RandomMergeScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.RandomMergeScheduler, []string{"", ""}))
+	re.NoError(err)
+	scheduler.(*randomMergeScheduler).conf.Ranges = []keyutil.KeyRange{{StartKey: []byte("a"), EndKey: []byte("b")}}
+	tc.PutRegion(tc.GetRegion(1).Clone(core.SetApproximateIAKvSize(1)))
+	ops, _ := scheduler.Schedule(tc, false)
+	re.Empty(ops)
+	tc.PutRegion(tc.GetRegion(2).Clone(core.SetApproximateIAKvSize(1)))
+	ops, _ = scheduler.Schedule(tc, false)
+	re.Len(ops, 2)
 }
