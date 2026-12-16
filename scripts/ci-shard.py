@@ -220,15 +220,24 @@ class NativeJSONCapture:
             "test_exit": self.test_exit, "bytes": self.file_size,
             "error": self.error or ("interrupted by signal " + str(self.interrupted) if self.interrupted else None),
         }
+        destination = Path(self.directory) / (self.module + ".status.json")
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as output:
                 temporary = output.name
                 json.dump(status, output)
                 output.write("\n")
-            os.replace(temporary, Path(self.directory) / (self.module + ".status.json"))
+            os.replace(temporary, destination)
         except OSError as error:
-            self.fail("status write failed: " + str(error))
+            message = "status write failed: " + str(error)
+            # A failed update must not leave an earlier complete snapshot trusted.
+            try:
+                destination.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as invalidation_error:
+                message += "; status invalidation failed: " + str(invalidation_error)
+            self.fail(message)
         finally:
             if temporary:
                 try:

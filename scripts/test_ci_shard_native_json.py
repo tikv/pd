@@ -14,6 +14,7 @@
 
 """Actual native artifact API; stdlib only, no PD tests or failpoints."""
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -672,12 +673,14 @@ time.sleep(10)
             finally:
                 signal.signal(signal.SIGINT, original)
 
-    def test_finalization_signals_keep_child_exit_timings_and_incomplete_status(self):
+    def test_finalization_signals_keep_child_exit_timings_and_fail_closed_status(self):
         original_stat, original_dump, original_replace = Path.stat, json.dump, os.replace
-        original_signal = signal.signal
-        for phase in ("stat", "serialize", "replace", "after-replace", "handoff"):
+        original_signal, original_temporary = signal.signal, tempfile.NamedTemporaryFile
+        cases = [(phase, None) for phase in ("stat", "serialize", "replace", "after-replace", "handoff")]
+        cases.extend(("serialize", failure) for failure in ("create", "serialize", "replace"))
+        for phase, failure in cases:
             for signum in (signal.SIGINT, signal.SIGTERM):
-                with self.subTest(phase=phase, signal=signum), tempfile.TemporaryDirectory() as directory:
+                with self.subTest(phase=phase, signal=signum, repair_failure=failure), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     for name in ("client", "tools", "fake-bin"):
                         (root / name).mkdir()
@@ -693,7 +696,15 @@ for event in [{'Action':'pass','Package':package,'Test':'TestPass','Elapsed':2},
                     def unhandled(number, frame):
                         raise AssertionError("cancellation handler ended before capture finalization")
                     signal.signal(signum, unhandled)
-                    triggered = []
+                    triggered, repairing, previous_status, previous_raw = [], [], [], []
+                    def temporary(*args, **kwargs):
+                        if failure and triggered and signal.getsignal(signum) is unhandled:
+                            repairing.append(True)
+                            previous_status.append(json.loads((root / "capture/client.status.json").read_text()))
+                            previous_raw.append((root / "capture/client.jsonl").read_bytes())
+                            if failure == "create":
+                                raise OSError(errno.ENOSPC, "injected reconciliation create failure")
+                        return original_temporary(*args, **kwargs)
                     def interrupt():
                         if not triggered:
                             triggered.append(True)
@@ -703,10 +714,14 @@ for event in [{'Action':'pass','Package':package,'Test':'TestPass','Elapsed':2},
                             interrupt()
                         return original_stat(path, *args, **kwargs)
                     def dump(value, stream, *args, **kwargs):
+                        if repairing and failure == "serialize":
+                            raise OSError(errno.ENOSPC, "injected reconciliation serialization failure")
                         if phase == "serialize" and value.get("module") == "client" and value.get("test_exit") == 0:
                             interrupt()
                         return original_dump(value, stream, *args, **kwargs)
                     def replace(source, destination):
+                        if repairing and failure == "replace":
+                            raise OSError(errno.ENOSPC, "injected reconciliation replacement failure")
                         if phase in ("replace", "after-replace") and Path(destination).name == "client.status.json" and json.loads(Path(source).read_text()).get("test_exit") == 0:
                             if phase == "replace":
                                 interrupt()
@@ -721,19 +736,43 @@ for event in [{'Action':'pass','Package':package,'Test':'TestPass','Elapsed':2},
                         return original_signal(number, handler)
                     environment = {"PATH": str(root / "fake-bin") + os.pathsep + os.environ["PATH"], "PD_NATIVE_JSON_DIR": str(root / "capture")}
                     try:
-                        with patch.dict(os.environ, environment), patch.object(Path, "stat", stat), patch.object(SHARD.json, "dump", dump), patch.object(SHARD.os, "replace", replace), patch.object(SHARD.signal, "signal", install), contextlib.redirect_stdout(io.StringIO()):
+                        with patch.dict(os.environ, environment), patch.object(Path, "stat", stat), patch.object(SHARD.json, "dump", dump), patch.object(SHARD.os, "replace", replace), patch.object(SHARD.signal, "signal", install), patch.object(SHARD.tempfile, "NamedTemporaryFile", temporary), contextlib.redirect_stdout(io.StringIO()):
                             code = SHARD.run_shard(root, [SHARD.Package("client", "a", 4, 4), SHARD.Package("tools", "a", 1, 1)], None, 1)
                         self.assertEqual(triggered, [True])
                         self.assertEqual(code, 128 + signum)
-                        status = json.loads((root / "capture/client.status.json").read_text())
-                        self.assertEqual((status["state"], status["test_exit"]), ("incomplete", 0))
-                        self.assertEqual(status["bytes"], (root / "capture/client.jsonl").stat().st_size)
-                        self.assertIn("signal " + str(signum), status["error"])
+                        status_path = root / "capture/client.status.json"
+                        if failure:
+                            self.assertEqual(repairing, [True])
+                            self.assertEqual((previous_status[0]["state"], previous_status[0]["test_exit"]), ("complete", 0))
+                            self.assertFalse(status_path.exists(), "failed reconciliation retained a trusted complete sidecar")
+                            self.assertEqual((root / "capture/client.jsonl").read_bytes(), previous_raw[0])
+                            self.assertEqual(sorted(path.name for path in (root / "capture").iterdir()), ["client.jsonl"])
+                        else:
+                            status = json.loads(status_path.read_text())
+                            self.assertEqual((status["state"], status["test_exit"]), ("incomplete", 0))
+                            self.assertEqual(status["bytes"], (root / "capture/client.jsonl").stat().st_size)
+                            self.assertIn("signal " + str(signum), status["error"])
                         self.assertEqual(list(SHARD.successful_test_timings(root / "junitfile")), [(2, "github.com/tikv/pd/client/a", "TestPass")])
                         self.assertFalse((root / "tools.ran").exists())
                         self.assertIs(signal.getsignal(signum), unhandled)
                     finally:
                         signal.signal(signum, previous)
+
+    def test_status_write_errors_do_not_raise_when_invalidation_also_fails(self):
+        for blocked in (False, True):
+            with self.subTest(invalidation_blocked=blocked), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": directory}), contextlib.ExitStack() as cleanup:
+                capture = SHARD.NativeJSONCapture("client")
+                capture.test_exit = 7
+                cleanup.enter_context(patch.object(SHARD.tempfile, "NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "injected status write failure")))
+                if blocked:
+                    cleanup.enter_context(patch.object(Path, "unlink", side_effect=PermissionError(errno.EACCES, "injected invalidation failure")))
+                warning = cleanup.enter_context(patch.object(SHARD.os, "write"))
+                capture.status()
+                self.assertEqual(capture.test_exit, 7)
+                self.assertFalse((Path(directory) / "client.status.json").exists())
+                self.assertIn("status write failed", capture.error)
+                self.assertEqual("status invalidation failed" in capture.error, blocked)
+                warning.assert_called_once_with(2, ("WARNING: incomplete native Go JSON: " + capture.error + "\n").encode("utf-8"))
 
     def test_pending_signal_and_launch_failure_stay_incomplete(self):
         original = signal.getsignal(signal.SIGTERM)
