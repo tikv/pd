@@ -173,12 +173,10 @@ func (m *Manager) initGroupLocked(group *Group) {
 		return
 	}
 	groupInfo := &runtimeGroupInfo{
-		Group: Group{
-			ID:              group.ID,
-			CreateTimestamp: group.CreateTimestamp,
-			LeaderStoreID:   group.LeaderStoreID,
-			VoterStoreIDs:   slices.Clone(group.VoterStoreIDs),
-		},
+		ID:              group.ID,
+		CreateTimestamp: group.CreateTimestamp,
+		LeaderStoreID:   group.LeaderStoreID,
+		VoterStoreIDs:   slices.Clone(group.VoterStoreIDs),
 		AffinityVer:         1,
 		AffinityRegionCount: 0,
 		Regions:             make(map[uint64]regionCache),
