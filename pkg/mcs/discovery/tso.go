@@ -36,7 +36,7 @@ import (
 // It updates the supplied balancer so readers and group allocation share one address set.
 type TSOServiceDiscovery struct {
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	wg     *sync.WaitGroup
 	nodes  balancer.Balancer[string]
 	// Only the watcher accesses this mapping from registry keys to addresses.
 	serviceRegistryMap map[string]string
@@ -44,10 +44,14 @@ type TSOServiceDiscovery struct {
 
 // NewTSOServiceDiscovery starts watching TSO registrations using the supplied balancer.
 // The balancer must be non-nil. A nil client leaves it available without starting a watcher.
+// It returns before the initial registration load completes. GetTSOServiceAddrs and
+// HasTSOService read the asynchronously populated cache, so an initial empty result
+// does not confirm that no TSO services are registered.
 func NewTSOServiceDiscovery(ctx context.Context, client *clientv3.Client, nodes balancer.Balancer[string]) *TSOServiceDiscovery {
 	ctx, cancel := context.WithCancel(ctx)
 	d := &TSOServiceDiscovery{
 		cancel:             cancel,
+		wg:                 &sync.WaitGroup{},
 		nodes:              nodes,
 		serviceRegistryMap: make(map[string]string),
 	}
@@ -103,7 +107,7 @@ func (d *TSOServiceDiscovery) newWatcher(ctx context.Context, client *clientv3.C
 
 	watcher := etcdutil.NewLoopWatcher(
 		ctx,
-		&d.wg,
+		d.wg,
 		client,
 		"tso-nodes-watcher",
 		keypath.ServicePath(constant.TSOServiceName),
