@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -155,7 +156,7 @@ func TestSample(t *testing.T) {
 	require.ErrorContains(t, run(root, []string{"-run", "^Missing$"}, io.Discard, nil), "matched 0 tests")
 	require.FileExists(t, filepath.Join(root, ".git", "pd-failpoint.lock"))
 	for _, chdir := range [][]string{{"-C", "submodule"}, {"--C=" + caller}} {
-		args := append(chdir, ".", "-run", "^TestSample$/^Inner$")
+		args := slices.Concat(chdir, []string{".", "-run", "^TestSample$/^Inner$"})
 		require.Contains(t, fixtureCommand(t, root, wrapper, args...), "=== RUN   TestSample/Inner")
 	}
 	fixtureFile(t, filepath.Join(caller, "empty", "empty.go"), "package empty\nfunc unused() {}\n", 0o600)
