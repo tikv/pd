@@ -34,11 +34,6 @@ import (
 
 const embeddedTSONamePrefix = "pd/embedded-tso/"
 
-// IsTSOFallbackEnabled reports whether independent TSO may fall back to PD.
-func (s *Server) IsTSOFallbackEnabled() bool {
-	return s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled()
-}
-
 // Embedded TSO participates in the independent service's election in every PD mode.
 // Discovery determines preference; only the shared primary lease grants the
 // right to initialize a window and issue timestamps.
@@ -88,7 +83,7 @@ func (s *Server) isTSOServiceIndependent(primary *servicePrimary) bool {
 	if primary != nil {
 		return !primary.embedded
 	}
-	dynamic := s.IsTSOFallbackEnabled()
+	dynamic := s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled()
 	return (s.isKeyspaceGroupEnabled && !dynamic) || (dynamic && s.getTSOServiceDiscovery().HasTSOService())
 }
 

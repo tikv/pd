@@ -1008,6 +1008,52 @@ func TestTSORegistrationWaitsForStartup(t *testing.T) {
 	re.Positive(tsoutil.CompareTimestamp(&after, &before))
 }
 
+func TestMonolithicRestartPreservesSingleTSOIssuer(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1)
+	re.NoError(err)
+	defer tc.Destroy()
+	re.NoError(tc.RunInitialServers())
+	pdServer := tc.GetServer(tc.WaitLeader())
+	re.NoError(pdServer.BootstrapCluster())
+	tsoCluster, err := tests.NewTestTSOCluster(ctx, 1, pdServer.GetAddr())
+	re.NoError(err)
+	defer tsoCluster.Destroy()
+	tsoCluster.WaitForDefaultPrimaryServing(re)
+
+	// An explicit mode change does not authorize PD to issue timestamps while
+	// the independent TSO still owns the shared primary lease.
+	pdServer, err = restartPDForServiceMode(ctx, tc, pdServer, nil)
+	re.NoError(err)
+	re.False(pdServer.GetServer().GetMicroserviceConfig().IsTSODynamicSwitchingEnabled())
+	primary := tsoCluster.WaitForDefaultPrimaryServing(re)
+	independent, err := primary.GetTSOAllocator(0)
+	re.NoError(err)
+	embedded := pdServer.GetServer().GetTSOAllocator()
+	client := pdServer.GetServer().GetClient()
+	_, err = client.Delete(ctx, keypath.RegistryPath(mcs.TSOServiceName, primary.GetAddr()))
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		return embedded.GetMember().(*member.Participant).GetPrimaryID() == independent.GetMember().ID()
+	})
+	var before pdpb.Timestamp
+	for range 10 {
+		before, err = independent.GenerateTSO(ctx, 1)
+		re.NoError(err)
+		_, err = embedded.GenerateTSO(ctx, 1)
+		re.Error(err, "PD must not issue while independent TSO owns the primary")
+	}
+
+	tsoCluster.Destroy()
+	testutil.Eventually(re, embedded.GetMember().IsServing)
+	_, err = independent.GenerateTSO(ctx, 1)
+	re.Error(err, "independent TSO must not issue after PD takes over")
+	after, err := embedded.GenerateTSO(ctx, 1)
+	re.NoError(err)
+	re.Positive(tsoutil.CompareTimestamp(&after, &before))
+}
+
 func runTSOServiceSwitch(t *testing.T, apiMode, fallback bool) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode", `return(true)`))
@@ -1172,13 +1218,18 @@ func runTSOServiceSwitch(t *testing.T, apiMode, fallback bool) {
 
 	tsoCluster.Destroy()
 
-	// Wait for the configuration change to take effect
-	time.Sleep(300 * time.Millisecond)
-	// Disabling fallback applies to ordinary PD as well as API mode.
-	for range 10 {
-		err = checkTSOMonotonic(ctx, pdClient, &globalLastTS, 1)
-		re.Error(err, "TSO service should not be available")
-		time.Sleep(10 * time.Millisecond)
+	if apiMode {
+		// The switch controls automatic fallback inside API mode.
+		time.Sleep(300 * time.Millisecond)
+		for range 10 {
+			err = checkTSOMonotonic(ctx, pdClient, &globalLastTS, 1)
+			re.Error(err, "TSO service should not be available")
+			time.Sleep(10 * time.Millisecond)
+		}
+	} else {
+		// Ordinary PD retains its embedded TSO regardless of the API-mode setting.
+		utils.WaitForTSOServiceAvailable(ctx, re, pdClient)
+		re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
 	}
 
 	// Now enable TSO switching
@@ -1215,8 +1266,7 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 	})
 
 	tc, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1, func(conf *config.Config, _ string) {
-		// This test returns to PD after stopping TSO, so fallback must be enabled.
-		conf.Microservice.EnableTSODynamicSwitching = true
+		conf.Microservice.EnableTSODynamicSwitching = false
 		conf.Keyspace.WaitRegionSplit = false
 	})
 	re.NoError(err)
@@ -1263,6 +1313,11 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 		waitDefaultKeyspaceGroupMembers(re, pdServer, tsoCluster.GetKeyspaceGroupMember())
 		checkMicroserviceTSOAvailable(ctx, re, pdServer)
 		checkKeyspaceTSOAvailable(ctx, re, pdServer, modeSwitchUserKeyspaceName)
+		primary := tsoCluster.WaitForDefaultPrimaryServing(re)
+		allocator, err := primary.GetTSOAllocator(0)
+		re.NoError(err)
+		before, err := allocator.GenerateTSO(ctx, 1)
+		re.NoError(err)
 		tsoCluster.Destroy()
 		tsoCluster = nil
 		seedDefaultKeyspaceGroupMembers(ctx, re, pdServer, []endpoint.KeyspaceGroupMember{{
@@ -1289,6 +1344,9 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 			re.NoError(err)
 			waitDefaultKeyspaceGroupMembers(re, pdServer, nil)
 		}
+		after, err := pdServer.GetServer().GetTSOAllocator().GenerateTSO(ctx, 1)
+		re.NoError(err)
+		re.Positive(tsoutil.CompareTimestamp(&after, &before))
 		if tsoStartsBeforeCleanup {
 			// Create a keyspace while PD is running in normal mode.
 			_, err = pdServer.GetServer().GetKeyspaceManager().CreateKeyspace(&keyspace.CreateKeyspaceRequest{

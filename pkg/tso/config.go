@@ -47,9 +47,3 @@ type Config interface {
 	// GetTLSConfig returns the TLS config.
 	GetTLSConfig() *grpcutil.TLSConfig
 }
-
-// EmbeddedConfig supplies the fallback policy for an allocator hosted by PD.
-type EmbeddedConfig interface {
-	Config
-	IsTSOFallbackEnabled() bool
-}

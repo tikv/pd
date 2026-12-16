@@ -305,7 +305,7 @@ func (a *Allocator) primaryElectionLoop() {
 			log.Info("the tso primary has changed, try to re-campaign a primary",
 				append(a.logFields, zap.Stringer("old-tso-primary", primary))...)
 		}
-		if !m.CanCampaign() || !a.canCampaignProvider() {
+		if !m.CanCampaign() {
 			select {
 			case <-a.ctx.Done():
 				return
@@ -383,15 +383,6 @@ func (a *Allocator) campaignPrimary(expectedPrimary string) {
 	// maintain the leadership, after this, TSO can be service.
 	a.member.GetLeadership().Keep(ctx)
 	log.Info("campaign tso primary ok", a.logFields...)
-	if err := a.admitPrimaryProvider(ctx); err != nil {
-		log.Info("TSO primary is not admitted", append(a.logFields, zap.Error(err))...)
-		select {
-		case <-ctx.Done():
-		case <-time.After(constant.PrimaryTickInterval):
-		}
-		return
-	}
-
 	// We have won the campaign, so the expected primary flag (if any) has served its
 	// purpose as the affinity guard. Delete it so steady state is clean and a later
 	// failure re-elects immediately instead of waiting for the flag's TTL.
