@@ -6745,25 +6745,6 @@ func TestGetThresholdPreloadsSplitKeysInSingleBatch(t *testing.T) {
 	re.InDelta(630.0, t1, 1e-6)
 	re.InDelta(630.0, t2, 1e-6)
 
-	// Count batch loads through the cache's loader argument.
-	countingCache := newRegionSizeCache(regionSizes.loader)
-	batchLoads := 0
-	batchLoader := func(_, _ []byte, keys [][]byte) []int64 {
-		batchLoads++
-		sizes := make([]int64, len(keys)+1)
-		sizes[len(keys)] = int64(batchLoads)
-		return sizes
-	}
-	splits := cluster.ruleManager.GetSplitKeys(kr.StartKey, kr.EndKey)
-	for range stores {
-		countingCache.preloadSplitKeys(kr.StartKey, kr.EndKey, splits, batchLoader)
-	}
-	re.Equal(1, batchLoads)
-	addedSplit := append([][]byte{splits[0], []byte("g")}, splits[1:]...)
-	countingCache.preloadSplitKeys(kr.StartKey, kr.EndKey, addedSplit, batchLoader)
-	re.Equal(2, batchLoads)
-	re.Equal(int64(1), countingCache.getRegionSize(splits[len(splits)-1], kr.EndKey))
-
 	t.Run("sparse TiFlash rules", func(t *testing.T) {
 		re := require.New(t)
 		_, opt, err := newTestScheduleConfig()

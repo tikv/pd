@@ -2239,38 +2239,15 @@ func (c regionSizeCache) getRegionSize(startKey, endKey []byte) int64 {
 	return size
 }
 
-func (c regionSizeCache) preloadSplitKeys(
-	startKey, endKey []byte,
-	splitKeys [][]byte,
-	batchLoader func(startKey, endKey []byte, splitKeys [][]byte) []int64,
-) {
-	if len(splitKeys) == 0 {
-		return
-	}
-	// Skip scanning if all sub-ranges are already cached from an earlier store in this round.
-	allCached := true
+func (c *RaftCluster) preloadRegionSizes(regionSizes regionSizeCache, startKey, endKey []byte, splitKeys [][]byte) {
+	sizes := c.GetRegionSizesBySplitKeys(startKey, endKey, splitKeys)
 	segStart := startKey
-	for _, key := range splitKeys {
-		if !c.has(segStart, key) {
-			allCached = false
-			break
-		}
-		segStart = key
-	}
-	if allCached && c.has(segStart, endKey) {
-		return
-	}
-	sizes := batchLoader(startKey, endKey, splitKeys)
-	segStart = startKey
-	for i := range len(splitKeys) + 1 {
+	for i, size := range sizes {
 		segEnd := endKey
 		if i < len(splitKeys) {
 			segEnd = splitKeys[i]
 		}
-		key := regionSizeCacheKey{startKey: string(segStart), endKey: string(segEnd)}
-		if _, ok := c.sizes[key]; !ok {
-			c.sizes[key] = sizes[i]
-		}
+		regionSizes.sizes[regionSizeCacheKey{startKey: string(segStart), endKey: string(segEnd)}] = size
 		segStart = segEnd
 	}
 }
@@ -2430,7 +2407,7 @@ func (c *RaftCluster) getThreshold(
 		}
 		if j > i {
 			last := matchedRanges[j]
-			regionSizes.preloadSplitKeys(first.startKey, last.endKey, keys[first.idx:last.idx], c.GetRegionSizesBySplitKeys)
+			c.preloadRegionSizes(regionSizes, first.startKey, last.endKey, keys[first.idx:last.idx])
 		}
 		i = j + 1
 	}
