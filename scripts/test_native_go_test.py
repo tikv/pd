@@ -471,6 +471,28 @@ raise SystemExit(result)
                 status = json.loads((root / "capture/client.status.json").read_text())
                 self.assertEqual((status["state"], status["test_exit"], status["bytes"]), ("complete", code, len(raw)))
 
+    def test_non_event_launcher_json_passes_through_before_valid_events(self):
+        values = [None, True, 2.5, [], [1], {}, {"launcher": "ready"}, {"Action": []}, {"Action": "launcher"}]
+        for field in ("Package", "Test", "Output"):
+            for value in (None, True, 1, [], {}, "\udcff"):
+                values.append({"Action": "output", "Package": "example/client", "Test": "TestA", "Output": "invalid event", field: value})
+        noise = ("\r\n".join(json.dumps(value) for value in values) + "\r\n").encode()
+        valid = b'{"Action":"output","Package":"example/client","Test":"TestA","Output":"valid diagnostic\\n"}\n{"Action":"fail","Package":"example/client","Test":"TestA"}\n'
+        raw = noise + valid
+        for code in (0, 7):
+            with self.subTest(child_exit=code), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "client").mkdir()
+                replay = root / "replay.py"
+                replay.write_text("import sys\nsys.stdout.buffer.write(" + repr(raw) + ")\nraise SystemExit(" + str(code) + ")\n")
+                result = subprocess.run([sys.executable, str(Path(SHARD.__file__)), "client", "--", sys.executable, str(replay)], cwd=root / "client", env=dict(os.environ, PD_NATIVE_JSON_DIR=str(root / "capture")), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout, noise.replace(b"\r\n", b"\n") + b"valid diagnostic\n")
+                self.assertEqual(result.stderr, b"")
+                self.assertEqual((root / "capture/client.jsonl").read_bytes(), raw)
+                status = json.loads((root / "capture/client.status.json").read_text())
+                self.assertEqual((status["state"], status["test_exit"], status["bytes"]), ("complete", code, len(raw)))
+
     def test_native_json_is_utf8_even_with_an_ascii_locale(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -487,6 +509,70 @@ raise SystemExit(result)
 
 
 class ReleaseMakefileTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires POSIX pipes and signals")
+    def test_final_diagnostics_preserve_exit_with_draining_closed_and_stalled_pipes(self):
+        diagnostic = ("pending caf\u00e9 \u4e2d\u6587\n" * 8000).encode()
+        raw = (json.dumps({"Action": "output", "Package": "example/client", "Test": "TestPending", "Output": diagnostic.decode()}) + "\r\n").encode()
+        for mode in ("draining", "closed", "nonblocking", "SIGINT", "SIGTERM"):
+            for code in (0, 7):
+                # Exit zero has no pending flush unless it was interrupted earlier.
+                if mode.startswith("SIG") and code == 0:
+                    continue
+                with self.subTest(mode=mode, child_exit=code), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as cleanup:
+                    root = Path(directory)
+                    (root / "client").mkdir()
+                    child = root / "finished.py"
+                    child.write_text("import sys\nsys.stdout.buffer.write(" + repr(raw) + ")\nraise SystemExit(" + str(code) + ")\n")
+                    reader, writer = os.pipe()
+                    sink = cleanup.enter_context(os.fdopen(writer, "wb"))
+                    if mode == "closed":
+                        os.close(reader)
+                    else:
+                        cleanup.callback(os.close, reader)
+                    if mode == "nonblocking":
+                        os.set_blocking(writer, False)
+                        while True:
+                            try:
+                                os.write(writer, b"x" * 4096)
+                            except BlockingIOError:
+                                break
+                    blocking = os.get_blocking(writer)
+                    process = subprocess.Popen([sys.executable, str(Path(SHARD.__file__)), "client", "--", sys.executable, str(child)], cwd=root / "client", env=dict(os.environ, PD_NATIVE_JSON_DIR=str(root / "capture")), stdout=writer, stderr=subprocess.PIPE)
+                    def reap():
+                        if process.poll() is None:
+                            process.kill()
+                        process.communicate(timeout=5)
+                    cleanup.callback(reap)
+                    if mode == "draining":
+                        # Close our duplicate so EOF proves the runner exited too.
+                        sink.close()
+                        # The shared descriptor is checked in the other modes.
+                        received = bytearray()
+                        while select.select([reader], [], [], 5)[0]:
+                            chunk = os.read(reader, 8192)
+                            if not chunk:
+                                break
+                            received.extend(chunk)
+                        else:
+                            self.fail("final diagnostics did not finish")
+                        self.assertEqual(bytes(received), diagnostic if code else b"")
+                    elif mode.startswith("SIG"):
+                        self.assertTrue(select.select([reader], [], [], 5)[0], "final diagnostics never reached the real pipe")
+                        self.assertEqual(os.read(reader, 1), diagnostic[:1])
+                        self.assertEqual(os.get_blocking(writer), blocking, "do not change shared-fd mode during final output")
+                        process.send_signal(getattr(signal, mode))
+                    try:
+                        _, error = process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.fail("signal did not interrupt the stalled final diagnostic write")
+                    self.assertEqual(process.returncode, code, error)
+                    self.assertEqual(error, b"", "failed final output must not retry at interpreter shutdown")
+                    if mode != "draining":
+                        self.assertEqual(os.get_blocking(writer), blocking, "do not change the parent's shared open-file description")
+                    self.assertEqual((root / "capture/client.jsonl").read_bytes(), raw)
+                    status = json.loads((root / "capture/client.status.json").read_text())
+                    self.assertEqual((status["state"], status["test_exit"], status["bytes"]), ("complete", code, len(raw)))
+
     def test_launch_time_signals_reach_the_real_child_before_binding(self):
         original_popen = subprocess.Popen
         for phase in ("constructor", "context-entry", "read-loop"):
@@ -660,6 +746,8 @@ class ReleaseMakefileTests(unittest.TestCase):
                         def replace(source, destination):
                             protected()
                             value = json.loads(Path(source).read_text())
+                            if value["state"] == "complete":
+                                self.assertTrue(set(numbers) <= original_mask(signal.SIG_BLOCK, set()), "both cancellation signals must stay blocked through publication")
                             if value["test_exit"] == child_exit and phase == "replace":
                                 interrupt()
                             result = original_replace(source, destination)
@@ -680,13 +768,15 @@ class ReleaseMakefileTests(unittest.TestCase):
                                 triggered.append(True)
                                 os.kill(os.getpid(), signum)
                             return original_signal(number, handler)
+                        diagnostic_output = ProtectedOutput()
                         try:
-                            with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(root / "capture")}), patch.object(Path, "stat", stat), patch.object(SHARD.json, "dump", dump), patch.object(SHARD.os, "replace", replace), patch.object(SHARD.os, "unlink", unlink), patch.object(SHARD.signal, "signal", install), patch.object(SHARD.signal, "pthread_sigmask", mask), patch.object(SHARD.tempfile, "NamedTemporaryFile", temporary), contextlib.redirect_stdout(ProtectedOutput()):
+                            with patch.dict(os.environ, {"PD_NATIVE_JSON_DIR": str(root / "capture")}), patch.object(Path, "stat", stat), patch.object(SHARD.json, "dump", dump), patch.object(SHARD.os, "replace", replace), patch.object(SHARD.os, "unlink", unlink), patch.object(SHARD.signal, "signal", install), patch.object(SHARD.signal, "pthread_sigmask", mask), patch.object(SHARD.tempfile, "NamedTemporaryFile", temporary), contextlib.redirect_stdout(diagnostic_output):
                                 code = SHARD.run_native_tests([sys.executable, str(child)], root / "client", dict(os.environ))
                             self.assertEqual(triggered, [True])
                             self.assertEqual(code, child_exit)
                             status = json.loads((root / "capture/client.status.json").read_text())
                             cancelled = phase in ("stat", "serialize", "staged", "pending")
+                            self.assertEqual(diagnostic_output.getvalue(), "nonempty diagnostic\n" if child_exit or cancelled else "")
                             self.assertEqual((status["state"], status["test_exit"], status["bytes"]), ("incomplete" if cancelled else "complete", child_exit, len(raw)))
                             self.assertEqual([value["state"] for value in snapshots], ["incomplete", status["state"]], "never publish complete and repair it later")
                             if cancelled:

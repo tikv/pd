@@ -31,8 +31,10 @@ negative exits map to 128 + signal at the CLI). The commit checks cancellation
 after staging, with both signals briefly blocked through atomic publication.
 Signals pending at that check cancel completion; later signals do not roll back
 a committed capture. Both handlers remain active through cleanup and output,
-then the caller's handlers and signal mask are restored. Signals reach only
-the direct child, not its process group.
+then the caller's handlers and signal mask are restored. Final pending diagnostics
+use unbuffered writes; a failed sink or cancellation stops only that output, not
+the saved result or committed capture. Signals reach only the direct child, not
+its process group.
 """
 import collections
 import contextlib
@@ -196,11 +198,16 @@ def run_native_tests(command, directory, environment):
         capture = NativeJSONCapture(directory.name)
         process = None
         pending_signal = None
+        final_output = False
 
         def forward_signal(signum, _frame):
-            nonlocal pending_signal
+            nonlocal pending_signal, final_output
             if not capture.committed and not capture.interrupted:
                 capture.interrupted = signum
+            if final_output:
+                # A returning handler would restart a stalled write to a dead sink.
+                final_output = False
+                raise InterruptedError("final diagnostic output cancelled")
             if process is None:
                 pending_signal = signum
                 return
@@ -222,6 +229,14 @@ def run_native_tests(command, directory, environment):
                     for line in decoded:
                         try:
                             event = json.loads(line)
+                            if not isinstance(event, dict) or event.get("Action") not in ("start", "run", "pause", "cont", "pass", "bench", "fail", "output", "skip", "build-output", "build-fail"):
+                                raise ValueError("not a Go event")
+                            for field in ("Package", "Test", "Output"):
+                                value = event.get(field, "")
+                                if not isinstance(value, str):
+                                    raise ValueError("not a Go event string")
+                                # Escaped lone surrogates are JSON, but not Go UTF-8.
+                                value.encode("utf-8")
                         except ValueError:
                             print(line, end="", flush=True)
                             continue
@@ -249,8 +264,24 @@ def run_native_tests(command, directory, environment):
                 returncode = process.wait()
                 capture.test_exit = returncode
         if returncode or capture.interrupted:
-            for messages in output.values():
-                print("".join(messages), end="", flush=True)
+            with contextlib.suppress(OSError):
+                try:
+                    final_output = True
+                    try:
+                        descriptor = sys.stdout.fileno()
+                    except (AttributeError, io.UnsupportedOperation):
+                        descriptor = None
+                    for messages in output.values():
+                        message = "".join(messages)
+                        if descriptor is None:
+                            print(message, end="", flush=True)
+                        else:
+                            # No buffered retry at shutdown, nor shared-fd mode changes.
+                            pending = memoryview(message.encode("utf-8"))
+                            while pending:
+                                pending = pending[os.write(descriptor, pending):]
+                finally:
+                    final_output = False
         # No artifact or diagnostic I/O after restoring the caller's handlers.
     return returncode
 
