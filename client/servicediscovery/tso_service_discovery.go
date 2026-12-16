@@ -258,9 +258,8 @@ func (c *tsoServiceDiscovery) startCheckMemberLoop() {
 		// Make sure MaxRetryTimes * initRetryInterval is far less than memberUpdateInterval,
 		// so that we can speed up the process of tso service discovery when failover happens on the
 		// tso service side and also ensures it won't call updateMember too frequently during normal time.
-		if err := c.updateMemberWithBackoff(c.getPrimaryURL(), initRetryInterval, c.option.MaxRetryTimes); err != nil {
-			log.Error("[tso] failed to update member", errs.ZapError(err))
-		}
+		// The check logs its failure; the loop can try again on the next trigger.
+		_ = c.updateMemberWithBackoff(c.getPrimaryURL(), initRetryInterval, c.option.MaxRetryTimes)
 	}
 }
 
@@ -357,11 +356,7 @@ func (c *tsoServiceDiscovery) CheckMemberChanged() error {
 	if err := c.serviceDiscovery.CheckMemberChanged(); err != nil {
 		log.Warn("[tso] failed to check member changed", errs.ZapError(err))
 	}
-	if err := c.updateMemberWithBackoff(oldPrimaryURL, checkMemberMaxRetryInterval, checkMemberMaxRetryTimes); err != nil {
-		log.Error("[tso] failed to update member", errs.ZapError(err))
-		return err
-	}
-	return nil
+	return c.updateMemberWithBackoff(oldPrimaryURL, checkMemberMaxRetryInterval, checkMemberMaxRetryTimes)
 }
 
 // updateMemberWithBackoff calls updateMember until it succeeds or the primary is no longer
@@ -376,15 +371,39 @@ func (c *tsoServiceDiscovery) CheckMemberChanged() error {
 func (c *tsoServiceDiscovery) updateMemberWithBackoff(
 	oldPrimaryURL string, maxInterval time.Duration, maxRetryTimes int,
 ) error {
-	return execWithBackoff(c.ctx, maxInterval, maxRetryTimes, func() error {
+	start := time.Now()
+	var attempts int
+	var lastErr error
+	err := execWithBackoff(c.ctx, maxInterval, maxRetryTimes, func() error {
+		attempts++
 		err := c.updateMember()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
 		// Another caller, such as the background check loop, may find the new primary while
 		// the servers queried here still miss it, so stop once the primary has switched.
-		if err != nil && !strings.EqualFold(c.getPrimaryURL(), oldPrimaryURL) {
+		if !strings.EqualFold(c.getPrimaryURL(), oldPrimaryURL) {
 			return nil
 		}
 		return err
 	})
+	elapsed := time.Since(start)
+	if err != nil || attempts > 1 || elapsed >= slowMemberCheckThreshold || lastErr != nil {
+		fields := []zap.Field{
+			zap.String("old-url", oldPrimaryURL),
+			zap.String("new-url", c.getPrimaryURL()),
+			zap.Uint32("keyspace-group-id", c.GetKeyspaceGroupID()),
+			zap.Int("attempts", attempts),
+			zap.Duration("elapsed", elapsed),
+		}
+		if err != nil {
+			log.Error("[tso] failed to update member", append(fields, zap.Error(lastErr))...)
+		} else {
+			log.Info("[tso] completed primary discovery", append(fields, zap.NamedError("last-attempt-error", lastErr))...)
+		}
+	}
+	return err
 }
 
 // execWithBackoff calls fn until it succeeds, at most maxRetryTimes times. It bounds the
@@ -447,7 +466,7 @@ func (c *tsoServiceDiscovery) getSecondaryURLs() []string {
 	return c.keyspaceGroupSD.secondaryURLs
 }
 
-func (c *tsoServiceDiscovery) afterPrimarySwitched(oldPrimary, newPrimary string) error {
+func (c *tsoServiceDiscovery) afterPrimarySwitched(oldPrimary, newPrimary string, keyspaceGroupID uint32) error {
 	// Run callbacks
 	if c.tsoLeaderUpdatedCb != nil {
 		if err := c.tsoLeaderUpdatedCb(newPrimary); err != nil {
@@ -456,7 +475,8 @@ func (c *tsoServiceDiscovery) afterPrimarySwitched(oldPrimary, newPrimary string
 	}
 	log.Info("[tso] switch primary",
 		zap.String("new-primary", newPrimary),
-		zap.String("old-primary", oldPrimary))
+		zap.String("old-primary", oldPrimary),
+		zap.Uint32("keyspace-group-id", keyspaceGroupID))
 	return nil
 }
 
@@ -669,7 +689,7 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 			zap.Uint32("keyspace-id-in-request", keyspaceID),
 			zap.String("tso-server-url", tsoServerURL),
 			zap.String("keyspace-group-service", keyspaceGroup.String()))
-		if err := c.afterPrimarySwitched(oldPrimary, primaryURL); err != nil {
+		if err := c.afterPrimarySwitched(oldPrimary, primaryURL, keyspaceGroup.Id); err != nil {
 			return err
 		}
 	}

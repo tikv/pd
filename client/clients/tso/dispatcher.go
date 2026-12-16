@@ -195,7 +195,6 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 	var (
 		err       error
 		streamCtx context.Context
-		cancel    context.CancelFunc
 		streamURL string
 		stream    *tsoStream
 	)
@@ -255,7 +254,7 @@ tsoBatchLoop:
 		for {
 			connectionCtx := conCtxMgr.RandomlyPick()
 			if connectionCtx != nil {
-				streamCtx, cancel, streamURL, stream = connectionCtx.Ctx, connectionCtx.Cancel, connectionCtx.StreamURL, connectionCtx.Stream
+				streamCtx, streamURL, stream = connectionCtx.Ctx, connectionCtx.StreamURL, connectionCtx.Stream
 			}
 			// Check stream and retry if necessary.
 			if stream == nil {
@@ -388,7 +387,7 @@ tsoBatchLoop:
 			continue tsoBatchLoop
 		}
 
-		done := td.deadlineWatcher.Start(ctx, option.Timeout, cancel)
+		done := td.deadlineWatcher.Start(ctx, option.Timeout, stream.cancelOnBatchTimeout)
 		if done == nil {
 			// Finish the collected requests if the context is canceled.
 			td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(ctx.Err()))
@@ -441,8 +440,30 @@ func (td *tsoDispatcher) handleProcessRequestError(
 	case errs.IsLeaderChange(err):
 		// If the leader changed, we better call `CheckMemberChanged` blockingly to
 		// ensure the next round of TSO requests can be sent to the new leader.
-		if err := bo.Exec(ctx, svcDiscovery.CheckMemberChanged); err != nil {
-			log.Error("[tso] check member changed error after the leader changed", zap.Error(err))
+		start := time.Now()
+		var attempts int
+		var lastErr error
+		checkErr := bo.Exec(ctx, func() error {
+			attempts++
+			err := svcDiscovery.CheckMemberChanged()
+			if err != nil {
+				lastErr = err
+			}
+			return err
+		})
+		elapsed := time.Since(start)
+		if checkErr != nil || attempts > 1 || elapsed >= sd.UpdateMemberTimeout {
+			fields := []zap.Field{
+				zap.String("stream-url", streamURL),
+				zap.Int("attempts", attempts),
+				zap.Duration("elapsed", elapsed),
+				zap.NamedError("last-attempt-error", lastErr),
+			}
+			if checkErr != nil {
+				log.Error("[tso] check member changed error after the leader changed", append(fields, zap.Error(checkErr))...)
+			} else {
+				log.Info("[tso] completed member check after a leader change error", fields...)
+			}
 		}
 	default:
 		// For other errors, we can just schedule a member change check asynchronously.
