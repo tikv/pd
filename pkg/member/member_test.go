@@ -24,8 +24,49 @@ import (
 	"go.etcd.io/etcd/client/pkg/v3/types"
 	"go.uber.org/goleak"
 
+	"github.com/pingcap/kvproto/pkg/tsopb"
+
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 )
+
+func TestCheckPrimaryPreservesReusedParticipantID(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	newParticipant := func() *Participant {
+		p := NewParticipant(client, keypath.MsParam{ServiceName: constant.TSOServiceName})
+		p.InitInfo(&tsopb.Participant{Id: 1, Name: "same-address", ListenUrls: []string{"http://tso"}}, "test TSO")
+		return p
+	}
+	owner := newParticipant()
+	re.NoError(owner.Campaign(t.Context(), 10))
+	owner.PromoteSelf()
+	defer owner.Resign()
+	before, err := client.Get(t.Context(), owner.GetElectionPath())
+	re.NoError(err)
+	re.Len(before.Kvs, 1)
+
+	replacement := newParticipant()
+	primary, checkAgain := replacement.CheckPrimary()
+	re.False(checkAgain)
+	re.NotNil(primary)
+	re.Nil(replacement.GetLeadership().GetLease())
+	re.True(owner.IsServing())
+	after, err := client.Get(t.Context(), owner.GetElectionPath())
+	re.NoError(err)
+	re.Equal(before.Kvs, after.Kvs)
+
+	owner.Resign()
+	re.NoError(replacement.Campaign(t.Context(), 10))
+	replacement.PromoteSelf()
+	defer replacement.Resign()
+	re.False(owner.IsServing())
+	re.True(replacement.IsServing())
+}
 
 func TestWaitForEtcdLeader(t *testing.T) {
 	defer goleak.VerifyNone(t)
