@@ -663,9 +663,9 @@ func (s *singleTokenStream) Send(resp *rmpb.TokenBucketsResponse) error {
 
 func TestAcquireTokenBucketsRetriesDefaultInit(t *testing.T) {
 	re := require.New(t)
-	store := &defaultInitStorage{
+	store := &groupTxnStorage{
 		Storage:     storage.NewStorageWithMemoryBackend(),
-		afterCommit: func() error { return context.DeadlineExceeded },
+		afterCommit: func(int64) error { return context.DeadlineExceeded },
 	}
 	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
 	m.storage = store
@@ -679,6 +679,14 @@ func TestAcquireTokenBucketsRetriesDefaultInit(t *testing.T) {
 	re.Zero(store.attempts)
 
 	// The first default initialization commits but its response is lost.
+	requireDefaultTokenGrant(t, svc, id)
+	re.NotNil(krgm.getTokenResourceGroup(id, "100"))
+	re.Equal(2, store.attempts)
+}
+
+func requireDefaultTokenGrant(t *testing.T, svc *Service, id *rmpb.KeyspaceIDValue) {
+	t.Helper()
+	re := require.New(t)
 	stream := &singleTokenStream{request: &rmpb.TokenBucketsRequest{
 		ClientUniqueId: 1, TargetRequestPeriodMs: 1000,
 		Requests: []*rmpb.TokenBucketRequest{{
@@ -693,10 +701,44 @@ func TestAcquireTokenBucketsRetriesDefaultInit(t *testing.T) {
 	re.NoError(svc.AcquireTokenBuckets(stream))
 	re.Len(stream.response.GetResponses(), 1)
 	re.Len(stream.response.Responses[0].GrantedRUTokens, 1)
-	re.Len(m.consumptionDispatcher, 1)
-	re.Equal(5.0, (<-m.consumptionDispatcher).GetRRU())
-	re.NotNil(krgm.getTokenResourceGroup(id, "100"))
-	re.Equal(2, store.attempts)
+	re.Len(svc.manager.consumptionDispatcher, 1)
+	re.Equal(5.0, (<-svc.manager.consumptionDispatcher).GetRRU())
+}
+
+func TestCSEDefaultWithUnconfiguredLegacyGroup(t *testing.T) {
+	for _, first := range []string{"get", "token"} {
+		t.Run(first, func(t *testing.T) {
+			re := require.New(t)
+			store := storage.NewStorageWithMemoryBackend()
+			m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
+			m.storage = store
+			m.srv = &testBasicServer{}
+			svc := &Service{ctx: t.Context(), manager: m}
+			id := &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 100}}
+			// Add accepts an RU-mode group without a configured bucket.
+			re.NoError(m.AddResourceGroup(&rmpb.ResourceGroup{Name: "100", Mode: rmpb.GroupMode_RUMode}))
+			legacyKey := keypath.KeyspaceResourceGroupSettingPath(constant.NullKeyspaceID, "100")
+			legacy, err := store.Load(legacyKey)
+			re.NoError(err)
+			re.NotEmpty(legacy)
+
+			if first == "token" {
+				requireDefaultTokenGrant(t, svc, id)
+			}
+			resp, err := svc.GetResourceGroup(t.Context(), &rmpb.GetResourceGroupRequest{
+				KeyspaceId: id, ResourceGroupName: DefaultResourceGroupName,
+			})
+			re.NoError(err)
+			want := newDefaultResourceGroup().IntoProtoResourceGroup(100)
+			re.Equal(want.GetRUSettings().GetRU().GetSettings(), resp.GetGroup().GetRUSettings().GetRU().GetSettings())
+			raw, err := store.Load(keypath.KeyspaceResourceGroupSettingPath(100, DefaultResourceGroupName))
+			re.NoError(err)
+			re.Equal(mustMarshalResourceGroup(t, want), raw)
+			raw, err = store.Load(legacyKey)
+			re.NoError(err)
+			re.Equal(legacy, raw)
+		})
+	}
 }
 
 func TestCSEGroupLookupOrder(t *testing.T) {
@@ -734,6 +776,10 @@ func TestCSEGroupLookupOrder(t *testing.T) {
 				re.Equal(uint32(5), group.GetPriority())
 				re.Zero(group.GetRUSettings().GetRU().GetTokens())
 				re.Zero(group.GetRUStats().GetRRU())
+				if tc.placeholder {
+					krgm := m.getKeyspaceResourceGroupManager(100)
+					re.Equal(int64(600), krgm.getMutableResourceGroup(DefaultResourceGroupName).getBurstLimit())
+				}
 			}
 			raw, err := store.Load(keypath.KeyspaceResourceGroupSettingPath(100, DefaultResourceGroupName))
 			re.NoError(err)
@@ -848,9 +894,10 @@ func TestResolveCSEGroup(t *testing.T) {
 	re.Equal("100", krgm.getTokenResourceGroup(keyspaceID, "100").Name)
 
 	// A lookup that began before a cache deletion must not publish the old group.
-	_, beforeDelete := krgm.groupSnapshot("100")
+	beforeDelete, err := resolveResourceGroupSettings(t.Context(), store, 100, "100", krgm.writeRole)
+	re.NoError(err)
 	re.NoError(m.DeleteResourceGroup(100, nativeGroup.Name))
-	re.Nil(krgm.cacheResolvedGroup(FromProtoResourceGroup(nativeGroup), beforeDelete))
+	re.Nil(krgm.cacheResolvedGroup("100", beforeDelete))
 	re.Same(synthetic, krgm.getTokenResourceGroup(keyspaceID, "100"))
 
 	rebuilds := logs.FilterMessage("rebuilt keyspace default resource group from legacy settings").All()

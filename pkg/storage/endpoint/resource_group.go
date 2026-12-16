@@ -31,6 +31,7 @@ import (
 
 // ResourceGroupStorage defines the storage operations on the resource group.
 type ResourceGroupStorage interface {
+	kv.RevisionTxnRunner
 	RunInTxn(ctx context.Context, f func(kv.Txn) error) error
 	LoadResourceGroupSettings(f func(keyspaceID uint32, name, rawValue string)) error
 	SaveResourceGroupSetting(keyspaceID uint32, name string, msg proto.Message) error

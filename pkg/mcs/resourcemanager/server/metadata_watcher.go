@@ -158,10 +158,10 @@ func (m *Manager) initializeMetadataWatcher(ctx context.Context) error {
 	m.Unlock()
 
 	putFn := func(kv *mvccpb.KeyValue) error {
-		return m.handleMetadataWatchPut(string(kv.Key), string(kv.Value))
+		return m.handleMetadataWatchPut(string(kv.Key), string(kv.Value), kv.ModRevision)
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
-		return m.handleMetadataWatchDelete(string(kv.Key))
+		return m.handleMetadataWatchDelete(string(kv.Key), kv.ModRevision)
 	}
 	watcher := newMetadataLoopWatcher(
 		ctx,
@@ -184,7 +184,7 @@ func (m *Manager) initializeMetadataWatcher(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) handleMetadataWatchPut(key, rawValue string) error {
+func (m *Manager) handleMetadataWatchPut(key, rawValue string, revision int64) error {
 	target, ok := parseResourceGroupWatchPath(key)
 	if !ok {
 		return nil
@@ -193,7 +193,7 @@ func (m *Manager) handleMetadataWatchPut(key, rawValue string) error {
 	case resourceGroupWatchEntryController:
 		return m.applyControllerConfigFromRaw(rawValue)
 	case resourceGroupWatchEntrySettings:
-		return m.applyResourceGroupSettingFromRaw(target.keyspaceID, target.groupName, rawValue)
+		return m.applyResourceGroupSettingFromRaw(target.keyspaceID, target.groupName, rawValue, revision)
 	case resourceGroupWatchEntryStates:
 		return m.applyResourceGroupStatesFromRaw(target.keyspaceID, target.groupName, rawValue)
 	case resourceGroupWatchEntryServiceLimit:
@@ -203,7 +203,7 @@ func (m *Manager) handleMetadataWatchPut(key, rawValue string) error {
 	}
 }
 
-func (m *Manager) handleMetadataWatchDelete(key string) error {
+func (m *Manager) handleMetadataWatchDelete(key string, revision int64) error {
 	target, ok := parseResourceGroupWatchPath(key)
 	if !ok {
 		return nil
@@ -226,19 +226,8 @@ func (m *Manager) handleMetadataWatchDelete(key string) error {
 	if target.entryType != resourceGroupWatchEntrySettings {
 		return nil
 	}
-	// Keep the reserved group alive.
-	if target.groupName == DefaultResourceGroupName {
-		m.getOrCreateKeyspaceResourceGroupManager(target.keyspaceID, false).restoreDefaultResourceGroupFromReserved()
-		return nil
-	}
-	krgm := m.getKeyspaceResourceGroupManager(target.keyspaceID)
-	if krgm == nil {
-		log.Debug("skip deleting resource group without corresponding manager",
-			zap.String("key", key),
-			zap.Uint32("keyspace-id", target.keyspaceID),
-			zap.String("group-name", target.groupName))
-		return nil
-	}
-	krgm.deleteResourceGroupFromCache(target.groupName)
+	// An in-flight lookup can predate the creation of the keyspace cache.
+	krgm := m.getOrCreateKeyspaceResourceGroupManager(target.keyspaceID, false)
+	krgm.deleteResourceGroupFromCache(target.groupName, revision)
 	return nil
 }

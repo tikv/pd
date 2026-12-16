@@ -22,12 +22,14 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
 type memoryKV struct {
 	syncutil.RWMutex
-	tree *btree.BTreeG[memoryKVItem]
+	tree     *btree.BTreeG[memoryKVItem]
+	revision int64
 }
 
 // NewMemoryKV returns an in-memory kvBase.
@@ -41,6 +43,7 @@ func NewMemoryKV() Base {
 
 type memoryKVItem struct {
 	key, value string
+	revision   int64
 }
 
 // Less compares two memoryKVItem.
@@ -52,7 +55,7 @@ func (s *memoryKVItem) Less(than *memoryKVItem) bool {
 func (kv *memoryKV) Load(key string) (string, error) {
 	kv.RLock()
 	defer kv.RUnlock()
-	item, ok := kv.tree.Get(memoryKVItem{key, ""})
+	item, ok := kv.tree.Get(memoryKVItem{key: key})
 	if !ok {
 		return "", nil
 	}
@@ -71,7 +74,7 @@ func (kv *memoryKV) LoadRange(key, endKey string, limit int) (keys, values []str
 	defer kv.RUnlock()
 	keys = make([]string, 0, limit)
 	values = make([]string, 0, limit)
-	kv.tree.AscendRange(memoryKVItem{key, ""}, memoryKVItem{endKey, ""}, func(item memoryKVItem) bool {
+	kv.tree.AscendRange(memoryKVItem{key: key}, memoryKVItem{key: endKey}, func(item memoryKVItem) bool {
 		keys = append(keys, item.key)
 		values = append(values, item.value)
 		if limit > 0 {
@@ -86,7 +89,8 @@ func (kv *memoryKV) LoadRange(key, endKey string, limit int) (keys, values []str
 func (kv *memoryKV) Save(key, value string) error {
 	kv.Lock()
 	defer kv.Unlock()
-	kv.tree.ReplaceOrInsert(memoryKVItem{key, value})
+	kv.revision++
+	kv.tree.ReplaceOrInsert(memoryKVItem{key, value, kv.revision})
 	return nil
 }
 
@@ -95,7 +99,9 @@ func (kv *memoryKV) Remove(key string) error {
 	kv.Lock()
 	defer kv.Unlock()
 
-	kv.tree.Delete(memoryKVItem{key, ""})
+	if _, ok := kv.tree.Delete(memoryKVItem{key: key}); ok {
+		kv.revision++
+	}
 	return nil
 }
 
@@ -103,9 +109,10 @@ func (kv *memoryKV) Remove(key string) error {
 type memTxn struct {
 	kv  *memoryKV
 	ctx context.Context
-	// mu protects ops.
-	mu  syncutil.Mutex
-	ops []*op
+	// mu protects ops and reads.
+	mu    syncutil.Mutex
+	ops   []*op
+	reads map[string]memoryKVItem
 }
 
 // op represents an Operation that memKV can execute.
@@ -125,15 +132,37 @@ const (
 // RunInTxn runs the user provided function f in a transaction.
 // If user provided function returns error, then transaction will not be committed.
 func (kv *memoryKV) RunInTxn(ctx context.Context, f func(txn Txn) error) error {
-	txn := &memTxn{
-		kv:  kv,
-		ctx: ctx,
-	}
-	err := f(txn)
-	if err != nil {
+	txn := &memTxn{kv: kv, ctx: ctx}
+	if err := f(txn); err != nil {
 		return err
 	}
+	_, err := txn.commit()
+	return err
+}
+
+// RunInTxnWithRevision guards revision reads under the same lock as the writes.
+func (kv *memoryKV) RunInTxnWithRevision(ctx context.Context, f func(Txn) error) (int64, error) {
+	txn := &memRevisionTxn{&memTxn{kv: kv, ctx: ctx, reads: make(map[string]memoryKVItem)}}
+	if err := f(txn); err != nil {
+		return 0, err
+	}
 	return txn.commit()
+}
+
+type memRevisionTxn struct{ *memTxn }
+
+// LoadWithRevision pins the key's first observed revision until commit.
+func (txn *memRevisionTxn) LoadWithRevision(key string) (string, int64, error) {
+	txn.mu.Lock()
+	defer txn.mu.Unlock()
+	item, ok := txn.reads[key]
+	if !ok {
+		txn.kv.RLock()
+		item, _ = txn.kv.tree.Get(memoryKVItem{key: key})
+		txn.kv.RUnlock()
+		txn.reads[key] = item
+	}
+	return item.value, item.revision, nil
 }
 
 // Save appends a save operation to ops.
@@ -172,12 +201,12 @@ func (txn *memTxn) LoadRange(key, endKey string, limit int) (keys []string, valu
 }
 
 // commit executes operations in ops.
-func (txn *memTxn) commit() error {
+func (txn *memTxn) commit() (int64, error) {
 	// Check context first to make sure transaction is not cancelled.
 	select {
 	default:
 	case <-txn.ctx.Done():
-		return txn.ctx.Err()
+		return 0, txn.ctx.Err()
 	}
 	// Lock txn.mu to protect memTxn ops.
 	txn.mu.Lock()
@@ -186,15 +215,22 @@ func (txn *memTxn) commit() error {
 	// making the execution atomic.
 	txn.kv.Lock()
 	defer txn.kv.Unlock()
-	// Execute mutations in order.
-	// Note: executions in mem_kv never fails.
+	for key, read := range txn.reads {
+		current, _ := txn.kv.tree.Get(memoryKVItem{key: key})
+		if current.revision != read.revision {
+			return 0, errs.ErrEtcdTxnConflict.FastGenByArgs()
+		}
+	}
+	if len(txn.ops) != 0 {
+		txn.kv.revision++
+	}
 	for _, op := range txn.ops {
 		switch op.t {
 		case tPut:
-			txn.kv.tree.ReplaceOrInsert(memoryKVItem{op.key, op.val})
+			txn.kv.tree.ReplaceOrInsert(memoryKVItem{op.key, op.val, txn.kv.revision})
 		case tDelete:
-			txn.kv.tree.Delete(memoryKVItem{op.key, ""})
+			txn.kv.tree.Delete(memoryKVItem{key: op.key})
 		}
 	}
-	return nil
+	return txn.kv.revision, nil
 }

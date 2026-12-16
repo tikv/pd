@@ -221,23 +221,39 @@ func (rg *ResourceGroup) updateSettings(metaGroup *rmpb.ResourceGroup, patchToke
 	return nil
 }
 
-// patchedSettings stages a Modify with the existing bucket and consumption,
-// without copying runtime state such as per-client token slots.
-func (rg *ResourceGroup) patchedSettings(patch *rmpb.ResourceGroup) (*ResourceGroup, error) {
-	rg.RLock()
-	bucket := &GroupTokenBucket{Tokens: rg.RUSettings.RU.Tokens}
-	bucket.applySettings(rg.RUSettings.RU.GetTokenBucket())
-	snapshot := &ResourceGroup{
-		Name:       rg.Name,
-		Mode:       rg.Mode,
-		RUSettings: &RequestUnitSettings{RU: bucket},
+// patchedSettings takes configuration from the transaction, but snapshots
+// running tokens and consumption from the live group without modifying it.
+func (rg *ResourceGroup) patchedSettings(stored, patch *rmpb.ResourceGroup) (*ResourceGroup, error) {
+	var snapshot *ResourceGroup
+	if stored == nil {
+		// Only the reserved default may exist solely in the cache.
+		snapshot = newDefaultResourceGroup()
+	} else {
+		snapshot = FromProtoResourceGroup(stored)
 	}
+	rg.RLock()
+	snapshot.RUSettings.RU.Tokens = rg.RUSettings.RU.Tokens
+	var consumption rmpb.Consumption
 	if rg.RUConsumption != nil {
-		consumption := *rg.RUConsumption
-		snapshot.RUConsumption = &consumption
+		consumption = *rg.RUConsumption
 	}
 	rg.RUnlock()
+	snapshot.SetStatesIntoResourceGroup(&GroupStates{RUConsumption: &consumption})
 	return snapshot, snapshot.patchSettingsLocked(patch, true)
+}
+
+// applyCommittedSettingsLocked updates configuration without replaying the
+// persisted token balance or replacing the live per-client slots.
+func (rg *ResourceGroup) applyCommittedSettingsLocked(updated *rmpb.ResourceGroup) {
+	rg.Priority = updated.Priority
+	rg.Runaway = updated.RunawaySettings
+	rg.Background = updated.BackgroundSettings
+	bucket := rg.RUSettings.RU
+	limits := updated.GetRUSettings().GetRU().GetSettings()
+	if !proto.Equal(bucket.Settings, limits) {
+		bucket.Settings = limits
+		bucket.settingChanged = true
+	}
 }
 
 func (rg *ResourceGroup) patchSettingsLocked(metaGroup *rmpb.ResourceGroup, patchTokens bool) error {
@@ -358,13 +374,6 @@ func (rg *ResourceGroup) IntoProtoResourceGroup(keyspaceID uint32) *rmpb.Resourc
 		panic("no implementation")
 	}
 	return nil
-}
-
-// persistSettings persists the resource group settings.
-// TODO: persist the state of the group separately.
-func (rg *ResourceGroup) persistSettings(keyspaceID uint32, storage endpoint.ResourceGroupStorage) error {
-	metaGroup := rg.IntoProtoResourceGroup(keyspaceID)
-	return storage.SaveResourceGroupSetting(keyspaceID, rg.Name, metaGroup)
 }
 
 // GroupStates is the tokens set of a resource group.

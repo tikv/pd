@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
@@ -40,22 +39,23 @@ func (m *Manager) resolveCSEGroup(ctx context.Context, keyspaceID uint32, name s
 	defer cancel()
 	for ctx.Err() == nil {
 		krgm := m.getKeyspaceResourceGroupManager(keyspaceID)
-		group, version := krgm.groupSnapshot(name)
-		if group != nil {
-			return group.Clone(withStats), nil
+		if krgm != nil {
+			if group := krgm.getResourceGroup(name, withStats); group != nil {
+				return group, nil
+			}
 		}
 		resolved, err := resolveResourceGroupSettings(ctx, m.storage, keyspaceID, name, m.writeRole)
 		if err != nil {
 			return nil, err
 		}
-		if resolved == nil {
+		if resolved.group == nil {
 			return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(name)
 		}
 		current := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, false)
 		if krgm != nil && current != krgm {
 			continue
 		}
-		if group := current.cacheResolvedGroup(resolved, version); group != nil {
+		if group := current.cacheResolvedGroup(name, resolved); group != nil {
 			return group.Clone(withStats), nil
 		}
 	}
@@ -70,37 +70,49 @@ const (
 	legacySettings
 )
 
+type groupSettings struct {
+	group    *rmpb.ResourceGroup
+	revision int64
+	source   groupSettingsSource
+	state    *GroupStates
+}
+
 // resolveResourceGroupSettings shares conditional default creation between
 // normal initialization and CSE lookups. Both check persisted settings rather
 // than the synthetic default in memory.
 func resolveResourceGroupSettings(
 	ctx context.Context, storage endpoint.ResourceGroupStorage, keyspaceID uint32, name string, role ResourceGroupWriteRole,
-) (*ResourceGroup, error) {
+) (groupSettings, error) {
 	for ctx.Err() == nil {
-		var group *ResourceGroup
-		source := newDefaultSettings
-		err := storage.RunInTxn(ctx, func(txn kv.Txn) error {
+		settings := groupSettings{source: newDefaultSettings}
+		commitRevision, err := storage.RunInTxnWithRevision(ctx, func(txn kv.Txn) error {
+			var err error
 			if role.AllowsMetadataWrite() {
-				settings, origin, err := loadOrCreateGroupSettings(txn, keyspaceID, name)
-				if err != nil || settings == nil {
+				settings, err = loadOrCreateGroupSettings(txn, keyspaceID, name)
+				if err != nil || settings.group == nil {
 					return err
 				}
-				group = FromProtoResourceGroup(settings)
-				source = origin
 			} else {
-				group = newDefaultResourceGroup()
+				settings.group = newDefaultResourceGroup().IntoProtoResourceGroup(keyspaceID)
 			}
 			// Only ordinary initialization owns initial state. CSE migration
 			// copies settings alone and leaves both state keys untouched.
-			if name == DefaultResourceGroupName && source != legacySettings && role.AllowsStateWrite() {
-				return loadOrInitDefaultGroupState(txn, keyspaceID, group, source == newDefaultSettings)
+			if name == DefaultResourceGroupName && settings.source != legacySettings && role.AllowsStateWrite() {
+				settings.state, err = loadOrInitDefaultGroupState(txn, keyspaceID, settings.source == newDefaultSettings)
 			}
-			return nil
+			return err
 		})
 		if errors.Is(err, errs.ErrEtcdTxnConflict) {
 			continue
 		}
-		if err == nil && source == legacySettings {
+		if err != nil || settings.group == nil {
+			return groupSettings{}, err
+		}
+		// Only a write gives the settings key the transaction's revision.
+		if role.AllowsMetadataWrite() && settings.source != persistedSettings {
+			settings.revision = commitRevision
+		}
+		if settings.source == legacySettings {
 			legacyName := cseGroupName(keyspaceID)
 			log.Info("rebuilt keyspace default resource group from legacy settings",
 				zap.Uint32("keyspace-id", keyspaceID),
@@ -108,123 +120,101 @@ func resolveResourceGroupSettings(
 				zap.String("legacy-states-key", keypath.KeyspaceResourceGroupStatePath(constant.NullKeyspaceID, legacyName)),
 				zap.String("default-settings-key", keypath.KeyspaceResourceGroupSettingPath(keyspaceID, DefaultResourceGroupName)))
 		}
-		return group, err
+		return settings, nil
 	}
-	return nil, ctx.Err()
+	return groupSettings{}, ctx.Err()
 }
 
-func loadOrCreateGroupSettings(txn kv.Txn, keyspaceID uint32, name string) (*rmpb.ResourceGroup, groupSettingsSource, error) {
+func loadOrCreateGroupSettings(txn kv.Txn, keyspaceID uint32, name string) (groupSettings, error) {
 	if name != DefaultResourceGroupName {
-		group, err := loadResourceGroupSettings(txn, keyspaceID, name)
-		if err != nil || group != nil {
-			return group, persistedSettings, err
+		settings, err := loadResourceGroupSettings(txn, keyspaceID, name)
+		if err != nil || settings.group != nil {
+			return settings, err
 		}
 	}
-	group, err := loadResourceGroupSettings(txn, keyspaceID, DefaultResourceGroupName)
-	if err != nil || group != nil {
-		return group, persistedSettings, err
+	settings, err := loadResourceGroupSettings(txn, keyspaceID, DefaultResourceGroupName)
+	if err != nil || settings.group != nil {
+		return settings, err
 	}
 	// Both request names must check the same legacy quota before creating
 	// a scoped default, regardless of which client arrives first.
 	if legacyName := cseGroupName(keyspaceID); legacyName != "" {
-		group, err = loadResourceGroupSettings(txn, constant.NullKeyspaceID, legacyName)
+		settings, err = loadResourceGroupSettings(txn, constant.NullKeyspaceID, legacyName)
 		if err != nil {
-			return nil, legacySettings, err
+			return groupSettings{}, err
 		}
 	}
-	source := legacySettings
-	if group != nil {
-		bucket := group.GetRUSettings().GetRU()
-		if bucket.GetSettings() == nil {
-			return nil, source, errs.ErrInvalidGroup.FastGenByArgs("the RU settings of legacy group " + group.Name)
-		}
+	group := settings.group
+	bucket := group.GetRUSettings().GetRU()
+	switch {
+	case bucket.GetSettings() != nil:
+		settings.source = legacySettings
 		group.Name = DefaultResourceGroupName
 		group.KeyspaceId = &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}
 		group.RUStats = nil
 		bucket.Tokens = 0
-	} else if name == DefaultResourceGroupName {
-		source = newDefaultSettings
-		group = newDefaultResourceGroup().IntoProtoResourceGroup(keyspaceID)
-	} else {
-		return nil, source, nil
+	case name == DefaultResourceGroupName:
+		// An unconfigured legacy group has no quota to inherit. Only ordinary
+		// default initialization may create the standard unlimited group.
+		settings.source = newDefaultSettings
+		settings.group = newDefaultResourceGroup().IntoProtoResourceGroup(keyspaceID)
+	case group != nil:
+		return groupSettings{}, errs.ErrInvalidGroup.FastGenByArgs("the RU settings of legacy group " + group.Name)
+	default:
+		return groupSettings{}, nil
 	}
-	raw, err := proto.Marshal(group)
-	if err != nil {
-		return nil, source, err
-	}
-	key := keypath.KeyspaceResourceGroupSettingPath(keyspaceID, DefaultResourceGroupName)
-	return group, source, txn.Save(key, string(raw))
+	return settings, saveResourceGroupSettings(txn, keyspaceID, settings.group)
 }
 
 // A synthetic default may already have persisted consumption. Restore it
 // even if another initializer won the settings transaction.
-func loadOrInitDefaultGroupState(txn kv.Txn, keyspaceID uint32, group *ResourceGroup, created bool) error {
+func loadOrInitDefaultGroupState(txn kv.Txn, keyspaceID uint32, created bool) (*GroupStates, error) {
 	key := keypath.KeyspaceResourceGroupStatePath(keyspaceID, DefaultResourceGroupName)
 	raw, revision, err := kv.LoadWithRevision(txn, key)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if raw != "" || revision != 0 {
 		var states GroupStates
 		if err := json.Unmarshal([]byte(raw), &states); err != nil {
-			return err
+			return nil, err
 		}
-		group.SetStatesIntoResourceGroup(&states)
-		return nil
+		return &states, nil
 	}
 	if !created {
-		return nil
+		return nil, nil
 	}
-	data, err := json.Marshal(group.GetGroupStates())
+	data, err := json.Marshal(newDefaultResourceGroup().GetGroupStates())
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return txn.Save(key, string(data))
+	return nil, txn.Save(key, string(data))
 }
 
-func loadResourceGroupSettings(txn kv.Txn, keyspaceID uint32, name string) (*rmpb.ResourceGroup, error) {
+func loadResourceGroupSettings(txn kv.Txn, keyspaceID uint32, name string) (groupSettings, error) {
 	key := keypath.KeyspaceResourceGroupSettingPath(keyspaceID, name)
 	raw, revision, err := kv.LoadWithRevision(txn, key)
 	if err != nil || (raw == "" && revision == 0) {
-		return nil, err
+		return groupSettings{}, err
 	}
-	return parseResourceGroupFromRaw(keyspaceID, name, raw)
+	group, err := parseResourceGroupFromRaw(keyspaceID, name, raw)
+	return groupSettings{group: group, revision: revision}, err
 }
 
-func (krgm *keyspaceResourceGroupManager) groupSnapshot(name string) (*ResourceGroup, uint64) {
-	if krgm == nil {
-		return nil, 0
-	}
-	krgm.RLock()
-	defer krgm.RUnlock()
-	return krgm.groups[name], krgm.settingsVersion
-}
-
-// cacheResolvedGroup publishes a lookup result only if no settings were applied to
-// the keyspace cache after the lookup began.
-func (krgm *keyspaceResourceGroupManager) cacheResolvedGroup(resolved *ResourceGroup, version uint64) *ResourceGroup {
+// cacheResolvedGroup checks the requested name again because the exact group
+// can appear while a numeric lookup is resolving the default.
+func (krgm *keyspaceResourceGroupManager) cacheResolvedGroup(name string, resolved groupSettings) *ResourceGroup {
 	krgm.Lock()
-	if version != krgm.settingsVersion {
+	if exact := krgm.groups[name]; name != resolved.group.Name && exact != nil {
 		krgm.Unlock()
-		return nil
+		return exact
 	}
-	group := krgm.groups[resolved.Name]
-	if group != nil && (resolved.Name != DefaultResourceGroupName || krgm.defaultSettingsLoaded) {
-		krgm.Unlock()
-		return group
+	group := krgm.publishSettingsLocked(resolved, 0)
+	// A newer delete can leave a synthetic default. Resolve again instead
+	// of returning the placeholder for a persisted lookup.
+	if resolved.group.Name == DefaultResourceGroupName && resolved.revision > 0 && !krgm.defaultSettingsLoaded {
+		group = nil
 	}
-	if group == nil {
-		group = resolved
-	} else {
-		// Keep the synthetic default's accumulated consumption and object identity.
-		group.Lock()
-		group.Priority = resolved.Priority
-		group.RUSettings = resolved.RUSettings
-		group.Runaway = resolved.Runaway
-		group.Background = resolved.Background
-		group.Unlock()
-	}
-	krgm.storeGroupLocked(group, krgm.writeRole.AllowsMetadataWrite())
 	krgm.Unlock()
 	krgm.syncBurstabilityWithServiceLimit(group)
 	return group

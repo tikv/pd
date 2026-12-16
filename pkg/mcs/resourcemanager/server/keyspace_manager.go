@@ -76,7 +76,9 @@ type keyspaceResourceGroupManager struct {
 	groupRUTrackers       map[string]*groupRUTracker
 	serviceLimiter        *serviceLimiter
 	defaultSettingsLoaded bool // distinguishes persisted settings from the synthetic default
-	settingsVersion       uint64
+	// Keep the last settings revision per physical group, including deletes,
+	// so delayed reads and watch events cannot resurrect a removed group.
+	settingsRevisions map[string]int64
 
 	keyspaceID uint32
 	storage    endpoint.ResourceGroupStorage
@@ -93,12 +95,13 @@ func newKeyspaceResourceGroupManager(
 		writeRole = writeRoles[0]
 	}
 	return &keyspaceResourceGroupManager{
-		groups:          make(map[string]*ResourceGroup),
-		groupRUTrackers: make(map[string]*groupRUTracker),
-		keyspaceID:      keyspaceID,
-		storage:         storage,
-		writeRole:       writeRole,
-		serviceLimiter:  newServiceLimiter(keyspaceID, 0, storage, writeRole),
+		groups:            make(map[string]*ResourceGroup),
+		settingsRevisions: make(map[string]int64),
+		groupRUTrackers:   make(map[string]*groupRUTracker),
+		keyspaceID:        keyspaceID,
+		storage:           storage,
+		writeRole:         writeRole,
+		serviceLimiter:    newServiceLimiter(keyspaceID, 0, storage, writeRole),
 	}
 }
 
@@ -139,40 +142,43 @@ func (krgm *keyspaceResourceGroupManager) addResourceGroupFromRaw(name string, r
 		return err
 	}
 	resourceGroup := FromProtoResourceGroup(group)
+	// Embedded PD loads the initial snapshot before serving any requests.
 	krgm.Lock()
-	krgm.storeGroupLocked(resourceGroup, true)
+	if krgm.settingsRevisions[name] != 0 {
+		krgm.Unlock()
+		return nil
+	}
+	krgm.storeGroupLocked(resourceGroup, 0, true)
 	krgm.Unlock()
 	krgm.syncBurstabilityWithServiceLimit(resourceGroup)
 	return nil
 }
 
-func (krgm *keyspaceResourceGroupManager) upsertResourceGroupFromRaw(name string, rawValue string) error {
+func (krgm *keyspaceResourceGroupManager) upsertResourceGroupFromRaw(name, rawValue string, revision int64) error {
 	group, err := parseResourceGroupFromRaw(krgm.keyspaceID, name, rawValue)
 	if err != nil {
 		return err
 	}
-
-	krgm.Lock()
-	resourceGroup := krgm.groups[group.Name]
-	if resourceGroup == nil {
-		resourceGroup = FromProtoResourceGroup(group)
-	} else if err := resourceGroup.ApplySettings(group); err != nil {
-		krgm.Unlock()
-		log.Error("failed to apply the keyspace resource group settings from raw value",
-			zap.Uint32("keyspace-id", krgm.keyspaceID), zap.String("name", name), zap.String("raw-value", rawValue), zap.Error(err))
-		return err
-	}
-	krgm.storeGroupLocked(resourceGroup, true)
-	krgm.Unlock()
-	krgm.syncBurstabilityWithServiceLimit(resourceGroup)
+	krgm.cacheResolvedGroup(name, groupSettings{group: group, revision: revision})
 	return nil
 }
 
-func (krgm *keyspaceResourceGroupManager) deleteResourceGroupFromCache(name string) {
+func (krgm *keyspaceResourceGroupManager) deleteResourceGroupFromCache(name string, revision int64) {
 	krgm.Lock()
+	if revision <= krgm.settingsRevisions[name] {
+		krgm.Unlock()
+		return
+	}
+	if name == DefaultResourceGroupName {
+		group := newDefaultResourceGroup()
+		krgm.storeGroupLocked(group, revision, false)
+		krgm.Unlock()
+		krgm.syncBurstabilityWithServiceLimit(group)
+		return
+	}
 	delete(krgm.groups, name)
 	delete(krgm.groupRUTrackers, name)
-	krgm.settingsVersion++
+	krgm.settingsRevisions[name] = revision
 	krgm.Unlock()
 }
 
@@ -191,36 +197,34 @@ func (krgm *keyspaceResourceGroupManager) setRawStatesIntoResourceGroup(name str
 	return nil
 }
 
-func (krgm *keyspaceResourceGroupManager) defaultGroupInitialized() (bool, uint64) {
+func (krgm *keyspaceResourceGroupManager) defaultGroupInitialized() bool {
 	krgm.RLock()
 	defer krgm.RUnlock()
 	// A watcher-created placeholder must not hide a scoped keyspace's legacy quota.
 	if krgm.keyspaceID != constant.NullKeyspaceID && krgm.writeRole.AllowsMetadataWrite() {
-		return krgm.defaultSettingsLoaded, krgm.settingsVersion
+		return krgm.defaultSettingsLoaded
 	}
-	return krgm.groups[DefaultResourceGroupName] != nil, krgm.settingsVersion
+	return krgm.groups[DefaultResourceGroupName] != nil
 }
 
 func (krgm *keyspaceResourceGroupManager) initDefaultResourceGroup() {
-	initialized, version := krgm.defaultGroupInitialized()
-	if initialized {
+	if krgm.defaultGroupInitialized() {
 		return
 	}
 
 	// The shared consumption worker needs the keyspace lock even while this
-	// keyspace is waiting for storage. Only lock to snapshot and publish.
+	// keyspace is waiting for storage. Only lock to publish.
 	ctx, cancel := context.WithTimeout(context.Background(), etcdutil.DefaultRequestTimeout)
 	defer cancel()
-	for !initialized {
+	for {
 		resolved, err := resolveResourceGroupSettings(ctx, krgm.storage, krgm.keyspaceID, DefaultResourceGroupName, krgm.writeRole)
 		if err != nil {
 			log.Warn("init default group failed", zap.Uint32("keyspace-id", krgm.keyspaceID), zap.Error(err))
 			return
 		}
-		if krgm.cacheResolvedGroup(resolved, version) != nil {
+		if krgm.cacheResolvedGroup(DefaultResourceGroupName, resolved) != nil {
 			return
 		}
-		initialized, version = krgm.defaultGroupInitialized()
 	}
 }
 
@@ -235,7 +239,7 @@ func (krgm *keyspaceResourceGroupManager) ensureReservedDefaultGroupInCache() {
 	inserted := false
 	krgm.Lock()
 	if _, ok := krgm.groups[DefaultResourceGroupName]; !ok {
-		krgm.storeGroupLocked(defaultGroup, false)
+		krgm.storeGroupLocked(defaultGroup, 0, false)
 		inserted = true
 	}
 	krgm.Unlock()
@@ -259,12 +263,12 @@ func newDefaultResourceGroup() *ResourceGroup {
 	}
 }
 
-func (krgm *keyspaceResourceGroupManager) restoreDefaultResourceGroupFromReserved() {
-	defaultGroup := newDefaultResourceGroup()
-	krgm.Lock()
-	krgm.storeGroupLocked(defaultGroup, false)
-	krgm.Unlock()
-	krgm.syncBurstabilityWithServiceLimit(defaultGroup)
+func saveResourceGroupSettings(txn kv.Txn, keyspaceID uint32, group *rmpb.ResourceGroup) error {
+	raw, err := proto.Marshal(group)
+	if err != nil {
+		return err
+	}
+	return txn.Save(keypath.KeyspaceResourceGroupSettingPath(keyspaceID, group.Name), string(raw))
 }
 
 func (krgm *keyspaceResourceGroupManager) addResourceGroup(grouppb *rmpb.ResourceGroup) error {
@@ -272,8 +276,13 @@ func (krgm *keyspaceResourceGroupManager) addResourceGroup(grouppb *rmpb.Resourc
 		return err
 	}
 	group := FromProtoResourceGroup(grouppb)
+	var revision int64
 	if krgm.writeRole.AllowsMetadataWrite() {
-		if err := group.persistSettings(krgm.keyspaceID, krgm.storage); err != nil {
+		var err error
+		revision, err = krgm.storage.RunInTxnWithRevision(context.Background(), func(txn kv.Txn) error {
+			return saveResourceGroupSettings(txn, krgm.keyspaceID, group.IntoProtoResourceGroup(krgm.keyspaceID))
+		})
+		if err != nil {
 			return err
 		}
 	}
@@ -283,25 +292,64 @@ func (krgm *keyspaceResourceGroupManager) addResourceGroup(grouppb *rmpb.Resourc
 		}
 	}
 	krgm.Lock()
-	krgm.storeGroupLocked(group, krgm.writeRole.AllowsMetadataWrite())
+	if revision != 0 && revision <= krgm.settingsRevisions[group.Name] {
+		krgm.Unlock()
+		return nil
+	}
+	krgm.storeGroupLocked(group, revision, krgm.writeRole.AllowsMetadataWrite())
 	krgm.Unlock()
 	krgm.syncBurstabilityWithServiceLimit(group)
 	return nil
 }
 
-func (krgm *keyspaceResourceGroupManager) storeGroupLocked(group *ResourceGroup, settingsPersisted bool) {
+func (krgm *keyspaceResourceGroupManager) storeGroupLocked(group *ResourceGroup, revision int64, settingsPersisted bool) {
 	krgm.groups[group.Name] = group
-	krgm.settingsVersion++
+	krgm.settingsRevisions[group.Name] = revision
 	if group.Name == DefaultResourceGroupName {
 		krgm.defaultSettingsLoaded = settingsPersisted
 	}
+}
+
+// publishSettingsLocked orders lookup, watch and Modify results by the physical
+// key's revision. Only a committed Modify supplies a delta, even when its watch
+// event or a later configuration has already reached the live group.
+func (krgm *keyspaceResourceGroupManager) publishSettingsLocked(settings groupSettings, delta float64) *ResourceGroup {
+	name := settings.group.Name
+	group := krgm.groups[name]
+	revision, seen := krgm.settingsRevisions[name]
+	newer := !seen || settings.revision > revision
+	if group == nil {
+		if !newer {
+			return nil
+		}
+		group = FromProtoResourceGroup(settings.group)
+	} else if newer || delta != 0 {
+		group.Lock()
+		if newer {
+			if name == DefaultResourceGroupName && !krgm.defaultSettingsLoaded {
+				// Overrides derived from the unlimited placeholder no longer apply.
+				group.overrideFillRateLocked(-1)
+				group.overrideBurstLimitLocked(-1)
+			}
+			group.applyCommittedSettingsLocked(settings.group)
+		}
+		group.RUSettings.RU.Tokens += delta
+		group.Unlock()
+	}
+	if newer {
+		if settings.state != nil {
+			group.SetStatesIntoResourceGroup(settings.state)
+		}
+		krgm.storeGroupLocked(group, settings.revision, settings.revision > 0)
+	}
+	return group
 }
 
 func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.ResourceGroup) error {
 	if group == nil || group.Name == "" {
 		return errs.ErrInvalidGroup.FastGenByArgs("the group name")
 	}
-	curGroup, version := krgm.groupSnapshot(group.Name)
+	curGroup := krgm.getMutableResourceGroup(group.Name)
 	if curGroup == nil {
 		return errs.ErrResourceGroupNotExists.FastGenByArgs(group.Name)
 	}
@@ -311,56 +359,44 @@ func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.Resour
 	if err := validateResourceGroupProto(group); err != nil {
 		return err
 	}
-	// A lookup can promote the synthetic default while the write is in flight.
-	// Persist a private snapshot, not the shared group that it may update.
-	updated, err := curGroup.patchedSettings(group)
-	if err != nil {
-		return err
-	}
-	if err := updated.persistSettings(krgm.keyspaceID, krgm.storage); err != nil {
-		return err
-	}
-	return krgm.publishModification(curGroup, version, group)
-}
-
-func (krgm *keyspaceResourceGroupManager) publishModification(curGroup *ResourceGroup, version uint64, patch *rmpb.ResourceGroup) error {
 	ctx, cancel := context.WithTimeout(context.Background(), etcdutil.DefaultRequestTimeout)
 	defer cancel()
-	delta := patch.GetRUSettings().GetRU().GetTokens()
 	for ctx.Err() == nil {
-		krgm.Lock()
-		if krgm.groups[curGroup.Name] != curGroup {
-			krgm.Unlock()
-			return nil
-		}
-		if krgm.settingsVersion == version {
-			err := curGroup.PatchSettings(patch)
-			if err == nil {
-				krgm.storeGroupLocked(curGroup, true)
+		var updated *rmpb.ResourceGroup
+		revision, err := krgm.storage.RunInTxnWithRevision(ctx, func(txn kv.Txn) error {
+			// A partial patch must inherit the quota at the revision being
+			// compared, even if the local watcher has not yet applied it.
+			latest, err := loadResourceGroupSettings(txn, krgm.keyspaceID, group.Name)
+			if err != nil {
+				return err
 			}
-			krgm.Unlock()
-			return err
-		}
-		// A concurrent publication may precede or follow our write in storage.
-		// Re-read the winning settings without repeating the write or token delta.
-		observed := krgm.settingsVersion
-		krgm.Unlock()
-		var latest *rmpb.ResourceGroup
-		err := krgm.storage.RunInTxn(ctx, func(txn kv.Txn) error {
-			var err error
-			latest, err = loadResourceGroupSettings(txn, krgm.keyspaceID, curGroup.Name)
-			return err
+			if (latest.group == nil && group.Name != DefaultResourceGroupName) || krgm.getMutableResourceGroup(group.Name) != curGroup {
+				return errs.ErrResourceGroupNotExists.FastGenByArgs(group.Name)
+			}
+			snapshot, err := curGroup.patchedSettings(latest.group, group)
+			if err != nil {
+				return err
+			}
+			updated = snapshot.IntoProtoResourceGroup(krgm.keyspaceID)
+			return saveResourceGroupSettings(txn, krgm.keyspaceID, updated)
 		})
 		if stderrors.Is(err, errs.ErrEtcdTxnConflict) {
 			continue
 		}
-		if err != nil || latest == nil {
+		if err != nil {
 			return err
 		}
-		if bucket := latest.GetRUSettings().GetRU(); bucket != nil {
-			bucket.Tokens = delta
+		delta := group.GetRUSettings().GetRU().GetTokens()
+		krgm.Lock()
+		// Don't credit a deleted group's delta to its replacement.
+		if krgm.groups[group.Name] != curGroup && revision <= krgm.settingsRevisions[group.Name] {
+			krgm.Unlock()
+			return nil
 		}
-		patch, version = latest, observed
+		published := krgm.publishSettingsLocked(groupSettings{group: updated, revision: revision}, delta)
+		krgm.Unlock()
+		krgm.syncBurstabilityWithServiceLimit(published)
+		return nil
 	}
 	return ctx.Err()
 }
@@ -378,29 +414,16 @@ func (krgm *keyspaceResourceGroupManager) deleteResourceGroup(name string) error
 	if !krgm.writeRole.AllowsMetadataWrite() {
 		return errMetadataWriteDisabled
 	}
-	if txnStorage, ok := krgm.storage.(interface {
-		RunInTxn(context.Context, func(txn kv.Txn) error) error
-	}); ok {
-		if err := txnStorage.RunInTxn(context.Background(), func(txn kv.Txn) error {
-			if err := txn.Remove(keypath.KeyspaceResourceGroupSettingPath(krgm.keyspaceID, name)); err != nil {
-				return err
-			}
-			return txn.Remove(keypath.KeyspaceResourceGroupStatePath(krgm.keyspaceID, name))
-		}); err != nil {
+	revision, err := krgm.storage.RunInTxnWithRevision(context.Background(), func(txn kv.Txn) error {
+		if err := txn.Remove(keypath.KeyspaceResourceGroupSettingPath(krgm.keyspaceID, name)); err != nil {
 			return err
 		}
-	} else {
-		if err := krgm.storage.DeleteResourceGroupSetting(krgm.keyspaceID, name); err != nil {
-			return err
-		}
-		if err := krgm.storage.DeleteResourceGroupStates(krgm.keyspaceID, name); err != nil {
-			log.Warn("failed to delete resource group states after deleting settings",
-				zap.Uint32("keyspace-id", krgm.keyspaceID),
-				zap.String("name", name),
-				zap.Error(err))
-		}
+		return txn.Remove(keypath.KeyspaceResourceGroupStatePath(krgm.keyspaceID, name))
+	})
+	if err != nil {
+		return err
 	}
-	krgm.deleteResourceGroupFromCache(name)
+	krgm.deleteResourceGroupFromCache(name, revision)
 	return nil
 }
 
@@ -414,8 +437,8 @@ func (krgm *keyspaceResourceGroupManager) getResourceGroup(name string, withStat
 }
 
 func (krgm *keyspaceResourceGroupManager) getMutableResourceGroup(name string) *ResourceGroup {
-	krgm.Lock()
-	defer krgm.Unlock()
+	krgm.RLock()
+	defer krgm.RUnlock()
 	return krgm.groups[name]
 }
 
