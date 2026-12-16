@@ -204,6 +204,7 @@ func (krgm *keyspaceResourceGroupManager) reconcileResourceGroups(previous map[s
 			if group.settingsCreateRevision != 0 {
 				reserved = newDefaultResourceGroup()
 				krgm.groups[name] = reserved
+				delete(krgm.groupRUTrackers, name)
 			}
 			continue
 		}
@@ -290,6 +291,7 @@ func (krgm *keyspaceResourceGroupManager) restoreDefaultResourceGroupFromReserve
 	defaultGroup := newDefaultResourceGroup()
 	krgm.Lock()
 	krgm.groups[DefaultResourceGroupName] = defaultGroup
+	delete(krgm.groupRUTrackers, DefaultResourceGroupName)
 	krgm.Unlock()
 	krgm.syncBurstabilityWithServiceLimit(defaultGroup)
 }

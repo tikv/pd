@@ -527,10 +527,11 @@ func TestMetadataWatcherLocalGroupGeneration(t *testing.T) {
 }
 
 func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
-	for _, scenario := range []string{"local_deletion", "replacement_state"} {
+	for _, scenario := range []string{"local_deletion", "default_deletion", "modify", "delete", "replacement_state"} {
 		t.Run(scenario, func(t *testing.T) {
 			re := require.New(t)
-			m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
+			store := storage.NewStorageWithMemoryBackend()
+			m := newMetadataWatcherTestManager(store)
 			m.srv = &testBasicServer{}
 			watcher := &fakeMetadataLoopWatcher{}
 			var put func(*mvccpb.KeyValue) error
@@ -557,6 +558,9 @@ func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
 			}
 			group := newMetadataWatcherResourceGroup("test_group", 5, 2000, 20000000)
 			group.RUSettings.RU.Tokens = 200000
+			if scenario == "default_deletion" {
+				group.Name = DefaultResourceGroupName
+			}
 			key := keypath.KeyspaceResourceGroupSettingPath(10, group.Name)
 			if scenario == "local_deletion" {
 				re.NoError(m.AddResourceGroup(group))
@@ -578,7 +582,55 @@ func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
 			re.NoError(put(settings))
 			krgm := m.getKeyspaceResourceGroupManager(10)
 			original := krgm.getMutableResourceGroup(group.Name)
+			if scenario == "default_deletion" {
+				tracker := krgm.getOrCreateGroupRUTracker(group.Name)
+				now := time.Now()
+				tracker.sample(1, now, 0)
+				tracker.sample(1, now.Add(time.Second), 100)
+				re.Positive(krgm.calculateDemandInfo([]*ResourceGroup{original}).totalBasicRUDemand)
+				begin()
+				finish()
+				replacement := krgm.getMutableResourceGroup(group.Name)
+				re.NotSame(original, replacement)
+				re.Zero(krgm.calculateDemandInfo([]*ResourceGroup{replacement}).totalBasicRUDemand)
+				return
+			}
 			begin()
+			if scenario == "modify" || scenario == "delete" {
+				re.NoError(store.Save(key, string(settings.Value)))
+				re.NoError(put(settings))
+				started := make(chan struct{})
+				done := make(chan error, 1)
+				go func() {
+					close(started)
+					if scenario == "modify" {
+						done <- m.ModifyResourceGroup(newMetadataWatcherResourceGroup(group.Name, 5, 3000, 20000000))
+					} else {
+						done <- m.DeleteResourceGroup(10, group.Name)
+					}
+				}()
+				<-started
+				select {
+				case err := <-done:
+					finish()
+					t.Fatalf("local mutation completed during snapshot recovery: %v", err)
+				case <-time.After(100 * time.Millisecond):
+				}
+				finish()
+				re.NoError(<-done)
+				stored, err := store.Load(key)
+				re.NoError(err)
+				if scenario == "modify" {
+					persisted := &rmpb.ResourceGroup{}
+					re.NoError(proto.Unmarshal([]byte(stored), persisted))
+					re.Equal(uint64(3000), persisted.GetRUSettings().GetRU().GetSettings().GetFillRate())
+					re.Equal(3000., krgm.getMutableResourceGroup(group.Name).getFillRate())
+				} else {
+					re.Empty(stored)
+					re.Nil(krgm.getMutableResourceGroup(group.Name))
+				}
+				return
+			}
 			settings.CreateRevision = 20
 			re.NoError(put(settings))
 			duringLoad := krgm.getMutableResourceGroup(group.Name)
@@ -654,6 +706,11 @@ func TestMetadataWatcherHandleDelete(t *testing.T) {
 		currentDefault := krgm.getResourceGroup(DefaultResourceGroupName, false)
 		re.NotNil(currentDefault)
 		re.Equal(float64(1000), currentDefault.getFillRate())
+		tracker := krgm.getOrCreateGroupRUTracker(DefaultResourceGroupName)
+		now := time.Now()
+		tracker.sample(1, now, 0)
+		tracker.sample(1, now.Add(time.Second), 100)
+		re.Positive(krgm.calculateDemandInfo([]*ResourceGroup{currentDefault}).totalBasicRUDemand)
 
 		re.NoError(m.handleMetadataWatchDelete("resource_group/keyspace/settings/10/default"))
 		currentDefault = krgm.getResourceGroup(DefaultResourceGroupName, false)
@@ -661,6 +718,7 @@ func TestMetadataWatcherHandleDelete(t *testing.T) {
 		re.Equal(float64(UnlimitedRate), currentDefault.getFillRate())
 		re.Equal(int64(UnlimitedBurstLimit), currentDefault.getBurstLimit())
 		re.Equal(uint32(middlePriority), currentDefault.Priority)
+		re.Zero(krgm.calculateDemandInfo([]*ResourceGroup{currentDefault}).totalBasicRUDemand)
 
 		mutableDefault := krgm.getMutableResourceGroup(DefaultResourceGroupName)
 		re.NotNil(mutableDefault)

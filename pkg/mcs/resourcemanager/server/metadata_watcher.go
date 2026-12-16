@@ -270,9 +270,8 @@ func (m *Manager) initializeMetadataWatcher(ctx context.Context) error {
 		true, /* withPrefix */
 	)
 	watcher.SetSnapshotCallbacks(func() {
-		// A local insertion must either finish before this snapshot is read or
-		// begin after it is published. Otherwise a deleted key absent from the
-		// snapshot could still be inserted into the cache after reconciliation.
+		// Local group mutations must finish before the snapshot is read or begin
+		// after publication, so replay cannot overwrite them or restore deleted groups.
 		m.metadataSnapshotMu.Lock()
 		snapshot = m.newMetadataSnapshot()
 	}, func(complete bool) {

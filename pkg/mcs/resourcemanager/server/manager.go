@@ -92,7 +92,7 @@ type Manager struct {
 	cancel                context.CancelFunc
 	wg                    sync.WaitGroup
 	flushMu               syncutil.Mutex   // held by the running metrics flusher
-	metadataSnapshotMu    syncutil.RWMutex // excludes local insertions during snapshot recovery
+	metadataSnapshotMu    syncutil.RWMutex // excludes local group mutations during snapshot recovery
 	srv                   bs.Server
 	writeRole             ResourceGroupWriteRole
 	enableMetadataWatcher bool
@@ -582,6 +582,8 @@ func (m *Manager) AddResourceGroup(grouppb *rmpb.ResourceGroup) error {
 
 // ModifyResourceGroup modifies an existing resource group.
 func (m *Manager) ModifyResourceGroup(grouppb *rmpb.ResourceGroup) error {
+	m.metadataSnapshotMu.RLock()
+	defer m.metadataSnapshotMu.RUnlock()
 	if !m.writeRole.AllowsMetadataWrite() {
 		return errMetadataWriteDisabled
 	}
@@ -595,6 +597,8 @@ func (m *Manager) ModifyResourceGroup(grouppb *rmpb.ResourceGroup) error {
 
 // DeleteResourceGroup deletes a resource group.
 func (m *Manager) DeleteResourceGroup(keyspaceID uint32, name string) error {
+	m.metadataSnapshotMu.RLock()
+	defer m.metadataSnapshotMu.RUnlock()
 	if !m.writeRole.AllowsMetadataWrite() {
 		return errMetadataWriteDisabled
 	}
