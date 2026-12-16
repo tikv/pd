@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -215,12 +216,15 @@ func lockRewrites(root string) (*os.File, error) {
 }
 
 func failpointDirs(root string) ([]string, error) {
-	if _, err := os.Stat(filepath.Join(root, ".git")); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
 	const failpoint = "github.com/pingcap/" + "failpoint"
+	quoted, raw := strconv.Quote(failpoint), "`"+failpoint+"`"
+	if _, err := os.Stat(filepath.Join(root, ".git")); errors.Is(err, fs.ErrNotExist) {
+		return walkFailpointDirs(root, quoted, raw)
+	} else if err != nil {
+		return nil, err
+	}
 	cmd := exec.Command("git", "-C", root, "grep", "--untracked", "-lz", "-F",
-		"-e", strconv.Quote(failpoint), "-e", "`"+failpoint+"`", "--", "*.go")
+		"-e", quoted, "-e", raw, "--", "*.go")
 	cmd.Stderr = os.Stderr
 	data, err := cmd.Output()
 	var exit *exec.ExitError
@@ -240,7 +244,28 @@ func failpointDirs(root string) ([]string, error) {
 	return slices.Compact(dirs), nil
 }
 
-func checkResidue(root string) error {
+func walkFailpointDirs(root, quoted, raw string) ([]string, error) {
+	dirs := make(map[string]struct{})
+	err := walkSourceTree(root, func(path string, entry fs.DirEntry) error {
+		if !entry.Type().IsRegular() || filepath.Ext(path) != ".go" {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if bytes.Contains(data, []byte(quoted)) || bytes.Contains(data, []byte(raw)) {
+			dirs[filepath.Dir(path)] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(dirs)), nil
+}
+
+func walkSourceTree(root string, visit func(string, fs.DirEntry) error) error {
 	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || path == root {
 			return err
@@ -249,6 +274,13 @@ func checkResidue(root string) error {
 		if entry.IsDir() && (name == ".git" || name == ".tools" || name == "bin" || name == "vendor" || strings.HasPrefix(name, ".dashboard")) {
 			return fs.SkipDir
 		}
+		return visit(path, entry)
+	})
+}
+
+func checkResidue(root string) error {
+	return walkSourceTree(root, func(path string, entry fs.DirEntry) error {
+		name := entry.Name()
 		if strings.Contains(name, "__failpoint_stash__") || strings.Contains(name, "__failpoint_binding__") {
 			return fmt.Errorf("ERROR: failpoint residue at %s", path)
 		}

@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -182,15 +183,24 @@ func TestSample(t *testing.T) {
 }
 
 func TestLinkedWorktreeInterrupt(t *testing.T) {
+	for _, target := range []string{"dev", "dev-basic"} {
+		out := fixtureCommand(t, "../..", "make", "-n", target)
+		require.Equal(t, 1, strings.Count(out, "./scripts/embed-dashboard-ui.sh"), "%s dashboard generation", target)
+		require.Equal(t, 1, strings.Count(out, "\neasyjson -all "), "%s easyjson generation", target)
+	}
+
 	repo, root := t.TempDir(), filepath.Join(t.TempDir(), "linked")
 	fixtureCommand(t, repo, "git", "init", "-q")
 	fixtureCommand(t, repo, "git", "-c", "user.name=PD", "-c", "user.email=pd@example.com", "commit", "-qm", "fixture", "--allow-empty", "--no-gpg-sign")
 	fixtureCommand(t, repo, "git", "worktree", "add", "-q", "--detach", root)
 	// Multiple files and whitespace in the path exercise NUL parsing and deduplication.
 	imports := filepath.Join(root, "imports with\na newline")
+	rawImports := filepath.Join(root, "raw imports")
+	const quotedImport = "package fixture\nimport \"github.com/pingcap/" + "failpoint\"\n"
 	for _, name := range []string{"a.go", "b.go"} {
-		fixtureFile(t, filepath.Join(imports, name), "package fixture\nimport \"github.com/pingcap/"+"failpoint\"\n", 0o600)
+		fixtureFile(t, filepath.Join(imports, name), quotedImport, 0o600)
 	}
+	fixtureFile(t, filepath.Join(rawImports, "a.go"), "package fixture\nimport `github.com/pingcap/"+"failpoint`\n", 0o600)
 	wrapper := fixtureWrapper(t, root)
 	lock, err := lockRewrites(root)
 	require.NoError(t, err)
@@ -207,6 +217,8 @@ func TestLinkedWorktreeInterrupt(t *testing.T) {
 	bin := filepath.Join(root, ".tools", "bin")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("GOTEST_CALLER_PWD", root)
+	t.Setenv("FIXTURE_IMPORTS", imports)
+	t.Setenv("FIXTURE_RAW_IMPORTS", rawImports)
 	fixtureFile(t, filepath.Join(bin, "go"), `#!/bin/bash
 if [[ $1 == build ]]; then
     [[ $GOWORK == off ]] || exit 3
@@ -215,21 +227,49 @@ fi
 [[ $GOOS == freebsd && $GOARCH == arm64 && $GOFLAGS == -run=Test ]] || exit 3
 [[ $GOWORK == "$PWD/fixture.work" ]] || exit 3
 if [[ $1 == env ]]; then echo '{"GOFLAGS":"-run=Test"}'; exit; fi
-if [[ -f restored ]]; then printf 'ok\tfixture\t0.01s\n'; exit; fi
+[[ $1 == test && -f "$FIXTURE_IMPORTS/a.go__failpoint_stash__" && -f "$FIXTURE_RAW_IMPORTS/a.go__failpoint_stash__" ]] || exit 4
+case $FIXTURE_TEST_MODE in
+pass) printf 'ok\tfixture\t0.01s\n'; exit ;;
+fail) touch running; exit 42 ;;
+esac
 (trap '' TERM; touch running; exec sleep 30) &
 wait
 `, 0o700)
 	fixtureFile(t, filepath.Join(bin, "failpoint-ctl"), `#!/bin/bash
 set -e
-[[ $# == 2 && -d $2 ]]
-artifact="$2/a.go__failpoint_stash__"
-case $1 in
-enable) touch "$artifact" ;;
-disable) rm "$artifact"; touch restored ;;
-esac
+for dir in "${@:2}"; do
+    [[ -d $dir ]]
+    artifact="$dir/a.go__failpoint_stash__"
+    case $1 in
+    enable)
+        [[ $dir != "$FIXTURE_ENABLE_FAIL_DIR" ]] || exit 43
+        touch "$artifact"
+        ;;
+    disable) rm -f "$artifact" ;;
+    esac
+    printf '%s\0%s\0' "$1" "$dir" >> rewrites
+done
 `, 0o700)
 
-	running, restored := filepath.Join(root, "running"), filepath.Join(root, "restored")
+	running := filepath.Join(root, "running")
+	requireRestored := func(t *testing.T, enabled ...string) {
+		t.Helper()
+		var want strings.Builder
+		for _, dir := range enabled {
+			want.WriteString("enable\x00" + dir + "\x00")
+		}
+		for _, dir := range []string{imports, rawImports} {
+			want.WriteString("disable\x00" + dir + "\x00")
+			require.NoFileExists(t, filepath.Join(dir, "a.go__failpoint_stash__"))
+		}
+		path := filepath.Join(root, "rewrites")
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, want.String(), string(data))
+		require.NoError(t, os.Remove(path))
+	}
+	t.Setenv("FIXTURE_TEST_MODE", "interrupt")
+	t.Setenv("FIXTURE_ENABLE_FAIL_DIR", "")
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 		t.Run(sig.String(), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -263,17 +303,41 @@ esac
 				t.Fatalf("wrapper did not exit promptly after %s: %v", sig, <-done)
 			}
 			require.Contains(t, output.String(), "interrupted by "+sig.String())
-			require.FileExists(t, restored)
-			require.NoFileExists(t, filepath.Join(imports, "a.go__failpoint_stash__"))
+			requireRestored(t, imports, rawImports)
 			require.NoError(t, os.Remove(running))
-			if sig == syscall.SIGINT {
-				require.NoError(t, os.Remove(restored))
-			}
 		})
 	}
+	t.Run("test failure", func(t *testing.T) {
+		t.Setenv("FIXTURE_TEST_MODE", "fail")
+		require.ErrorContains(t, run(root, nil, io.Discard, nil), "exit status 42")
+		requireRestored(t, imports, rawImports)
+		require.NoError(t, os.Remove(running))
+	})
+	t.Run("partial enable failure", func(t *testing.T) {
+		t.Setenv("FIXTURE_TEST_MODE", "fail")
+		t.Setenv("FIXTURE_ENABLE_FAIL_DIR", rawImports)
+		require.ErrorContains(t, run(root, nil, io.Discard, nil), "failpoint-ctl enable: exit status 43")
+		requireRestored(t, imports)
+		require.NoFileExists(t, running)
+	})
+
+	t.Setenv("FIXTURE_TEST_MODE", "pass")
 	require.NoError(t, run(root, nil, io.Discard, nil))
-	fixtureFile(t, filepath.Join(imports, "__failpoint_binding__.go"), "", 0o600)
+	requireRestored(t, imports, rawImports)
+	binding := filepath.Join(imports, "__failpoint_binding__.go")
+	fixtureFile(t, binding, "", 0o600)
 	require.ErrorContains(t, run(root, nil, io.Discard, nil), "failpoint residue")
+	require.NoError(t, os.Remove(binding))
+
+	t.Run("source archive", func(t *testing.T) {
+		require.NoError(t, os.Remove(filepath.Join(root, ".git")))
+		for _, dir := range []string{".tools", "bin", "vendor", ".dashboard_download_cache"} {
+			fixtureFile(t, filepath.Join(root, dir, "ignored.go"), quotedImport, 0o600)
+		}
+		fixtureFile(t, filepath.Join(root, "docs", "ignored.txt"), quotedImport, 0o600)
+		require.NoError(t, run(root, nil, io.Discard, nil))
+		requireRestored(t, imports, rawImports)
+	})
 }
 
 func TestChildProcess(t *testing.T) {

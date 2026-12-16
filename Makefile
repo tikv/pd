@@ -211,8 +211,12 @@ install-test-tools:
 
 #### Static checks ####
 
-check:
-	$(MAKE) -j1 tidy static generate-errdoc check-repo test-scripts
+# Keep check phases serial, including setup shared with build.
+ifneq ($(filter check,$(MAKECMDGOALS)),)
+.NOTPARALLEL:
+endif
+
+check: tidy static generate-errdoc check-repo test-scripts
 
 check-repo:
 	@ go run ./scripts/repochk
@@ -259,7 +263,7 @@ generate-easyjson: install-easyjson
 	@echo "generating easyjson..."
 	easyjson -all ./pkg/response/region.go
 
-.PHONY: check check-repo static tidy generate-errdoc check-plugin test-scripts
+.PHONY: check check-repo static tidy generate-errdoc generate-easyjson check-plugin test-scripts
 
 #### Test utils ####
 
