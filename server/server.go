@@ -248,7 +248,6 @@ type Server struct {
 	tsoPrimaryWatcher                *etcdutil.LoopWatcher
 	schedulingPrimaryWatcher         *etcdutil.LoopWatcher
 	resourceManagerPrimaryWatcher    *etcdutil.LoopWatcher
-	resourceGroupManager             *rm_server.Manager
 	resourceGroupMetadataManager     *rm_server.Manager
 	resourceGroupMetadataManagerOnce sync.Once
 	membersCache                     *membersCache
@@ -323,11 +322,7 @@ func CreateServer(ctx context.Context, cfg *config.Config, services []string, le
 	runResourceManager := cfg.Microservice.IsResourceManagerFallbackEnabled()
 	s.registry.RegisterService("MetaStorage", ms_server.NewService)
 	if runResourceManager {
-		s.registry.RegisterService("ResourceManager", func(srv bs.Server) registry.RegistrableService {
-			service := rm_server.NewService[*Server](srv).(*rm_server.Service)
-			s.resourceGroupManager = service.GetManager()
-			return service
-		})
+		s.registry.RegisterService("ResourceManager", rm_server.NewService[*Server])
 	} else {
 		// Initialize early to register callbacks before the server starts.
 		s.GetResourceGroupMetadataManager()
@@ -513,12 +508,7 @@ func (s *Server) initClusterMetadata(ctx context.Context) (int64, error) {
 	return 0, nil
 }
 
-func (s *Server) startServer(ctx context.Context, migrationCutoff int64) (retErr error) {
-	defer func() {
-		if retErr != nil {
-			s.meteringWriter.Stop()
-		}
-	}()
+func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 	bs.ServerInfoGauge.WithLabelValues(versioninfo.PDReleaseVersion, versioninfo.PDGitHash).Set(float64(time.Now().Unix()))
 
 	s.member.InitMemberInfo(s.cfg.AdvertiseClientUrls, s.cfg.AdvertisePeerUrls, s.Name())
@@ -598,8 +588,7 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) (retErr
 	)
 	// Only start the metering writer if a valid metering config is provided.
 	if len(s.cfg.Metering.Type) > 0 {
-		// Close stops all producers before the writer performs its final flush.
-		s.meteringWriter, err = metering.NewWriter(context.WithoutCancel(s.ctx), &s.cfg.Metering, fmt.Sprintf("pd%d", s.GetMember().ID()))
+		s.meteringWriter, err = metering.NewWriter(s.ctx, &s.cfg.Metering, fmt.Sprintf("pd%d", s.GetMember().ID()))
 		if err != nil {
 			log.Warn("failed to initialize the metering writer", errs.ZapError(err))
 		} else {
@@ -665,12 +654,6 @@ func (s *Server) Close() {
 	s.cgMonitor.StopMonitor()
 
 	s.stopServerLoop()
-	if s.resourceGroupManager != nil {
-		s.resourceGroupManager.Close()
-	}
-	if s.resourceGroupMetadataManager != nil {
-		s.resourceGroupMetadataManager.Close()
-	}
 	if s.metaServiceGroupManager != nil {
 		if err := s.metaServiceGroupManager.Close(); err != nil {
 			log.Error("close meta-service group manager failed", zap.Error(err))

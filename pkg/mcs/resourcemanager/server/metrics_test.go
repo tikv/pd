@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
@@ -344,153 +345,73 @@ func TestMaxPerSecCostTracker(t *testing.T) {
 	}
 }
 
-func TestMetricsResetAllClearsMapsAndLabelValues(t *testing.T) {
-	re := require.New(t)
+func TestMetricsResetAll(t *testing.T) {
+	const groupName = "reset-group"
+	for _, kind := range []string{"consumption", "gauge-only", "tracker-only", "service-limit-only"} {
+		t.Run(kind, func(t *testing.T) {
+			re := require.New(t)
+			keyspaceName := "reset-" + kind
+			m := newMetrics()
+			t.Cleanup(m.resetAll)
+			switch kind {
+			case "consumption":
+				for _, ruType := range []string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel} {
+					m.recordConsumption(&consumptionItem{
+						keyspaceID: 505, keyspaceName: keyspaceName, resourceGroupName: groupName,
+						isBackground: ruType == backgroundTypeLabel,
+						isTiFlash:    ruType == tiflashTypeLabel,
+						Consumption:  &rmpb.Consumption{RRU: 10, WRU: 5, ReadCrossAzTrafficBytes: 12},
+					}, &ControllerConfig{}, time.Now())
+				}
+				m.getGaugeMetrics(505, keyspaceName, groupName).availableRUCounter.Set(1)
+				m.setServiceLimitMetric(keyspaceName, 100)
+			case "gauge-only":
+				m.getGaugeMetrics(505, keyspaceName, groupName).availableRUCounter.Set(1)
+			case "tracker-only":
+				m.getMaxPerSecTracker(505, keyspaceName, groupName).rruMaxMetrics.Set(1)
+			case "service-limit-only":
+				m.setServiceLimitMetric(keyspaceName, 100)
+			}
 
-	const (
-		keyspaceName = "reset-all-keyspace"
-		groupName    = "reset-all-group"
-		keyspaceID   = uint32(505)
-	)
+			other := newMetrics()
+			t.Cleanup(other.resetAll)
+			otherCounter := other.getCounterMetrics(506, "keep-keyspace", groupName, defaultTypeLabel).RRUMetrics
+			otherCounter.Add(2)
+			otherGauge := other.getGaugeMetrics(506, "keep-keyspace", groupName).priorityResourceGroupConfigGauge
+			otherGauge.Set(3)
+			registry := prometheus.NewRegistry()
+			registry.MustRegister(readRequestUnitCost, writeRequestUnitCost, activeRequestUnitCost, requestUnitV2Cost,
+				tikvRequestUnitV2Cost, tidbRequestUnitV2Cost, tiflashRequestUnitV2Cost, sqlLayerRequestUnitCost,
+				readByteCost, writeByteCost, crossAZTrafficCost, kvCPUCost, sqlCPUCost, requestCount,
+				availableRUCounter, resourceGroupConfigGauge, sampledRequestUnitPerSec, overrideSettings,
+				readRequestUnitMaxPerSecCost, writeRequestUnitMaxPerSecCost, serviceLimit)
+			hasSeries := func() bool {
+				families, err := registry.Gather()
+				re.NoError(err)
+				for _, family := range families {
+					for _, metric := range family.GetMetric() {
+						for _, label := range metric.GetLabel() {
+							if label.GetName() == keyspaceNameLabel && label.GetValue() == keyspaceName {
+								return true
+							}
+						}
+					}
+				}
+				return false
+			}
+			re.True(hasSeries())
 
-	m := newMetrics()
-	m.recordConsumption(&consumptionItem{
-		keyspaceID:        keyspaceID,
-		keyspaceName:      keyspaceName,
-		resourceGroupName: groupName,
-		Consumption: &rmpb.Consumption{
-			RRU:                     10,
-			WRU:                     5,
-			ReadCrossAzTrafficBytes: 12,
-		},
-	}, &ControllerConfig{}, time.Now())
-	m.setServiceLimitMetric(keyspaceName, 100)
-	timeline := m.ruTimeline
-	timeline.since = testTimelineStart - 3600
-	timeline.record(timelineReport(1, testTimelineStart, make([][2]float64, 60)), time.Unix(testTimelineStart+65, 0))
-	timeline.flush(time.Unix(testTimelineStart+90, 0))
-	re.Positive(testutil.CollectAndCount(ruPeakPerSec))
-	re.NotEmpty(m.consumptionRecordMap)
-	re.NotEmpty(m.counterMetricsMap)
-	re.NotEmpty(m.maxPerSecTrackerMap)
+			m.resetAll()
 
-	m.resetAll()
-
-	re.Empty(timeline.groups)
-	re.Zero(timeline.since)
-	re.Zero(testutil.CollectAndCount(ruPeakPerSec))
-	re.Empty(m.consumptionRecordMap)
-	re.Empty(m.counterMetricsMap)
-	re.Empty(m.gaugeMetricsMap)
-	re.Empty(m.maxPerSecTrackerMap)
-	// The label values registered by recordConsumption should have been
-	// removed from the registry; re-creating the counter below starts
-	// from zero instead of accumulating on the stale value.
-	re.Equal(float64(0), testutil.ToFloat64(
-		m.getCounterMetrics(keyspaceID, keyspaceName, groupName, defaultTypeLabel).RRUMetrics,
-	))
-	re.Equal(float64(0), testutil.ToFloat64(
-		crossAZTrafficCost.WithLabelValues(groupName, "read", keyspaceName),
-	))
-	re.Equal(float64(0), testutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)))
-	t.Cleanup(func() {
-		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
-		serviceLimit.DeleteLabelValues(keyspaceName)
-	})
-}
-
-func TestMetricsResetAllUsesGaugeLabelsWithoutTrackers(t *testing.T) {
-	re := require.New(t)
-
-	const (
-		keyspaceName = "reset-all-fallback-keyspace"
-		groupName    = "reset-all-fallback-group"
-		keyspaceID   = uint32(506)
-	)
-
-	m := newMetrics()
-	m.getGaugeMetrics(keyspaceID, keyspaceName, groupName).availableRUCounter.Set(1)
-	re.Empty(m.maxPerSecTrackerMap)
-
-	m.resetAll()
-
-	re.Empty(m.gaugeMetricsMap)
-	re.Equal(float64(0), testutil.ToFloat64(availableRUCounter.WithLabelValues(groupName, groupName, keyspaceName)))
-	t.Cleanup(func() {
-		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
-	})
-}
-
-func TestDeleteGroupLabelValuesClearsConfigTypes(t *testing.T) {
-	re := require.New(t)
-	const (
-		keyspaceName = "delete-config-keyspace"
-		groupName    = "delete-config-group"
-		otherGroup   = "keep-config-group"
-	)
-	configTypes := []string{priorityLabel, ruPerSecLabel, ruCapacityLabel}
-	for _, configType := range configTypes {
-		resourceGroupConfigGauge.WithLabelValues(groupName, configType, keyspaceName).Set(1)
-		resourceGroupConfigGauge.WithLabelValues(otherGroup, configType, keyspaceName).Set(2)
+			re.Empty(m.consumptionRecordMap)
+			re.Empty(m.counterMetricsMap)
+			re.Empty(m.gaugeMetricsMap)
+			re.Empty(m.maxPerSecTrackerMap)
+			re.Empty(m.serviceLimitNameSet)
+			re.False(hasSeries())
+			re.Equal(2.0, testutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, "keep-keyspace")))
+			re.Equal(3.0, testutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(groupName, priorityLabel, "keep-keyspace")))
+			re.Zero(testutil.ToFloat64(m.getCounterMetrics(505, keyspaceName, groupName, defaultTypeLabel).RRUMetrics))
+		})
 	}
-	t.Cleanup(func() {
-		deleteGroupLabelValues(keyspaceName, groupName)
-		deleteGroupLabelValues(keyspaceName, otherGroup)
-	})
-
-	deleteGroupLabelValues(keyspaceName, groupName)
-
-	for _, configType := range configTypes {
-		re.False(resourceGroupConfigGauge.DeleteLabelValues(groupName, configType, keyspaceName),
-			"config series was not removed: %s", configType)
-		re.Equal(float64(2), testutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(otherGroup, configType, keyspaceName)))
-	}
-}
-
-func TestCleanupKeepsCrossAZMetricsWhileAnotherRUTypeIsActive(t *testing.T) {
-	re := require.New(t)
-
-	const (
-		keyspaceName = "cross-az-cleanup-keyspace"
-		groupName    = "cross-az-cleanup-group"
-		keyspaceID   = uint32(508)
-	)
-	m := newMetrics()
-	defaultMetrics := m.getCounterMetrics(keyspaceID, keyspaceName, groupName, defaultTypeLabel)
-	backgroundMetrics := m.getCounterMetrics(keyspaceID, keyspaceName, groupName, backgroundTypeLabel)
-	defaultMetrics.ReadCrossAZTrafficMetrics.Add(3)
-	backgroundMetrics.ReadCrossAZTrafficMetrics.Add(7)
-	defaultMetrics.RRUMetrics.Add(3)
-	backgroundMetrics.RRUMetrics.Add(7)
-	defaultMetrics.SQLLayerRUMetrics.Add(3)
-	backgroundMetrics.SQLLayerRUMetrics.Add(7)
-	defaultMetrics.ReadRequestCountMetrics.Add(3)
-	backgroundMetrics.ReadRequestCountMetrics.Add(7)
-	m.getGaugeMetrics(keyspaceID, keyspaceName, groupName).availableRUCounter.Set(1)
-	tracker := m.getMaxPerSecTracker(keyspaceID, keyspaceName, groupName)
-	staleRecord := consumptionRecordKey{keyspaceID: keyspaceID, groupName: groupName, ruType: defaultTypeLabel}
-	activeRecord := consumptionRecordKey{keyspaceID: keyspaceID, groupName: groupName, ruType: backgroundTypeLabel}
-	m.insertConsumptionRecord(keyspaceID, groupName, defaultTypeLabel, time.Now().Add(-metricsCleanupTimeout*2))
-	m.insertConsumptionRecord(keyspaceID, groupName, backgroundTypeLabel, time.Now())
-
-	m.cleanupStaleRecord(staleRecord, keyspaceName, false)
-	re.Equal(float64(0), testutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)))
-	re.Equal(float64(7), testutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, backgroundTypeLabel, keyspaceName)))
-	re.Equal(float64(10), testutil.ToFloat64(crossAZTrafficCost.WithLabelValues(groupName, "read", keyspaceName)))
-	re.Equal(float64(10), testutil.ToFloat64(sqlLayerRequestUnitCost.WithLabelValues(groupName, groupName, keyspaceName)))
-	re.Equal(float64(10), testutil.ToFloat64(requestCount.WithLabelValues(groupName, groupName, readTypeLabel, keyspaceName)))
-	re.Equal(float64(1), testutil.ToFloat64(availableRUCounter.WithLabelValues(groupName, groupName, keyspaceName)))
-	re.Same(tracker, m.maxPerSecTrackerMap[trackerKey{keyspaceID, groupName}])
-
-	m.cleanupStaleRecord(activeRecord, keyspaceName, true)
-	re.Equal(float64(0), testutil.ToFloat64(crossAZTrafficCost.WithLabelValues(groupName, "read", keyspaceName)))
-	re.Equal(float64(0), testutil.ToFloat64(sqlLayerRequestUnitCost.WithLabelValues(groupName, groupName, keyspaceName)))
-	re.Equal(float64(0), testutil.ToFloat64(requestCount.WithLabelValues(groupName, groupName, readTypeLabel, keyspaceName)))
-	re.Equal(float64(0), testutil.ToFloat64(availableRUCounter.WithLabelValues(groupName, groupName, keyspaceName)))
-	re.NotContains(m.maxPerSecTrackerMap, trackerKey{keyspaceID, groupName})
-	re.Empty(m.gaugeMetricsMap)
-	t.Cleanup(func() {
-		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
-		deleteLabelValues(keyspaceName, groupName, backgroundTypeLabel)
-	})
 }
