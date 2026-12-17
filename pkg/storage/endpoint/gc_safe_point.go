@@ -87,6 +87,8 @@ var errGCSafePointUnchanged = stderrors.New("gc safe point unchanged")
 
 // UpdateGCSafePoint advances the GC safe point and returns the value read
 // on the final attempt, including when the target has already been reached.
+// Monotonicity under concurrent updates requires a backend that validates
+// reads at commit time, which only the etcd backend currently does.
 func (se *StorageEndpoint) UpdateGCSafePoint(ctx context.Context, safePoint uint64) (oldSafePoint uint64, err error) {
 	const maxAttempts = 3
 	for range maxAttempts {
