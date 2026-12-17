@@ -291,15 +291,22 @@ func (c *RuleChecker) addRulePeerWithOptions(region *core.RegionInfo, fit *place
 // fixOrphanPeers would remove once rf is satisfied, and it returns nil, so the
 // caller adds the peer as before, when joint consensus is unavailable, rf has
 // no location labels, the region is short of peers or voters, another rule is
-// unsatisfied, a peer is down or pending, a fitted peer's store is
+// unsatisfied, a peer is down, a voter is pending, a fitted peer's store is
 // disconnected, or no joint swap can be built.
 func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, newPeer *metapb.Peer) *operator.Operator {
 	cfg := c.cluster.GetSharedConfig()
 	labels := rf.Rule.LocationLabels
 	if len(fit.OrphanPeers) == 0 || len(labels) == 0 || !core.IsVoter(newPeer) || core.IsWitness(newPeer) ||
 		!cfg.IsUseJointConsensus() || !versioninfo.IsFeatureSupported(cfg.GetClusterVersion(), versioninfo.ConfChangeV2) ||
-		fit.ExtraCount() < 0 || len(region.GetDownPeers()) > 0 || len(region.GetPendingPeers()) > 0 {
+		fit.ExtraCount() < 0 || len(region.GetDownPeers()) > 0 {
 		return nil
+	}
+	// A pending learner, for example a TiFlash learner catching up, is not
+	// in the quorum, so only a pending voter blocks the swap.
+	for _, p := range region.GetPendingPeers() {
+		if !core.IsLearner(region.GetPeer(p.GetId())) {
+			return nil
+		}
 	}
 	// The same health gate as fixOrphanPeers, and the swap must not leave the
 	// region with fewer voters than its rules need, for example while a
@@ -385,6 +392,24 @@ func sharedLocationLabels(s, target *core.StoreInfo, labels []string) int {
 		}
 	}
 	return len(labels)
+}
+
+// preferLearnerOrphan returns def if it is not a voter, else the first healthy
+// learner in orphans, or def if there is none. Removing a learner orphan
+// before a voter orphan keeps the voters a rule may still need, for example
+// after a replace-orphan-rule-peer operator stopped after ChangePeerV2Leave
+// left the replaced orphan as a learner while the next orphan voter is not
+// replaced yet.
+func preferLearnerOrphan(orphans []*metapb.Peer, def *metapb.Peer, isUnhealthy func(uint64) bool) *metapb.Peer {
+	if !core.IsVoter(def) {
+		return def
+	}
+	for _, p := range orphans {
+		if core.IsLearner(p) && !isUnhealthy(p.GetId()) {
+			return p
+		}
+	}
+	return def
 }
 
 // The peer's store may in Offline or Down, need to be replace.
@@ -629,7 +654,7 @@ func (c *RuleChecker) fixOrphanPeers(region *core.RegionInfo, fit *placement.Reg
 	// If hasUnhealthyFit is false, it is safe to delete the OrphanPeer.
 	if !hasUnhealthyFit {
 		ruleCheckerRemoveOrphanPeerCounter.Inc()
-		return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, fit.OrphanPeers[0].StoreId)
+		return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, preferLearnerOrphan(fit.OrphanPeers, fit.OrphanPeers[0], isUnhealthyPeer).StoreId)
 	}
 
 	// try to use orphan peers to replace unhealthy down peers.
@@ -698,7 +723,7 @@ func (c *RuleChecker) fixOrphanPeers(region *core.RegionInfo, fit *placement.Reg
 				if disconnectedPeer != nil {
 					return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, disconnectedPeer.StoreId)
 				}
-				return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, orphanPeer.StoreId)
+				return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, preferLearnerOrphan(fit.OrphanPeers, orphanPeer, isUnhealthyPeer).StoreId)
 			}
 			hasHealthPeer = true
 		}

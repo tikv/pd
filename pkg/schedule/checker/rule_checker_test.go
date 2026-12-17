@@ -2895,6 +2895,7 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 		prepare  func(*core.RegionInfo) *core.RegionInfo
 		descs    []string // the operators until the region is stable
 		voters   []uint64 // the voters at the end
+		learners int      // the learners at the end
 	}{
 		{name: "same zone orphans", storeIDs: []uint64{4, 2, 3},
 			descs: []string{swap, swap}, voters: []uint64{4, 5, 6}},
@@ -2941,6 +2942,30 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 		}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
 			return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2), DownSeconds: 600}}))
 		}, descs: []string{"remove-unhealthy-orphan-peer", add, swap}, voters: []uint64{4, 5, 6}},
+		// A swap stopped after ChangePeerV2Leave left store 2 as a learner
+		// orphan while store 3 is still an orphan voter. The learner is removed
+		// first, so the region keeps three voters.
+		{name: "interrupted after leave", storeIDs: []uint64{4, 2, 3}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			hot := r.GetStorePeer(2)
+			return r.Clone(core.WithRemoveStorePeer(2),
+				core.WithAddPeer(&metapb.Peer{Id: hot.GetId(), StoreId: 2, Role: metapb.PeerRole_Learner}),
+				core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 5, Role: metapb.PeerRole_Voter}))
+		}, descs: []string{"remove-orphan-peer", swap}, voters: []uint64{4, 5, 6}},
+		// A pending learner of another rule is not in the quorum, so it does
+		// not block the swap, but a pending voter does.
+		{name: "pending learner", storeIDs: []uint64{4, 2, 3}, setup: func() {
+			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
+			suite.Require().NoError(suite.ruleManager.SetRule(&placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "cold-learner", Index: 101, Role: placement.Learner, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"cold"}}},
+			}))
+		}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			r = withPeer(7, metapb.PeerRole_Learner)(r)
+			return r.Clone(core.WithPendingPeers([]*metapb.Peer{r.GetStorePeer(7)}))
+		}, descs: []string{swap, swap}, voters: []uint64{4, 5, 6}, learners: 1},
+		{name: "pending voter", storeIDs: []uint64{4, 5, 3}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			return r.Clone(core.WithPendingPeers([]*metapb.Peer{r.GetStorePeer(5)}))
+		}, descs: []string{add}},
 		// fixOrphanPeers keeps orphans while another rule is unsatisfied.
 		{name: "other rule unsatisfied", storeIDs: []uint64{4, 2, 3}, setup: func() {
 			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
@@ -3010,7 +3035,7 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 			re.Equal(tc.descs, descs)
 			if tc.voters != nil {
 				re.Nil(suite.rc.Check(region))
-				re.Len(region.GetPeers(), len(tc.voters))
+				re.Len(region.GetPeers(), len(tc.voters)+tc.learners)
 				for _, id := range tc.voters {
 					re.True(core.IsVoter(region.GetStorePeer(id)), "%v", region.GetPeers())
 				}
