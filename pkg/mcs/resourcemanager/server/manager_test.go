@@ -971,6 +971,45 @@ func TestCSEGroupLookupOrder(t *testing.T) {
 	}
 }
 
+func TestCSEAliasRestoresDefaultState(t *testing.T) {
+	re := require.New(t)
+	m := prepareMetadataWatcherManager()
+	svc := &Service{manager: m}
+	id := &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 100}}
+	group := newTestResourceGroup(DefaultResourceGroupName, 5, 300, 600)
+	group.RUSettings.RU.Tokens = 11
+	group.RUStats = &rmpb.Consumption{RRU: 2}
+	re.NoError(m.storage.SaveResourceGroupSetting(100, group.Name, group))
+	now := time.Now()
+	re.NoError(m.storage.SaveResourceGroupStates(100, group.Name, &GroupStates{
+		RU:            &GroupTokenBucketState{Tokens: 40, LastUpdate: &now, Initialized: true},
+		RUConsumption: &rmpb.Consumption{RRU: 17},
+	}))
+
+	req := &rmpb.GetResourceGroupRequest{ResourceGroupName: "100", KeyspaceId: id, WithRuStats: true}
+	re.Nil(m.getKeyspaceResourceGroupManager(100))
+	resp, err := svc.GetResourceGroup(t.Context(), req)
+	re.NoError(err)
+	re.Equal("100", resp.GetGroup().GetName())
+	re.Equal(40.0, resp.GetGroup().GetRUSettings().GetRU().GetTokens())
+	re.Equal(17.0, resp.GetGroup().GetRUStats().GetRRU())
+
+	// A later settings revision must not replay the checkpoint over live usage.
+	krgm := m.getKeyspaceResourceGroupManager(100)
+	live := krgm.getTokenResourceGroup(id, "100")
+	re.Same(krgm.getMutableResourceGroup(group.Name), live)
+	grant := live.RequestRU(now, 7, 1000, 1, nil, nil)
+	re.Equal(7.0, grant.GetGrantedTokens().GetTokens())
+	live.UpdateRUConsumption(&rmpb.Consumption{RRU: 5})
+	group.Priority = 7
+	re.NoError(m.storage.SaveResourceGroupSetting(100, group.Name, group))
+	resp, err = svc.GetResourceGroup(t.Context(), req)
+	re.NoError(err)
+	re.Equal(uint32(7), resp.GetGroup().GetPriority())
+	re.Equal(33.0, resp.GetGroup().GetRUSettings().GetRU().GetTokens())
+	re.Equal(22.0, resp.GetGroup().GetRUStats().GetRRU())
+}
+
 func TestCSEDefaultInitializationPrecedence(t *testing.T) {
 	re := require.New(t)
 	store := storage.NewStorageWithMemoryBackend()

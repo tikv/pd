@@ -95,9 +95,9 @@ func resolveResourceGroupSettings(
 			} else {
 				settings.group = newDefaultResourceGroup().IntoProtoResourceGroup(keyspaceID)
 			}
-			// Only ordinary initialization owns initial state. CSE migration
-			// copies settings alone and leaves both state keys untouched.
-			if name == DefaultResourceGroupName && settings.source != legacySettings && role.AllowsStateWrite() {
+			// A numeric alias can resolve to a persisted default. Restore its
+			// state just like a direct lookup, but migrate only legacy settings.
+			if settings.group.Name == DefaultResourceGroupName && settings.source != legacySettings && role.AllowsStateWrite() {
 				settings.state, err = loadOrInitDefaultGroupState(txn, keyspaceID, settings.source == newDefaultSettings)
 			}
 			return err
@@ -208,6 +208,11 @@ func (krgm *keyspaceResourceGroupManager) cacheResolvedGroup(name string, resolv
 	if exact := krgm.groups[name]; name != resolved.group.Name && exact != nil {
 		krgm.Unlock()
 		return exact
+	}
+	// A newer settings revision does not make the saved token balance newer
+	// than the live bucket. Restore state only on initial load.
+	if resolved.group.Name == DefaultResourceGroupName && krgm.defaultSettingsLoaded {
+		resolved.state = nil
 	}
 	group := krgm.publishSettingsLocked(resolved, 0)
 	// A newer delete can leave a synthetic default. Resolve again instead
