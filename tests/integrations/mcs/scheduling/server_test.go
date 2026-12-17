@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -754,6 +756,16 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	}
 	regionReq.BucketMeta = &metapb.BucketMeta{Version: 1, Keys: bucketKeys}
 	re.Greater(regionReq.BucketMeta.Size(), 4*units.MiB)
+	stripCount := func() float64 {
+		recorder := httptest.NewRecorder()
+		promhttp.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		re.Equal(http.StatusOK, recorder.Code)
+		_, sample, _ := strings.Cut(recorder.Body.String(), `pd_scheduler_region_heartbeat{address="mock://tikv-1:1",status="strip-bucket-meta",store="1",type="forward"} `)
+		var count float64
+		_, _ = fmt.Fscan(strings.NewReader(sample), &count)
+		return count
+	}
+	before := stripCount()
 	err = stream.Send(regionReq)
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
@@ -766,6 +778,7 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 			reflect.DeepEqual(region.GetDownPeers(), downPeers) && reflect.DeepEqual(region.GetPendingPeers(), pendingPeers) &&
 			region.GetBuckets() == nil && region.GetReadCPUUsage() == 80
 	})
+	re.Equal(before+1, stripCount())
 
 	// Even if etcd later advertises a larger limit before the connected forwarding
 	// stream is replaced, the existing stream stays bound to the legacy 4 MiB limit.

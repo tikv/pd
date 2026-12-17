@@ -16,15 +16,20 @@ package server
 
 import (
 	"io"
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/core"
+	scheduling "github.com/tikv/pd/pkg/mcs/scheduling/server"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/server/cluster"
 	"github.com/tikv/pd/server/config"
@@ -53,7 +58,7 @@ func TestForwardSchedulingHeartbeatChangeSplit(t *testing.T) {
 			source := &testSchedulingHeartbeatClient{response: response}
 			destination := &testPDHeartbeatServer{}
 			errCh := make(chan error, 1)
-			forwardRegionHeartbeatToScheduling(rc, source, &heartbeatServer{stream: destination}, errCh)
+			forwardRegionHeartbeatToScheduling(rc, source, &heartbeatServer{stream: destination}, errCh, nil)
 			re.ErrorIs(<-errCh, io.EOF)
 			re.Len(destination.responses, 1)
 			forwarded := destination.responses[0]
@@ -65,6 +70,52 @@ func TestForwardSchedulingHeartbeatChangeSplit(t *testing.T) {
 			re.Equal(testCase.changeSplit, forwarded.GetChangeSplit())
 		})
 	}
+}
+
+func TestSchedulingForwardSameAddressReplacementAndIsolation(t *testing.T) {
+	re := require.New(t)
+	proxy := &GrpcServer{Server: &Server{cfg: config.NewConfig()}}
+	serve := func(addr string, limit int) net.Listener {
+		listener, err := net.Listen("tcp4", addr)
+		re.NoError(err)
+		transport := grpc.NewServer(grpc.MaxRecvMsgSize(limit))
+		(&scheduling.Service{Server: new(scheduling.Server)}).RegisterGRPCService(transport)
+		t.Cleanup(transport.Stop)
+		go func() { _ = transport.Serve(listener) }()
+		return listener
+	}
+	legacy := serve("127.0.0.1:0", legacyGRPCMaxRecvMsgSize)
+	host := "http://" + legacy.Addr().String()
+	defer proxy.closeDelegateClient(host)
+	dial := func() (*grpc.ClientConn, schedulingpb.Scheduling_RegionHeartbeatClient) {
+		conn, err := proxy.getDelegateClient(t.Context(), host)
+		re.NoError(err)
+		stream, _, _, err := createRegionHeartbeatSchedulingStream(t.Context(), conn)
+		re.NoError(err)
+		return conn, stream
+	}
+	oldConn, oldStream := dial()
+	re.NoError(legacy.Close())
+	serve(legacy.Addr().String(), 150<<20+512<<10)
+	request := &schedulingpb.RegionHeartbeatRequest{BucketMeta: &metapb.BucketMeta{Keys: [][]byte{make([]byte, legacyGRPCMaxRecvMsgSize+1)}}}
+	_ = oldStream.Send(request)
+	errCh := make(chan error, 1)
+	forwardRegionHeartbeatToScheduling(nil, oldStream, nil, errCh, func(err error) {
+		re.True(needRebuildSchedulingConn(t.Context(), err))
+		proxy.closeDelegateClientConn(host, oldConn)
+	})
+	re.Equal(codes.ResourceExhausted, status.Code(<-errCh))
+	newConn, newStream := dial()
+	proxy.closeDelegateClientConn(host, oldConn)
+	cached, _ := proxy.clientConns.Load(host)
+	re.Same(newConn, cached)
+	re.NoError(newStream.Send(request))
+	_, err := newStream.Recv()
+	re.NoError(err)
+	for _, err := range []error{io.EOF, status.Error(codes.Unknown, "invalid store ID 2, not found"), status.Error(codes.Canceled, "canceled")} {
+		re.False(needRebuildSchedulingConn(t.Context(), err))
+	}
+	re.False(needRebuildSchedulingConn(oldStream.Context(), status.Error(codes.Unavailable, "unavailable")))
 }
 
 type testSchedulingHeartbeatClient struct {
