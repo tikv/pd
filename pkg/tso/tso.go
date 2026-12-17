@@ -16,6 +16,7 @@ package tso
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/trace"
 	"sync/atomic"
@@ -87,7 +88,16 @@ func (t *timestampOracle) getStorageTimeout() time.Duration {
 func (t *timestampOracle) saveTimestamp(ctx context.Context, ts time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, t.getStorageTimeout())
 	defer cancel()
-	return t.storage.SaveTimestamp(ctx, t.keyspaceGroupID, ts, t.member.GetLeadership())
+	err := t.storage.SaveTimestamp(ctx, t.keyspaceGroupID, ts, t.member.GetLeadership())
+	if windowErr, ok := errors.AsType[*endpoint.TimestampWindowNotIncreasingError](err); ok {
+		// A previous write may have committed despite returning a timeout. The
+		// stored window covers this request, so retain that confirmed upper bound.
+		ts = windowErr.Previous
+	} else if err != nil {
+		return err
+	}
+	t.lastSavedTime.Store(ts)
+	return nil
 }
 
 // setTSOCondition is the condition for updating physical time.
@@ -220,7 +230,6 @@ func (t *timestampOracle) syncTimestamp(ctx context.Context) error {
 		t.metrics.errSaveSyncTSEvent.Inc()
 		return err
 	}
-	t.lastSavedTime.Store(save)
 	t.metrics.syncSaveDuration.Observe(time.Since(start).Seconds())
 
 	t.metrics.syncOKEvent.Inc()
@@ -229,7 +238,7 @@ func (t *timestampOracle) syncTimestamp(ctx context.Context) error {
 	log.Info("sync and save timestamp",
 		logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
 		zap.Time("last", last), zap.Time("last-saved", lastSavedTime),
-		zap.Time("save", save), zap.Time("next", next),
+		zap.Time("save", t.getLastSavedTime()), zap.Time("next", next),
 		zap.String("member-name", t.member.Name()))
 	// save into memory
 	t.setTSOPhysical(next)
@@ -297,11 +306,10 @@ func (t *timestampOracle) resetUserTimestamp(ctx context.Context, tso uint64, ig
 			t.metrics.errSaveResetTSEvent.Inc()
 			return err
 		}
-		t.lastSavedTime.Store(save)
 		t.metrics.resetSaveDuration.Observe(time.Since(start).Seconds())
 		log.Info("persisted tso window to etcd (user-reset)",
 			logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
-			zap.Time("save", save), zap.Time("next", nextPhysical),
+			zap.Time("save", t.getLastSavedTime()), zap.Time("next", nextPhysical),
 			zap.String("member-name", t.member.Name()),
 		)
 	}
@@ -412,11 +420,10 @@ func (t *timestampOracle) updateTimestamp(ctx context.Context, purpose updatePur
 			t.metrics.errSaveUpdateTSEvent.Inc()
 			return false, err
 		}
-		t.lastSavedTime.Store(save)
 		t.metrics.updateSaveDuration.Observe(time.Since(start).Seconds())
 		log.Debug("persisted tso window to etcd (update)",
 			logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
-			zap.Time("save", save), zap.Time("next", next),
+			zap.Time("save", t.getLastSavedTime()), zap.Time("next", next),
 			zap.String("member-name", t.member.Name()),
 		)
 	}

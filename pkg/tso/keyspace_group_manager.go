@@ -1207,6 +1207,18 @@ func (kgm *KeyspaceGroupManager) HandleTSORequest(
 		return pdpb.Timestamp{}, curKeyspaceGroupID, err
 	}
 	ts, err = allocator.GenerateTSO(ctx, count)
+	if err != nil {
+		return ts, curKeyspaceGroupID, err
+	}
+	// Initialization and allocation can outlast an assignment change. Reject the
+	// old route before publishing its timestamp, including when only the target's
+	// metadata has arrived and the source group still lists this keyspace.
+	kgm.RLock()
+	defer kgm.RUnlock()
+	owner, assigned := kgm.keyspaceLookupTable[keyspaceID]
+	if kgm.allocators[curKeyspaceGroupID] != allocator || (assigned && owner != curKeyspaceGroupID) {
+		return pdpb.Timestamp{}, curKeyspaceGroupID, genNotServedErr(errs.ErrGetAllocator, curKeyspaceGroupID)
+	}
 	return ts, curKeyspaceGroupID, err
 }
 

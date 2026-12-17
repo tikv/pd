@@ -243,8 +243,15 @@ func (a *Allocator) handleTSOUpdateFailure(stateIDBeforeUpdate uint64, err error
 
 // SetTSO sets the physical part with given TSO.
 func (a *Allocator) SetTSO(ctx context.Context, tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.ctx, cancel)
+	defer stop()
+	defer cancel()
 	a.timestampStateMu.Lock()
 	defer a.timestampStateMu.Unlock()
+	if err := a.ctx.Err(); err != nil {
+		return err
+	}
 	return a.timestampOracle.resetUserTimestamp(ctx, tso, ignoreSmaller, skipUpperBoundCheck)
 }
 
