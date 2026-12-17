@@ -33,13 +33,16 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	mconfig "github.com/pingcap/metering_sdk/config"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/response"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/apiutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
@@ -812,6 +815,37 @@ func TestFollowerRegionAPIWithNoForward(t *testing.T) {
 	re.NoError(err)
 	re.Equal(http.StatusInternalServerError, resp.StatusCode, string(body))
 	re.Contains(string(body), "TiKV cluster not bootstrapped")
+
+	t.Run("keyspace metadata is revalidated on the follower", func(t *testing.T) {
+		re := require.New(t)
+		const id uint32 = 42
+		meta := &keyspacepb.KeyspaceMeta{
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+			Name:     "follower-read-keyspace",
+			State:    keyspacepb.KeyspaceState_TOMBSTONE,
+		}
+		storage := leader.GetServer().GetStorage()
+		addr := fmt.Sprintf("%s/pd/api/v1/regions/keyspace/id/%d", follower.GetAddr(), id)
+		checkStatus := func(expected int) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, addr, http.NoBody)
+			re.NoError(err)
+			req.Header.Set(apiutil.PDAllowFollowerHandleHeader, "true")
+			req.Header.Set(apiutil.PDRedirectorHeader, "pd")
+			resp, err := tests.TestDialClient.Do(req)
+			re.NoError(err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			re.NoError(err)
+			re.Equal(expected, resp.StatusCode, string(body))
+		}
+
+		checkStatus(http.StatusBadRequest)
+		re.NoError(storage.RunInTxn(ctx, func(txn kv.Txn) error { return storage.SaveKeyspaceMeta(txn, meta) }))
+		checkStatus(http.StatusOK)
+		checkStatus(http.StatusOK)
+		re.NoError(storage.Remove(keypath.KeyspaceMetaPath(id)))
+		checkStatus(http.StatusBadRequest)
+	})
 }
 
 func TestFollowerRegionResetCacheWithNoForward(t *testing.T) {

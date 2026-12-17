@@ -25,6 +25,7 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
@@ -57,6 +58,41 @@ func TestLoadKeyspaceMetaWithRevision(t *testing.T) {
 	re.NoError(err)
 	re.Equal(meta, loaded)
 	re.Equal(stored.Kvs[0].ModRevision, revision)
+
+	t.Run("validate a cached metadata revision", func(t *testing.T) {
+		re := require.New(t)
+		const id uint32 = 3
+		path := keypath.KeyspaceMetaPath(id)
+		meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}, Name: "cached-keyspace"}
+		re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error { return store.SaveKeyspaceMeta(txn, meta) }))
+
+		checked, err := store.CheckKeyspaceMeta(ctx, id, 0)
+		re.NoError(err)
+		re.Positive(checked)
+		responses := -1
+		corrupt = func(response *etcdserverpb.TxnResponse) {
+			responses = len(response.Responses)
+		}
+		reused, err := store.CheckKeyspaceMeta(ctx, id, checked)
+		corrupt = nil
+		re.NoError(err)
+		re.Equal(checked, reused)
+		re.Zero(responses, "an unchanged revision should not return the metadata value")
+
+		meta.State = keyspacepb.KeyspaceState_TOMBSTONE
+		re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error { return store.SaveKeyspaceMeta(txn, meta) }))
+		tombstone, err := store.CheckKeyspaceMeta(ctx, id, checked)
+		re.NoError(err)
+		re.Greater(tombstone, checked)
+
+		re.NoError(store.Save(path, "invalid-protobuf"))
+		_, err = store.CheckKeyspaceMeta(ctx, id, tombstone)
+		re.Error(err)
+		_, err = client.Delete(ctx, path)
+		re.NoError(err)
+		_, err = store.CheckKeyspaceMeta(ctx, id, tombstone)
+		re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+	})
 
 	for _, invalid := range []string{"wrong-key", "nonpositive-revision", "multiple-values", "unsuccessful", "missing-response"} {
 		t.Run(invalid, func(t *testing.T) {
