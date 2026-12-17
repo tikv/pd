@@ -229,6 +229,7 @@ func parseKeyspaceIDWatchPath(path string, entryType resourceGroupWatchEntryType
 }
 
 func (m *Manager) initializeMetadataWatcher(ctx context.Context) error {
+	ctx, m.metadataWatcherCancel = context.WithCancel(ctx)
 	m.Lock()
 	m.krgms = make(map[uint32]*keyspaceResourceGroupManager)
 	m.Unlock()
@@ -259,7 +260,7 @@ func (m *Manager) initializeMetadataWatcher(ctx context.Context) error {
 	}
 	watcher := newMetadataLoopWatcher(
 		ctx,
-		&m.wg,
+		&m.metadataWatcherWG,
 		m.srv.GetClient(),
 		"resource-manager-metadata-watcher",
 		resourceGroupWatchPrefix,

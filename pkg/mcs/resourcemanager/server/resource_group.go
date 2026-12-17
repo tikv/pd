@@ -48,7 +48,8 @@ type ResourceGroup struct {
 	// total ru consumption
 	RUConsumption *rmpb.Consumption `json:"ru_consumption,omitempty"`
 	// settingsCreateRevision identifies the persisted group generation. The
-	// containing keyspace manager's lock protects it; it is not persisted.
+	// keyspace manager's lock protects cache access; the group lock also protects
+	// updates so state snapshots can include it.
 	settingsCreateRevision int64
 }
 
@@ -348,6 +349,9 @@ func (rg *ResourceGroup) persistSettings(keyspaceID uint32, storage endpoint.Res
 
 // GroupStates is the tokens set of a resource group.
 type GroupStates struct {
+	// SettingsCreateRevision identifies the settings generation that wrote this state.
+	// Zero preserves compatibility with states persisted before generation tracking.
+	SettingsCreateRevision int64 `json:"settings_create_revision,omitempty"`
 	// RU tokens
 	RU *GroupTokenBucketState `json:"r_u,omitempty"`
 	// RU consumption
@@ -367,8 +371,9 @@ func (rg *ResourceGroup) GetGroupStates() *GroupStates {
 	case rmpb.GroupMode_RUMode: // RU mode
 		consumption := *rg.RUConsumption
 		tokens := &GroupStates{
-			RU:            rg.RUSettings.RU.GroupTokenBucketState.clone(),
-			RUConsumption: &consumption,
+			SettingsCreateRevision: rg.settingsCreateRevision,
+			RU:                     rg.RUSettings.RU.GroupTokenBucketState.clone(),
+			RUConsumption:          &consumption,
 		}
 		return tokens
 	case rmpb.GroupMode_RawMode: // Raw mode
@@ -385,6 +390,9 @@ func (rg *ResourceGroup) SetStatesIntoResourceGroup(states *GroupStates) {
 func (rg *ResourceGroup) applyStates(states *GroupStates, preserveInitializedTokens bool) {
 	rg.Lock()
 	defer rg.Unlock()
+	if states.SettingsCreateRevision != 0 && rg.settingsCreateRevision != 0 && states.SettingsCreateRevision != rg.settingsCreateRevision {
+		return
+	}
 	switch rg.Mode {
 	case rmpb.GroupMode_RUMode:
 		// A state writer only restores tokens before its bucket is initialized.

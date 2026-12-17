@@ -174,7 +174,9 @@ func (krgm *keyspaceResourceGroupManager) upsertResourceGroup(group *rmpb.Resour
 			existing.applyStates(states, krgm.writeRole.AllowsStateWrite())
 		}
 		if createRevision != 0 {
+			existing.Lock()
 			existing.settingsCreateRevision = createRevision
+			existing.Unlock()
 		}
 		krgm.Unlock()
 		krgm.syncBurstabilityWithServiceLimit(existing)

@@ -93,6 +93,8 @@ type Manager struct {
 	wg                    sync.WaitGroup
 	flushMu               syncutil.Mutex   // held by the running metrics flusher
 	metadataSnapshotMu    syncutil.RWMutex // excludes local group mutations during snapshot recovery
+	metadataWatcherCancel context.CancelFunc
+	metadataWatcherWG     sync.WaitGroup
 	srv                   bs.Server
 	writeRole             ResourceGroupWriteRole
 	enableMetadataWatcher bool
@@ -206,7 +208,15 @@ func (m *Manager) close() {
 	if m.cancel != nil {
 		m.cancel()
 	}
+	m.stopMetadataWatcher()
 	m.wg.Wait()
+}
+
+func (m *Manager) stopMetadataWatcher() {
+	if m.metadataWatcherCancel != nil {
+		m.metadataWatcherCancel()
+	}
+	m.metadataWatcherWG.Wait()
 }
 
 // GetBasicServer returns the basic server.
@@ -245,6 +255,8 @@ func (m *Manager) SetKeyspaceServiceLimit(keyspaceID uint32, serviceLimit float6
 
 // SetKeyspaceRUVersion sets the RU version for a specific keyspace in the controller config.
 func (m *Manager) SetKeyspaceRUVersion(keyspaceID uint32, ruVersion int32) error {
+	m.metadataSnapshotMu.RLock()
+	defer m.metadataSnapshotMu.RUnlock()
 	if !m.writeRole.AllowsMetadataWrite() {
 		return errMetadataWriteDisabled
 	}
@@ -314,6 +326,9 @@ func (m *Manager) accessKeyspaceResourceGroupManager(keyspaceID uint32, groupNam
 
 // Init initializes the resource group manager.
 func (m *Manager) Init(ctx context.Context) error {
+	// Drain the previous watcher before reloading or resetting metadata. Other
+	// workers keep their existing shutdown behavior across leadership terms.
+	m.stopMetadataWatcher()
 	if m.enableMetadataWatcher {
 		if err := m.initControllerConfig(); err != nil {
 			return err
@@ -323,6 +338,7 @@ func (m *Manager) Init(ctx context.Context) error {
 		ctx, m.cancel = context.WithCancel(ctx)
 		if err := m.initializeMetadataWatcher(ctx); err != nil {
 			m.cancel()
+			m.stopMetadataWatcher()
 			m.wg.Wait()
 			return err
 		}
@@ -507,6 +523,8 @@ func (m *Manager) initReserved() {
 
 // UpdateControllerConfigItem updates the controller config item.
 func (m *Manager) UpdateControllerConfigItem(key string, value any) error {
+	m.metadataSnapshotMu.RLock()
+	defer m.metadataSnapshotMu.RUnlock()
 	if !m.writeRole.AllowsMetadataWrite() {
 		return errMetadataWriteDisabled
 	}

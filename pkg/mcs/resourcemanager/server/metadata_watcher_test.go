@@ -26,6 +26,7 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
+	"github.com/pingcap/errors"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -59,6 +60,25 @@ func (s *pausedMetadataWriteStorage) SaveResourceGroupSetting(keyspaceID uint32,
 func (s *pausedMetadataWriteStorage) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
 	s.beforeWrite()
 	return s.Storage.RunInTxn(ctx, f)
+}
+
+func (s *pausedMetadataWriteStorage) SaveControllerConfig(config any) error {
+	s.beforeWrite()
+	return s.Storage.SaveControllerConfig(config)
+}
+
+type drainingMetadataStorage struct {
+	storage.Storage
+	previousExited <-chan struct{}
+}
+
+func (s *drainingMetadataStorage) LoadControllerConfig() (string, error) {
+	select {
+	case <-s.previousExited:
+		return s.Storage.LoadControllerConfig()
+	default:
+		return "", errors.New("previous term is still running during initialization")
+	}
 }
 
 func newMetadataWatcherTestManager(store storage.Storage) *Manager {
@@ -541,8 +561,124 @@ func TestMetadataWatcherLocalGroupGeneration(t *testing.T) {
 	}
 }
 
+func TestMetadataWatcherStateGeneration(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	store := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	for _, scenario := range []string{"snapshot", "watch"} {
+		t.Run(scenario, func(t *testing.T) {
+			re := require.New(t)
+			newManager := func(role ResourceGroupWriteRole) *Manager {
+				return &Manager{storage: store, krgms: make(map[uint32]*keyspaceResourceGroupManager), controllerConfig: &ControllerConfig{}, writeRole: role}
+			}
+			pd, rm := newManager(ResourceGroupWriteRolePDMetaOnly), newManager(ResourceGroupWriteRoleLegacyAll)
+			group := newMetadataWatcherResourceGroup(scenario, 5, 2000, 20000000)
+			group.RUSettings.RU.Tokens = 200000
+			re.NoError(pd.AddResourceGroup(group))
+			settingKey := keypath.KeyspaceResourceGroupSettingPath(10, group.Name)
+			stateKey := keypath.KeyspaceResourceGroupStatePath(10, group.Name)
+			initial, err := client.Get(t.Context(), settingKey)
+			re.NoError(err)
+			re.Len(initial.Kvs, 1)
+			re.NoError(rm.handleMetadataWatchPut(initial.Kvs[0]))
+			krgm := rm.getKeyspaceResourceGroupManager(10)
+			original := krgm.getMutableResourceGroup(group.Name)
+			original.UpdateRUConsumption(&rmpb.Consumption{RRU: 123})
+			now := time.Now()
+			re.NotNil(original.RequestRU(now, 10000, 10000, 1, krgm.getOrCreateGroupRUTracker(group.Name), krgm.serviceLimiter))
+			re.NoError(pd.DeleteResourceGroup(10, group.Name))
+			group.RUSettings.RU.Tokens = 50000
+			re.NoError(pd.AddResourceGroup(group))
+			// The disconnected writer creates the stale state key after recreation.
+			krgm.persistResourceGroupRunningState()
+			current, err := client.Get(t.Context(), settingKey)
+			re.NoError(err)
+			re.Len(current.Kvs, 1)
+			re.Greater(current.Kvs[0].CreateRevision, initial.Kvs[0].CreateRevision)
+			state, err := client.Get(t.Context(), stateKey)
+			re.NoError(err)
+			re.Len(state.Kvs, 1)
+			re.Greater(state.Kvs[0].CreateRevision, current.Kvs[0].CreateRevision)
+			loadSnapshot := func(manager *Manager) {
+				response, err := client.Get(t.Context(), resourceGroupWatchPrefix, clientv3.WithPrefix())
+				re.NoError(err)
+				snapshot := manager.newMetadataSnapshot()
+				snapshot.puts = response.Kvs
+				re.NoError(manager.applyMetadataSnapshot(snapshot))
+			}
+			if scenario == "snapshot" {
+				fence, err := client.Put(t.Context(), "/metadata-state-generation-fence", "")
+				re.NoError(err)
+				_, err = client.Compact(t.Context(), fence.Header.Revision)
+				re.NoError(err)
+				loadSnapshot(rm)
+			} else {
+				re.NoError(rm.handleMetadataWatchPut(current.Kvs[0]))
+				re.NoError(rm.handleMetadataWatchPut(state.Kvs[0]))
+			}
+			recreated := krgm.getMutableResourceGroup(group.Name)
+			re.NotSame(original, recreated)
+			re.Equal(50000., recreated.getRUToken())
+			re.Zero(recreated.Clone(true).RUConsumption.GetRRU())
+			grant := recreated.RequestRU(now, 10000, 10000, 1, krgm.getOrCreateGroupRUTracker(group.Name), krgm.serviceLimiter)
+			re.NotNil(grant)
+			re.Equal(10000., grant.GrantedTokens.Tokens)
+			balance := recreated.getRUToken()
+			recreated.UpdateRUConsumption(&rmpb.Consumption{RRU: 7})
+			krgm.persistResourceGroupRunningState()
+			// Matching state and pre-upgrade state without a generation both restore.
+			for _, legacy := range []bool{false, true} {
+				if legacy {
+					state, err := client.Get(t.Context(), stateKey)
+					re.NoError(err)
+					re.Len(state.Kvs, 1)
+					var fields map[string]json.RawMessage
+					re.NoError(json.Unmarshal(state.Kvs[0].Value, &fields))
+					delete(fields, "settings_create_revision")
+					raw, err := json.Marshal(fields)
+					re.NoError(err)
+					_, err = client.Put(t.Context(), stateKey, string(raw))
+					re.NoError(err)
+				}
+				restarted := newManager(ResourceGroupWriteRoleLegacyAll)
+				loadSnapshot(restarted)
+				restored := restarted.getKeyspaceResourceGroupManager(10).getMutableResourceGroup(group.Name)
+				re.Equal(balance, restored.getRUToken())
+				re.Equal(7., restored.Clone(true).RUConsumption.GetRRU())
+			}
+		})
+	}
+}
+
+func TestMetadataWatcherInitDrainsPreviousTerm(t *testing.T) {
+	re := require.New(t)
+	previousExited := make(chan struct{})
+	store := &drainingMetadataStorage{Storage: storage.NewStorageWithMemoryBackend(), previousExited: previousExited}
+	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
+	m.storage, m.srv, m.enableMetadataWatcher = store, &testBasicServer{}, true
+	previousCtx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); m.close() })
+	originalFactory := newMetadataLoopWatcher
+	t.Cleanup(func() { newMetadataLoopWatcher = originalFactory })
+	first := true
+	newMetadataLoopWatcher = func(ctx context.Context, wg *sync.WaitGroup, _ *clientv3.Client, _, _ string,
+		_ func([]*clientv3.Event) error, _, _ func(*mvccpb.KeyValue) error,
+		_ func([]*clientv3.Event) error, _ bool) metadataLoopWatcher {
+		if first {
+			first = false
+			wg.Go(func() {
+				<-ctx.Done()
+				close(previousExited)
+			})
+		}
+		return &fakeMetadataLoopWatcher{}
+	}
+	re.NoError(m.initializeMetadataWatcher(previousCtx))
+	re.NoError(m.Init(t.Context()))
+}
+
 func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
-	for _, scenario := range []string{"local_deletion", "default_deletion", "modify", "delete", "replacement_state"} {
+	for _, scenario := range []string{"local_deletion", "default_deletion", "modify", "delete", "replacement_state", "controller", "ru_version"} {
 		t.Run(scenario, func(t *testing.T) {
 			re := require.New(t)
 			store := storage.NewStorageWithMemoryBackend()
@@ -570,6 +706,50 @@ func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
 					watcher.afterLoadFn(true)
 				}
 				re.NoError(post(nil))
+			}
+			if scenario == "controller" || scenario == "ru_version" {
+				entered, proceed := make(chan struct{}), make(chan struct{})
+				m.storage = &pausedMetadataWriteStorage{Storage: store, beforeWrite: func() {
+					close(entered)
+					<-proceed
+				}}
+				done := make(chan error, 1)
+				go func() {
+					if scenario == "controller" {
+						done <- m.UpdateControllerConfigItem("request-unit.read-base-cost", 1.5)
+					} else {
+						done <- m.SetKeyspaceRUVersion(10, 2)
+					}
+				}()
+				select {
+				case <-entered:
+				case err := <-done:
+					t.Fatalf("controller mutation returned before persistence: %v", err)
+				}
+				acquired := m.metadataSnapshotMu.TryLock()
+				if acquired {
+					m.metadataSnapshotMu.Unlock()
+				}
+				close(proceed)
+				re.NoError(<-done)
+				re.False(acquired, "snapshot loading must exclude an in-flight controller mutation")
+				m.storage = store
+				raw, err := store.LoadControllerConfig()
+				re.NoError(err)
+				begin()
+				re.NoError(put(&mvccpb.KeyValue{Key: []byte(keypath.ControllerConfigPath()), Value: []byte(raw)}))
+				finish()
+				re.NoError(m.UpdateControllerConfigItem("enable-controller-trace-log", "true"))
+				raw, err = store.LoadControllerConfig()
+				re.NoError(err)
+				persisted := &ControllerConfig{}
+				re.NoError(json.Unmarshal([]byte(raw), persisted))
+				if scenario == "controller" {
+					re.Equal(1.5, persisted.RequestUnit.ReadBaseCost)
+				} else {
+					re.Equal(int32(2), persisted.RUVersionPolicy.Overrides[10])
+				}
+				return
 			}
 			group := newMetadataWatcherResourceGroup("test_group", 5, 2000, 20000000)
 			group.RUSettings.RU.Tokens = 200000
@@ -689,7 +869,7 @@ func TestMetadataWatcherRejectsCorruptInitialSettings(t *testing.T) {
 	load := func() (*Manager, error) {
 		ctx, cancel := context.WithCancel(t.Context())
 		m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
-		defer func() { cancel(); m.wg.Wait() }()
+		defer func() { cancel(); m.close() }()
 		m.srv = &testBasicServer{client: client}
 		return m, m.initializeMetadataWatcher(ctx)
 	}
