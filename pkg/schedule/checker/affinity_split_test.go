@@ -743,17 +743,19 @@ func checkAffinitySplitLearnerMove(t *testing.T) {
 	}
 }
 
-// splitCleanupCluster pauses the cleanup after it has snapshotted the old attempt.
+// splitCleanupCluster pauses a GetRegion read and optionally acknowledges a concurrent read.
 type splitCleanupCluster struct {
 	*mockcluster.Cluster
-	pause        atomic.Bool
-	read, resume chan struct{}
+	pause, ack          atomic.Bool
+	read, acked, resume chan struct{}
 }
 
 func (c *splitCleanupCluster) GetRegion(id uint64) *core.RegionInfo {
 	if c.pause.CompareAndSwap(true, false) {
 		close(c.read)
 		<-c.resume
+	} else if c.ack.CompareAndSwap(true, false) {
+		close(c.acked)
 	}
 	return c.Cluster.GetRegion(id)
 }
@@ -810,7 +812,12 @@ func TestAffinitySplitStalePreparationInterleaving(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			f := newAffinitySplitTest(t)
 			oldTarget, _ := f.manager.GetRegionAffinityGroupState(f.region)
-			cluster := &splitCleanupCluster{Cluster: f.cluster, read: make(chan struct{}), resume: make(chan struct{})}
+			cluster := &splitCleanupCluster{
+				Cluster: f.cluster,
+				read:    make(chan struct{}),
+				acked:   make(chan struct{}),
+				resume:  make(chan struct{}),
+			}
 			cluster.pause.Store(true)
 			f.checker.cluster = cluster
 
@@ -825,13 +832,17 @@ func TestAffinitySplitStalePreparationInterleaving(t *testing.T) {
 			}()
 			<-cluster.read
 
-			f.replaceTarget(t, 1, 5)
 			admitDone := make(chan struct{})
-			go func() {
-				defer close(admitDone)
-				f.controller.tryAddOperators(f.region)
+			func() {
+				defer close(cluster.resume)
+				f.replaceTarget(t, 1, 5)
+				cluster.ack.Store(true)
+				go func() {
+					defer close(admitDone)
+					f.controller.tryAddOperators(f.region)
+				}()
+				<-cluster.acked
 			}()
-			close(cluster.resume)
 			<-staleDone
 			<-admitDone
 
