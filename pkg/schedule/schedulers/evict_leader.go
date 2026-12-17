@@ -18,10 +18,12 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/unrolled/render"
@@ -38,6 +40,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
@@ -282,6 +285,7 @@ type evictLeaderScheduler struct {
 	*BaseScheduler
 	conf    *evictLeaderSchedulerConfig
 	handler http.Handler
+	picker  *evictTargetPicker
 }
 
 // newEvictLeaderScheduler creates an admin scheduler that transfers all leaders
@@ -292,6 +296,7 @@ func newEvictLeaderScheduler(opController *operator.Controller, conf *evictLeade
 		BaseScheduler: NewBaseScheduler(opController, types.EvictLeaderScheduler, conf),
 		conf:          conf,
 		handler:       handler,
+		picker:        newEvictTargetPicker(),
 	}
 }
 
@@ -337,7 +342,110 @@ func (s *evictLeaderScheduler) IsScheduleAllowed(cluster sche.SchedulerCluster) 
 // Schedule implements the Scheduler interface.
 func (s *evictLeaderScheduler) Schedule(cluster sche.SchedulerCluster, _ bool) ([]*operator.Operator, []plan.Plan) {
 	evictLeaderCounter.Inc()
-	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf), nil
+	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf, s.picker), nil
+}
+
+// evictPendingLoadTTL is how long the read load of an evicted hot leader is
+// counted against its preferred target store. Store loads reach PD with store
+// heartbeats, every 10 seconds, and a store's read load is the median of the
+// last five, so a target shows the load of a leader it has just received about
+// three heartbeats later. Three heartbeat intervals is also the allowance the
+// hot-region scheduler gives its own pending operators by default.
+const evictPendingLoadTTL = 3 * utils.StoreHeartBeatReportInterval * time.Second
+
+type pendingReadLoad struct {
+	load   float64
+	expire time.Time
+}
+
+// evictTargetPicker chooses the preferred target store for the leader of a
+// read-hot region that is being evicted: the candidate with the lowest read
+// load. Without it every eviction picks a target at random, so the hot leaders
+// of a restarting store are split evenly between a store that is already busy
+// and one that has just restarted and is idle.
+//
+// A store's load in PD lags the leaders it has just been given, so many
+// evictions decided from the same loads would all prefer the same store. To
+// avoid that, the read load of each hot leader sent to a store is counted
+// against that store until evictPendingLoadTTL passes.
+type evictTargetPicker struct {
+	syncutil.Mutex
+	pending map[uint64][]pendingReadLoad
+	now     func() time.Time
+}
+
+func newEvictTargetPicker() *evictTargetPicker {
+	return &evictTargetPicker{
+		pending: make(map[uint64][]pendingReadLoad),
+		now:     time.Now,
+	}
+}
+
+// pendingLoad returns the read load of the hot leaders recently sent to the
+// store, and drops the entries that have expired.
+func (p *evictTargetPicker) pendingLoad(storeID uint64, now time.Time) float64 {
+	entries := p.pending[storeID]
+	kept := entries[:0]
+	var sum float64
+	for _, e := range entries {
+		if e.expire.After(now) {
+			kept = append(kept, e)
+			sum += e.load
+		}
+	}
+	if len(kept) == 0 {
+		delete(p.pending, storeID)
+	} else {
+		p.pending[storeID] = kept
+	}
+	return sum
+}
+
+// pick returns the candidate with the lowest read load for the leader of a
+// read-hot region, and the read load of that leader. It returns nil when the
+// region is not read-hot or there is no choice to make; the caller then picks
+// at random as before.
+func (p *evictTargetPicker) pick(cluster sche.SchedulerCluster, region *core.RegionInfo, candidates []*core.StoreInfo) (*core.StoreInfo, float64) {
+	if p == nil || len(candidates) < 2 {
+		return nil, 0
+	}
+	stat := cluster.GetHotPeerStat(utils.Read, region.GetID(), region.GetLeader().GetStoreId())
+	if stat == nil || stat.HotDegree < cluster.GetSchedulerConfig().GetHotRegionCacheHitsThreshold() {
+		return nil, 0
+	}
+	regionLoad := stat.GetLoad(utils.QueryDim)
+	if regionLoad <= 0 {
+		return nil, 0
+	}
+	storesLoads := cluster.GetStoresLoads()
+	p.Lock()
+	defer p.Unlock()
+	now := p.now()
+	var (
+		best     []*core.StoreInfo
+		bestLoad float64
+	)
+	for _, store := range candidates {
+		load := p.pendingLoad(store.GetID(), now)
+		if loads, ok := storesLoads[store.GetID()]; ok {
+			load += loads[utils.StoreReadQuery]
+		}
+		switch {
+		case len(best) == 0 || load < bestLoad:
+			best, bestLoad = append(best[:0], store), load
+		case load == bestLoad:
+			best = append(best, store)
+		}
+	}
+	return best[rand.IntN(len(best))], regionLoad
+}
+
+// addPending counts the read load of an evicted hot leader against the store
+// it was sent to.
+func (p *evictTargetPicker) addPending(storeID uint64, load float64) {
+	p.Lock()
+	defer p.Unlock()
+	p.pending[storeID] = append(p.pending[storeID], pendingReadLoad{load: load, expire: p.now().Add(evictPendingLoadTTL)})
 }
 
 func uniqueAppendOperator(dst []*operator.Operator, src ...*operator.Operator) []*operator.Operator {
@@ -361,11 +469,15 @@ type evictLeaderStoresConf interface {
 	getBatch() int
 }
 
-func scheduleEvictLeaderBatch(name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf) []*operator.Operator {
+// scheduleEvictLeaderBatch creates up to a batch of operators that move leaders
+// off the stores in conf. With a picker, the leader of a read-hot region
+// prefers the target store with the lowest read load; with a nil picker every
+// target is picked at random.
+func scheduleEvictLeaderBatch(name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf, picker *evictTargetPicker) []*operator.Operator {
 	var ops []*operator.Operator
 	batchSize := conf.getBatch()
 	for range batchSize {
-		once := scheduleEvictLeaderOnce(name, cluster, conf)
+		once := scheduleEvictLeaderOnce(name, cluster, conf, picker)
 		// no more regions
 		if len(once) == 0 {
 			break
@@ -379,7 +491,7 @@ func scheduleEvictLeaderBatch(name string, cluster sche.SchedulerCluster, conf e
 	return ops
 }
 
-func scheduleEvictLeaderOnce(name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf) []*operator.Operator {
+func scheduleEvictLeaderOnce(name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf, picker *evictTargetPicker) []*operator.Operator {
 	stores := conf.getStores()
 	ops := make([]*operator.Operator, 0, len(stores))
 	for _, storeID := range stores {
@@ -412,9 +524,16 @@ func scheduleEvictLeaderOnce(name string, cluster sche.SchedulerCluster, conf ev
 		filters = append(filters, &filter.StoreStateFilter{ActionScope: name, TransferLeader: true, OperatorLevel: constant.Urgent})
 		candidates := filter.NewCandidates(cluster.GetFollowerStores(region)).
 			FilterTarget(cluster.GetSchedulerConfig(), nil, nil, filters...)
-		// Compatible with old TiKV transfer leader logic.
-		target := candidates.RandomPick()
 		targets := candidates.PickAll()
+		// `target` is the store PD prefers among `targets`. TiKV transfers the
+		// leader to the most caught-up of `targets` and, when several are
+		// equally caught up, to `target` if it is one of them. A TiKV without
+		// that rule picks among the equally caught-up ones at random, and an
+		// old TiKV that does not know `targets` uses `target` alone.
+		target, hotLoad := picker.pick(cluster, region, targets)
+		if target == nil {
+			target = candidates.RandomPick()
+		}
 		// `targets` MUST contains `target`, so only needs to check if `target` is nil here.
 		if target == nil {
 			evictLeaderNoTargetStoreCounter.Inc()
@@ -431,6 +550,10 @@ func scheduleEvictLeaderOnce(name string, cluster sche.SchedulerCluster, conf ev
 		}
 		op.SetPriorityLevel(constant.Urgent)
 		op.Counters = append(op.Counters, evictLeaderNewOperatorCounter)
+		if hotLoad > 0 {
+			picker.addPending(target.GetID(), hotLoad)
+			op.Counters = append(op.Counters, evictLeaderLoadAwareTargetCounter)
+		}
 		ops = append(ops, op)
 	}
 	return ops

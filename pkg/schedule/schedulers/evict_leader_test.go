@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/operatorutil"
@@ -811,4 +813,119 @@ func TestControllerAddSchedulerRollbackOnPrepareFailure(t *testing.T) {
 	exist, _ := c.IsSchedulerExisted(sl.GetName())
 	re.False(exist, "a scheduler must not be registered when PrepareConfig fails")
 	re.True(tc.GetStore(1).AllowLeaderTransferIn(), "the leader-transfer pause applied by PrepareConfig must be undone")
+}
+
+// addReadHotRegions adds read-hot regions whose leader is on store 1 and whose
+// followers are on stores 2 and 3, and returns their IDs.
+func addReadHotRegions(tc *mockcluster.Cluster, n int) []uint64 {
+	ids := make([]uint64, 0, n)
+	for i := range n {
+		id := uint64(i + 1)
+		tc.AddRegionWithReadInfo(id, 1, 512*units.KiB*utils.StoreHeartBeatReportInterval, 0, 1000*utils.StoreHeartBeatReportInterval,
+			utils.StoreHeartBeatReportInterval, []uint64{2, 3})
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func TestEvictLeaderPrefersColdStoreForHotRegion(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+
+	tc.AddLeaderStore(1, 0)
+	tc.AddLeaderStore(2, 0)
+	tc.AddLeaderStore(3, 0)
+	// Store 2 is busy and store 3 is idle.
+	tc.UpdateStorageReadQuery(2, 100000*utils.StoreHeartBeatReportInterval)
+	tc.UpdateStorageReadQuery(3, 1000*utils.StoreHeartBeatReportInterval)
+	addReadHotRegions(tc, 1)
+
+	// A fresh scheduler each time, so that the choice does not depend on the
+	// load counted for earlier choices.
+	for range 20 {
+		sl, err := CreateScheduler(types.EvictLeaderScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.EvictLeaderScheduler, []string{"1"}), func(string) error { return nil })
+		re.NoError(err)
+		ops, _ := sl.Schedule(tc, false)
+		re.Len(ops, 1)
+		re.Equal(operator.TransferLeader{FromStore: 1, ToStore: 3, ToStores: []uint64{2, 3}}, ops[0].Step(0))
+	}
+}
+
+func TestEvictTargetPickerIgnoresColdRegion(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, _ := prepareSchedulersTest()
+	defer cancel()
+
+	tc.AddLeaderStore(1, 0)
+	tc.AddLeaderStore(2, 0)
+	tc.AddLeaderStore(3, 0)
+	tc.UpdateStorageReadQuery(2, 100000*utils.StoreHeartBeatReportInterval)
+	tc.AddLeaderRegion(1, 1, 2, 3)
+
+	picker := newEvictTargetPicker()
+	region := tc.GetRegion(1)
+	target, load := picker.pick(tc, region, tc.GetFollowerStores(region))
+	re.Nil(target)
+	re.Zero(load)
+	// A nil picker and a single candidate leave the choice to the caller too.
+	target, _ = (*evictTargetPicker)(nil).pick(tc, region, tc.GetFollowerStores(region))
+	re.Nil(target)
+	addReadHotRegions(tc, 1)
+	region = tc.GetRegion(1)
+	target, _ = picker.pick(tc, region, tc.GetFollowerStores(region)[:1])
+	re.Nil(target)
+}
+
+func TestEvictTargetPickerCountsPendingLoad(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, _ := prepareSchedulersTest()
+	defer cancel()
+
+	tc.AddLeaderStore(1, 0)
+	tc.AddLeaderStore(2, 0)
+	tc.AddLeaderStore(3, 0)
+	const regions = 40
+	ids := addReadHotRegions(tc, regions)
+	regionLoad := tc.GetHotPeerStat(utils.Read, ids[0], 1).GetLoad(utils.QueryDim)
+	re.Positive(regionLoad)
+	// Store 3 starts with the read load of 10 of these regions and store 2
+	// with none. PD's view of the store loads does not change during the test,
+	// as it does not during a burst of evictions.
+	tc.UpdateStorageReadQuery(2, 0)
+	tc.UpdateStorageReadQuery(3, 10*1000*utils.StoreHeartBeatReportInterval)
+	re.InDelta(10*regionLoad, tc.GetStoresLoads()[3][utils.StoreReadQuery], regionLoad/2)
+
+	now := time.Now()
+	picker := newEvictTargetPicker()
+	picker.now = func() time.Time { return now }
+	evict := func() map[uint64]int {
+		got := make(map[uint64]int)
+		for _, id := range ids {
+			region := tc.GetRegion(id)
+			target, load := picker.pick(tc, region, tc.GetFollowerStores(region))
+			re.NotNil(target)
+			re.InDelta(regionLoad, load, 1e-6)
+			picker.addPending(target.GetID(), load)
+			got[target.GetID()]++
+		}
+		return got
+	}
+	// The first 10 leaders go to store 2, which evens the two stores out; the
+	// other 30 are split between them. Without the pending load all 40 would
+	// go to store 2.
+	got := evict()
+	re.Equal(regions, got[2]+got[3])
+	re.InDelta(25, got[2], 1)
+	re.InDelta(15, got[3], 1)
+
+	// The pending load is dropped once it has expired.
+	now = now.Add(evictPendingLoadTTL + time.Second)
+	picker.Lock()
+	re.Zero(picker.pendingLoad(2, now))
+	re.Zero(picker.pendingLoad(3, now))
+	re.Empty(picker.pending)
+	picker.Unlock()
+	got = evict()
+	re.InDelta(25, got[2], 1)
 }
