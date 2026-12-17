@@ -16,10 +16,12 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/stretchr/testify/require"
 
@@ -27,6 +29,7 @@ import (
 
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/apiv2/handlers"
 	"github.com/tikv/pd/tests"
@@ -80,38 +83,46 @@ func sendUpdateStateRequest(re *require.Assertions, server *tests.TestServer, na
 
 // MustCreateKeyspace creates a keyspace with HTTP API.
 func MustCreateKeyspace(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceParams) *keyspacepb.KeyspaceMeta {
-	data, err := json.Marshal(request)
-	re.NoError(err)
-	httpReq, err := http.NewRequest(http.MethodPost, server.GetAddr()+keyspacesPrefix, bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer resp.Body.Close()
-	re.Equal(http.StatusOK, resp.StatusCode)
-	data, err = io.ReadAll(resp.Body)
-	re.NoError(err)
-	meta := &handlers.KeyspaceMeta{}
-	re.NoError(json.Unmarshal(data, meta))
-	checkCreateRequest(re, request, meta.KeyspaceMeta)
-	return meta.KeyspaceMeta
+	meta := mustPostKeyspace(re, server, &handlers.CreateKeyspaceByIDParams{Name: request.Name, Config: request.Config})
+	checkCreateRequest(re, request, meta)
+	return meta
 }
 
 // MustCreateKeyspaceByID creates a keyspace with HTTP API.
 func MustCreateKeyspaceByID(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceByIDParams) *keyspacepb.KeyspaceMeta {
-	data, err := json.Marshal(request)
+	meta := mustPostKeyspace(re, server, request)
+	checkCreateByIDRequest(re, request, meta)
+	return meta
+}
+
+func mustPostKeyspace(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceByIDParams) *keyspacepb.KeyspaceMeta {
+	data, code, err := PostKeyspace(context.Background(), server, request)
 	re.NoError(err)
-	httpReq, err := http.NewRequest(http.MethodPost, server.GetAddr()+keyspacesPrefix+"/id", bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer resp.Body.Close()
-	re.Equal(http.StatusOK, resp.StatusCode)
-	data, err = io.ReadAll(resp.Body)
-	re.NoError(err)
-	meta := &handlers.KeyspaceMeta{}
-	re.NoError(json.Unmarshal(data, meta))
-	checkCreateByIDRequest(re, request, meta.KeyspaceMeta)
+	re.Equal(http.StatusOK, code, string(data))
+	var meta handlers.KeyspaceMeta
+	re.NoError(json.Unmarshal(data, &meta))
 	return meta.KeyspaceMeta
+}
+
+// PostKeyspace sends a create request to the endpoint selected by the optional ID.
+func PostKeyspace(ctx context.Context, server *tests.TestServer, request *handlers.CreateKeyspaceByIDParams) ([]byte, int, error) {
+	url := server.GetAddr() + keyspacesPrefix
+	var params any = &handlers.CreateKeyspaceParams{Name: request.Name, Config: request.Config}
+	if request.ID != nil {
+		url += "/id"
+		params = request
+	}
+	data, err := json.Marshal(params)
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := apiutil.PostJSONWithContext(ctx, tests.TestDialClient, url, data)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	data, err = io.ReadAll(resp.Body)
+	return data, resp.StatusCode, err
 }
 
 // checkCreateRequest verifies a keyspace meta matches a create request.
@@ -123,7 +134,7 @@ func checkCreateRequest(re *require.Assertions, request *handlers.CreateKeyspace
 
 // checkCreateByIDRequest verifies a keyspace meta matches a create request.
 func checkCreateByIDRequest(re *require.Assertions, request *handlers.CreateKeyspaceByIDParams, meta *keyspacepb.KeyspaceMeta) {
-	re.Equal(*request.ID, meta.Id)
+	re.Equal(*request.ID, meta.GetId())
 	re.Equal(keyspacepb.KeyspaceState_ENABLED, meta.State)
 	checkConfig(re, request.Config, keyspace.IgnoreMetaServiceGroup(meta.Config))
 }
@@ -155,21 +166,37 @@ func mustUpdateKeyspaceConfig(re *require.Assertions, server *tests.TestServer, 
 }
 
 func tryUpdateKeyspaceConfig(re *require.Assertions, server *tests.TestServer, name string, request *handlers.UpdateConfigParams) (int, string, *keyspacepb.KeyspaceMeta) {
+	status, body, meta, err := updateKeyspaceConfig(context.Background(), server, name, request)
+	re.NoError(err)
+	return status, body, meta
+}
+
+func updateKeyspaceConfig(ctx context.Context, server *tests.TestServer, name string, request *handlers.UpdateConfigParams) (int, string, *keyspacepb.KeyspaceMeta, error) {
 	data, err := json.Marshal(request)
-	re.NoError(err)
-	httpReq, err := http.NewRequest(http.MethodPatch, server.GetAddr()+keyspacesPrefix+"/"+name+"/config", bytes.NewBuffer(data))
-	re.NoError(err)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPatch, server.GetAddr()+keyspacesPrefix+"/"+name+"/config", bytes.NewBuffer(data))
+	if err != nil {
+		return 0, "", nil, err
+	}
 	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
+	if err != nil {
+		return 0, "", nil, err
+	}
 	defer resp.Body.Close()
 	data, err = io.ReadAll(resp.Body)
-	re.NoError(err)
+	if err != nil {
+		return 0, "", nil, err
+	}
 	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, string(data), nil
+		return resp.StatusCode, string(data), nil, nil
 	}
 	meta := &handlers.KeyspaceMeta{}
-	re.NoError(json.Unmarshal(data, meta))
-	return resp.StatusCode, string(data), meta.KeyspaceMeta
+	if err := json.Unmarshal(data, meta); err != nil {
+		return 0, "", nil, err
+	}
+	return resp.StatusCode, string(data), meta.KeyspaceMeta, nil
 }
 
 func mustLoadKeyspaces(re *require.Assertions, server *tests.TestServer, name string) *keyspacepb.KeyspaceMeta {
@@ -305,9 +332,22 @@ func MustFinishSplitKeyspaceGroup(re *require.Assertions, server *tests.TestServ
 		if err != nil {
 			return false
 		}
-		if resp.StatusCode == http.StatusServiceUnavailable ||
-			resp.StatusCode == http.StatusInternalServerError {
+		if resp.StatusCode == http.StatusServiceUnavailable {
 			return false
+		}
+		if resp.StatusCode == http.StatusInternalServerError {
+			if !strings.Contains(string(data), "ErrKeyspaceGroupNotInSplit") {
+				return false
+			}
+			// A TSO server can finish the split after this test observes that the
+			// target group is ready but before this request reaches PD. Treat that
+			// race as success only after verifying the intended final state.
+			manager := server.GetServer().GetKeyspaceGroupManager()
+			if manager == nil {
+				return false
+			}
+			group, err := manager.GetKeyspaceGroupByID(id)
+			return err == nil && group != nil && !group.IsSplitting()
 		}
 		re.Equal(http.StatusOK, resp.StatusCode, string(data))
 		return true
@@ -343,28 +383,63 @@ func mustLoadMetaServiceGroups(re *require.Assertions, server *tests.TestServer)
 	return groups
 }
 
-func mustAddMetaServiceGroups(re *require.Assertions, server *tests.TestServer, request []*handlers.AddMetaServiceGroupRequest) []*handlers.MetaServiceGroupStatus {
-	code, groups := tryAddMetaServiceGroups(re, server, request)
-	re.Equal(http.StatusOK, code)
-	return groups
-}
-
-func tryAddMetaServiceGroups(re *require.Assertions, server *tests.TestServer, request []*handlers.AddMetaServiceGroupRequest) (int, []*handlers.MetaServiceGroupStatus) {
-	data, err := json.Marshal(request)
+func mustPatchMetaServiceGroups(re *require.Assertions, server *tests.TestServer, patch map[string]*string) []*handlers.MetaServiceGroupStatus {
+	data, err := json.Marshal(patch)
 	re.NoError(err)
-	httpReq, err := http.NewRequest(http.MethodPost, server.GetAddr()+metaServiceGroupsPrefix, bytes.NewBuffer(data))
+	httpReq, err := http.NewRequest(http.MethodPatch, server.GetAddr()+metaServiceGroupsPrefix, bytes.NewBuffer(data))
 	re.NoError(err)
 	resp, err := tests.TestDialClient.Do(httpReq)
 	re.NoError(err)
 	defer resp.Body.Close()
 	data, err = io.ReadAll(resp.Body)
 	re.NoError(err)
-	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, nil
-	}
+	re.Equal(http.StatusOK, resp.StatusCode)
 	var groups []*handlers.MetaServiceGroupStatus
 	re.NoError(json.Unmarshal(data, &groups))
-	return resp.StatusCode, groups
+	return groups
+}
+
+func mustPatchMetaServiceGroupsFail(re *require.Assertions, server *tests.TestServer, patch map[string]*string) {
+	data, err := json.Marshal(patch)
+	re.NoError(err)
+	mustPatchMetaServiceGroupsRawFail(re, server, data)
+}
+
+func mustPatchMetaServiceGroupsRawFail(re *require.Assertions, server *tests.TestServer, body []byte) {
+	httpReq, err := http.NewRequest(http.MethodPatch, server.GetAddr()+metaServiceGroupsPrefix, bytes.NewBuffer(body))
+	re.NoError(err)
+	resp, err := tests.TestDialClient.Do(httpReq)
+	re.NoError(err)
+	defer resp.Body.Close()
+	re.Equal(http.StatusBadRequest, resp.StatusCode)
+}
+
+func mustEnableMetaServiceGroup(re *require.Assertions, server *tests.TestServer, groupID string) {
+	enabled := true
+	mustPatchMetaServiceGroupStatus(re, server, groupID, &keyspace.MetaServiceGroupStatusPatch{
+		Enabled: &enabled,
+	})
+}
+
+func mustPatchMetaServiceGroupStatus(
+	re *require.Assertions,
+	server *tests.TestServer,
+	groupID string,
+	request *keyspace.MetaServiceGroupStatusPatch,
+) []*handlers.MetaServiceGroupStatus {
+	data, err := json.Marshal(request)
+	re.NoError(err)
+	httpReq, err := http.NewRequest(http.MethodPatch, server.GetAddr()+metaServiceGroupsPrefix+"/"+groupID+"/status", bytes.NewBuffer(data))
+	re.NoError(err)
+	resp, err := tests.TestDialClient.Do(httpReq)
+	re.NoError(err)
+	defer resp.Body.Close()
+	data, err = io.ReadAll(resp.Body)
+	re.NoError(err)
+	re.Equal(http.StatusOK, resp.StatusCode, string(data))
+	var groups []*handlers.MetaServiceGroupStatus
+	re.NoError(json.Unmarshal(data, &groups))
+	return groups
 }
 
 // MustRemoveKeyspacesFromGroup removes keyspaces from a keyspace group with HTTP API.

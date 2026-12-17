@@ -16,7 +16,6 @@ package api
 
 import (
 	"net/http"
-	"net/http/pprof"
 	"reflect"
 	"runtime"
 	"strings"
@@ -28,7 +27,6 @@ import (
 
 	"github.com/tikv/pd/pkg/audit"
 	"github.com/tikv/pd/pkg/ratelimit"
-	"github.com/tikv/pd/pkg/tso"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/server"
 )
@@ -341,14 +339,16 @@ func createRouter(prefix string, svr *server.Server) *mux.Router {
 	registerFunc(apiRouter, "/ping", healthHandler.Ping, setMethods(http.MethodGet), setAuditBackend(prometheus))
 
 	// metric query use to query metric data, the protocol is compatible with prometheus.
-	registerFunc(apiRouter, "/metric/query", newqueryMetric(svr).queryMetric, setMethods(http.MethodGet, http.MethodPost), setAuditBackend(prometheus))
-	registerFunc(apiRouter, "/metric/query_range", newqueryMetric(svr).queryMetric, setMethods(http.MethodGet, http.MethodPost), setAuditBackend(prometheus))
+	metricHandler := newQueryMetric(svr)
+	svr.AddCloseCallback(metricHandler.close)
+	registerFunc(apiRouter, "/metric/query", metricHandler.queryMetric, setMethods(http.MethodGet, http.MethodPost), setAuditBackend(prometheus))
+	registerFunc(apiRouter, "/metric/query_range", metricHandler.queryMetric, setMethods(http.MethodGet, http.MethodPost), setAuditBackend(prometheus))
 
 	pprofHandler := newPprofHandler(svr, rd)
 	// profile API
-	registerFunc(apiRouter, "/debug/pprof/profile", pprof.Profile, setAuditBackend(localLog))
-	registerFunc(apiRouter, "/debug/pprof/trace", pprof.Trace, setAuditBackend(localLog))
-	registerFunc(apiRouter, "/debug/pprof/symbol", pprof.Symbol, setAuditBackend(localLog))
+	registerFunc(apiRouter, "/debug/pprof/profile", pprofHandler.Profile, setAuditBackend(localLog))
+	registerFunc(apiRouter, "/debug/pprof/trace", pprofHandler.Trace, setAuditBackend(localLog))
+	registerFunc(apiRouter, "/debug/pprof/symbol", pprofHandler.Symbol, setAuditBackend(localLog))
 	registerFunc(apiRouter, "/debug/pprof/heap", pprofHandler.PProfHeap, setAuditBackend(localLog))
 	registerFunc(apiRouter, "/debug/pprof/mutex", pprofHandler.PProfMutex, setAuditBackend(localLog))
 	registerFunc(apiRouter, "/debug/pprof/allocs", pprofHandler.PProfAllocs, setAuditBackend(localLog))
@@ -371,13 +371,15 @@ func createRouter(prefix string, svr *server.Server) *mux.Router {
 	unsafeOperationHandler := newUnsafeOperationHandler(svr, rd)
 	registerFunc(clusterRouter, "/admin/unsafe/remove-failed-stores",
 		unsafeOperationHandler.RemoveFailedStores, setMethods(http.MethodPost), setAuditBackend(localLog, prometheus))
+	registerFunc(clusterRouter, "/admin/unsafe/remove-failed-stores/abort",
+		unsafeOperationHandler.AbortFailedStoresRemoval, setMethods(http.MethodPost), setAuditBackend(localLog, prometheus))
 	registerFunc(clusterRouter, "/admin/unsafe/remove-failed-stores/show",
 		unsafeOperationHandler.GetFailedStoresRemovalStatus, setMethods(http.MethodGet), setAuditBackend(prometheus))
 
 	// tso API
 	tsoHandler := newTSOHandler(svr, rd)
 	registerFunc(apiRouter, "/tso/allocator/transfer/{name}", tsoHandler.TransferLocalTSOAllocator, setMethods(http.MethodPost), setAuditBackend(localLog, prometheus))
-	tsoAdminHandler := tso.NewAdminHandler(svr.GetHandler(), rd)
+	tsoAdminHandler := newTSOAdminHandler(svr, rd)
 	// br ebs restore phase 1 will reset ts, but at that time the cluster hasn't bootstrapped, so cannot use clusterRouter
 	registerFunc(apiRouter, "/admin/reset-ts", tsoAdminHandler.ResetTS, setMethods(http.MethodPost), setAuditBackend(localLog, prometheus))
 

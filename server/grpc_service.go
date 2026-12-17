@@ -18,8 +18,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"path"
-	"runtime"
 	"runtime/trace"
 	"strconv"
 	"strings"
@@ -30,6 +28,8 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -85,7 +85,7 @@ type GrpcServer struct {
 // occurs on Send() or Recv(), both endpoints will be closed.
 type tsoServer struct {
 	stream pdpb.PD_TsoServer
-	closed int32
+	closed atomic.Int32
 }
 
 type pdpbTSORequest struct {
@@ -95,7 +95,7 @@ type pdpbTSORequest struct {
 
 // Send wraps Send() of PD_TsoServer.
 func (s *tsoServer) Send(m *pdpb.TsoResponse) error {
-	if atomic.LoadInt32(&s.closed) == 1 {
+	if s.closed.Load() == 1 {
 		return io.EOF
 	}
 	done := make(chan error, 1)
@@ -112,17 +112,17 @@ func (s *tsoServer) Send(m *pdpb.TsoResponse) error {
 	select {
 	case err := <-done:
 		if err != nil {
-			atomic.StoreInt32(&s.closed, 1)
+			s.closed.Store(1)
 		}
 		return errors.WithStack(err)
 	case <-timer.C:
-		atomic.StoreInt32(&s.closed, 1)
+		s.closed.Store(1)
 		return errs.ErrForwardTSOTimeout
 	}
 }
 
 func (s *tsoServer) recv(timeout time.Duration) (*pdpb.TsoRequest, error) {
-	if atomic.LoadInt32(&s.closed) == 1 {
+	if s.closed.Load() == 1 {
 		return nil, io.EOF
 	}
 	failpoint.Inject("tsoProxyRecvFromClientTimeout", func(val failpoint.Value) {
@@ -141,12 +141,12 @@ func (s *tsoServer) recv(timeout time.Duration) (*pdpb.TsoRequest, error) {
 	select {
 	case req := <-requestCh:
 		if req.err != nil {
-			atomic.StoreInt32(&s.closed, 1)
+			s.closed.Store(1)
 			return nil, errors.WithStack(req.err)
 		}
 		return req.request, nil
 	case <-timer.C:
-		atomic.StoreInt32(&s.closed, 1)
+		s.closed.Store(1)
 		return nil, errs.ErrTSOProxyRecvFromClientTimeout
 	}
 }
@@ -155,12 +155,12 @@ func (s *tsoServer) recv(timeout time.Duration) (*pdpb.TsoRequest, error) {
 // occurs on Send() or Recv(), both endpoints will be closed.
 type heartbeatServer struct {
 	stream pdpb.PD_RegionHeartbeatServer
-	closed int32
+	closed atomic.Int32
 }
 
 // Send wraps Send() of PD_RegionHeartbeatServer.
 func (s *heartbeatServer) Send(m core.RegionHeartbeatResponse) error {
-	if atomic.LoadInt32(&s.closed) == 1 {
+	if s.closed.Load() == 1 {
 		return io.EOF
 	}
 	done := make(chan error, 1)
@@ -173,23 +173,23 @@ func (s *heartbeatServer) Send(m core.RegionHeartbeatResponse) error {
 	select {
 	case err := <-done:
 		if err != nil {
-			atomic.StoreInt32(&s.closed, 1)
+			s.closed.Store(1)
 		}
 		return errors.WithStack(err)
 	case <-timer.C:
-		atomic.StoreInt32(&s.closed, 1)
+		s.closed.Store(1)
 		return errs.ErrSendHeartbeatTimeout
 	}
 }
 
 // Recv wraps Recv() of PD_RegionHeartbeatServer.
 func (s *heartbeatServer) Recv() (*pdpb.RegionHeartbeatRequest, error) {
-	if atomic.LoadInt32(&s.closed) == 1 {
+	if s.closed.Load() == 1 {
 		return nil, io.EOF
 	}
 	req, err := s.stream.Recv()
 	if err != nil {
-		atomic.StoreInt32(&s.closed, 1)
+		s.closed.Store(1)
 		return nil, errors.WithStack(err)
 	}
 	return req, nil
@@ -230,6 +230,11 @@ func (s *GrpcServer) unaryFollowerMiddleware(ctx context.Context, req request, f
 		time.Sleep(5 * time.Second)
 	})
 	forwardedHost := grpcutil.GetForwardedHost(ctx)
+	if forwardedHost != "" {
+		if err := s.validatePDForwardedHost(forwardedHost); err != nil {
+			return nil, err
+		}
+	}
 	if !s.isLocalRequest(forwardedHost) {
 		client, err := s.getDelegateClient(ctx, forwardedHost)
 		if err != nil {
@@ -249,9 +254,7 @@ func (s *GrpcServer) GetClusterInfo(context.Context, *pdpb.GetClusterInfoRequest
 	// Here we purposely do not check the cluster ID because the client does not know the correct cluster ID
 	// at startup and needs to get the cluster ID with the first request (i.e. GetMembers).
 	if s.IsClosed() {
-		return &pdpb.GetClusterInfoResponse{
-			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, errs.ErrServerNotStarted.FastGenByArgs().Error()),
-		}, nil
+		return nil, errs.ErrNotStarted
 	}
 
 	var tsoServiceAddrs []string
@@ -276,7 +279,7 @@ func (s *GrpcServer) GetClusterInfo(context.Context, *pdpb.GetClusterInfoRequest
 func (s *GrpcServer) GetMinTS(
 	ctx context.Context, request *pdpb.GetMinTSRequest,
 ) (*pdpb.GetMinTSResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetMinTS")
 	if err != nil {
 		return nil, err
 	}
@@ -296,9 +299,10 @@ func (s *GrpcServer) GetMinTS(
 	if s.IsServiceIndependent(constant.TSOServiceName) {
 		minTS, err = s.GetMinTSFromTSOService()
 	} else {
+		var ts pdpb.Timestamp
 		start := time.Now()
-		ts, internalErr := s.tsoAllocator.GenerateTSO(ctx, 1)
-		if internalErr == nil {
+		ts, err = s.tsoAllocator.GenerateTSO(ctx, 1)
+		if err == nil {
 			tsoHandleDuration.Observe(time.Since(start).Seconds())
 		}
 		minTS = &ts
@@ -428,7 +432,7 @@ func (s *GrpcServer) getMinTSFromSingleServer(
 
 // GetMembers implements gRPC PDServer.
 func (s *GrpcServer) GetMembers(context.Context, *pdpb.GetMembersRequest) (*pdpb.GetMembersResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetMembers")
 	if err != nil {
 		return nil, err
 	}
@@ -438,32 +442,25 @@ func (s *GrpcServer) GetMembers(context.Context, *pdpb.GetMembersRequest) (*pdpb
 	// Here we purposely do not check the cluster ID because the client does not know the correct cluster ID
 	// at startup and needs to get the cluster ID with the first request (i.e. GetMembers).
 	if s.IsClosed() {
-		return &pdpb.GetMembersResponse{
-			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, errs.ErrServerNotStarted.FastGenByArgs().Error()),
-		}, nil
+		return nil, errs.ErrNotStarted
 	}
-	members, err := cluster.GetMembers(s.GetClient())
+	members, err := s.Server.GetMembers()
 	if err != nil {
-		return &pdpb.GetMembersResponse{
-			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
-		}, nil
+		return getMembersErrorResult(err)
 	}
 
 	var etcdLeader, pdLeader *pdpb.Member
 	leaderID := s.member.GetEtcdLeader()
-	for _, m := range members {
-		if m.MemberId == leaderID {
-			etcdLeader = m
-			break
+	leader := s.getTSOLeader()
+	etcdLeader, pdLeader = findLeadersInMembers(members, leaderID, leader)
+	if (pdLeader == nil && leader != nil) || (etcdLeader == nil && leaderID != 0) {
+		members, err = s.ReloadMembers()
+		if err != nil {
+			return getMembersErrorResult(err)
 		}
-	}
-
-	leader := s.member.GetLeader()
-	for _, m := range members {
-		if m.MemberId == leader.GetMemberId() {
-			pdLeader = m
-			break
-		}
+		leaderID = s.member.GetEtcdLeader()
+		leader = s.getTSOLeader()
+		etcdLeader, pdLeader = findLeadersInMembers(members, leaderID, leader)
 	}
 
 	return &pdpb.GetMembersResponse{
@@ -474,10 +471,32 @@ func (s *GrpcServer) GetMembers(context.Context, *pdpb.GetMembersRequest) (*pdpb
 	}, nil
 }
 
+func getMembersErrorResult(err error) (*pdpb.GetMembersResponse, error) {
+	if errors.ErrorEqual(err, errs.ErrServerNotStarted.FastGenByArgs()) {
+		return nil, errs.ErrNotStarted
+	}
+	// Keep other server-side failures in the response header so clients don't
+	// mistake them for service or transport availability failures.
+	return &pdpb.GetMembersResponse{
+		Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
+	}, nil
+}
+
+func findLeadersInMembers(members []*pdpb.Member, etcdLeaderID uint64, leader *pdpb.Member) (etcdLeader, pdLeader *pdpb.Member) {
+	for _, m := range members {
+		if m.GetMemberId() == etcdLeaderID {
+			etcdLeader = m
+		}
+		if leader != nil && m.GetMemberId() == leader.GetMemberId() {
+			pdLeader = m
+		}
+	}
+	return etcdLeader, pdLeader
+}
+
 // Tso implements gRPC PDServer.
 func (s *GrpcServer) Tso(stream pdpb.PD_TsoServer) error {
-	stream = newTsoMetricsStream(stream)
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("Tso")
 	if err != nil {
 		return err
 	}
@@ -494,9 +513,12 @@ func (s *GrpcServer) Tso(stream pdpb.PD_TsoServer) error {
 
 	var (
 		// The following are tso forward stream related variables.
-		tsoRequestProxyCtx context.Context
-		forwarder          = newTSOForwarder(stream)
-		tsoStreamErr       error
+		tsoRequestProxyCtx   context.Context
+		forwardedHost        = grpcutil.GetForwardedHost(stream.Context())
+		forwardedClientConn  *grpc.ClientConn
+		forwarder            = newTSOForwarder(stream)
+		tsoStreamErr         error
+		forwardedHostChecked = forwardedHost == ""
 	)
 
 	defer func() {
@@ -553,24 +575,30 @@ func (s *GrpcServer) Tso(stream pdpb.PD_TsoServer) error {
 			return errs.ErrNotStarted
 		}
 
-		forwardedHost := grpcutil.GetForwardedHost(stream.Context())
-		if !s.isLocalRequest(forwardedHost) {
-			clientConn, err := s.getDelegateClient(s.ctx, forwardedHost)
-			if err != nil {
+		if !forwardedHostChecked {
+			if err := validateForwardedHost(forwardedHost, s.getTSOLeader()); err != nil {
 				return errors.WithStack(err)
 			}
+			forwardedHostChecked = true
+		}
+		if err := tsoutil.ValidateTSOCount(uint64(request.GetCount())); err != nil {
+			return errs.ErrUnknown(err)
+		}
+		if !s.isLocalRequest(forwardedHost) {
+			if forwardedClientConn == nil {
+				forwardedClientConn, err = s.getDelegateClient(s.ctx, forwardedHost)
+				if err != nil {
+					return errors.WithStack(err)
+				}
+			}
 
-			tsoRequest := tsoutil.NewPDProtoRequest(forwardedHost, clientConn, request, stream)
+			tsoRequest := tsoutil.NewPDProtoRequest(forwardedHost, forwardedClientConn, request, stream)
 			// don't pass a stream context here as dispatcher serves multiple streams
 			tsoRequestProxyCtx = s.tsoDispatcher.DispatchRequest(s.ctx, tsoRequest, s.pdProtoFactory, s.tsoPrimaryWatcher)
 			continue
 		}
 
 		if s.IsServiceIndependent(constant.TSOServiceName) {
-			if request.GetCount() == 0 {
-				err = errs.ErrGenerateTimestamp.FastGenByArgs("tso count should be positive")
-				return errs.ErrUnknown(err)
-			}
 			tsoStreamErr, err = s.handleTSOForwarding(stream.Context(), forwarder, request, tsDeadlineCh)
 			if tsoStreamErr != nil {
 				return tsoStreamErr
@@ -607,7 +635,7 @@ func (s *GrpcServer) Tso(stream pdpb.PD_TsoServer) error {
 
 // Bootstrap implements gRPC PDServer.
 func (s *GrpcServer) Bootstrap(ctx context.Context, request *pdpb.BootstrapRequest) (*pdpb.BootstrapResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("Bootstrap")
 	if err != nil {
 		return nil, err
 	}
@@ -647,7 +675,7 @@ func (s *GrpcServer) Bootstrap(ctx context.Context, request *pdpb.BootstrapReque
 
 // IsBootstrapped implements gRPC PDServer.
 func (s *GrpcServer) IsBootstrapped(ctx context.Context, request *pdpb.IsBootstrappedRequest) (*pdpb.IsBootstrappedResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("IsBootstrapped")
 	if err != nil {
 		return nil, err
 	}
@@ -672,7 +700,7 @@ func (s *GrpcServer) IsBootstrapped(ctx context.Context, request *pdpb.IsBootstr
 
 // AllocID implements gRPC PDServer.
 func (s *GrpcServer) AllocID(ctx context.Context, request *pdpb.AllocIDRequest) (*pdpb.AllocIDResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("AllocID")
 	if err != nil {
 		return nil, err
 	}
@@ -716,7 +744,7 @@ func (s *GrpcServer) AllocID(ctx context.Context, request *pdpb.AllocIDRequest) 
 
 // IsSnapshotRecovering implements gRPC PDServer.
 func (s *GrpcServer) IsSnapshotRecovering(ctx context.Context, _ *pdpb.IsSnapshotRecoveringRequest) (*pdpb.IsSnapshotRecoveringResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("IsSnapshotRecovering")
 	if err != nil {
 		return nil, err
 	}
@@ -743,7 +771,7 @@ func (s *GrpcServer) IsSnapshotRecovering(ctx context.Context, _ *pdpb.IsSnapsho
 
 // GetStore implements gRPC PDServer.
 func (s *GrpcServer) GetStore(ctx context.Context, request *pdpb.GetStoreRequest) (*pdpb.GetStoreResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetStore")
 	if err != nil {
 		return nil, err
 	}
@@ -795,7 +823,7 @@ func checkStore(rc *cluster.RaftCluster, storeID uint64) *pdpb.Error {
 
 // PutStore implements gRPC PDServer.
 func (s *GrpcServer) PutStore(ctx context.Context, request *pdpb.PutStoreRequest) (*pdpb.PutStoreResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("PutStore")
 	if err != nil {
 		return nil, err
 	}
@@ -855,7 +883,7 @@ func (s *GrpcServer) PutStore(ctx context.Context, request *pdpb.PutStoreRequest
 
 // GetAllStores implements gRPC PDServer.
 func (s *GrpcServer) GetAllStores(ctx context.Context, request *pdpb.GetAllStoresRequest) (*pdpb.GetAllStoresResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetAllStores")
 	if err != nil {
 		return nil, err
 	}
@@ -896,7 +924,7 @@ func (s *GrpcServer) GetAllStores(ctx context.Context, request *pdpb.GetAllStore
 
 // StoreHeartbeat implements gRPC PDServer.
 func (s *GrpcServer) StoreHeartbeat(ctx context.Context, request *pdpb.StoreHeartbeatRequest) (*pdpb.StoreHeartbeatResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("StoreHeartbeat")
 	if err != nil {
 		return nil, err
 	}
@@ -1021,11 +1049,11 @@ func (s *GrpcServer) updateSchedulingClient(ctx context.Context) (*schedulingCli
 // occurs on SendAndClose() or Recv(), both endpoints will be closed.
 type bucketHeartbeatServer struct {
 	stream pdpb.PD_ReportBucketsServer
-	closed int32
+	closed atomic.Int32
 }
 
 func (b *bucketHeartbeatServer) send(bucket *pdpb.ReportBucketsResponse) error {
-	if atomic.LoadInt32(&b.closed) == 1 {
+	if b.closed.Load() == 1 {
 		return errs.ErrStreamClosed
 	}
 	done := make(chan error, 1)
@@ -1038,22 +1066,22 @@ func (b *bucketHeartbeatServer) send(bucket *pdpb.ReportBucketsResponse) error {
 	select {
 	case err := <-done:
 		if err != nil {
-			atomic.StoreInt32(&b.closed, 1)
+			b.closed.Store(1)
 		}
 		return err
 	case <-timer.C:
-		atomic.StoreInt32(&b.closed, 1)
+		b.closed.Store(1)
 		return errs.ErrSendHeartbeatTimeout
 	}
 }
 
 func (b *bucketHeartbeatServer) recv() (*pdpb.ReportBucketsRequest, error) {
-	if atomic.LoadInt32(&b.closed) == 1 {
+	if b.closed.Load() == 1 {
 		return nil, io.EOF
 	}
 	req, err := b.stream.Recv()
 	if err != nil {
-		atomic.StoreInt32(&b.closed, 1)
+		b.closed.Store(1)
 		return nil, errors.WithStack(err)
 	}
 	return req, nil
@@ -1061,7 +1089,6 @@ func (b *bucketHeartbeatServer) recv() (*pdpb.ReportBucketsRequest, error) {
 
 // ReportBuckets implements gRPC PDServer
 func (s *GrpcServer) ReportBuckets(stream pdpb.PD_ReportBucketsServer) error {
-	stream = newReportBucketsMetricsStream(stream)
 	var (
 		server                      = &bucketHeartbeatServer{stream: stream}
 		forwardStream               pdpb.PD_ReportBucketsClient
@@ -1071,13 +1098,15 @@ func (s *GrpcServer) ReportBuckets(stream pdpb.PD_ReportBucketsServer) error {
 		forwardErrCh                chan error
 		forwardSchedulingStream     schedulingpb.Scheduling_RegionBucketsClient
 		lastForwardedSchedulingHost string
+		metadataForwardedHost       = grpcutil.GetForwardedHost(stream.Context())
+		forwardedHostChecked        = metadataForwardedHost == ""
 	)
 	defer func() {
 		if cancel != nil {
 			cancel()
 		}
 	}()
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("ReportBuckets")
 	if err != nil {
 		return err
 	}
@@ -1096,7 +1125,13 @@ func (s *GrpcServer) ReportBuckets(stream pdpb.PD_ReportBucketsServer) error {
 		if err != nil {
 			return errors.WithStack(err)
 		}
-		forwardedHost := grpcutil.GetForwardedHost(stream.Context())
+		if !forwardedHostChecked {
+			if err := s.validatePDForwardedHost(metadataForwardedHost); err != nil {
+				return err
+			}
+			forwardedHostChecked = true
+		}
+		forwardedHost := metadataForwardedHost
 		failpoint.Inject("grpcClientClosed", func() {
 			forwardedHost = s.GetMember().Member().GetClientUrls()[0]
 		})
@@ -1153,6 +1188,8 @@ func (s *GrpcServer) ReportBuckets(stream pdpb.PD_ReportBucketsServer) error {
 			// As TiKV report buckets just after the region heartbeat, for new created region, PD may receive buckets report before the first region heartbeat is handled.
 			// So we should not return error here.
 			log.Debug("the store of the bucket in region is not found", zap.Uint64("region-id", buckets.GetRegionId()))
+		} else if store.IsRemoved() {
+			continue
 		} else {
 			storeLabel = strconv.FormatUint(store.GetID(), 10)
 			storeAddress = store.GetAddress()
@@ -1241,7 +1278,6 @@ func (s *GrpcServer) ReportBuckets(stream pdpb.PD_ReportBucketsServer) error {
 
 // RegionHeartbeat implements gRPC PDServer.
 func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error {
-	stream = newRegionHeartbeatMetricsStream(stream)
 	var (
 		server                      = &heartbeatServer{stream: stream}
 		flowRoundDivisor            = core.GetFlowRoundDivisorByDigit(s.persistOptions.GetPDServerConfig().FlowRoundByDigit)
@@ -1253,6 +1289,8 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 		forwardErrCh                chan error
 		forwardSchedulingStream     schedulingpb.Scheduling_RegionHeartbeatClient
 		lastForwardedSchedulingHost string
+		metadataForwardedHost       = grpcutil.GetForwardedHost(stream.Context())
+		forwardedHostChecked        = metadataForwardedHost == ""
 	)
 	defer func() {
 		// cancel the forward stream
@@ -1260,7 +1298,7 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 			cancel()
 		}
 	}()
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("RegionHeartbeat")
 	if err != nil {
 		return err
 	}
@@ -1275,7 +1313,13 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 		if err != nil {
 			return errors.WithStack(err)
 		}
-		forwardedHost := grpcutil.GetForwardedHost(stream.Context())
+		if !forwardedHostChecked {
+			if err := s.validatePDForwardedHost(metadataForwardedHost); err != nil {
+				return err
+			}
+			forwardedHostChecked = true
+		}
+		forwardedHost := metadataForwardedHost
 		failpoint.Inject("grpcClientClosed", func() {
 			forwardedHost = s.GetMember().Member().GetClientUrls()[0]
 		})
@@ -1327,6 +1371,10 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 		store := rc.GetStore(storeID)
 		if store == nil {
 			return errors.Errorf("invalid store ID %d, not found", storeID)
+		}
+		if store.IsRemoved() {
+			log.Debug("skip region heartbeat from tombstone store", zap.Uint64("store-id", storeID))
+			continue
 		}
 		storeAddress := store.GetAddress()
 
@@ -1462,101 +1510,71 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 }
 
 // GetRegion implements gRPC PDServer.
-func (s *GrpcServer) GetRegion(ctx context.Context, request *pdpb.GetRegionRequest) (resp *pdpb.GetRegionResponse, err error) {
+func (s *GrpcServer) GetRegion(ctx context.Context, req *pdpb.GetRegionRequest) (*pdpb.GetRegionResponse, error) {
 	failpoint.Inject("rateLimit", func() {
 		failpoint.Return(nil, errs.ErrGRPCRateLimitExceeded(errs.ErrRateLimitExceeded))
 	})
-	done, err := s.rateLimitCheck()
+	return s.handleRegionRequest(ctx, req, "GetRegion", func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(conn).GetRegion(ctx, req)
+	}, func(rc *cluster.RaftCluster, follower bool) (*pdpb.GetRegionResponse, error) {
+		req.NeedBuckets = !follower && rc.GetStoreConfig().IsEnableRegionBucket() && req.GetNeedBuckets()
+		return grpcutil.GetRegion(rc.GetBasicCluster(), req, follower)
+	})
+}
+
+// GetPrevRegion implements gRPC PDServer.
+func (s *GrpcServer) GetPrevRegion(ctx context.Context, req *pdpb.GetRegionRequest) (*pdpb.GetRegionResponse, error) {
+	return s.handleRegionRequest(ctx, req, "GetPrevRegion", func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(conn).GetPrevRegion(ctx, req)
+	}, func(rc *cluster.RaftCluster, follower bool) (*pdpb.GetRegionResponse, error) {
+		req.NeedBuckets = !follower && rc.GetStoreConfig().IsEnableRegionBucket() && req.GetNeedBuckets()
+		return grpcutil.GetPrevRegion(rc.GetBasicCluster(), req, follower)
+	})
+}
+
+// GetRegionByID implements gRPC PDServer.
+func (s *GrpcServer) GetRegionByID(ctx context.Context, req *pdpb.GetRegionByIDRequest) (*pdpb.GetRegionResponse, error) {
+	return s.handleRegionRequest(ctx, req, "GetRegionByID", func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(conn).GetRegionByID(ctx, req)
+	}, func(rc *cluster.RaftCluster, follower bool) (*pdpb.GetRegionResponse, error) {
+		req.NeedBuckets = !follower && rc.GetStoreConfig().IsEnableRegionBucket() && req.GetNeedBuckets()
+		return grpcutil.GetRegionByID(rc.GetBasicCluster(), req, follower)
+	})
+}
+
+func (s *GrpcServer) handleRegionRequest(ctx context.Context, req request, method string, forward forwardFn, local func(*cluster.RaftCluster, bool) (*pdpb.GetRegionResponse, error)) (resp *pdpb.GetRegionResponse, err error) {
+	done, err := s.rateLimitCheck(method)
 	if err != nil {
 		return nil, err
 	}
 	if done != nil {
 		defer done()
 	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).GetRegion(ctx, request)
-	}
-	followerHandle := new(bool)
-	if rsp, err := s.unaryFollowerMiddleware(ctx, request, fn, followerHandle); err != nil {
+	var follower bool
+	if rsp, err := s.unaryFollowerMiddleware(ctx, req, forward, &follower); err != nil {
 		return nil, err
 	} else if rsp != nil {
 		return rsp.(*pdpb.GetRegionResponse), nil
 	}
 	defer func() {
-		grpcutil.RequestCounter("GetRegion", request.Header, resp.Header.Error, regionRequestCounter)
+		grpcutil.RequestCounter(method, req.GetHeader(), resp.Header.Error, regionRequestCounter)
 	}()
-	failpoint.Inject("delayProcess", nil)
-	rc, header := s.getRaftCluster(*followerHandle)
+	if method == "GetRegion" {
+		failpoint.Inject("delayProcess", nil)
+	}
+	rc, header := s.getRaftCluster(follower)
 	if header != nil {
 		return &pdpb.GetRegionResponse{Header: header}, nil
 	}
-	request.NeedBuckets = !*followerHandle && rc.GetStoreConfig().IsEnableRegionBucket() && request.GetNeedBuckets()
-	return grpcutil.GetRegion(rc.GetBasicCluster(), request, *followerHandle)
-}
-
-// GetPrevRegion implements gRPC PDServer
-func (s *GrpcServer) GetPrevRegion(ctx context.Context, request *pdpb.GetRegionRequest) (resp *pdpb.GetRegionResponse, err error) {
-	done, err := s.rateLimitCheck()
-	if err != nil {
-		return nil, err
-	}
-	if done != nil {
-		defer done()
-	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).GetPrevRegion(ctx, request)
-	}
-	followerHandle := new(bool)
-	if rsp, err := s.unaryFollowerMiddleware(ctx, request, fn, followerHandle); err != nil {
-		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.GetRegionResponse), err
-	}
-
-	defer func() {
-		grpcutil.RequestCounter("GetPrevRegion", request.Header, resp.Header.Error, regionRequestCounter)
-	}()
-	rc, header := s.getRaftCluster(*followerHandle)
-	if header != nil {
-		return &pdpb.GetRegionResponse{Header: header}, nil
-	}
-	request.NeedBuckets = !*followerHandle && rc.GetStoreConfig().IsEnableRegionBucket() && request.GetNeedBuckets()
-	return grpcutil.GetPrevRegion(rc.GetBasicCluster(), request, *followerHandle)
-}
-
-// GetRegionByID implements gRPC PDServer.
-func (s *GrpcServer) GetRegionByID(ctx context.Context, request *pdpb.GetRegionByIDRequest) (resp *pdpb.GetRegionResponse, err error) {
-	done, err := s.rateLimitCheck()
-	if err != nil {
-		return nil, err
-	}
-	if done != nil {
-		defer done()
-	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).GetRegionByID(ctx, request)
-	}
-	followerHandle := new(bool)
-	if rsp, err := s.unaryFollowerMiddleware(ctx, request, fn, followerHandle); err != nil {
-		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.GetRegionResponse), err
-	}
-	defer func() {
-		grpcutil.RequestCounter("GetRegionByID", request.Header, resp.Header.Error, regionRequestCounter)
-	}()
-	rc, header := s.getRaftCluster(*followerHandle)
-	if header != nil {
-		return &pdpb.GetRegionResponse{Header: header}, nil
-	}
-	request.NeedBuckets = !*followerHandle && rc.GetStoreConfig().IsEnableRegionBucket() && request.GetNeedBuckets()
-	return grpcutil.GetRegionByID(rc.GetBasicCluster(), request, *followerHandle)
+	return local(rc, follower)
 }
 
 // QueryRegion provides a stream processing of the region query.
 func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
-	stream = newQueryRegionMetricsStream(stream)
-	done, err := s.rateLimitCheck()
+	if s.IsClosed() || s.cluster == nil {
+		return errs.ErrNotStarted
+	}
+	done, err := s.rateLimitCheck("QueryRegion")
 	if err != nil {
 		return err
 	}
@@ -1570,6 +1588,9 @@ func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
 		}
 		if err != nil {
 			return errors.WithStack(err)
+		}
+		if s.IsClosed() || s.cluster == nil {
+			return errs.ErrNotStarted
 		}
 
 		// TODO: add forwarding logic.
@@ -1592,7 +1613,7 @@ func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
 			}
 		} else {
 			rc = s.cluster
-			if !rc.GetRegionSyncer().IsRunning() {
+			if rc == nil || rc.GetRegionSyncer() == nil || !rc.GetRegionSyncer().IsRunning() {
 				resp := &pdpb.QueryRegionResponse{
 					Header: grpcutil.RegionNotFound(),
 				}
@@ -1607,7 +1628,13 @@ func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
 		})
 		start := time.Now()
 		request.NeedBuckets = s.member.IsServing() && rc.GetStoreConfig().IsEnableRegionBucket() && request.GetNeedBuckets()
-		resp := grpcutil.QueryRegion(rc.GetBasicCluster(), request)
+		basicCluster := rc.GetBasicCluster()
+		failpoint.Inject("queryRegionFollowerCacheMiss", func() {
+			if !s.member.IsServing() {
+				basicCluster = core.NewBasicCluster()
+			}
+		})
+		resp := grpcutil.QueryRegion(basicCluster, request)
 		queryRegionDuration.Observe(time.Since(start).Seconds())
 		grpcutil.RequestCounter("QueryRegion", request.Header, resp.Header.Error, regionRequestCounter)
 		if err := stream.Send(resp); err != nil {
@@ -1620,7 +1647,7 @@ func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
 //
 // Deprecated: use BatchScanRegions instead.
 func (s *GrpcServer) ScanRegions(ctx context.Context, request *pdpb.ScanRegionsRequest) (resp *pdpb.ScanRegionsResponse, err error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("ScanRegions")
 	if err != nil {
 		return nil, err
 	}
@@ -1649,7 +1676,7 @@ func (s *GrpcServer) ScanRegions(ctx context.Context, request *pdpb.ScanRegionsR
 
 // BatchScanRegions implements gRPC PDServer.
 func (s *GrpcServer) BatchScanRegions(ctx context.Context, request *pdpb.BatchScanRegionsRequest) (resp *pdpb.BatchScanRegionsResponse, err error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("BatchScanRegions")
 	if err != nil {
 		return nil, err
 	}
@@ -1679,7 +1706,7 @@ func (s *GrpcServer) BatchScanRegions(ctx context.Context, request *pdpb.BatchSc
 
 // AskSplit implements gRPC PDServer.
 func (s *GrpcServer) AskSplit(ctx context.Context, request *pdpb.AskSplitRequest) (*pdpb.AskSplitResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("AskSplit")
 	if err != nil {
 		return nil, err
 	}
@@ -1721,12 +1748,20 @@ func (s *GrpcServer) AskSplit(ctx context.Context, request *pdpb.AskSplitRequest
 
 // AskBatchSplit implements gRPC PDServer.
 func (s *GrpcServer) AskBatchSplit(ctx context.Context, request *pdpb.AskBatchSplitRequest) (*pdpb.AskBatchSplitResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("AskBatchSplit")
 	if err != nil {
 		return nil, err
 	}
 	if done != nil {
 		defer done()
+	}
+	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(client).AskBatchSplit(ctx, request, grpc.MaxCallRecvMsgSize(core.MaxBatchSplitResponseSize))
+	}
+	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+		return nil, err
+	} else if rsp != nil {
+		return rsp.(*pdpb.AskBatchSplitResponse), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -1743,7 +1778,7 @@ func (s *GrpcServer) AskBatchSplit(ctx context.Context, request *pdpb.AskBatchSp
 		}
 		cli := forwardCli.getClient()
 		if cli != nil {
-			resp, err := cli.AskBatchSplit(ctx, newSchedulingAskBatchSplitRequest(request))
+			resp, err := cli.AskBatchSplit(ctx, newSchedulingAskBatchSplitRequest(request), grpc.MaxCallRecvMsgSize(core.MaxBatchSplitResponseSize))
 			if err != nil {
 				// reset to let it be updated in the next request
 				s.schedulingClient.CompareAndSwap(forwardCli, &schedulingClient{})
@@ -1752,15 +1787,6 @@ func (s *GrpcServer) AskBatchSplit(ctx context.Context, request *pdpb.AskBatchSp
 			return convertAskBatchSplitResponse(resp), nil
 		}
 	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).AskBatchSplit(ctx, request)
-	}
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
-		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.AskBatchSplitResponse), err
-	}
-
 	if !versioninfo.IsFeatureSupported(rc.GetOpts().GetClusterVersion(), versioninfo.BatchSplit) {
 		return &pdpb.AskBatchSplitResponse{Header: s.incompatibleVersion("batch_split")}, nil
 	}
@@ -1784,77 +1810,55 @@ func (s *GrpcServer) AskBatchSplit(ctx context.Context, request *pdpb.AskBatchSp
 }
 
 // ReportSplit implements gRPC PDServer.
-func (s *GrpcServer) ReportSplit(ctx context.Context, request *pdpb.ReportSplitRequest) (*pdpb.ReportSplitResponse, error) {
-	done, err := s.rateLimitCheck()
-	if err != nil {
-		return nil, err
-	}
-	if done != nil {
-		defer done()
-	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).ReportSplit(ctx, request)
-	}
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
-		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.ReportSplitResponse), err
-	}
-
-	rc := s.GetRaftCluster()
-	if rc == nil {
-		return &pdpb.ReportSplitResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
-	}
-	_, err = rc.HandleReportSplit(request)
-	if err != nil {
-		return &pdpb.ReportSplitResponse{
-			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
-		}, nil
-	}
-
-	return &pdpb.ReportSplitResponse{
-		Header: grpcutil.WrapHeader(),
-	}, nil
+func (s *GrpcServer) ReportSplit(ctx context.Context, req *pdpb.ReportSplitRequest) (*pdpb.ReportSplitResponse, error) {
+	return handleSplitReport(ctx, s, req, "ReportSplit", func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(conn).ReportSplit(ctx, req)
+	}, func(rc *cluster.RaftCluster) error {
+		_, err := rc.HandleReportSplit(req)
+		return err
+	}, func(header *pdpb.ResponseHeader) *pdpb.ReportSplitResponse {
+		return &pdpb.ReportSplitResponse{Header: header}
+	})
 }
 
 // ReportBatchSplit implements gRPC PDServer.
-func (s *GrpcServer) ReportBatchSplit(ctx context.Context, request *pdpb.ReportBatchSplitRequest) (*pdpb.ReportBatchSplitResponse, error) {
-	done, err := s.rateLimitCheck()
+func (s *GrpcServer) ReportBatchSplit(ctx context.Context, req *pdpb.ReportBatchSplitRequest) (*pdpb.ReportBatchSplitResponse, error) {
+	return handleSplitReport(ctx, s, req, "ReportBatchSplit", func(ctx context.Context, conn *grpc.ClientConn) (any, error) {
+		return pdpb.NewPDClient(conn).ReportBatchSplit(ctx, req)
+	}, func(rc *cluster.RaftCluster) error {
+		_, err := rc.HandleBatchReportSplit(req)
+		return err
+	}, func(header *pdpb.ResponseHeader) *pdpb.ReportBatchSplitResponse {
+		return &pdpb.ReportBatchSplitResponse{Header: header}
+	})
+}
+
+func handleSplitReport[T any](ctx context.Context, s *GrpcServer, req request, method string, forward forwardFn, report func(*cluster.RaftCluster) error, response func(*pdpb.ResponseHeader) *T) (*T, error) {
+	done, err := s.rateLimitCheck(method)
 	if err != nil {
 		return nil, err
 	}
 	if done != nil {
 		defer done()
 	}
-	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
-		return pdpb.NewPDClient(client).ReportBatchSplit(ctx, request)
-	}
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	if rsp, err := s.unaryMiddleware(ctx, req, forward); err != nil {
 		return nil, err
 	} else if rsp != nil {
-		return rsp.(*pdpb.ReportBatchSplitResponse), err
+		return rsp.(*T), nil
 	}
-
 	rc := s.GetRaftCluster()
 	if rc == nil {
-		return &pdpb.ReportBatchSplitResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
+		return response(grpcutil.NotBootstrappedHeader()), nil
 	}
-	_, err = rc.HandleBatchReportSplit(request)
-	if err != nil {
-		return &pdpb.ReportBatchSplitResponse{
-			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN,
-				err.Error()),
-		}, nil
+	if err := report(rc); err != nil {
+		return response(grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error())), nil
 	}
-
-	return &pdpb.ReportBatchSplitResponse{
-		Header: grpcutil.WrapHeader(),
-	}, nil
+	return response(grpcutil.WrapHeader()), nil
 }
 
 // GetClusterConfig implements gRPC PDServer.
 func (s *GrpcServer) GetClusterConfig(ctx context.Context, request *pdpb.GetClusterConfigRequest) (*pdpb.GetClusterConfigResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetClusterConfig")
 	if err != nil {
 		return nil, err
 	}
@@ -1882,7 +1886,7 @@ func (s *GrpcServer) GetClusterConfig(ctx context.Context, request *pdpb.GetClus
 
 // PutClusterConfig implements gRPC PDServer.
 func (s *GrpcServer) PutClusterConfig(ctx context.Context, request *pdpb.PutClusterConfigRequest) (*pdpb.PutClusterConfigResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("PutClusterConfig")
 	if err != nil {
 		return nil, err
 	}
@@ -1919,7 +1923,7 @@ func (s *GrpcServer) PutClusterConfig(ctx context.Context, request *pdpb.PutClus
 
 // ScatterRegion implements gRPC PDServer.
 func (s *GrpcServer) ScatterRegion(ctx context.Context, request *pdpb.ScatterRegionRequest) (*pdpb.ScatterRegionResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("ScatterRegion")
 	if err != nil {
 		return nil, err
 	}
@@ -2030,11 +2034,10 @@ func (s *GrpcServer) ScatterRegion(ctx context.Context, request *pdpb.ScatterReg
 
 // SyncRegions syncs the regions.
 func (s *GrpcServer) SyncRegions(stream pdpb.PD_SyncRegionsServer) error {
-	stream = newSyncRegionsMetricsStream(stream)
 	if s.IsClosed() || s.cluster == nil {
 		return errs.ErrNotStarted
 	}
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("SyncRegions")
 	if err != nil {
 		return err
 	}
@@ -2050,7 +2053,7 @@ func (s *GrpcServer) SyncRegions(stream pdpb.PD_SyncRegionsServer) error {
 
 // GetOperator gets information about the operator belonging to the specify region.
 func (s *GrpcServer) GetOperator(ctx context.Context, request *pdpb.GetOperatorRequest) (*pdpb.GetOperatorResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetOperator")
 	if err != nil {
 		return nil, err
 	}
@@ -2243,7 +2246,7 @@ func (*GrpcServer) SyncMaxTS(_ context.Context, _ *pdpb.SyncMaxTSRequest) (*pdpb
 
 // SplitRegions split regions by the given split keys
 func (s *GrpcServer) SplitRegions(ctx context.Context, request *pdpb.SplitRegionsRequest) (*pdpb.SplitRegionsResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("SplitRegions")
 	if err != nil {
 		return nil, err
 	}
@@ -2305,7 +2308,7 @@ func (s *GrpcServer) SplitRegions(ctx context.Context, request *pdpb.SplitRegion
 // Only regions which split successfully will be scattered.
 // scatterFinishedPercentage indicates the percentage of successfully split regions that are scattered.
 func (s *GrpcServer) SplitAndScatterRegions(ctx context.Context, request *pdpb.SplitAndScatterRegionsRequest) (*pdpb.SplitAndScatterRegionsResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("SplitAndScatterRegions")
 	if err != nil {
 		return nil, err
 	}
@@ -2370,8 +2373,33 @@ func (*GrpcServer) GetDCLocationInfo(_ context.Context, _ *pdpb.GetDCLocationInf
 	}, nil
 }
 
-// for CDC compatibility, we need to initialize config path to `globalConfigPath`
+// For CDC compatibility, we need to initialize an empty config path to
+// `globalConfigPath`.
 const globalConfigPath = "/global/config/"
+
+func normalizeGlobalConfigPath(configPath string) (string, error) {
+	if configPath == "" {
+		return globalConfigPath, nil
+	}
+	rootPath := strings.TrimSuffix(globalConfigPath, "/")
+	if configPath == rootPath {
+		return globalConfigPath, nil
+	}
+	if !strings.HasPrefix(configPath, globalConfigPath) {
+		return "", status.Errorf(codes.InvalidArgument, "global config path %q is not allowed", configPath)
+	}
+	return configPath, nil
+}
+
+func resolveGlobalConfigKey(configPath, name string) string {
+	if name == "" {
+		return strings.TrimSuffix(configPath, "/")
+	}
+	if strings.HasSuffix(configPath, "/") {
+		return configPath + name
+	}
+	return configPath + "/" + name
+}
 
 // StoreGlobalConfig store global config into etcd by transaction
 // Since item value needs to support marshal of different struct types,
@@ -2380,20 +2408,20 @@ func (s *GrpcServer) StoreGlobalConfig(_ context.Context, request *pdpb.StoreGlo
 	if s.client == nil {
 		return nil, errs.ErrEtcdNotStarted
 	}
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("StoreGlobalConfig")
 	if err != nil {
 		return nil, err
 	}
 	if done != nil {
 		defer done()
 	}
-	configPath := request.GetConfigPath()
-	if configPath == "" {
-		configPath = globalConfigPath
+	configPath, err := normalizeGlobalConfigPath(request.GetConfigPath())
+	if err != nil {
+		return nil, err
 	}
 	ops := make([]clientv3.Op, len(request.Changes))
 	for i, item := range request.Changes {
-		name := path.Join(configPath, item.GetName())
+		key := resolveGlobalConfigKey(configPath, item.GetName())
 		switch item.GetKind() {
 		case pdpb.EventType_PUT:
 			// For CDC compatibility, we need to check the Value field firstly.
@@ -2401,9 +2429,9 @@ func (s *GrpcServer) StoreGlobalConfig(_ context.Context, request *pdpb.StoreGlo
 			if value == "" {
 				value = string(item.GetPayload())
 			}
-			ops[i] = clientv3.OpPut(name, value)
+			ops[i] = clientv3.OpPut(key, value)
 		case pdpb.EventType_DELETE:
-			ops[i] = clientv3.OpDelete(name)
+			ops[i] = clientv3.OpDelete(key)
 		}
 	}
 	res, err :=
@@ -2424,7 +2452,7 @@ func (s *GrpcServer) LoadGlobalConfig(ctx context.Context, request *pdpb.LoadGlo
 	if s.client == nil {
 		return nil, errs.ErrEtcdNotStarted
 	}
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("LoadGlobalConfig")
 	if err != nil {
 		return nil, err
 	}
@@ -2432,15 +2460,21 @@ func (s *GrpcServer) LoadGlobalConfig(ctx context.Context, request *pdpb.LoadGlo
 		defer done()
 	}
 	configPath := request.GetConfigPath()
-	if configPath == "" {
-		configPath = globalConfigPath
+	// Keep the legacy prefix-load behavior used by cloud-storage-engine, but
+	// only for the exact controller path. Other operations and direct sibling
+	// paths must remain within the global config namespace.
+	if request.Names != nil || configPath != keypath.ControllerConfigPath() {
+		configPath, err = normalizeGlobalConfigPath(configPath)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Since item value needs to support marshal of different struct types,
 	// it should be set to `Payload bytes` instead of `Value string`.
 	if request.Names != nil {
 		res := make([]*pdpb.GlobalConfigItem, len(request.Names))
 		for i, name := range request.Names {
-			r, err := s.client.Get(ctx, path.Join(configPath, name))
+			r, err := s.client.Get(ctx, resolveGlobalConfigKey(configPath, name))
 			if err != nil {
 				res[i] = &pdpb.GlobalConfigItem{Name: name, Error: &pdpb.Error{Type: pdpb.ErrorType_UNKNOWN, Message: err.Error()}}
 			} else if len(r.Kvs) == 0 {
@@ -2467,23 +2501,22 @@ func (s *GrpcServer) LoadGlobalConfig(ctx context.Context, request *pdpb.LoadGlo
 // by Etcd.Watch() as long as the context has not been canceled or timed out.
 // Watch on revision which greater than or equal to the required revision.
 func (s *GrpcServer) WatchGlobalConfig(req *pdpb.WatchGlobalConfigRequest, server pdpb.PD_WatchGlobalConfigServer) error {
-	server = newWatchGlobalConfigMetricsStream(server)
 	if s.client == nil {
 		return errs.ErrEtcdNotStarted
 	}
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("WatchGlobalConfig")
 	if err != nil {
 		return err
 	}
 	if done != nil {
 		defer done()
 	}
+	configPath, err := normalizeGlobalConfigPath(req.GetConfigPath())
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(server.Context())
 	defer cancel()
-	configPath := req.GetConfigPath()
-	if configPath == "" {
-		configPath = globalConfigPath
-	}
 	revision := req.GetRevision()
 	// If the revision is compacted, will meet required revision has been compacted error.
 	// - If required revision < CompactRevision, we need to reload all configs to avoid losing data.
@@ -2498,6 +2531,10 @@ func (s *GrpcServer) WatchGlobalConfig(req *pdpb.WatchGlobalConfigRequest, serve
 			return nil
 		case res, ok := <-watchChan:
 			if !ok {
+				// Cancellation also closes watchChan, so either select case can win.
+				if ctx.Err() != nil || s.Context().Err() != nil {
+					return nil
+				}
 				return errors.New("watch channel closed unexpectedly")
 			}
 			if res.Err() != nil {
@@ -2577,7 +2614,7 @@ func (s *GrpcServer) handleDamagedStore(stats *pdpb.StoreStats) {
 
 // ReportMinResolvedTS implements gRPC PDServer.
 func (s *GrpcServer) ReportMinResolvedTS(ctx context.Context, request *pdpb.ReportMinResolvedTsRequest) (*pdpb.ReportMinResolvedTsResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("ReportMinResolvedTS")
 	if err != nil {
 		return nil, err
 	}
@@ -2613,7 +2650,7 @@ func (s *GrpcServer) ReportMinResolvedTS(ctx context.Context, request *pdpb.Repo
 
 // SetExternalTimestamp implements gRPC PDServer.
 func (s *GrpcServer) SetExternalTimestamp(ctx context.Context, request *pdpb.SetExternalTimestampRequest) (*pdpb.SetExternalTimestampResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("SetExternalTimestamp")
 	if err != nil {
 		return nil, err
 	}
@@ -2647,7 +2684,7 @@ func (s *GrpcServer) SetExternalTimestamp(ctx context.Context, request *pdpb.Set
 
 // GetExternalTimestamp implements gRPC PDServer.
 func (s *GrpcServer) GetExternalTimestamp(ctx context.Context, request *pdpb.GetExternalTimestampRequest) (*pdpb.GetExternalTimestampResponse, error) {
-	done, err := s.rateLimitCheck()
+	done, err := s.rateLimitCheck("GetExternalTimestamp")
 	if err != nil {
 		return nil, err
 	}
@@ -2670,17 +2707,10 @@ func (s *GrpcServer) GetExternalTimestamp(ctx context.Context, request *pdpb.Get
 	}, nil
 }
 
-func getCaller(skip int) string {
-	counter, _, _, _ := runtime.Caller(skip)
-	s := strings.Split(runtime.FuncForPC(counter).Name(), ".")
-	return s[len(s)-1]
-}
-
-func (s *GrpcServer) rateLimitCheck() (done ratelimit.DoneFunc, err error) {
+func (s *GrpcServer) rateLimitCheck(method string) (done ratelimit.DoneFunc, err error) {
 	if s.GetServiceMiddlewarePersistOptions().IsGRPCRateLimitEnabled() {
-		fName := getCaller(2)
 		limiter := s.GetGRPCRateLimiter()
-		if done, err = limiter.Allow(fName); err == nil {
+		if done, err = limiter.Allow(method); err == nil {
 			return
 		}
 		err = errs.ErrGRPCRateLimitExceeded(err)

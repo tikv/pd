@@ -86,6 +86,8 @@ func (s *Service) BatchScanRegions(_ctx context.Context, request *pdpb.BatchScan
 }
 
 // ScanRegions implements the ScanRegions RPC method.
+//
+// Deprecated: use BatchScanRegions instead.
 func (s *Service) ScanRegions(_ctx context.Context, request *pdpb.ScanRegionsRequest) (*pdpb.ScanRegionsResponse, error) {
 	resp, err := grpcutil.ScanRegions(s.GetBasicCluster(), request, false)
 	grpcutil.RequestCounter("ScanRegions", request.GetHeader(), resp.GetHeader().GetError(), regionRequestCounter)
@@ -129,7 +131,6 @@ func (s *Service) GetRegionByID(_ctx context.Context, request *pdpb.GetRegionByI
 
 // QueryRegion implements the QueryRegion RPC method.
 func (s *Service) QueryRegion(stream routerpb.Router_QueryRegionServer) error {
-	stream = newQueryRegionMetricsStream(stream)
 	for {
 		request, err := stream.Recv()
 		if err == io.EOF {

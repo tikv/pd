@@ -62,7 +62,11 @@ func (s *resourceGroupProxyServer) closeClient(ctx context.Context) {
 
 func (s *resourceGroupProxyServer) getPDMetadataWriteDelegateClient(ctx context.Context) (resource_manager.ResourceManagerClient, string, error) {
 	forwardedHost := grpcutil.GetForwardedHost(ctx)
-	if forwardedHost == "" {
+	if forwardedHost != "" {
+		if err := s.validatePDForwardedHost(forwardedHost); err != nil {
+			return nil, "", err
+		}
+	} else {
 		leader := s.GetLeader()
 		if leader == nil || len(leader.GetClientUrls()) == 0 {
 			return nil, "", status.Error(codes.Unavailable, "pd leader is not available")
@@ -113,34 +117,15 @@ func (s *resourceGroupProxyServer) GetResourceGroup(ctx context.Context, req *re
 
 // AddResourceGroup implements the resource_manager.ResourceManagerServer interface.
 func (s *resourceGroupProxyServer) AddResourceGroup(ctx context.Context, req *resource_manager.PutResourceGroupRequest) (*resource_manager.PutResourceGroupResponse, error) {
-	if req.GetGroup() == nil {
-		return nil, status.Error(codes.InvalidArgument, "resource group is required")
-	}
-	delegateClient, forwardedHost, err := s.getPDMetadataWriteDelegateClient(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if delegateClient != nil {
-		resp, err := delegateClient.AddResourceGroup(grpcutil.ResetForwardContext(ctx), req)
-		if err != nil {
-			if grpcutil.NeedRebuildConnection(err) {
-				s.closeDelegateClient(forwardedHost)
-			}
-			return nil, err
-		}
-		return resp, nil
-	}
-	if s.metadataManager == nil {
-		return nil, status.Error(codes.Internal, "resource group metadata manager is not initialized")
-	}
-	if err := s.metadataManager.AddResourceGroup(req.GetGroup()); err != nil {
-		return nil, err
-	}
-	return &resource_manager.PutResourceGroupResponse{Body: "Success!"}, nil
+	return s.putResourceGroup(ctx, req, false)
 }
 
 // ModifyResourceGroup implements the resource_manager.ResourceManagerServer interface.
 func (s *resourceGroupProxyServer) ModifyResourceGroup(ctx context.Context, req *resource_manager.PutResourceGroupRequest) (*resource_manager.PutResourceGroupResponse, error) {
+	return s.putResourceGroup(ctx, req, true)
+}
+
+func (s *resourceGroupProxyServer) putResourceGroup(ctx context.Context, req *resource_manager.PutResourceGroupRequest, modify bool) (*resource_manager.PutResourceGroupResponse, error) {
 	if req.GetGroup() == nil {
 		return nil, status.Error(codes.InvalidArgument, "resource group is required")
 	}
@@ -149,7 +134,11 @@ func (s *resourceGroupProxyServer) ModifyResourceGroup(ctx context.Context, req 
 		return nil, err
 	}
 	if delegateClient != nil {
-		resp, err := delegateClient.ModifyResourceGroup(grpcutil.ResetForwardContext(ctx), req)
+		put := delegateClient.AddResourceGroup
+		if modify {
+			put = delegateClient.ModifyResourceGroup
+		}
+		resp, err := put(grpcutil.ResetForwardContext(ctx), req)
 		if err != nil {
 			if grpcutil.NeedRebuildConnection(err) {
 				s.closeDelegateClient(forwardedHost)
@@ -161,7 +150,11 @@ func (s *resourceGroupProxyServer) ModifyResourceGroup(ctx context.Context, req 
 	if s.metadataManager == nil {
 		return nil, status.Error(codes.Internal, "resource group metadata manager is not initialized")
 	}
-	if err := s.metadataManager.ModifyResourceGroup(req.GetGroup()); err != nil {
+	put := s.metadataManager.AddResourceGroup
+	if modify {
+		put = s.metadataManager.ModifyResourceGroup
+	}
+	if err := put(req.GetGroup()); err != nil {
 		return nil, err
 	}
 	return &resource_manager.PutResourceGroupResponse{Body: "Success!"}, nil

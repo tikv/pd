@@ -70,6 +70,10 @@ func (tc *TestSchedulingCluster) AddServer(addr string) error {
 	if err != nil {
 		return err
 	}
+	// Log redaction is process-wide, and InitLogger applies it only once. Follow
+	// the PD setting so that the scheduling server's default does not override a
+	// test that disables redaction on the PD cluster.
+	generatedCfg.Security.RedactInfoLog = tc.pd.GetLeaderServer().GetConfig().Security.RedactInfoLog
 	err = InitLogger(generatedCfg.Log, generatedCfg.Logger, generatedCfg.LogProps, generatedCfg.Security.RedactInfoLog)
 	if err != nil {
 		return err
@@ -125,7 +129,7 @@ func (tc *TestSchedulingCluster) WaitForPrimaryServing(re *require.Assertions) *
 		return tc.pd.GetLeaderServer().GetRaftCluster().IsServiceIndependent(constant.SchedulingServiceName)
 	})
 	// send a heartbeat immediately to make prepare checker pass
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, tc.pd.GetLeaderServer().GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(tc.ctx, re, tc.pd.GetLeaderServer().GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(tc.ctx)
 	re.NoError(err)

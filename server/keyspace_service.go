@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -34,6 +35,7 @@ import (
 
 // KeyspaceServer wraps GrpcServer to provide keyspace service.
 type KeyspaceServer struct {
+	keyspacepb.UnimplementedKeyspaceServer
 	*GrpcServer
 }
 
@@ -69,12 +71,35 @@ func (s *KeyspaceServer) LoadKeyspace(_ context.Context, request *keyspacepb.Loa
 			Keyspace: meta,
 		}, nil)
 	})
-	if !manager.CheckKeyspaceRegionBound(meta.GetId()) {
+	if !manager.CheckKeyspaceRegionBound(meta) {
 		// If the keyspace region is not split yet, we treat it as not found.
 		// To avoid clients using the keyspace before region split is done.
 		err = errs.ErrKeyspaceNotFound
 		return &keyspacepb.LoadKeyspaceResponse{Header: getErrorHeader(err)}, nil
 	}
+	return &keyspacepb.LoadKeyspaceResponse{
+		Header:   grpcutil.WrapHeader(),
+		Keyspace: meta,
+	}, nil
+}
+
+// LoadKeyspaceByID loads and returns target keyspace metadata.
+// Request must specify keyspace ID.
+// On Error, keyspaceMeta in response will be nil,
+// error information will be encoded in response header with corresponding error type.
+func (s *KeyspaceServer) LoadKeyspaceByID(ctx context.Context, request *keyspacepb.LoadKeyspaceByIDRequest) (*keyspacepb.LoadKeyspaceResponse, error) {
+	if err := s.validateRequest(request.GetHeader()); err != nil {
+		return nil, err
+	}
+
+	manager := s.GetKeyspaceManager()
+	meta, err := manager.LoadKeyspaceByID(ctx, request.GetId())
+	if err != nil {
+		return &keyspacepb.LoadKeyspaceResponse{Header: getErrorHeader(err)}, nil
+	}
+	// TiKV needs keyspace metadata, including encryption settings, before it can
+	// split the keyspace regions. Checking the region bounds here would create a
+	// circular dependency between loading the metadata and splitting the regions.
 	return &keyspacepb.LoadKeyspaceResponse{
 		Header:   grpcutil.WrapHeader(),
 		Keyspace: meta,
@@ -87,8 +112,14 @@ func (s *KeyspaceServer) WatchKeyspaces(request *keyspacepb.WatchKeyspacesReques
 	if err := s.validateRequest(request.GetHeader()); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(s.Context())
-	defer cancel()
+	ctx, cancel := context.WithCancel(s.LoopContext())
+	var watchWG sync.WaitGroup
+	defer func() {
+		cancel()
+		watchWG.Wait()
+	}()
+	stop := context.AfterFunc(stream.Context(), cancel)
+	defer stop()
 	startKey := keypath.KeyspaceMetaPrefix()
 
 	keyspaces := make([]*keyspacepb.KeyspaceMeta, 0)
@@ -109,10 +140,7 @@ func (s *KeyspaceServer) WatchKeyspaces(request *keyspacepb.WatchKeyspacesReques
 			return nil
 		}
 		defer func() {
-			for i := range keyspaces {
-				keyspaces[i] = nil // avoid memory leak
-			}
-			keyspaces = keyspaces[:0]
+			keyspaces = nil
 		}()
 		err := stream.Send(&keyspacepb.WatchKeyspacesResponse{
 			Header:    grpcutil.WrapHeader(),
@@ -126,7 +154,7 @@ func (s *KeyspaceServer) WatchKeyspaces(request *keyspacepb.WatchKeyspacesReques
 
 	watcher := etcdutil.NewLoopWatcher(
 		ctx,
-		&s.serverLoopWg,
+		&watchWG,
 		s.client,
 		"keyspace-server-watcher",
 		startKey,
@@ -170,7 +198,7 @@ func (s *KeyspaceServer) GetAllKeyspaces(_ context.Context, request *keyspacepb.
 	}
 
 	manager := s.GetKeyspaceManager()
-	keyspaces, err := manager.LoadRangeKeyspace(request.StartId, int(request.Limit))
+	keyspaces, err := manager.LoadRangeKeyspace(request.GetStartId(), int(request.Limit))
 	if err != nil {
 		return &keyspacepb.GetAllKeyspacesResponse{Header: getErrorHeader(err)}, nil
 	}

@@ -44,7 +44,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 // perm returns a random permutation of n Int items in the range [0, n).
@@ -224,7 +224,7 @@ func TestBTreeG(t *testing.T) {
 
 func ExampleBTreeG() {
 	tr := NewG[Int](*btreeDegree)
-	for i := Int(0); i < 10; i++ {
+	for i := range Int(10) {
 		tr.ReplaceOrInsert(i)
 	}
 	fmt.Println("len:       ", tr.Len())
@@ -297,177 +297,88 @@ func TestDeleteMaxG(t *testing.T) {
 }
 
 func TestAscendRangeG(t *testing.T) {
-	tr := NewG[Int](2)
-	for _, v := range perm(100) {
-		tr.ReplaceOrInsert(v)
-	}
-	var got []Int
-	tr.AscendRange(Int(40), Int(60), func(a Int) bool {
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[40:60]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
-	got = got[:0]
-	tr.AscendRange(Int(40), Int(60), func(a Int) bool {
-		if a > 50 {
-			return false
-		}
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[40:51]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
+	testBTreeIteration(t, 2,
+		func(tr *BTreeG[Int], visit func(Int) bool, _ bool) { tr.AscendRange(40, 60, visit) },
+		rang(100)[40:60], rang(100)[40:51], func(v Int) bool { return v > 50 })
 }
 
 func TestDescendRangeG(t *testing.T) {
-	tr := NewG[Int](2)
-	for _, v := range perm(100) {
-		tr.ReplaceOrInsert(v)
-	}
-	var got []Int
-	tr.DescendRange(Int(60), Int(40), func(a Int) bool {
-		got = append(got, a)
-		return true
-	})
-	if want := rangrev(100)[39:59]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendrange:\n got: %v\nwant: %v", got, want)
-	}
-	got = got[:0]
-	tr.DescendRange(Int(60), Int(40), func(a Int) bool {
-		if a < 50 {
-			return false
-		}
-		got = append(got, a)
-		return true
-	})
-	if want := rangrev(100)[39:50]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendrange:\n got: %v\nwant: %v", got, want)
-	}
+	testBTreeIteration(t, 2,
+		func(tr *BTreeG[Int], visit func(Int) bool, _ bool) { tr.DescendRange(60, 40, visit) },
+		rangrev(100)[39:59], rangrev(100)[39:50], func(v Int) bool { return v < 50 })
 }
 
 func TestAscendLessThanG(t *testing.T) {
-	tr := NewG[Int](*btreeDegree)
-	for _, v := range perm(100) {
-		tr.ReplaceOrInsert(v)
-	}
-	var got []Int
-	tr.AscendLessThan(Int(60), func(a Int) bool {
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[:60]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
-	got = got[:0]
-	tr.AscendLessThan(Int(60), func(a Int) bool {
-		if a > 50 {
-			return false
-		}
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[:51]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
+	testBTreeIteration(t, *btreeDegree,
+		func(tr *BTreeG[Int], visit func(Int) bool, _ bool) { tr.AscendLessThan(60, visit) },
+		rang(100)[:60], rang(100)[:51], func(v Int) bool { return v > 50 })
 }
 
 func TestDescendLessOrEqualG(t *testing.T) {
-	tr := NewG[Int](*btreeDegree)
-	for _, v := range perm(100) {
-		tr.ReplaceOrInsert(v)
-	}
-	var got []Int
-	tr.DescendLessOrEqual(Int(40), func(a Int) bool {
-		got = append(got, a)
-		return true
-	})
-	if want := rangrev(100)[59:]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendlessorequal:\n got: %v\nwant: %v", got, want)
-	}
-	got = got[:0]
-	tr.DescendLessOrEqual(Int(60), func(a Int) bool {
-		if a < 50 {
-			return false
-		}
-		got = append(got, a)
-		return true
-	})
-	if want := rangrev(100)[39:50]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendlessorequal:\n got: %v\nwant: %v", got, want)
-	}
+	testBTreeIteration(t, *btreeDegree,
+		func(tr *BTreeG[Int], visit func(Int) bool, limited bool) {
+			bound := Int(40)
+			if limited {
+				bound = 60
+			}
+			tr.DescendLessOrEqual(bound, visit)
+		},
+		rangrev(100)[59:], rangrev(100)[39:50], func(v Int) bool { return v < 50 })
 }
 
 func TestAscendGreaterOrEqualG(t *testing.T) {
-	tr := NewG[Int](*btreeDegree)
-	for _, v := range perm(100) {
-		tr.ReplaceOrInsert(v)
-	}
-	var got []Int
-	tr.AscendGreaterOrEqual(Int(40), func(a Int) bool {
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[40:]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
-	got = got[:0]
-	tr.AscendGreaterOrEqual(Int(40), func(a Int) bool {
-		if a > 50 {
-			return false
-		}
-		got = append(got, a)
-		return true
-	})
-	if want := rang(100)[40:51]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
-	}
+	testBTreeIteration(t, *btreeDegree,
+		func(tr *BTreeG[Int], visit func(Int) bool, _ bool) { tr.AscendGreaterOrEqual(40, visit) },
+		rang(100)[40:], rang(100)[40:51], func(v Int) bool { return v > 50 })
 }
 
 func TestDescendGreaterThanG(t *testing.T) {
-	tr := NewG[Int](*btreeDegree)
+	testBTreeIteration(t, *btreeDegree,
+		func(tr *BTreeG[Int], visit func(Int) bool, _ bool) { tr.DescendGreaterThan(40, visit) },
+		rangrev(100)[:59], rangrev(100)[:50], func(v Int) bool { return v < 50 })
+}
+
+func testBTreeIteration(t *testing.T, degree int, iterate func(*BTreeG[Int], func(Int) bool, bool), want, limited []Int, stop func(Int) bool) {
+	t.Helper()
+	tr := NewG[Int](degree)
 	for _, v := range perm(100) {
 		tr.ReplaceOrInsert(v)
 	}
 	var got []Int
-	tr.DescendGreaterThan(Int(40), func(a Int) bool {
-		got = append(got, a)
+	iterate(tr, func(v Int) bool {
+		got = append(got, v)
 		return true
-	})
-	if want := rangrev(100)[:59]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendgreaterthan:\n got: %v\nwant: %v", got, want)
+	}, false)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("iteration:\n got: %v\nwant: %v", got, want)
 	}
 	got = got[:0]
-	tr.DescendGreaterThan(Int(40), func(a Int) bool {
-		if a < 50 {
+	iterate(tr, func(v Int) bool {
+		if stop(v) {
 			return false
 		}
-		got = append(got, a)
+		got = append(got, v)
 		return true
-	})
-	if want := rangrev(100)[:50]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendgreaterthan:\n got: %v\nwant: %v", got, want)
+	}, true)
+	if !reflect.DeepEqual(got, limited) {
+		t.Fatalf("early stop:\n got: %v\nwant: %v", got, limited)
 	}
 }
 
 const benchmarkTreeSize = 10000
 
 func BenchmarkInsert(b *testing.B) {
-	b.StopTimer()
 	insertP := perm(benchmarkTreeSize)
-	b.StartTimer()
-	i := 0
-	for i < b.N {
-		tr := NewG[Int](*btreeDegree)
-		for _, item := range insertP {
-			tr.ReplaceOrInsert(item)
-			i++
-			if i >= b.N {
-				return
-			}
+
+	var tr *BTreeG[Int]
+	i := len(insertP)
+	for b.Loop() {
+		if i == len(insertP) {
+			tr = NewG[Int](*btreeDegree)
+			i = 0
 		}
+		tr.ReplaceOrInsert(insertP[i])
+		i++
 	}
 }
 
@@ -531,75 +442,69 @@ func BenchmarkDeleteInsertCloneEachTime(b *testing.B) {
 }
 
 func BenchmarkDelete(b *testing.B) {
-	b.StopTimer()
 	insertP := perm(benchmarkTreeSize)
 	removeP := perm(benchmarkTreeSize)
-	b.StartTimer()
-	i := 0
-	for i < b.N {
-		b.StopTimer()
-		tr := NewG[Int](*btreeDegree)
-		for _, v := range insertP {
-			tr.ReplaceOrInsert(v)
-		}
-		b.StartTimer()
-		for _, item := range removeP {
-			tr.Delete(item)
-			i++
-			if i >= b.N {
-				return
+
+	var tr *BTreeG[Int]
+	i := len(removeP)
+	for b.Loop() {
+		if i == len(removeP) {
+			b.StopTimer()
+			tr = NewG[Int](*btreeDegree)
+			for _, v := range insertP {
+				tr.ReplaceOrInsert(v)
 			}
+			i = 0
+			b.StartTimer()
 		}
-		if tr.Len() > 0 {
+		tr.Delete(removeP[i])
+		i++
+		if i == len(removeP) && tr.Len() > 0 {
 			panic(tr.Len())
 		}
 	}
 }
 
 func BenchmarkGet(b *testing.B) {
-	b.StopTimer()
 	insertP := perm(benchmarkTreeSize)
 	removeP := perm(benchmarkTreeSize)
-	b.StartTimer()
-	i := 0
-	for i < b.N {
-		b.StopTimer()
-		tr := NewG[Int](*btreeDegree)
-		for _, v := range insertP {
-			tr.ReplaceOrInsert(v)
-		}
-		b.StartTimer()
-		for _, item := range removeP {
-			tr.Get(item)
-			i++
-			if i >= b.N {
-				return
+
+	var tr *BTreeG[Int]
+	i := len(removeP)
+	for b.Loop() {
+		if i == len(removeP) {
+			b.StopTimer()
+			tr = NewG[Int](*btreeDegree)
+			for _, v := range insertP {
+				tr.ReplaceOrInsert(v)
 			}
+			i = 0
+			b.StartTimer()
 		}
+		tr.Get(removeP[i])
+		i++
 	}
 }
 
 func BenchmarkGetCloneEachTime(b *testing.B) {
-	b.StopTimer()
 	insertP := perm(benchmarkTreeSize)
 	removeP := perm(benchmarkTreeSize)
-	b.StartTimer()
-	i := 0
-	for i < b.N {
-		b.StopTimer()
-		tr := NewG[Int](*btreeDegree)
-		for _, v := range insertP {
-			tr.ReplaceOrInsert(v)
-		}
-		b.StartTimer()
-		for _, item := range removeP {
-			tr = tr.Clone()
-			tr.Get(item)
-			i++
-			if i >= b.N {
-				return
+
+	var tr *BTreeG[Int]
+	i := len(removeP)
+	for b.Loop() {
+		if i == len(removeP) {
+			b.StopTimer()
+			tr = NewG[Int](*btreeDegree)
+			for _, v := range insertP {
+				tr.ReplaceOrInsert(v)
 			}
+			i = 0
+			b.StartTimer()
 		}
+		tr = tr.Clone()
+		tr.Get(removeP[i])
+		i++
 	}
 }
 
@@ -624,8 +529,8 @@ func BenchmarkAscend(b *testing.B) {
 		tr.ReplaceOrInsert(v)
 	}
 	sort.Sort(byInts(arr))
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		j := 0
 		tr.Ascend(func(item Int) bool {
 			if item != arr[j] {
@@ -644,8 +549,8 @@ func BenchmarkDescend(b *testing.B) {
 		tr.ReplaceOrInsert(v)
 	}
 	sort.Sort(byInts(arr))
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		j := len(arr) - 1
 		tr.Descend(func(item Int) bool {
 			if item != arr[j] {
@@ -664,8 +569,8 @@ func BenchmarkAscendRange(b *testing.B) {
 		tr.ReplaceOrInsert(v)
 	}
 	sort.Sort(byInts(arr))
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		j := 100
 		tr.AscendRange(Int(100), arr[len(arr)-100], func(item Int) bool {
 			if item != arr[j] {
@@ -687,8 +592,8 @@ func BenchmarkDescendRange(b *testing.B) {
 		tr.ReplaceOrInsert(v)
 	}
 	sort.Sort(byInts(arr))
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		j := len(arr) - 100
 		tr.DescendRange(arr[len(arr)-100], Int(100), func(item Int) bool {
 			if item != arr[j] {
@@ -710,8 +615,8 @@ func BenchmarkAscendGreaterOrEqual(b *testing.B) {
 		tr.ReplaceOrInsert(v)
 	}
 	sort.Sort(byInts(arr))
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		j := 100
 		k := 0
 		tr.AscendGreaterOrEqual(Int(100), func(item Int) bool {
@@ -738,8 +643,8 @@ func BenchmarkDescendLessOrEqual(b *testing.B) {
 		tr.ReplaceOrInsert(v)
 	}
 	sort.Sort(byInts(arr))
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		j := len(arr) - 100
 		k := len(arr)
 		tr.DescendLessOrEqual(arr[len(arr)-100], func(item Int) bool {
@@ -795,13 +700,11 @@ func TestCloneConcurrentOperationsG(t *testing.T) {
 	toRemove := rang(cloneTestSize)[cloneTestSize/2:]
 	for i := range len(trees) / 2 {
 		tree := trees[i]
-		wg.Add(1)
-		go func() {
+		wg.Go(func() {
 			for _, item := range toRemove {
 				tree.Delete(item)
 			}
-			wg.Done()
-		}()
+		})
 	}
 	wg.Wait()
 	t.Log("Checking all values again")
@@ -829,7 +732,7 @@ func BenchmarkDeleteAndRestore(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for range b.N {
+		for b.Loop() {
 			dels := make([]Int, 0, tr.Len())
 			tr.Ascend(ItemIteratorG[Int](func(b Int) bool {
 				dels = append(dels, b)
@@ -852,7 +755,7 @@ func BenchmarkDeleteAndRestore(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for range b.N {
+		for b.Loop() {
 			dels := make([]Int, 0, tr.Len())
 			tr.Ascend(ItemIteratorG[Int](func(b Int) bool {
 				dels = append(dels, b)
@@ -876,7 +779,7 @@ func BenchmarkDeleteAndRestore(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for range b.N {
+		for b.Loop() {
 			tr.Clear(true)
 			for _, v := range items {
 				tr.ReplaceOrInsert(v)
@@ -890,7 +793,7 @@ func BenchmarkDeleteAndRestore(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for range b.N {
+		for b.Loop() {
 			tr.Clear(true)
 			for _, v := range items {
 				tr.ReplaceOrInsert(v)

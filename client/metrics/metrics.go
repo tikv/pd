@@ -15,54 +15,26 @@
 package metrics
 
 import (
+	"maps"
 	"sync"
-	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	resourcegroupmetrics "github.com/tikv/pd/client/resource_group/controller/metrics"
 )
 
-// make sure register metrics only once
-var initialized int32
+var registerOnce sync.Once
 
 func init() {
-	initMetrics(prometheus.Labels{})
+	initMetrics(nil)
 	initLabelValues()
-	initRegisteredConsumers()
 }
 
-var consumersInitializers = struct {
-	sync.Mutex
-	value []func()
-}{}
-
-// RegisterConsumer registers a consumer to be initialized when the metrics are (re)initialized
+// RegisterConsumer calls initConsumer immediately if it is non-nil.
+// Collectors are already initialized and are never replaced by registration.
 func RegisterConsumer(initConsumer func()) {
-	consumersInitializers.Lock()
-	defer consumersInitializers.Unlock()
-	consumersInitializers.value = append(consumersInitializers.value, initConsumer)
-	initConsumer()
-}
-
-func initRegisteredConsumers() {
-	consumersInitializers.Lock()
-	defer consumersInitializers.Unlock()
-	for _, initConsumer := range consumersInitializers.value {
+	if initConsumer != nil {
 		initConsumer()
-	}
-}
-
-// InitAndRegisterMetrics initializes and registers the metrics manually.
-func InitAndRegisterMetrics(constLabels prometheus.Labels) {
-	if atomic.CompareAndSwapInt32(&initialized, 0, 1) {
-		// init metrics with constLabels
-		initMetrics(constLabels)
-		initLabelValues()
-		initRegisteredConsumers()
-		// register metrics
-		registerMetrics()
-		resourcegroupmetrics.InitAndRegisterMetrics(constLabels)
 	}
 }
 
@@ -275,6 +247,7 @@ var (
 	CmdDurationSplitRegions             prometheus.Observer
 	CmdDurationSplitAndScatterRegions   prometheus.Observer
 	CmdDurationLoadKeyspace             prometheus.Observer
+	CmdDurationLoadKeyspaceByID         prometheus.Observer
 	CmdDurationUpdateKeyspaceState      prometheus.Observer
 	CmdDurationGetAllKeyspaces          prometheus.Observer
 	CmdDurationGet                      prometheus.Observer
@@ -306,6 +279,7 @@ var (
 	CmdFailedDurationUpdateGCSafePoint        prometheus.Observer
 	CmdFailedDurationUpdateServiceGCSafePoint prometheus.Observer
 	CmdFailedDurationLoadKeyspace             prometheus.Observer
+	CmdFailedDurationLoadKeyspaceByID         prometheus.Observer
 	CmdFailedDurationUpdateKeyspaceState      prometheus.Observer
 	CmdFailedDurationGet                      prometheus.Observer
 	CmdFailedDurationPut                      prometheus.Observer
@@ -365,6 +339,7 @@ func initLabelValues() {
 	CmdDurationSplitRegions = cmdDuration.WithLabelValues("split_regions")
 	CmdDurationSplitAndScatterRegions = cmdDuration.WithLabelValues("split_and_scatter_regions")
 	CmdDurationLoadKeyspace = cmdDuration.WithLabelValues("load_keyspace")
+	CmdDurationLoadKeyspaceByID = cmdDuration.WithLabelValues("load_keyspace_by_id")
 	CmdDurationUpdateKeyspaceState = cmdDuration.WithLabelValues("update_keyspace_state")
 	CmdDurationGetAllKeyspaces = cmdDuration.WithLabelValues("get_all_keyspaces")
 	CmdDurationGet = cmdDuration.WithLabelValues("get")
@@ -396,6 +371,7 @@ func initLabelValues() {
 	CmdFailedDurationUpdateGCSafePoint = cmdFailedDuration.WithLabelValues("update_gc_safe_point")
 	CmdFailedDurationUpdateServiceGCSafePoint = cmdFailedDuration.WithLabelValues("update_service_gc_safe_point")
 	CmdFailedDurationLoadKeyspace = cmdFailedDuration.WithLabelValues("load_keyspace")
+	CmdFailedDurationLoadKeyspaceByID = cmdFailedDuration.WithLabelValues("load_keyspace_by_id")
 	CmdFailedDurationUpdateKeyspaceState = cmdFailedDuration.WithLabelValues("update_keyspace_state")
 	CmdFailedDurationGet = cmdFailedDuration.WithLabelValues("get")
 	CmdFailedDurationPut = cmdFailedDuration.WithLabelValues("put")
@@ -411,7 +387,7 @@ func initLabelValues() {
 	CmdFailedDurationGetGCState = cmdFailedDuration.WithLabelValues("get_gc_state")
 	CmdFailedDurationSetGlobalGCBarrier = cmdFailedDuration.WithLabelValues("set_global_gc_barrier")
 	CmdFailedDurationDeleteGlobalGCBarrier = cmdFailedDuration.WithLabelValues("delete_global_gc_barrier")
-	CmdFailedDurationGetAllKeyspacesGCStates = cmdDuration.WithLabelValues("get_all_keyspaces_gc_states")
+	CmdFailedDurationGetAllKeyspacesGCStates = cmdFailedDuration.WithLabelValues("get_all_keyspaces_gc_states")
 
 	InternalCmdDurationGetClusterInfo = internalCmdDuration.WithLabelValues("get_cluster_info")
 	InternalCmdDurationGetMembers = internalCmdDuration.WithLabelValues("get_members")
@@ -430,20 +406,36 @@ func initLabelValues() {
 	QueryRegionBatchSizeByIDs = QueryRegionBatchSize.WithLabelValues("by_ids")
 }
 
-func registerMetrics() {
-	prometheus.MustRegister(cmdDuration)
-	prometheus.MustRegister(cmdFailedDuration)
-	prometheus.MustRegister(internalCmdDuration)
-	prometheus.MustRegister(internalCmdFailedDuration)
-	prometheus.MustRegister(requestDuration)
-	prometheus.MustRegister(TSOBestBatchSize)
-	prometheus.MustRegister(TSOBatchSize)
-	prometheus.MustRegister(TSORetryCount)
-	prometheus.MustRegister(TSOBatchSendLatency)
-	prometheus.MustRegister(RequestForwarded)
-	prometheus.MustRegister(EstimateTSOLatencyGauge)
-	prometheus.MustRegister(CircuitBreakerCounters)
-	prometheus.MustRegister(QueryRegionBestBatchSize)
-	prometheus.MustRegister(QueryRegionBatchSize)
-	prometheus.MustRegister(QueryRegionBatchSendLatency)
+// InitAndRegisterMetrics registers the process-wide PD client and resource group
+// metrics. The first call determines the constant labels. Applications should
+// call it once at startup before creating any PD client.
+func InitAndRegisterMetrics(constLabels prometheus.Labels) {
+	registerOnce.Do(func() {
+		if _, ok := constLabels["le"]; ok {
+			panic(`"le" is not allowed as label name in histograms`)
+		}
+		reg := prometheus.DefaultRegisterer
+		if len(constLabels) > 0 {
+			reg = prometheus.WrapRegistererWith(maps.Clone(constLabels), reg)
+		}
+		reg.MustRegister(
+			cmdDuration,
+			cmdFailedDuration,
+			internalCmdDuration,
+			internalCmdFailedDuration,
+			requestDuration,
+			TSOBestBatchSize,
+			TSOBatchSize,
+			TSORetryCount,
+			TSOBatchSendLatency,
+			RequestForwarded,
+			OngoingRequestCountGauge,
+			EstimateTSOLatencyGauge,
+			CircuitBreakerCounters,
+			QueryRegionBestBatchSize,
+			QueryRegionBatchSize,
+			QueryRegionBatchSendLatency,
+		)
+		resourcegroupmetrics.InitAndRegisterMetrics(constLabels)
+	})
 }

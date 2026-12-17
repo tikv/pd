@@ -68,6 +68,7 @@ func GetRootCmd() *cobra.Command {
 		command.NewLogCommand(),
 		command.NewPluginCommand(),
 		command.NewServiceGCSafepointCommand(),
+		command.NewGCCommand(),
 		command.NewMinResolvedTSCommand(),
 		command.NewCompletionCommand(),
 		command.NewUnsafeCommand(),
@@ -101,14 +102,29 @@ func MainStart(args []string) {
 	}
 
 	rootCmd.SetArgs(args)
-	rootCmd.ParseFlags(args)
+	_ = rootCmd.ParseFlags(args)
 	rootCmd.SetOut(os.Stdout)
 	rootCmd.SetErr(os.Stderr)
 
-	if err := rootCmd.Execute(); err != nil {
-		rootCmd.Println(err)
+	if !executeCommand(rootCmd) {
 		os.Exit(1)
 	}
+}
+
+func executeCommand(root *cobra.Command) bool {
+	cmd, err := root.ExecuteC()
+	if err == nil {
+		return true
+	}
+	for c := cmd; c != nil; c = c.Parent() {
+		if c.Annotations[command.ErrorsToStderrAnnotation] == "true" {
+			root.PrintErrln(err)
+			return false
+		}
+	}
+	// Preserve the output of commands that historically printed errors to stdout.
+	root.Println(err)
+	return false
 }
 
 func loop(persistentFlags *pflag.FlagSet, readlineCompleter readline.AutoCompleter) {
@@ -129,13 +145,13 @@ func loop(persistentFlags *pflag.FlagSet, readlineCompleter readline.AutoComplet
 		rootCmd := GetRootCmd()
 		persistentFlags.VisitAll(func(flag *pflag.Flag) {
 			if flag.Changed {
-				rootCmd.PersistentFlags().Set(flag.Name, flag.Value.String())
+				_ = rootCmd.PersistentFlags().Set(flag.Name, flag.Value.String())
 			}
 		})
-		rootCmd.LocalFlags().MarkHidden("pd")
-		rootCmd.LocalFlags().MarkHidden("cacert")
-		rootCmd.LocalFlags().MarkHidden("cert")
-		rootCmd.LocalFlags().MarkHidden("key")
+		_ = rootCmd.LocalFlags().MarkHidden("pd")
+		_ = rootCmd.LocalFlags().MarkHidden("cacert")
+		_ = rootCmd.LocalFlags().MarkHidden("cert")
+		_ = rootCmd.LocalFlags().MarkHidden("key")
 		rootCmd.SetOut(os.Stdout)
 		return rootCmd
 	}
@@ -161,10 +177,8 @@ func loop(persistentFlags *pflag.FlagSet, readlineCompleter readline.AutoComplet
 
 		rootCmd := getREPLCmd()
 		rootCmd.SetArgs(args)
-		rootCmd.ParseFlags(args)
-		if err := rootCmd.Execute(); err != nil {
-			rootCmd.Println(err)
-		}
+		_ = rootCmd.ParseFlags(args)
+		executeCommand(rootCmd)
 	}
 }
 

@@ -29,6 +29,10 @@ const (
 	// Valid keyspace id range is [0, 0xFFFFFF](uint24max, or 16777215)
 	// In kv encode, the first byte is represented by r/x, which means txn kv/raw kv, so there are 24 bits left.
 	MaxValidKeyspaceID = uint32(0xFFFFFF)
+	// RegionLabelIDPrefix is the prefix of keyspace region label rule IDs.
+	RegionLabelIDPrefix = "keyspaces/"
+	// RegionLabelKey is the label key that stores the keyspace ID.
+	RegionLabelKey = "id"
 
 	// ValidKeyspaceIDMask is the mask of valid bits for keyspace ID. If any bit outside the mask is set, the keyspace
 	// ID is considered invalid and regarded as the same as NullKeyspaceID.
@@ -38,6 +42,10 @@ const (
 	// DefaultKeyspaceGroupID is the default key space group id.
 	// We also reserved 0 for the keyspace group for the same purpose.
 	DefaultKeyspaceGroupID = uint32(0)
+
+	// TSOKeyspaceGroupIDKey is the key for the initial TSO group assignment
+	// in keyspace config. Group splits and merges do not update this value.
+	TSOKeyspaceGroupIDKey = "tso_keyspace_group_id"
 )
 
 // only for next gen

@@ -56,7 +56,9 @@ func newMemberHandler(svr *server.Server, rd *render.Render) *memberHandler {
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/members [get]
 func (h *memberHandler) GetMembers(w http.ResponseWriter, _ *http.Request) {
-	members, err := getMembers(h.svr)
+	// Keep the HTTP admin API fresh because external controllers use it for
+	// membership management decisions.
+	members, err := getMembers(h.svr, true)
 	if err != nil {
 		h.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
@@ -64,7 +66,12 @@ func (h *memberHandler) GetMembers(w http.ResponseWriter, _ *http.Request) {
 	h.rd.JSON(w, http.StatusOK, members)
 }
 
-func getMembers(svr *server.Server) (*pdpb.GetMembersResponse, error) {
+func getMembers(svr *server.Server, forceRefresh bool) (*pdpb.GetMembersResponse, error) {
+	if forceRefresh {
+		if _, err := svr.ReloadMembers(); err != nil {
+			return nil, errors.WithStack(err)
+		}
+	}
 	req := &pdpb.GetMembersRequest{Header: &pdpb.RequestHeader{ClusterId: keypath.ClusterID()}}
 	grpcServer := &server.GrpcServer{Server: svr}
 	members, err := grpcServer.GetMembers(context.Background(), req)
@@ -202,7 +209,7 @@ func (h *memberHandler) DeleteMemberByID(w http.ResponseWriter, r *http.Request)
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/members/name/{name} [post]
 func (h *memberHandler) SetMemberPropertyByName(w http.ResponseWriter, r *http.Request) {
-	members, membersErr := getMembers(h.svr)
+	members, membersErr := getMembers(h.svr, true)
 	if membersErr != nil {
 		h.rd.JSON(w, http.StatusInternalServerError, membersErr.Error())
 		return
@@ -287,11 +294,11 @@ func (h *leaderHandler) ResignLeader(w http.ResponseWriter, _ *http.Request) {
 //
 //	@Tags		leader
 //	@Summary	Transfer etcd leadership to the specific PD server.
-//	@Param		nextLeader	path	string	true	"PD server that transfer leader to"
+//	@Param		next_leader	path	string	true	"PD server to transfer leadership to"
 //	@Produce	json
 //	@Success	200	{string}	string	"The transfer command is submitted."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
-//	@Router		/leader/transfer/{nextLeader} [post]
+//	@Router		/leader/transfer/{next_leader} [post]
 func (h *leaderHandler) TransferLeader(w http.ResponseWriter, r *http.Request) {
 	err := h.svr.GetMember().ResignEtcdLeader(h.svr.Context(), h.svr.Name(), mux.Vars(r)["next_leader"])
 	if err != nil {
