@@ -16,12 +16,17 @@ package tso
 
 import (
 	"context"
+	goerrors "errors"
 	"runtime/trace"
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/pingcap/errors"
 
+	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 )
 
@@ -83,6 +88,15 @@ func (req *Request) waitCtx(ctx context.Context) (physical int64, logical int64,
 	case err = <-req.done:
 		defer req.pool.Put(req)
 		defer trace.StartRegion(req.requestCtx, "pdclient.tsoReqDone").End()
+		// A dispatcher or transport may report cancellation before Wait observes
+		// the provider's context. Preserve the replacement's retryable cause.
+		if goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			} else if cause := context.Cause(req.clientCtx); errs.ErrClientTSOStreamClosed.Equal(cause) {
+				err = cause
+			}
+		}
 		err = errors.WithStack(err)
 		now := time.Now()
 		if err != nil {
@@ -97,8 +111,15 @@ func (req *Request) waitCtx(ctx context.Context) (physical int64, logical int64,
 	case <-ctx.Done():
 		return 0, 0, errors.WithStack(ctx.Err())
 	case <-req.clientCtx.Done():
-		return 0, 0, errors.WithStack(req.clientCtx.Err())
+		return 0, 0, errors.WithStack(clientContextError(req.clientCtx))
 	}
+}
+
+func clientContextError(ctx context.Context) error {
+	if errs.ErrClientTSOStreamClosed.Equal(context.Cause(ctx)) {
+		return errs.ErrClientTSOStreamClosed
+	}
+	return ctx.Err()
 }
 
 // waitTimeout waits for the TSO result for limited time. Currently only for test purposes.

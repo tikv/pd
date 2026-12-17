@@ -236,6 +236,7 @@ type tsoRetryTestServer struct {
 	firstErr       error
 	received       chan struct{}
 	blockAfterFail bool
+	blockFirst     bool
 	requests       atomic.Int32
 }
 
@@ -247,6 +248,10 @@ func (s *tsoRetryTestServer) Tso(stream pdpb.PD_TsoServer) error {
 		}
 		if s.requests.Add(1) == 1 && s.received != nil {
 			close(s.received)
+			if s.blockFirst {
+				<-stream.Context().Done()
+				return stream.Context().Err()
+			}
 			return s.firstErr
 		}
 		if s.blockAfterFail {
