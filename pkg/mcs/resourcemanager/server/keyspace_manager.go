@@ -164,8 +164,8 @@ func (krgm *keyspaceResourceGroupManager) upsertResourceGroup(group *rmpb.Resour
 		return nil
 	}
 	if existing != nil && (createRevision == 0 || existing.settingsCreateRevision == 0 || existing.settingsCreateRevision == createRevision) {
+		krgm.Unlock()
 		if err := existing.ApplySettings(group); err != nil {
-			krgm.Unlock()
 			log.Error("failed to apply the keyspace resource group settings from raw value",
 				zap.Uint32("keyspace-id", krgm.keyspaceID), zap.String("name", group.Name), zap.Error(err))
 			return err
@@ -178,7 +178,6 @@ func (krgm *keyspaceResourceGroupManager) upsertResourceGroup(group *rmpb.Resour
 			existing.settingsCreateRevision = createRevision
 			existing.Unlock()
 		}
-		krgm.Unlock()
 		krgm.syncBurstabilityWithServiceLimit(existing)
 		return nil
 	}

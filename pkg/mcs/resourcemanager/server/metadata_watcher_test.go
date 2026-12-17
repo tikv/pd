@@ -25,9 +25,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/pingcap/errors"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage"
@@ -519,6 +522,57 @@ func TestMetadataWatcherHandlePut(t *testing.T) {
 		re.NoError(err)
 		re.Empty(storedStates)
 	})
+}
+
+func TestMetadataWatcherSettingsUpdateDoesNotBlockOtherGroups(t *testing.T) {
+	re := require.New(t)
+	m := newMetadataWatcherTestManager(storage.NewStorageWithMemoryBackend())
+	a := newMetadataWatcherResourceGroup("group_a", 5, 2000, 20000000)
+	b := newMetadataWatcherResourceGroup("group_b", 5, 2000, 20000000)
+	re.NoError(m.AddResourceGroup(a))
+	re.NoError(m.AddResourceGroup(b))
+	krgm := m.getKeyspaceResourceGroupManager(10)
+	original := krgm.getMutableResourceGroup(a.Name)
+	other := krgm.getMutableResourceGroup(b.Name)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	logger, props, err := log.InitLogger(&log.Config{Level: "info"}, zap.Hooks(func(entry zapcore.Entry) error {
+		if entry.Message == "patch resource group settings" {
+			close(entered)
+			<-release
+		}
+		return nil
+	}))
+	re.NoError(err)
+	t.Cleanup(log.ReplaceGlobals(logger, props))
+	done := make(chan error, 1)
+	raw := mustMarshalResourceGroup(t, a)
+	go func() { done <- krgm.upsertResourceGroupFromRaw(a.Name, raw, 1) }()
+	t.Cleanup(unblock)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("settings update did not reach the logging boundary")
+	}
+	lookup := make(chan *ResourceGroup, 1)
+	go func() { lookup <- krgm.getMutableResourceGroup(b.Name) }()
+	select {
+	case current := <-lookup:
+		re.Same(other, current)
+	case <-time.After(5 * time.Second):
+		t.Fatal("settings update for group A blocked token lookup for group B")
+	}
+	// A local recreation must remain cached when the old update finishes.
+	re.NoError(m.DeleteResourceGroup(10, a.Name))
+	a.Priority = 9
+	re.NoError(m.AddResourceGroup(a))
+	replacement := krgm.getMutableResourceGroup(a.Name)
+	re.NotSame(original, replacement)
+	unblock()
+	re.NoError(<-done)
+	re.Same(replacement, krgm.getMutableResourceGroup(a.Name))
+	re.Equal(uint32(9), replacement.Clone(false).Priority)
+	re.Zero(replacement.GetGroupStates().SettingsCreateRevision)
 }
 
 func TestMetadataWatcherLocalGroupGeneration(t *testing.T) {
