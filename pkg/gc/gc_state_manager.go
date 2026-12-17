@@ -437,14 +437,11 @@ func (m *GCStateManager) CompatibleLoadGCSafePoint(ctx context.Context, keyspace
 	return safePoint, err
 }
 
-// handleSafePointWriteErrorLocked preserves a warm cache on cancellation before
-// commit. A commit error may wrap the very same context error after etcd applied
-// the write, in which case the cached pair must be invalidated.
-func (m *GCStateManager) handleSafePointWriteErrorLocked(ctx context.Context, keyspaceID uint32, err error) {
-	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) && !errors.Is(err, errs.ErrEtcdTxnInternal) {
-		return
-	}
-	m.gcStateCache.remove(keyspaceID)
+// A commit error can wrap the caller's context error even after etcd applied
+// the write. Keep the failure log and invalidate cached safe points in that case.
+func isGCWriteCanceledBeforeCommit(ctx context.Context, err error) bool {
+	ctxErr := ctx.Err()
+	return ctxErr != nil && errors.Is(err, ctxErr) && !errors.Is(err, errs.ErrEtcdTxnInternal)
 }
 
 // publishSafePointsLocked finishes a confirmed transaction even if the caller
@@ -517,10 +514,12 @@ func (m *GCStateManager) advanceGCSafePointImpl(ctx context.Context, keyspaceID 
 		return wb.SetGCSafePoint(keyspaceID, target)
 	})
 	if err != nil {
-		log.Error("failed to advance GC safe point",
-			zap.Uint32("keyspace-id", keyspaceID), zap.String("keyspace-name", getKeyspaceNameFromCtx(ctx)),
-			zap.Uint64("target", target), zap.Bool("compatible-mode", compatible), zap.Error(err))
-		m.handleSafePointWriteErrorLocked(ctx, keyspaceID, err)
+		if !isGCWriteCanceledBeforeCommit(ctx, err) {
+			log.Error("failed to advance GC safe point",
+				zap.Uint32("keyspace-id", keyspaceID), zap.String("keyspace-name", getKeyspaceNameFromCtx(ctx)),
+				zap.Uint64("target", target), zap.Bool("compatible-mode", compatible), zap.Error(err))
+			m.gcStateCache.remove(keyspaceID)
+		}
 		return 0, 0, err
 	}
 
@@ -744,11 +743,13 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 		return wb.SetTxnSafePoint(keyspaceID, newTxnSafePoint)
 	})
 	if err != nil {
-		log.Error("failed to advance txn safe point",
-			zap.Uint32("keyspace-id", keyspaceID), zap.String("keyspace-name", getKeyspaceNameFromCtx(ctx)),
-			zap.Uint64("old-txn-safe-point", oldTxnSafePoint), zap.Uint64("target", target),
-			zap.Uint64("new-txn-safe-point", newTxnSafePoint), zap.Bool("downgrade-compatible-mode", downgradeCompatibleMode), zap.Error(err))
-		m.handleSafePointWriteErrorLocked(ctx, keyspaceID, err)
+		if !isGCWriteCanceledBeforeCommit(ctx, err) {
+			log.Error("failed to advance txn safe point",
+				zap.Uint32("keyspace-id", keyspaceID), zap.String("keyspace-name", getKeyspaceNameFromCtx(ctx)),
+				zap.Uint64("old-txn-safe-point", oldTxnSafePoint), zap.Uint64("target", target),
+				zap.Uint64("new-txn-safe-point", newTxnSafePoint), zap.Bool("downgrade-compatible-mode", downgradeCompatibleMode), zap.Error(err))
+			m.gcStateCache.remove(keyspaceID)
+		}
 		return AdvanceTxnSafePointResult{}, err
 	}
 
@@ -941,9 +942,11 @@ func (m *GCStateManager) setGCBarrierImpl(ctx context.Context, keyspaceID uint32
 		return err1
 	})
 	if err != nil {
-		log.Error("failed to set GC barrier",
-			zap.Uint32("keyspace-id", keyspaceID), zap.String("keyspace-name", getKeyspaceNameFromCtx(ctx)),
-			zap.String("barrier-id", barrierID), zap.Uint64("barrier-ts", barrierTS), zap.Duration("ttl", ttl), zap.Error(err))
+		if !isGCWriteCanceledBeforeCommit(ctx, err) {
+			log.Error("failed to set GC barrier",
+				zap.Uint32("keyspace-id", keyspaceID), zap.String("keyspace-name", getKeyspaceNameFromCtx(ctx)),
+				zap.String("barrier-id", barrierID), zap.Uint64("barrier-ts", barrierTS), zap.Duration("ttl", ttl), zap.Error(err))
+		}
 		return nil, err
 	}
 
@@ -1013,9 +1016,11 @@ func (m *GCStateManager) deleteGCBarrierImpl(ctx context.Context, keyspaceID uin
 	})
 
 	if err != nil {
-		log.Error("failed to delete GC barrier",
-			zap.Uint32("keyspace-id", keyspaceID), zap.String("keyspace-name", getKeyspaceNameFromCtx(ctx)),
-			zap.String("barrier-id", barrierID), zap.Error(err))
+		if !isGCWriteCanceledBeforeCommit(ctx, err) {
+			log.Error("failed to delete GC barrier",
+				zap.Uint32("keyspace-id", keyspaceID), zap.String("keyspace-name", getKeyspaceNameFromCtx(ctx)),
+				zap.String("barrier-id", barrierID), zap.Error(err))
+		}
 		return nil, err
 	}
 
@@ -1578,8 +1583,10 @@ func (m *GCStateManager) SetGlobalGCBarrier(ctx context.Context, barrierID strin
 			break
 		}
 	}
-	log.Error("failed to set global GC barrier", zap.String("barrier-id", barrierID), zap.Uint64("barrier-ts", barrierTS),
-		zap.Duration("ttl", ttl), zap.Error(err))
+	if !isGCWriteCanceledBeforeCommit(ctx, err) {
+		log.Error("failed to set global GC barrier", zap.String("barrier-id", barrierID), zap.Uint64("barrier-ts", barrierTS),
+			zap.Duration("ttl", ttl), zap.Error(err))
+	}
 	return nil, err
 }
 
@@ -1682,8 +1689,10 @@ func (m *GCStateManager) deleteGlobalGCBarrierImpl(ctx context.Context, barrierI
 	})
 
 	if err != nil {
-		log.Error("failed to delete global GC barrier",
-			zap.String("barrier-id", barrierID), zap.Error(err))
+		if !isGCWriteCanceledBeforeCommit(ctx, err) {
+			log.Error("failed to delete global GC barrier",
+				zap.String("barrier-id", barrierID), zap.Error(err))
+		}
 		return nil, err
 	}
 

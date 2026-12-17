@@ -26,9 +26,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -131,6 +134,10 @@ func TestGCWriteCancellationReachesStorage(t *testing.T) {
 			_, err := m.DeleteGCBarrier(ctx, id, "expired")
 			return err
 		}},
+		{"global set", keypath.GlobalGCBarrierPrefix(), func(ctx context.Context) error {
+			_, err := m.SetGlobalGCBarrier(ctx, "backup", 150, time.Hour, now)
+			return err
+		}},
 		{"global delete", keypath.GlobalGCBarrierPath("backup"), func(ctx context.Context) error {
 			_, err := m.DeleteGlobalGCBarrier(ctx, "backup")
 			return err
@@ -139,6 +146,9 @@ func TestGCWriteCancellationReachesStorage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			core, logs := observer.New(zap.ErrorLevel)
+			restore := log.ReplaceGlobals(zap.New(core), nil)
+			defer restore()
 			entered := make(chan struct{})
 			ctx = context.WithValue(ctx, blockReadKey(tc.key), func(storageCtx context.Context) error {
 				close(entered)
@@ -150,6 +160,7 @@ func TestGCWriteCancellationReachesStorage(t *testing.T) {
 			gcWarmupWait(t, entered)
 			cancel()
 			requireGCStateReadResult(t, "interrupted write", done, context.Canceled)
+			require.Empty(t, logs.FilterMessageSnippet("failed to ").All(), "pre-commit cancellation should not log a GC failure")
 			require.True(t, m.mu.TryLock(), "canceled write must release the manager lock")
 			m.mu.Unlock()
 			cached, ok := m.gcStateCache.load(id)
@@ -254,6 +265,9 @@ func TestGCWriteCancelAfterCommit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			core, logs := observer.New(zap.ErrorLevel)
+			restore := log.ReplaceGlobals(zap.New(core), nil)
+			defer restore()
 			wrapper := &gcStateTestKV{Base: storage.Base, afterCommit: cancel, writeReplyErr: tc.replyErr}
 			m.gcMetaStorage = endpoint.NewStorageEndpoint(wrapper, nil).GetGCStateProvider()
 			result, err := m.AdvanceTxnSafePoint(ctx, id, tc.target, now)
@@ -265,6 +279,7 @@ func TestGCWriteCancelAfterCommit(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, context.Canceled)
 				require.ErrorIs(t, err, errs.ErrEtcdTxnInternal)
+				require.Len(t, logs.FilterMessage("failed to advance txn safe point").All(), 1)
 				_, cached := m.gcStateCache.load(id)
 				require.False(t, cached)
 				require.Empty(t, w.liveCh)
