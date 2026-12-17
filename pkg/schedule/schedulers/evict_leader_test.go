@@ -906,7 +906,7 @@ func TestEvictTargetPickerCountsPendingLoad(t *testing.T) {
 			target, load := picker.pick(tc, region, tc.GetFollowerStores(region))
 			re.NotNil(target)
 			re.InDelta(regionLoad, load, 1e-6)
-			picker.addPending(target.GetID(), load)
+			picker.addPending(id, 1, target.GetID(), load)
 			got[target.GetID()]++
 		}
 		return got
@@ -922,10 +922,54 @@ func TestEvictTargetPickerCountsPendingLoad(t *testing.T) {
 	// The pending load is dropped once it has expired.
 	now = now.Add(evictPendingLoadTTL + time.Second)
 	picker.Lock()
-	re.Zero(picker.pendingLoad(2, now))
-	re.Zero(picker.pendingLoad(3, now))
+	re.Empty(picker.pendingLoads(tc, now))
 	re.Empty(picker.pending)
 	picker.Unlock()
 	got = evict()
 	re.InDelta(25, got[2], 1)
+}
+
+// The load of an evicted hot leader is counted against the store PD preferred
+// until PD sees the leader leave the source store, and then against the store
+// the leader is on, which is another one if TiKV did not follow the preference.
+func TestEvictTargetPickerFollowsActualLeader(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, _ := prepareSchedulersTest()
+	defer cancel()
+
+	tc.AddLeaderStore(1, 0)
+	tc.AddLeaderStore(2, 0)
+	tc.AddLeaderStore(3, 0)
+	addReadHotRegions(tc, 1)
+	const load = 1000.0
+
+	now := time.Now()
+	picker := newEvictTargetPicker()
+	picker.now = func() time.Time { return now }
+	pendingLoads := func() map[uint64]float64 {
+		picker.Lock()
+		defer picker.Unlock()
+		return picker.pendingLoads(tc, now)
+	}
+	// PD preferred store 2 for the leader of region 1, which is on store 1.
+	picker.addPending(1, 1, 2, load)
+
+	// PD still sees the leader on the source store.
+	re.Equal(map[uint64]float64{2: load}, pendingLoads())
+
+	// TiKV transferred the leader to store 3.
+	region := tc.GetRegion(1)
+	tc.PutRegion(region.Clone(core.WithLeader(region.GetStorePeer(3))))
+	re.Equal(map[uint64]float64{3: load}, pendingLoads())
+
+	// TiKV transferred the leader to the preferred store.
+	tc.PutRegion(region.Clone(core.WithLeader(region.GetStorePeer(2))))
+	re.Equal(map[uint64]float64{2: load}, pendingLoads())
+
+	// PD no longer knows the region.
+	picker.addPending(100, 1, 3, load)
+	re.Equal(map[uint64]float64{2: load, 3: load}, pendingLoads())
+
+	now = now.Add(evictPendingLoadTTL + time.Second)
+	re.Empty(pendingLoads())
 }

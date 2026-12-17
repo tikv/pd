@@ -353,9 +353,15 @@ func (s *evictLeaderScheduler) Schedule(cluster sche.SchedulerCluster, _ bool) (
 // hot-region scheduler gives its own pending operators by default.
 const evictPendingLoadTTL = 3 * utils.StoreHeartBeatReportInterval * time.Second
 
+// pendingReadLoad is the read load of a hot leader that was evicted recently.
 type pendingReadLoad struct {
-	load   float64
-	expire time.Time
+	regionID uint64
+	// source is the store the leader was evicted from.
+	source uint64
+	// preferred is the target store PD preferred.
+	preferred uint64
+	load      float64
+	expire    time.Time
 }
 
 // evictTargetPicker chooses the preferred target store for the leader of a
@@ -368,37 +374,44 @@ type pendingReadLoad struct {
 // evictions decided from the same loads would all prefer the same store. To
 // avoid that, the read load of each hot leader sent to a store is counted
 // against that store until evictPendingLoadTTL passes.
+//
+// TiKV follows PD's preference only when the targets are equally caught up, so
+// the leader can end up on another store. The load is counted against the
+// preferred store until PD sees the region's leader leave the source store,
+// and from then on against the store the leader is actually on.
 type evictTargetPicker struct {
 	syncutil.Mutex
-	pending map[uint64][]pendingReadLoad
+	pending []pendingReadLoad
 	now     func() time.Time
 }
 
 func newEvictTargetPicker() *evictTargetPicker {
-	return &evictTargetPicker{
-		pending: make(map[uint64][]pendingReadLoad),
-		now:     time.Now,
-	}
+	return &evictTargetPicker{now: time.Now}
 }
 
-// pendingLoad returns the read load of the hot leaders recently sent to the
-// store, and drops the entries that have expired.
-func (p *evictTargetPicker) pendingLoad(storeID uint64, now time.Time) float64 {
-	entries := p.pending[storeID]
-	kept := entries[:0]
-	var sum float64
-	for _, e := range entries {
-		if e.expire.After(now) {
-			kept = append(kept, e)
-			sum += e.load
+// pendingLoads returns, for each store, the read load of the hot leaders
+// evicted to it recently, and drops the entries that have expired.
+func (p *evictTargetPicker) pendingLoads(cluster sche.SchedulerCluster, now time.Time) map[uint64]float64 {
+	loads := make(map[uint64]float64)
+	kept := p.pending[:0]
+	for _, e := range p.pending {
+		if !e.expire.After(now) {
+			continue
 		}
+		kept = append(kept, e)
+		storeID := e.preferred
+		// While PD still sees the leader on the source store, the transfer
+		// has not finished or PD has not heard of it yet, so the preferred
+		// store is the best guess.
+		if region := cluster.GetRegion(e.regionID); region != nil {
+			if leader := region.GetLeader(); leader != nil && leader.GetStoreId() != e.source {
+				storeID = leader.GetStoreId()
+			}
+		}
+		loads[storeID] += e.load
 	}
-	if len(kept) == 0 {
-		delete(p.pending, storeID)
-	} else {
-		p.pending[storeID] = kept
-	}
-	return sum
+	p.pending = kept
+	return loads
 }
 
 // pick returns the candidate with the lowest read load for the leader of a
@@ -420,13 +433,13 @@ func (p *evictTargetPicker) pick(cluster sche.SchedulerCluster, region *core.Reg
 	storesLoads := cluster.GetStoresLoads()
 	p.Lock()
 	defer p.Unlock()
-	now := p.now()
 	var (
 		best     []*core.StoreInfo
 		bestLoad float64
 	)
+	pendingLoads := p.pendingLoads(cluster, p.now())
 	for _, store := range candidates {
-		load := p.pendingLoad(store.GetID(), now)
+		load := pendingLoads[store.GetID()]
 		if loads, ok := storesLoads[store.GetID()]; ok {
 			load += loads[utils.StoreReadQuery]
 		}
@@ -440,12 +453,18 @@ func (p *evictTargetPicker) pick(cluster sche.SchedulerCluster, region *core.Reg
 	return best[rand.IntN(len(best))], regionLoad
 }
 
-// addPending counts the read load of an evicted hot leader against the store
-// it was sent to.
-func (p *evictTargetPicker) addPending(storeID uint64, load float64) {
+// addPending records the read load of a hot leader that is being evicted from
+// the source store, with the target store PD preferred for it.
+func (p *evictTargetPicker) addPending(regionID, source, preferred uint64, load float64) {
 	p.Lock()
 	defer p.Unlock()
-	p.pending[storeID] = append(p.pending[storeID], pendingReadLoad{load: load, expire: p.now().Add(evictPendingLoadTTL)})
+	p.pending = append(p.pending, pendingReadLoad{
+		regionID:  regionID,
+		source:    source,
+		preferred: preferred,
+		load:      load,
+		expire:    p.now().Add(evictPendingLoadTTL),
+	})
 }
 
 func uniqueAppendOperator(dst []*operator.Operator, src ...*operator.Operator) []*operator.Operator {
@@ -551,7 +570,7 @@ func scheduleEvictLeaderOnce(name string, cluster sche.SchedulerCluster, conf ev
 		op.SetPriorityLevel(constant.Urgent)
 		op.Counters = append(op.Counters, evictLeaderNewOperatorCounter)
 		if hotLoad > 0 {
-			picker.addPending(target.GetID(), hotLoad)
+			picker.addPending(region.GetID(), storeID, target.GetID(), hotLoad)
 			op.Counters = append(op.Counters, evictLeaderLoadAwareTargetCounter)
 		}
 		ops = append(ops, op)
