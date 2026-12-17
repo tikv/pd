@@ -15,10 +15,12 @@
 package gc
 
 import (
+	"context"
 	"math"
 	"time"
 
 	"github.com/pingcap/errors"
+
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/server/config"
@@ -45,26 +47,20 @@ func (manager *SafePointManager) LoadGCSafePoint() (uint64, error) {
 	return manager.store.LoadGCSafePoint()
 }
 
-// UpdateGCSafePoint updates the safepoint if it is greater than the previous one
-// it returns the old safepoint in the storage.
+// UpdateGCSafePoint advances the GC safe point and returns the previous value.
 func (manager *SafePointManager) UpdateGCSafePoint(newSafePoint uint64) (oldSafePoint uint64, err error) {
 	manager.gcLock.Lock()
 	defer manager.gcLock.Unlock()
-	// TODO: cache the safepoint in the storage.
-	oldSafePoint, err = manager.store.LoadGCSafePoint()
-	if err != nil {
-		return
-	}
 	if manager.cfg.BlockSafePointV1 {
-		err = errors.New(blockGCSafePointErrmsg)
+		oldSafePoint, err = manager.store.LoadGCSafePoint()
+		if err == nil {
+			err = errors.New(blockGCSafePointErrmsg)
+		}
 		return
 	}
 
-	if oldSafePoint >= newSafePoint {
-		return
-	}
-	err = manager.store.SaveGCSafePoint(newSafePoint)
-	if err == nil {
+	oldSafePoint, err = manager.store.UpdateGCSafePoint(context.Background(), newSafePoint)
+	if err == nil && newSafePoint > oldSafePoint {
 		gcSafePointGauge.WithLabelValues("gc_safepoint").Set(float64(newSafePoint))
 	}
 	return
