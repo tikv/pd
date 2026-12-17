@@ -15,16 +15,21 @@
 package endpoint
 
 import (
+	"context"
 	"encoding/json"
+	stderrors "errors"
 	"math"
 	"strconv"
 	"time"
 
+	clientv3 "go.etcd.io/etcd/client/v3"
+
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
+
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
-	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 // ServiceSafePoint is the safepoint for a specific service
@@ -40,6 +45,7 @@ type ServiceSafePoint struct {
 type GCSafePointStorage interface {
 	LoadGCSafePoint() (uint64, error)
 	SaveGCSafePoint(safePoint uint64) error
+	UpdateGCSafePoint(ctx context.Context, safePoint uint64) (uint64, error)
 	LoadMinServiceGCSafePoint(now time.Time) (*ServiceSafePoint, error)
 	LoadAllServiceGCSafePoints() ([]*ServiceSafePoint, error)
 	SaveServiceGCSafePoint(ssp *ServiceSafePoint) error
@@ -50,7 +56,11 @@ var _ GCSafePointStorage = (*StorageEndpoint)(nil)
 
 // LoadGCSafePoint loads current GC safe point from storage.
 func (se *StorageEndpoint) LoadGCSafePoint() (uint64, error) {
-	value, err := se.Load(keypath.GCSafePointPath())
+	return loadGCSafePoint(se)
+}
+
+func loadGCSafePoint(txn kv.Txn) (uint64, error) {
+	value, err := txn.Load(keypath.GCSafePointPath())
 	if err != nil || value == "" {
 		return 0, err
 	}
@@ -61,10 +71,46 @@ func (se *StorageEndpoint) LoadGCSafePoint() (uint64, error) {
 	return safePoint, nil
 }
 
-// SaveGCSafePoint saves new GC safe point to storage.
+// SaveGCSafePoint writes unconditionally. Use UpdateGCSafePoint to advance the safe point.
 func (se *StorageEndpoint) SaveGCSafePoint(safePoint uint64) error {
+	return saveGCSafePoint(se, safePoint)
+}
+
+func saveGCSafePoint(txn kv.Txn, safePoint uint64) error {
 	value := strconv.FormatUint(safePoint, 16)
-	return se.Save(keypath.GCSafePointPath(), value)
+	return txn.Save(keypath.GCSafePointPath(), value)
+}
+
+// Returning this error from RunInTxn's callback skips the commit RPC for a
+// read-only request, including UpdateGCSafePoint(0).
+var errGCSafePointUnchanged = stderrors.New("gc safe point unchanged")
+
+// UpdateGCSafePoint advances the GC safe point and returns the value read
+// on the final attempt, including when the target has already been reached.
+func (se *StorageEndpoint) UpdateGCSafePoint(ctx context.Context, safePoint uint64) (oldSafePoint uint64, err error) {
+	const maxAttempts = 3
+	for range maxAttempts {
+		err = se.RunInTxn(ctx, func(txn kv.Txn) error {
+			// etcd checks the value (or absence) observed by txn.Load at commit
+			// time, so a delayed write cannot overwrite a newer safe point.
+			var loadErr error
+			oldSafePoint, loadErr = loadGCSafePoint(txn)
+			if loadErr != nil {
+				return loadErr
+			}
+			if oldSafePoint >= safePoint {
+				return errGCSafePointUnchanged
+			}
+			return saveGCSafePoint(txn, safePoint)
+		})
+		if stderrors.Is(err, errGCSafePointUnchanged) {
+			return oldSafePoint, nil
+		}
+		if !stderrors.Is(err, errs.ErrEtcdTxnConflict) {
+			break
+		}
+	}
+	return oldSafePoint, err
 }
 
 // LoadMinServiceGCSafePoint returns the minimum safepoint across all services
