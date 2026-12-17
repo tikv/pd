@@ -296,15 +296,15 @@ func (m *Manager) getKeyspaceResourceGroupManager(keyspaceID uint32) *keyspaceRe
 	return m.krgms[keyspaceID]
 }
 
+// accessKeyspaceResourceGroupManager returns the manager even if default
+// initialization fails so token requests can retry and report consumption.
+// Metadata reads and writes must propagate the error.
 func (m *Manager) accessKeyspaceResourceGroupManager(keyspaceID uint32, groupName string) (*keyspaceResourceGroupManager, error) {
-	var krgm *keyspaceResourceGroupManager
 	if groupName == DefaultResourceGroupName {
-		// For the default resource group, if the keyspace manager doesn't exist yet
-		// and the group name is the default resource group name, we try to get or create it.
-		krgm = m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, true)
-	} else {
-		krgm = m.getKeyspaceResourceGroupManager(keyspaceID)
+		krgm := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, false)
+		return krgm, krgm.ensureDefaultResourceGroup(context.Background())
 	}
+	krgm := m.getKeyspaceResourceGroupManager(keyspaceID)
 	if krgm == nil {
 		return nil, errs.ErrKeyspaceNotExists.FastGenByArgs(keyspaceID)
 	}
@@ -609,14 +609,25 @@ func (m *Manager) GetResourceGroup(keyspaceID uint32, name string, withStats boo
 	if err != nil {
 		return nil, err
 	}
+	if name == DefaultResourceGroupName {
+		group := krgm.getInitializedDefaultGroup()
+		if group == nil {
+			return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(name)
+		}
+		return group.Clone(withStats), nil
+	}
 	return krgm.getResourceGroup(name, withStats), nil
 }
 
 // GetMutableResourceGroup returns a mutable resource group.
 func (m *Manager) GetMutableResourceGroup(keyspaceID uint32, name string) (*ResourceGroup, error) {
 	krgm, err := m.accessKeyspaceResourceGroupManager(keyspaceID, name)
-	if err != nil {
+	if krgm == nil {
 		return nil, err
+	}
+	if err != nil {
+		// Consumption still belongs to the live group during a storage outage.
+		log.Warn("init default group failed", zap.Uint32("keyspace-id", keyspaceID), zap.Error(err))
 	}
 	return krgm.getMutableResourceGroup(name), nil
 }
@@ -627,7 +638,11 @@ func (m *Manager) GetResourceGroupList(keyspaceID uint32, withStats bool) ([]*Re
 	if err != nil {
 		return nil, err
 	}
-	return krgm.getResourceGroupList(withStats, true), nil
+	groups, ready := krgm.getResourceGroupList(withStats, true)
+	if !ready {
+		return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(DefaultResourceGroupName)
+	}
+	return groups, nil
 }
 
 func (m *Manager) persistLoop(ctx context.Context) {
@@ -829,7 +844,8 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 			}
 			// Clean up the stale RU trackers.
 			for _, krgm := range m.getKeyspaceResourceGroupManagers() {
-				for _, group := range krgm.getResourceGroupList(false, true) {
+				groups, _ := krgm.getResourceGroupList(false, true)
+				for _, group := range groups {
 					grt := krgm.getGroupRUTracker(group.Name)
 					if grt == nil {
 						continue
@@ -857,7 +873,8 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 				}
 				setOrRemoveServiceLimitMetrics(keyspaceName, krgm.getServiceLimiter().getServiceLimit())
 
-				for _, group := range krgm.getResourceGroupList(true, true) {
+				groups, _ := krgm.getResourceGroupList(true, true)
+				for _, group := range groups {
 					groupName := group.Name
 					// Record the sum of RRU and WRU every second.
 					m.metrics.getMaxPerSecTracker(krgm.keyspaceID, keyspaceName, groupName).flushMetrics()

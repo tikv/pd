@@ -49,6 +49,7 @@ const (
 	UnlimitedBurstLimit = -1
 	// DefaultResourceGroupName is the reserved default resource group name within each keyspace.
 	DefaultResourceGroupName = "default"
+	maxModifyRetryDelay      = 50 * time.Millisecond
 	// defaultRUTrackerTimeConstant is the default time-aware EMA time constant for the RU tracker.
 	// The following values are reasonable for the RU tracker:
 	//   - ~5s, which captures the RU/s spike quickly but may be too sensitive to the short-term fluctuations.
@@ -197,33 +198,42 @@ func (krgm *keyspaceResourceGroupManager) setRawStatesIntoResourceGroup(name str
 	return nil
 }
 
-func (krgm *keyspaceResourceGroupManager) defaultGroupInitialized() bool {
+func (krgm *keyspaceResourceGroupManager) getInitializedDefaultGroup() *ResourceGroup {
 	krgm.RLock()
 	defer krgm.RUnlock()
+	return krgm.getInitializedDefaultGroupLocked()
+}
+
+func (krgm *keyspaceResourceGroupManager) getInitializedDefaultGroupLocked() *ResourceGroup {
 	// A watcher-created placeholder must not hide a scoped keyspace's legacy quota.
-	if krgm.keyspaceID != constant.NullKeyspaceID && krgm.writeRole.AllowsMetadataWrite() {
-		return krgm.defaultSettingsLoaded
+	if krgm.keyspaceID != constant.NullKeyspaceID && krgm.writeRole.AllowsMetadataWrite() && !krgm.defaultSettingsLoaded {
+		return nil
 	}
-	return krgm.groups[DefaultResourceGroupName] != nil
+	return krgm.groups[DefaultResourceGroupName]
 }
 
 func (krgm *keyspaceResourceGroupManager) initDefaultResourceGroup() {
-	if krgm.defaultGroupInitialized() {
-		return
+	if err := krgm.ensureDefaultResourceGroup(context.Background()); err != nil {
+		log.Warn("init default group failed", zap.Uint32("keyspace-id", krgm.keyspaceID), zap.Error(err))
+	}
+}
+
+func (krgm *keyspaceResourceGroupManager) ensureDefaultResourceGroup(ctx context.Context) error {
+	if krgm.getInitializedDefaultGroup() != nil {
+		return nil
 	}
 
 	// The shared consumption worker needs the keyspace lock even while this
 	// keyspace is waiting for storage. Only lock to publish.
-	ctx, cancel := context.WithTimeout(context.Background(), etcdutil.DefaultRequestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, etcdutil.DefaultRequestTimeout)
 	defer cancel()
 	for {
 		resolved, err := resolveResourceGroupSettings(ctx, krgm.storage, krgm.keyspaceID, DefaultResourceGroupName, krgm.writeRole)
 		if err != nil {
-			log.Warn("init default group failed", zap.Uint32("keyspace-id", krgm.keyspaceID), zap.Error(err))
-			return
+			return err
 		}
 		if krgm.cacheResolvedGroup(DefaultResourceGroupName, resolved) != nil {
-			return
+			return nil
 		}
 	}
 }
@@ -361,6 +371,9 @@ func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.Resour
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), etcdutil.DefaultRequestTimeout)
 	defer cancel()
+	retryDelay := time.Millisecond
+	// Only the unscoped reserved default may exist solely in the cache.
+	allowMissing := krgm.keyspaceID == constant.NullKeyspaceID && group.Name == DefaultResourceGroupName
 	for ctx.Err() == nil {
 		var updated *rmpb.ResourceGroup
 		revision, err := krgm.storage.RunInTxnWithRevision(ctx, func(txn kv.Txn) error {
@@ -370,7 +383,7 @@ func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.Resour
 			if err != nil {
 				return err
 			}
-			if (latest.group == nil && group.Name != DefaultResourceGroupName) || krgm.getMutableResourceGroup(group.Name) != curGroup {
+			if (latest.group == nil && !allowMissing) || krgm.getMutableResourceGroup(group.Name) != curGroup {
 				return errs.ErrResourceGroupNotExists.FastGenByArgs(group.Name)
 			}
 			snapshot, err := curGroup.patchedSettings(latest.group, group)
@@ -381,6 +394,14 @@ func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.Resour
 			return saveResourceGroupSettings(txn, krgm.keyspaceID, updated)
 		})
 		if stderrors.Is(err, errs.ErrEtcdTxnConflict) {
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			retryDelay = min(retryDelay*2, maxModifyRetryDelay)
 			continue
 		}
 		if err != nil {
@@ -443,17 +464,14 @@ func (krgm *keyspaceResourceGroupManager) getMutableResourceGroup(name string) *
 }
 
 func (krgm *keyspaceResourceGroupManager) getTokenResourceGroup(keyspace *rmpb.KeyspaceIDValue, name string) *ResourceGroup {
+	if name == DefaultResourceGroupName {
+		return krgm.getInitializedDefaultGroup()
+	}
 	krgm.RLock()
+	defer krgm.RUnlock()
 	group := krgm.groups[name]
 	if group == nil && krgm.defaultSettingsLoaded && isCSEGroupName(keyspace, name) {
 		group = krgm.groups[DefaultResourceGroupName]
-	}
-	krgm.RUnlock()
-	// Manager access already tried to initialize the default. Retry once on a
-	// miss, as GetMutableResourceGroup did, but keep aliases memory-only.
-	if group == nil && name == DefaultResourceGroupName {
-		krgm.initDefaultResourceGroup()
-		return krgm.getMutableResourceGroup(name)
 	}
 	return group
 }
@@ -468,8 +486,11 @@ func (krgm *keyspaceResourceGroupManager) getMutableResourceGroupList() []*Resou
 	return res
 }
 
-func (krgm *keyspaceResourceGroupManager) getResourceGroupList(withStats, includeDefault bool) []*ResourceGroup {
+func (krgm *keyspaceResourceGroupManager) getResourceGroupList(withStats, includeDefault bool) ([]*ResourceGroup, bool) {
 	krgm.RLock()
+	// A watcher delete can replace the default with a placeholder after
+	// initialization. Check readiness under the same lock as the snapshot.
+	ready := krgm.getInitializedDefaultGroupLocked() != nil
 	res := make([]*ResourceGroup, 0, len(krgm.groups))
 	for _, group := range krgm.groups {
 		if !includeDefault && group.Name == DefaultResourceGroupName {
@@ -481,7 +502,7 @@ func (krgm *keyspaceResourceGroupManager) getResourceGroupList(withStats, includ
 	sort.Slice(res, func(i, j int) bool {
 		return res[i].Name < res[j].Name
 	})
-	return res
+	return res, ready
 }
 
 func (krgm *keyspaceResourceGroupManager) persistResourceGroupRunningState() {

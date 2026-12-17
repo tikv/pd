@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -473,6 +474,27 @@ func TestModifyResourceGroupRevisionConflict(t *testing.T) {
 	}
 }
 
+func TestModifyResourceGroupConflictBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		store := &groupTxnStorage{Storage: storage.NewStorageWithMemoryBackend()}
+		krgm := newKeyspaceResourceGroupManager(100, store)
+		group := newTestResourceGroup("g", 5, 300, 0)
+		re.NoError(krgm.addResourceGroup(group))
+		// The conflict arrives just before the deadline. The backoff must
+		// stop at the deadline without starting another transaction.
+		store.beforeCommit = func() error {
+			time.Sleep(etcdutil.DefaultRequestTimeout - time.Microsecond)
+			return errs.ErrEtcdTxnConflict.FastGenByArgs()
+		}
+		start := time.Now()
+		re.ErrorIs(krgm.modifyResourceGroup(newTestResourceGroup("g", 5, 700, 0)), context.DeadlineExceeded)
+		re.Equal(etcdutil.DefaultRequestTimeout, time.Since(start))
+		re.Equal(2, store.attempts, "Add and one Modify attempt")
+		re.Equal(300.0, krgm.getMutableResourceGroup(group.Name).getFillRate())
+	})
+}
+
 func TestModifyResourceGroupWatchBeforeResponse(t *testing.T) {
 	for _, order := range []string{"same_revision", "other_group", "recreated"} {
 		t.Run(order, func(t *testing.T) {
@@ -653,7 +675,8 @@ func TestGetResourceGroupList(t *testing.T) {
 	}
 
 	// Get all resource groups.
-	groups := krgm.getResourceGroupList(false, false)
+	groups, ready := krgm.getResourceGroupList(false, false)
+	re.False(ready)
 	re.Len(groups, 3)
 
 	// Verify groups are sorted by name.
@@ -662,10 +685,15 @@ func TestGetResourceGroupList(t *testing.T) {
 	re.Equal("group3", groups[2].Name)
 
 	krgm.initDefaultResourceGroup()
-	groups = krgm.getResourceGroupList(false, true)
+	groups, ready = krgm.getResourceGroupList(false, true)
+	re.True(ready)
 	re.Len(groups, 4)
-	groups = krgm.getResourceGroupList(false, false)
+	groups, _ = krgm.getResourceGroupList(false, false)
 	re.Len(groups, 3)
+
+	krgm.deleteResourceGroupFromCache(DefaultResourceGroupName, 100)
+	_, ready = krgm.getResourceGroupList(false, true)
+	re.False(ready)
 }
 
 func TestResourceGroupFromRawBehavior(t *testing.T) {
@@ -772,6 +800,7 @@ func TestRequestRUAfterConfiguringEmptyBucket(t *testing.T) {
 			re := require.New(t)
 			krgm := newKeyspaceResourceGroupManager(100, storage.NewStorageWithMemoryBackend())
 			empty := &rmpb.ResourceGroup{Name: DefaultResourceGroupName, Mode: rmpb.GroupMode_RUMode}
+			re.NoError(krgm.storage.SaveResourceGroupSetting(krgm.keyspaceID, empty.Name, empty))
 			re.NoError(krgm.addResourceGroupFromRaw(empty.Name, mustMarshalResourceGroup(t, empty)))
 			group := krgm.getMutableResourceGroup(empty.Name)
 			re.Nil(group.RequestRU(time.Now(), 10, 1000, 1, nil, nil))
@@ -780,7 +809,7 @@ func TestRequestRUAfterConfiguringEmptyBucket(t *testing.T) {
 			if source == "modify" {
 				re.NoError(krgm.modifyResourceGroup(updated))
 			} else {
-				re.NoError(krgm.upsertResourceGroupFromRaw(updated.Name, mustMarshalResourceGroup(t, updated), 1))
+				re.NoError(krgm.upsertResourceGroupFromRaw(updated.Name, mustMarshalResourceGroup(t, updated), 2))
 			}
 			granted := group.RequestRU(time.Now(), 10, 1000, 1, nil, nil)
 			re.Equal(10.0, granted.GetGrantedTokens().GetTokens())

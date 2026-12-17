@@ -245,8 +245,25 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 				log.Warn("keyspace resource group manager not found", append(requestFields, zap.Error(err))...)
 				continue
 			}
+			if err != nil {
+				log.Warn("init default group failed", append(requestFields, zap.Error(err))...)
+			}
 			// Get the resource group from manager to acquire token buckets.
 			rg := krgm.getTokenResourceGroup(req.GetKeyspaceId(), resourceGroupName)
+			reportOnly := req.GetIsBackground()
+			// Manager access already tried once. Retry only the literal default;
+			// numeric aliases must remain memory-only.
+			if rg == nil && resourceGroupName == DefaultResourceGroupName {
+				if err := krgm.ensureDefaultResourceGroup(stream.Context()); err != nil {
+					log.Warn("retry default group initialization failed", append(requestFields, zap.Error(err))...)
+				}
+				rg = krgm.getInitializedDefaultGroup()
+				if rg == nil {
+					// Keep accounting against a placeholder, but never grant from it.
+					rg = krgm.getMutableResourceGroup(resourceGroupName)
+					reportOnly = true
+				}
+			}
 			if rg == nil {
 				log.Warn("resource group not found", requestFields...)
 				continue
@@ -256,7 +273,7 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 			if err != nil {
 				return err
 			}
-			if req.GetIsBackground() {
+			if reportOnly {
 				continue
 			}
 			now := time.Now()
