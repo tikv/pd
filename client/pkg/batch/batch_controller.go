@@ -101,15 +101,15 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 	// Wait until BOTH the first request and the token have arrived.
 	// TODO: `bc.collectedRequestCount` should never be non-empty here. Consider do assertion here.
 	bc.collectedRequestCount = 0
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// If the batch size reaches the maxBatchSize limit but the token haven't arrived yet, don't receive more
 		// requests, and return when token is ready.
 		if bc.collectedRequestCount >= bc.maxBatchSize && !tokenAcquired {
 			if tokenCh == nil {
-				return ctx.Err()
+				return nil
 			}
 			select {
 			case <-ctx.Done():
@@ -132,6 +132,7 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 				continue
 			case <-tokenCh:
 				tokenAcquired = true
+				continue
 			}
 		}
 
@@ -159,6 +160,9 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 	// Bound dequeues as well so rejected requests cannot delay an already collected request indefinitely.
 fetchPendingRequestsLoop:
 	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		select {
 		case req := <-requestCh:
 			bc.pushRequest(req)
@@ -181,6 +185,9 @@ fetchPendingRequestsLoop:
 		after := time.NewTimer(maxBatchWaitInterval)
 		defer after.Stop()
 		for bc.collectedRequestCount < bc.bestBatchSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			select {
 			case req := <-requestCh:
 				bc.pushRequest(req)
@@ -196,6 +203,9 @@ fetchPendingRequestsLoop:
 	// of `bc.bestBatchSize` because trying best to fetch more requests is necessary so that
 	// we can adjust the `bc.bestBatchSize` dynamically later.
 	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		select {
 		case req := <-requestCh:
 			bc.pushRequest(req)
@@ -211,11 +221,11 @@ fetchPendingRequestsLoop:
 // FetchRequestsWithTimer tries to fetch requests until the given timer ticks. The caller must set the timer properly
 // before calling this function.
 func (bc *Controller[T]) FetchRequestsWithTimer(ctx context.Context, requestCh <-chan T, timer *time.Timer) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 batchingLoop:
 	for bc.collectedRequestCount < bc.maxBatchSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -229,6 +239,9 @@ batchingLoop:
 	// Try to collect more requests in non-blocking way.
 nonWaitingBatchLoop:
 	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

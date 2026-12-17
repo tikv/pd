@@ -1027,3 +1027,213 @@ func TestRouterAllExpiredLeaderRetryBatchDoesNotDeadlock(t *testing.T) {
 		t.Fatal("dispatcher deadlocked after all-expired leaderRetryCh batch")
 	}
 }
+
+type hookServiceDiscovery struct {
+	sd.ServiceDiscovery
+	clientConns      sync.Map
+	onGetClientConns func()
+}
+
+func (h *hookServiceDiscovery) GetClientConns() *sync.Map {
+	if h.onGetClientConns != nil {
+		h.onGetClientConns()
+	}
+	return &h.clientConns
+}
+
+func TestRouterDropsCanceledRequestsDuringConnectionSelection(t *testing.T) {
+	waitDone := func(t *testing.T, name string, req *Request) error {
+		t.Helper()
+		select {
+		case err := <-req.done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", name)
+			return nil
+		}
+	}
+
+	t.Run("all requests canceled during retry aborts before timeout", func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		reqCtx, cancelReq := context.WithCancel(t.Context())
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		stream := &queryRegionTestStream{
+			response: &pdpb.QueryRegionResponse{
+				Header:   &pdpb.ResponseHeader{},
+				KeyIdMap: []uint64{88},
+				RegionsById: map[uint64]*pdpb.RegionResponse{
+					88: newMockRegionResponse(88),
+				},
+			},
+		}
+
+		var once sync.Once
+		var cli *Cli
+		svc := &hookServiceDiscovery{
+			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+			onGetClientConns: func() {
+				once.Do(func() {
+					// Cancel the collected request while Step 2 is retrying connection selection.
+					cancelReq()
+				})
+			},
+		}
+		o := opt.NewOption()
+		o.Timeout = 10 * time.Second
+		cli = &Cli{
+			ctx:             ctx,
+			cancel:          cancel,
+			option:          o,
+			svcDiscovery:    svc,
+			conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
+			msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
+			requestCh:       make(chan *Request, 8),
+			batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
+		}
+		cli.leaderURL.Store(queryRegionTestLeaderURL)
+
+		expiredReq := newTestRequest(reqCtx)
+		expiredReq.key = []byte("expired-in-step2")
+		cli.requestCh <- expiredReq
+
+		cli.wg.Add(1)
+		go cli.dispatcher()
+		t.Cleanup(func() {
+			cancel()
+			cli.wg.Wait()
+			cli.conCtxMgr.ReleaseAll()
+		})
+
+		re.ErrorIs(waitDone(t, "expired in step2", expiredReq), context.Canceled)
+
+		// Once a stream becomes ready, subsequent active requests must proceed normally.
+		re.True(cli.conCtxMgr.Store(streamCtx, streamCancel, queryRegionTestLeaderURL, stream))
+		followUp := newTestRequest(t.Context())
+		followUp.key = []byte("active-after-step2-cancel")
+		cli.requestCh <- followUp
+		re.NoError(waitDone(t, "follow up", followUp))
+		re.Equal(uint64(88), followUp.region.Meta.GetId())
+
+		cancel()
+		cli.wg.Wait()
+		re.Len(stream.requests, 1)
+		re.Equal([][]byte{[]byte("active-after-step2-cancel")}, stream.requests[0].GetKeys())
+	})
+
+	t.Run("partial cancellation during retry dispatches only active requests", func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		reqCtx, cancelReq := context.WithCancel(t.Context())
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		stream := &queryRegionTestStream{
+			response: &pdpb.QueryRegionResponse{
+				Header:       &pdpb.ResponseHeader{},
+				PrevKeyIdMap: []uint64{43},
+				RegionsById: map[uint64]*pdpb.RegionResponse{
+					43: newMockRegionResponse(43),
+				},
+			},
+		}
+
+		var once sync.Once
+		var cli *Cli
+		stored := make(chan bool, 1)
+		svc := &hookServiceDiscovery{
+			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+			onGetClientConns: func() {
+				once.Do(func() {
+					// Cancel one request in the batch and publish the stream for the next retry.
+					cancelReq()
+					ok := cli.conCtxMgr.Store(streamCtx, streamCancel, queryRegionTestLeaderURL, stream)
+					if !ok {
+						streamCancel()
+					}
+					stored <- ok
+				})
+			},
+		}
+		cli = &Cli{
+			ctx:             ctx,
+			cancel:          cancel,
+			option:          opt.NewOption(),
+			svcDiscovery:    svc,
+			conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
+			msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
+			requestCh:       make(chan *Request, 8),
+			batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
+		}
+		cli.leaderURL.Store(queryRegionTestLeaderURL)
+
+		canceledKeyReq := newTestRequest(reqCtx)
+		canceledKeyReq.key = []byte("canceled-in-step2")
+		activePrevKeyReq := newTestRequest(t.Context())
+		activePrevKeyReq.prevKey = []byte("surviving-prev-key")
+		cli.requestCh <- canceledKeyReq
+		cli.requestCh <- activePrevKeyReq
+
+		cli.wg.Add(1)
+		go cli.dispatcher()
+		t.Cleanup(func() {
+			cancel()
+			cli.wg.Wait()
+			cli.conCtxMgr.ReleaseAll()
+		})
+
+		re.True(<-stored)
+		re.ErrorIs(waitDone(t, "canceled key", canceledKeyReq), context.Canceled)
+		re.NoError(waitDone(t, "active prevKey", activePrevKeyReq))
+		re.Equal(uint64(43), activePrevKeyReq.region.Meta.GetId())
+
+		cancel()
+		cli.wg.Wait()
+		re.Len(stream.requests, 1)
+		re.Empty(stream.requests[0].GetKeys())
+		re.Equal([][]byte{[]byte("surviving-prev-key")}, stream.requests[0].GetPrevKeys())
+	})
+
+	t.Run("dispatcher exit during connection selection finishes collected requests", func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		var once sync.Once
+		svc := &hookServiceDiscovery{
+			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+			onGetClientConns: func() {
+				once.Do(func() {
+					// Cancel the dispatcher context while it holds a collected batch in Step 2.
+					cancel()
+				})
+			},
+		}
+		cli := &Cli{
+			ctx:             ctx,
+			cancel:          cancel,
+			option:          opt.NewOption(),
+			svcDiscovery:    svc,
+			conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
+			msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
+			requestCh:       make(chan *Request, 8),
+			batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
+		}
+		cli.leaderURL.Store(queryRegionTestLeaderURL)
+
+		req1 := newTestRequest(t.Context())
+		req1.key = []byte("in-flight-1")
+		req2 := newTestRequest(t.Context())
+		req2.prevKey = []byte("in-flight-2")
+		cli.requestCh <- req1
+		cli.requestCh <- req2
+
+		cli.wg.Add(1)
+		go cli.dispatcher()
+		t.Cleanup(func() {
+			cancel()
+			cli.wg.Wait()
+			cli.conCtxMgr.ReleaseAll()
+		})
+
+		re.ErrorIs(waitDone(t, "req1", req1), context.Canceled)
+		re.ErrorIs(waitDone(t, "req2", req2), context.Canceled)
+		cli.wg.Wait()
+	})
+}
