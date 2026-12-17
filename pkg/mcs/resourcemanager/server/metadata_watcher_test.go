@@ -70,6 +70,11 @@ func (s *pausedMetadataWriteStorage) SaveControllerConfig(config any) error {
 	return s.Storage.SaveControllerConfig(config)
 }
 
+func (s *pausedMetadataWriteStorage) SaveServiceLimit(keyspaceID uint32, serviceLimit float64) error {
+	s.beforeWrite()
+	return s.Storage.SaveServiceLimit(keyspaceID, serviceLimit)
+}
+
 type drainingMetadataStorage struct {
 	storage.Storage
 	previousExited <-chan struct{}
@@ -619,7 +624,7 @@ func TestMetadataWatcherStateGeneration(t *testing.T) {
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	defer clean()
 	store := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
-	for _, scenario := range []string{"snapshot", "watch"} {
+	for _, scenario := range []string{"snapshot", "watch", "pd_reload"} {
 		t.Run(scenario, func(t *testing.T) {
 			re := require.New(t)
 			newManager := func(role ResourceGroupWriteRole) *Manager {
@@ -660,7 +665,23 @@ func TestMetadataWatcherStateGeneration(t *testing.T) {
 				snapshot.puts = response.Kvs
 				re.NoError(manager.applyMetadataSnapshot(snapshot))
 			}
-			if scenario == "snapshot" {
+			if scenario == "pd_reload" {
+				pd = newManager(ResourceGroupWriteRolePDMetaOnly)
+				re.NoError(pd.loadKeyspaceResourceGroups())
+				loaded := pd.getKeyspaceResourceGroupManager(10).getMutableResourceGroup(group.Name)
+				re.Equal(50000., loaded.getRUToken())
+				re.Equal(current.Kvs[0].CreateRevision, loaded.GetGroupStates().SettingsCreateRevision)
+				re.Zero(loaded.Clone(true).RUConsumption.GetRRU())
+				re.NoError(pd.ModifyResourceGroup(newMetadataWatcherResourceGroup(group.Name, 5, 3000, 20000000)))
+				persisted, err := client.Get(t.Context(), settingKey)
+				re.NoError(err)
+				re.Len(persisted.Kvs, 1)
+				settings := &rmpb.ResourceGroup{}
+				re.NoError(proto.Unmarshal(persisted.Kvs[0].Value, settings))
+				re.Equal(50000., settings.GetRUSettings().GetRU().GetTokens())
+				re.Zero(settings.GetRUStats().GetRRU())
+			}
+			if scenario != "watch" {
 				fence, err := client.Put(t.Context(), "/metadata-state-generation-fence", "")
 				re.NoError(err)
 				_, err = client.Compact(t.Context(), fence.Header.Revision)
@@ -694,11 +715,17 @@ func TestMetadataWatcherStateGeneration(t *testing.T) {
 					_, err = client.Put(t.Context(), stateKey, string(raw))
 					re.NoError(err)
 				}
-				restarted := newManager(ResourceGroupWriteRoleLegacyAll)
-				loadSnapshot(restarted)
-				restored := restarted.getKeyspaceResourceGroupManager(10).getMutableResourceGroup(group.Name)
-				re.Equal(balance, restored.getRUToken())
-				re.Equal(7., restored.Clone(true).RUConsumption.GetRRU())
+				for _, role := range []ResourceGroupWriteRole{ResourceGroupWriteRoleLegacyAll, ResourceGroupWriteRolePDMetaOnly} {
+					restarted := newManager(role)
+					if role == ResourceGroupWriteRolePDMetaOnly {
+						re.NoError(restarted.loadKeyspaceResourceGroups())
+					} else {
+						loadSnapshot(restarted)
+					}
+					restored := restarted.getKeyspaceResourceGroupManager(10).getMutableResourceGroup(group.Name)
+					re.Equal(balance, restored.getRUToken())
+					re.Equal(7., restored.Clone(true).RUConsumption.GetRRU())
+				}
 			}
 		})
 	}
@@ -732,7 +759,7 @@ func TestMetadataWatcherInitDrainsPreviousTerm(t *testing.T) {
 }
 
 func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
-	for _, scenario := range []string{"local_deletion", "default_deletion", "modify", "delete", "replacement_state", "controller", "ru_version"} {
+	for _, scenario := range []string{"local_deletion", "default_deletion", "modify", "delete", "replacement_state", "controller", "ru_version", "service_limit"} {
 		t.Run(scenario, func(t *testing.T) {
 			re := require.New(t)
 			store := storage.NewStorageWithMemoryBackend()
@@ -761,17 +788,27 @@ func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
 				}
 				re.NoError(post(nil))
 			}
-			if scenario == "controller" || scenario == "ru_version" {
+			if scenario == "controller" || scenario == "ru_version" || scenario == "service_limit" {
+				if scenario == "service_limit" {
+					re.NoError(m.SetKeyspaceServiceLimit(10, 50))
+				}
 				entered, proceed := make(chan struct{}), make(chan struct{})
-				m.storage = &pausedMetadataWriteStorage{Storage: store, beforeWrite: func() {
+				paused := &pausedMetadataWriteStorage{Storage: store, beforeWrite: func() {
 					close(entered)
 					<-proceed
 				}}
+				m.storage = paused
+				if scenario == "service_limit" {
+					m.getKeyspaceResourceGroupManager(10).serviceLimiter.storage = paused
+				}
 				done := make(chan error, 1)
 				go func() {
-					if scenario == "controller" {
+					switch scenario {
+					case "controller":
 						done <- m.UpdateControllerConfigItem("request-unit.read-base-cost", 1.5)
-					} else {
+					case "service_limit":
+						done <- m.SetKeyspaceServiceLimit(10, 100)
+					default:
 						done <- m.SetKeyspaceRUVersion(10, 2)
 					}
 				}()
@@ -788,6 +825,22 @@ func TestMetadataWatcherSnapshotRecovery(t *testing.T) {
 				re.NoError(<-done)
 				re.False(acquired, "snapshot loading must exclude an in-flight controller mutation")
 				m.storage = store
+				if scenario == "service_limit" {
+					m.getKeyspaceResourceGroupManager(10).serviceLimiter.storage = store
+					persisted, err := store.LoadServiceLimit(10)
+					re.NoError(err)
+					re.Equal(100., persisted)
+					begin()
+					re.NoError(put(&mvccpb.KeyValue{Key: []byte(keypath.KeyspaceServiceLimitPath(10)), Value: []byte("100")}))
+					go func() { done <- m.SetKeyspaceServiceLimit(10, 50) }()
+					finish()
+					re.NoError(<-done)
+					re.Equal(50., m.GetKeyspaceServiceLimiter(10).ServiceLimit)
+					persisted, err = store.LoadServiceLimit(10)
+					re.NoError(err)
+					re.Equal(50., persisted)
+					return
+				}
 				raw, err := store.LoadControllerConfig()
 				re.NoError(err)
 				begin()

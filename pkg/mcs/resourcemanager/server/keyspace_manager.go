@@ -128,7 +128,7 @@ func validateResourceGroupProto(grouppb *rmpb.ResourceGroup) error {
 	return nil
 }
 
-func (krgm *keyspaceResourceGroupManager) addResourceGroupFromRaw(name string, rawValue string) error {
+func (krgm *keyspaceResourceGroupManager) addResourceGroupFromRaw(name string, rawValue string, createRevision int64) error {
 	group, err := krgm.parseResourceGroupFromRaw(name, rawValue)
 	if err != nil {
 		return err
@@ -137,6 +137,7 @@ func (krgm *keyspaceResourceGroupManager) addResourceGroupFromRaw(name string, r
 		return err
 	}
 	resourceGroup := FromProtoResourceGroup(group)
+	resourceGroup.settingsCreateRevision = createRevision
 	krgm.Lock()
 	krgm.groups[group.Name] = resourceGroup
 	krgm.Unlock()

@@ -72,6 +72,21 @@ func (kv *etcdKVBase) Load(key string) (string, error) {
 
 // LoadRange loads a range of keys [key, endKey) from etcd.
 func (kv *etcdKVBase) LoadRange(key, endKey string, limit int) (keys, values []string, err error) {
+	items, err := kv.LoadRangeWithRevision(key, endKey, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	keys = make([]string, 0, len(items))
+	values = make([]string, 0, len(items))
+	for _, item := range items {
+		keys = append(keys, string(item.Key))
+		values = append(values, string(item.Value))
+	}
+	return keys, values, nil
+}
+
+// LoadRangeWithRevision loads a range together with the keys' etcd revisions.
+func (kv *etcdKVBase) LoadRangeWithRevision(key, endKey string, limit int) ([]*mvccpb.KeyValue, error) {
 	var OpOption []clientv3.OpOption
 	// If endKey is "\x00", it means to scan with prefix.
 	// If the key is empty and endKey is "\x00", it means to scan all keys.
@@ -84,15 +99,9 @@ func (kv *etcdKVBase) LoadRange(key, endKey string, limit int) (keys, values []s
 	OpOption = append(OpOption, clientv3.WithLimit(int64(limit)))
 	resp, err := etcdutil.EtcdKVGet(kv.client, key, OpOption...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	keys = make([]string, 0, len(resp.Kvs))
-	values = make([]string, 0, len(resp.Kvs))
-	for _, item := range resp.Kvs {
-		keys = append(keys, string(item.Key))
-		values = append(values, string(item.Value))
-	}
-	return keys, values, nil
+	return resp.Kvs, nil
 }
 
 // Save puts a key-value pair to etcd.

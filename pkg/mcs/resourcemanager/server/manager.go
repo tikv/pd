@@ -245,6 +245,8 @@ func (m *Manager) GetKeyspaceServiceLimiter(keyspaceID uint32) *serviceLimiter {
 
 // SetKeyspaceServiceLimit sets the service limit of the keyspace.
 func (m *Manager) SetKeyspaceServiceLimit(keyspaceID uint32, serviceLimit float64) error {
+	m.metadataSnapshotMu.RLock()
+	defer m.metadataSnapshotMu.RUnlock()
 	if !m.writeRole.AllowsMetadataWrite() {
 		return errMetadataWriteDisabled
 	}
@@ -401,14 +403,25 @@ func (m *Manager) loadKeyspaceResourceGroups() error {
 	m.krgms = make(map[uint32]*keyspaceResourceGroupManager)
 	m.Unlock()
 	// Load keyspace resource group meta info from the storage.
-	if err := m.storage.LoadResourceGroupSettings(func(keyspaceID uint32, name string, rawValue string) {
+	loadSettings := func(keyspaceID uint32, name, rawValue string, createRevision int64) {
 		// Since the default resource group might be loaded from the storage, we don't need to initialize it here.
-		err := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, false).addResourceGroupFromRaw(name, rawValue)
+		err := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, false).addResourceGroupFromRaw(name, rawValue, createRevision)
 		if err != nil {
 			log.Error("failed to add resource group to the keyspace resource group manager",
 				zap.Uint32("keyspace-id", keyspaceID), zap.String("group-name", name), zap.Error(err))
 		}
-	}); err != nil {
+	}
+	var err error
+	if versioned, ok := m.storage.(interface {
+		LoadResourceGroupSettingsWithCreateRevision(func(uint32, string, string, int64)) error
+	}); ok {
+		err = versioned.LoadResourceGroupSettingsWithCreateRevision(loadSettings)
+	} else {
+		err = m.storage.LoadResourceGroupSettings(func(keyspaceID uint32, name, rawValue string) {
+			loadSettings(keyspaceID, name, rawValue, 0)
+		})
+	}
+	if err != nil {
 		return err
 	}
 	// Load keyspace resource group states from the storage.

@@ -165,7 +165,7 @@ func TestResourceGroupRejectsUnsupportedModes(t *testing.T) {
 		}{
 			{name: "add", apply: (*keyspaceResourceGroupManager).addResourceGroup},
 			{name: "load", apply: func(krgm *keyspaceResourceGroupManager, group *rmpb.ResourceGroup) error {
-				return krgm.addResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group))
+				return krgm.addResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group), 0)
 			}},
 			{name: "watch_insert", apply: func(krgm *keyspaceResourceGroupManager, group *rmpb.ResourceGroup) error {
 				return krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group), 0)
@@ -436,7 +436,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 		group := newTestResourceGroup("test_group", 5, 100, 200)
 
-		re.NoError(krgm.addResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group)))
+		re.NoError(krgm.addResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group), 0))
 
 		addedGroup, exists := krgm.groups[group.GetName()]
 		re.True(exists)
@@ -449,7 +449,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 		re := require.New(t)
 
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
-		err := krgm.addResourceGroupFromRaw("test_group", "invalid_data")
+		err := krgm.addResourceGroupFromRaw("test_group", "invalid_data", 0)
 		re.Error(err)
 	})
 
@@ -458,7 +458,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 		group := newTestResourceGroup("invalid_priority_group", maxPriority+1, 100, 200)
-		err := krgm.addResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group))
+		err := krgm.addResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group), 0)
 		re.ErrorIs(err, errs.ErrInvalidGroup)
 		re.Nil(krgm.getMutableResourceGroup(group.GetName()))
 	})
@@ -760,7 +760,7 @@ func TestPersistAndReloadIntegrity(t *testing.T) {
 	reloadedManager := newKeyspaceResourceGroupManager(keyspaceID, storage)
 	err = storage.LoadResourceGroupSettings(func(kid uint32, name string, rawValue string) {
 		if kid == keyspaceID {
-			re.NoError(reloadedManager.addResourceGroupFromRaw(name, rawValue))
+			re.NoError(reloadedManager.addResourceGroupFromRaw(name, rawValue, 0))
 		}
 	})
 	re.NoError(err)
