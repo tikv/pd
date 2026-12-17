@@ -21,6 +21,7 @@ import (
 	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -764,7 +765,7 @@ func TestAffinitySplitConcurrentCleanup(t *testing.T) {
 		old := requireAffinitySplit(t, f.checker.Check(f.region))
 		aligned := f.region.Clone(core.WithIncConfVer(), core.WithReplacePeerStore(4, 3))
 		f.cluster.PutRegion(aligned)
-		oldTarget, matches := f.manager.GetRegionAffinityGroupState(aligned)
+		_, matches := f.manager.GetRegionAffinityGroupState(aligned)
 		require.True(t, matches)
 
 		cluster := &splitCleanupCluster{Cluster: f.cluster, read: make(chan struct{}), resume: make(chan struct{})}
@@ -782,12 +783,6 @@ func TestAffinitySplitConcurrentCleanup(t *testing.T) {
 			f.controller.tryAddOperators(aligned)
 			split := requireAffinitySplit(t, []*operator.Operator{f.ops.GetOperator(aligned.GetID())})
 			require.NotSame(t, old, split)
-			attempt := f.checker.splitAttempts[aligned.GetID()]
-			proposed, latest, ready := f.checker.prepareAffinityPeerMove(aligned, oldTarget, affinityRoles(aligned, oldTarget))
-			require.Nil(t, proposed)
-			require.Nil(t, latest)
-			require.False(t, ready)
-			require.Equal(t, attempt, f.checker.splitAttempts[aligned.GetID()])
 			// Cleanup sees the old alignment again and must preserve the replacement.
 			f.replaceTarget(t, 1, 3)
 		}()
@@ -806,6 +801,86 @@ func TestAffinitySplitConcurrentCleanup(t *testing.T) {
 		require.Contains(t, f.checker.splitAttempts, aligned.GetID())
 		require.Empty(t, f.checker.Check(applyLearnerOperator(t, f.cluster, move)))
 		require.Empty(t, f.checker.splitAttempts)
+	})
+}
+
+func TestAffinitySplitStalePreparationInterleaving(t *testing.T) {
+	requireClassicAffinitySplit(t)
+	t.Run("in-flight stale preparation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAffinitySplitTest(t)
+			oldTarget, _ := f.manager.GetRegionAffinityGroupState(f.region)
+			cluster := &splitCleanupCluster{Cluster: f.cluster, read: make(chan struct{}), resume: make(chan struct{})}
+			cluster.pause.Store(true)
+			f.checker.cluster = cluster
+
+			staleDone := make(chan struct{})
+			go func() {
+				defer close(staleDone)
+				proposed, latest, ready := f.checker.prepareAffinityPeerMove(
+					f.region, oldTarget, affinityRoles(f.region, oldTarget))
+				assert.Nil(t, proposed)
+				assert.Nil(t, latest)
+				assert.False(t, ready)
+			}()
+			<-cluster.read
+
+			f.replaceTarget(t, 1, 5)
+			admitDone := make(chan struct{})
+			go func() {
+				defer close(admitDone)
+				f.controller.tryAddOperators(f.region)
+			}()
+			close(cluster.resume)
+			<-staleDone
+			<-admitDone
+
+			split := requireAffinitySplit(t, []*operator.Operator{f.ops.GetOperator(f.region.GetID())})
+			require.Empty(t, f.checker.Check(f.region))
+			attempt := f.checker.splitAttempts[f.region.GetID()]
+			require.Equal(t, []uint64{1, 2, 5}, attempt.voterStoreIDs)
+			require.Equal(t, split.GetStartTime(), attempt.startedAt)
+		})
+	})
+	t.Run("stale patrol resumes after admission", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAffinitySplitTest(t)
+			cluster := &splitCleanupCluster{Cluster: f.cluster, read: make(chan struct{}), resume: make(chan struct{})}
+			cluster.pause.Store(true)
+			f.checker.cluster = cluster
+
+			staleDone := make(chan struct{})
+			go func() {
+				defer close(staleDone)
+				assert.Empty(t, f.checker.Check(f.region))
+			}()
+			<-cluster.read
+
+			var (
+				split   *operator.Operator
+				attempt affinitySplitAttempt
+			)
+			func() {
+				defer close(cluster.resume)
+				f.replaceTarget(t, 1, 5)
+				f.controller.tryAddOperators(f.region)
+				split = requireAffinitySplit(t, []*operator.Operator{f.ops.GetOperator(f.region.GetID())})
+				require.Empty(t, f.checker.Check(f.region))
+				attempt = f.checker.splitAttempts[f.region.GetID()]
+				require.Equal(t, split.GetStartTime(), attempt.startedAt)
+				advanceAffinitySplitTime(f.cluster, time.Second)
+			}()
+			<-staleDone
+			require.Equal(t, attempt, f.checker.splitAttempts[f.region.GetID()])
+
+			advanceAffinitySplitTime(f.cluster, affinitySplitTimeout-2*time.Second)
+			f.dispatch(f.region)
+			require.Same(t, split, f.ops.GetOperator(f.region.GetID()))
+			advanceAffinitySplitTime(f.cluster, time.Second)
+			f.dispatch(f.region)
+			require.Equal(t, operator.TIMEOUT, split.Status())
+			requireAffinityMove(t, f.controller.CheckRegion(f.region))
+		})
 	})
 }
 
