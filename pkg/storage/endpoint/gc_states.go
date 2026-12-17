@@ -341,12 +341,8 @@ func decodeTxnSafePoint(value string) (uint64, error) {
 
 // LoadGCBarrier loads the GCBarrier of the given barrierID from storage.
 func (p GCStateProvider) LoadGCBarrier(ctx context.Context, keyspaceID uint32, barrierID string) (*GCBarrier, error) {
-	value, err := p.storage.loadWithContext(ctx, keypath.GCBarrierPath(keyspaceID, barrierID))
-	if err != nil || value == "" {
-		return nil, err
-	}
 	// GCBarrier is stored in ServiceSafePoint format for compatibility.
-	serviceSafePoint, err := decodeJSON[*ServiceSafePoint](value)
+	serviceSafePoint, err := loadJSON[*ServiceSafePoint](ctx, p.storage, keypath.GCBarrierPath(keyspaceID, barrierID))
 	if err != nil {
 		return nil, err
 	}
@@ -372,11 +368,7 @@ func (p GCStateProvider) LoadAllGCBarriers(ctx context.Context, keyspaceID uint3
 
 // LoadGlobalGCBarrier loads the global GC barrier with the given ID.
 func (p GCStateProvider) LoadGlobalGCBarrier(ctx context.Context, barrierID string) (*GlobalGCBarrier, error) {
-	value, err := p.storage.loadWithContext(ctx, keypath.GlobalGCBarrierPath(barrierID))
-	if err != nil || value == "" {
-		return nil, err
-	}
-	return decodeJSON[*GlobalGCBarrier](value)
+	return loadJSON[*GlobalGCBarrier](ctx, p.storage, keypath.GlobalGCBarrierPath(barrierID))
 }
 
 // LoadAllGlobalGCBarriers loads all global GC barriers in one prefix range.

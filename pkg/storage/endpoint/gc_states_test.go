@@ -318,10 +318,10 @@ func TestGCStateJSONUtil(t *testing.T) {
 	writeJSON("dir1/k2", int64(2))
 	re.Equal("1", loadValue("dir1/k1"))
 	re.Equal("2", loadValue("dir1/k2"))
-	vint, err := loadJSON[int64](se, "dir1/k1")
+	vint, err := loadJSON[int64](t.Context(), se, "dir1/k1")
 	re.NoError(err)
 	re.Equal(int64(1), vint)
-	vint, err = loadJSON[int64](se, "dir1/k2")
+	vint, err = loadJSON[int64](t.Context(), se, "dir1/k2")
 	re.NoError(err)
 	re.Equal(int64(2), vint)
 	keys, vints, err := loadJSONByPrefix[int64](t.Context(), se, "dir1/", 0)
@@ -336,7 +336,7 @@ func TestGCStateJSONUtil(t *testing.T) {
 
 	writeJSON("dir2/k1", "str")
 	re.Equal(`"str"`, loadValue("dir2/k1"))
-	vstr, err := loadJSON[string](se, "dir2/k1")
+	vstr, err := loadJSON[string](t.Context(), se, "dir2/k1")
 	re.NoError(err)
 	re.Equal("str", vstr)
 
@@ -344,10 +344,10 @@ func TestGCStateJSONUtil(t *testing.T) {
 	writeJSON("dir3/k2", nil)
 	re.Equal("0", loadValue("dir3/k1"))
 	re.Equal("null", loadValue("dir3/k2"))
-	vpint, err := loadJSON[*int64](se, "dir3/k1")
+	vpint, err := loadJSON[*int64](t.Context(), se, "dir3/k1")
 	re.NoError(err)
 	re.Equal(int64(0), *vpint)
-	vpint, err = loadJSON[*int64](se, "dir3/k2")
+	vpint, err = loadJSON[*int64](t.Context(), se, "dir3/k2")
 	re.NoError(err)
 	re.Nil(vpint)
 	keys, vpints, err := loadJSONByPrefix[*int64](t.Context(), se, "dir3/", 0)
@@ -363,7 +363,7 @@ func TestGCStateJSONUtil(t *testing.T) {
 	}
 	writeJSON("dir4/k1", ssp)
 	re.JSONEq(`{"service_id":"testsvc","expired_at":9223372036854775807,"safe_point":456139133457530881}`, loadValue("dir4/k1"))
-	loadedSsp, err := loadJSON[*ServiceSafePoint](se, "dir4/k1")
+	loadedSsp, err := loadJSON[*ServiceSafePoint](t.Context(), se, "dir4/k1")
 	re.NoError(err)
 	re.Equal(ssp, loadedSsp)
 	keys, loadedSsps, err := loadJSONByPrefix[*ServiceSafePoint](t.Context(), se, "dir4/", 0)
@@ -486,11 +486,11 @@ func TestGCStateTransactionACID(t *testing.T) {
 				to++
 			}
 			err := provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
-				v1, err1 := loadJSON[int](se, allKeys[from])
+				v1, err1 := loadJSON[int](t.Context(), se, allKeys[from])
 				if err1 != nil {
 					return err1
 				}
-				v2, err1 := loadJSON[int](se, allKeys[to])
+				v2, err1 := loadJSON[int](t.Context(), se, allKeys[to])
 				if err1 != nil {
 					return err1
 				}
@@ -547,7 +547,7 @@ func TestGCStateTransactionACID(t *testing.T) {
 			checkBySingleKeySum := 0
 			err = provider.RunInGCStateTransaction(t.Context(), func(_ *GCStateWriteBatch) error {
 				for _, key := range allKeys {
-					v, err1 := loadJSON[int](se, key)
+					v, err1 := loadJSON[int](t.Context(), se, key)
 					if err1 != nil {
 						return err1
 					}

@@ -149,16 +149,12 @@ func (se *StorageEndpoint) RunInTxnWithConditions(
 	return runner.RunInTxnWithConditions(ctx, conditions, f)
 }
 
-// loadJSON loads a specific key from the StorageEndpoint, and parses it as JSON into type T.
-func loadJSON[T any](se *StorageEndpoint, key string) (T, error) {
-	value, err := se.Load(key)
-	if err != nil {
+// loadJSON decodes a single key as JSON and returns the zero value for a missing or empty key.
+func loadJSON[T any](ctx context.Context, se *StorageEndpoint, key string) (T, error) {
+	value, err := se.loadWithContext(ctx, key)
+	if err != nil || value == "" {
 		var empty T
 		return empty, err
-	}
-	if value == "" {
-		var empty T
-		return empty, nil
 	}
 	return decodeJSON[T](value)
 }
