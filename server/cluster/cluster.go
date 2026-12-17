@@ -2432,12 +2432,27 @@ func (c *RaftCluster) calculateRange(
 
 func matchRulesForStore(store *core.StoreInfo, rules []*placement.Rule) []*placement.Rule {
 	var matched []*placement.Rule
-	for _, rule := range rules {
+	for i, rule := range rules {
 		if placement.MatchLabelConstraints(store, rule.LabelConstraints) {
-			matched = append(matched, rule)
+			continue
 		}
+		for _, r := range rules[i+1:] {
+			if placement.MatchLabelConstraints(store, r.LabelConstraints) {
+				if matched == nil && i > 0 {
+					matched = append(make([]*placement.Rule, 0, i+1), rules[:i]...)
+				}
+				matched = append(matched, r)
+			}
+		}
+		if matched == nil && i > 0 {
+			return slices.Clone(rules[:i])
+		}
+		return matched
 	}
-	return matched
+	if len(rules) == 0 {
+		return nil
+	}
+	return rules
 }
 
 func calculateMatchedRules(

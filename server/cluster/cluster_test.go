@@ -2748,6 +2748,33 @@ func TestUpdateStorePendingPeerCount(t *testing.T) {
 	})
 }
 
+func TestMatchRulesForStore(t *testing.T) {
+	store := core.NewStoreInfo(&metapb.Store{})
+	first, second := &placement.Rule{ID: "first"}, &placement.Rule{ID: "second"}
+	miss := &placement.Rule{LabelConstraints: []placement.LabelConstraint{{Key: "zone", Op: placement.Exists}}}
+	for name, tc := range map[string]struct{ rules, want []*placement.Rule }{
+		"empty":           {[]*placement.Rule{}, nil},
+		"no matches":      {[]*placement.Rule{miss, miss}, nil},
+		"all match":       {[]*placement.Rule{first, second}, []*placement.Rule{first, second}},
+		"prefix only":     {[]*placement.Rule{first, second, miss}, []*placement.Rule{first, second}},
+		"prefix and tail": {[]*placement.Rule{first, miss, second}, []*placement.Rule{first, second}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := matchRulesForStore(store, tc.rules)
+			require.Equal(t, tc.want, got)
+			if len(got) == 0 || len(got) == len(tc.rules) {
+				require.Zero(t, testing.AllocsPerRun(100, func() { got = matchRulesForStore(store, tc.rules) }))
+				if len(got) > 0 {
+					require.Same(t, &tc.rules[0], &got[0])
+				}
+			} else {
+				got[0] = nil
+				require.Same(t, first, tc.rules[0])
+			}
+		})
+	}
+}
+
 func TestCalculateStoreSize1(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
