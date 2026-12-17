@@ -734,6 +734,8 @@ func (c *Cli) updateConnection(ctx context.Context) {
 	// TODO: support the forwarding mechanism for the router client.
 }
 
+// keepActiveRegionRequest filters out requests whose caller context already
+// expired. clientCtx is the parent of dispatcher's ctx and is handled there.
 func keepActiveRegionRequest(req *Request) bool {
 	if reqErr := req.requestCtx.Err(); reqErr != nil {
 		finishRegionRequest(req, nil, reqErr)
@@ -743,7 +745,7 @@ func keepActiveRegionRequest(req *Request) bool {
 }
 
 func (c *Cli) filterCanceledRequests() bool {
-	c.batchController.FilterCollectedRequests()
+	c.batchController.FilterCollectedRequests(keepActiveRegionRequest)
 	return c.batchController.GetCollectedRequestCount() > 0
 }
 
@@ -765,7 +767,6 @@ func (c *Cli) dispatcher() {
 	)
 
 	log.Info("[router] dispatcher is started")
-	c.batchController.SetRequestFilter(keepActiveRegionRequest)
 	defer func() {
 		log.Info("[router] dispatcher is exiting")
 		cancel()
@@ -794,16 +795,8 @@ batchLoop:
 		batchRequestCh := c.requestCh
 		if isLeaderRetryBatch {
 			batchRequestCh = leaderRetryCh
-			// Disable collection-time filtering for leaderRetryCh so draining an
-			// all-expired retry batch never blocks waiting for a new item on a
-			// channel that only dispatcher writes to; restore and filter below
-			// immediately after FetchPendingRequests returns.
-			c.batchController.SetRequestFilter(nil)
 		}
 		err := c.batchController.FetchPendingRequests(ctx, batchRequestCh, nil, 0)
-		if isLeaderRetryBatch {
-			c.batchController.SetRequestFilter(keepActiveRegionRequest)
-		}
 		if err != nil {
 			if err == context.Canceled {
 				log.Info("[router] stop fetching the pending router requests due to context canceled")

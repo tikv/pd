@@ -45,21 +45,25 @@ type Controller[T any] struct {
 	extraBatchingStartTime time.Time
 }
 
-// SetRequestFilter sets a filter applied when collecting requests and by FilterCollectedRequests.
+// SetRequestFilter sets a filter applied when collecting requests.
 // The filter must finish any request it rejects.
 func (bc *Controller[T]) SetRequestFilter(filter func(T) bool) {
 	bc.requestFilter = filter
 }
 
-// FilterCollectedRequests removes requests rejected by the filter while preserving their order.
-func (bc *Controller[T]) FilterCollectedRequests() {
-	if bc.requestFilter == nil {
+// FilterCollectedRequests removes collected requests rejected by keep while preserving their order.
+// The filter must finish any request it rejects.
+func (bc *Controller[T]) FilterCollectedRequests(keep func(T) bool) {
+	if keep == nil {
 		return
 	}
 	count := bc.collectedRequestCount
 	bc.collectedRequestCount = 0
 	for _, req := range bc.collectedRequests[:count] {
-		bc.pushRequest(req)
+		if keep(req) {
+			bc.collectedRequests[bc.collectedRequestCount] = req
+			bc.collectedRequestCount++
+		}
 	}
 	clear(bc.collectedRequests[bc.collectedRequestCount:count])
 }

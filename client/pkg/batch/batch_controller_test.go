@@ -16,6 +16,7 @@ package batch
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -282,13 +283,12 @@ func TestFilterCollectedRequests(t *testing.T) {
 	for _, req := range requests {
 		bc.pushRequest(req)
 	}
-	// A controller without a filter retains every request.
-	bc.FilterCollectedRequests()
+	// A nil filter retains every request.
+	bc.FilterCollectedRequests(nil)
 	re.Equal(requests, bc.GetCollectedRequests())
 	requests[0].err = context.Canceled
 	requests[2].err = context.Canceled
-	bc.SetRequestFilter(func(req *testRequest) bool { return req.err == nil })
-	bc.FilterCollectedRequests()
+	bc.FilterCollectedRequests(func(req *testRequest) bool { return req.err == nil })
 	re.Equal([]*testRequest{requests[1], requests[3]}, bc.GetCollectedRequests())
 	for _, req := range bc.collectedRequests[2:4] {
 		re.Nil(req)
@@ -325,14 +325,12 @@ func TestFetchWithCanceledContextDoesNotConsumeWork(t *testing.T) {
 
 type cancelOnErrContext struct {
 	context.Context
-	cancelOnCall int
-	calls        int
-	cancel       context.CancelFunc
+	armed  atomic.Bool
+	cancel context.CancelFunc
 }
 
 func (c *cancelOnErrContext) Err() error {
-	c.calls++
-	if c.calls == c.cancelOnCall {
+	if c.armed.CompareAndSwap(true, false) {
 		c.cancel()
 	}
 	return c.Context.Err()
@@ -515,13 +513,9 @@ func TestFetchCancelsMidCollectionCleansUpAndStopsConsuming(t *testing.T) {
 			// Verify cancellation right as the token is acquired returns the token and finishes collected requests.
 			{
 				baseCtx, cancel := context.WithCancel(t.Context())
-				// Loop checks ctx.Err() 3 times before waiting on tokenCh (iter 1: req1,
-				// iter 2: req2, iter 3: full-batch branch); the 4th Err() call is the
-				// return ctx.Err() right after case <-tokenCh acquires the token.
 				ctx := &cancelOnErrContext{
-					Context:      baseCtx,
-					cancelOnCall: 4,
-					cancel:       cancel,
+					Context: baseCtx,
+					cancel:  cancel,
 				}
 				finished := 0
 				bc := NewController[*testRequest](2, func(_ int, req *testRequest, err error) {
@@ -543,6 +537,9 @@ func TestFetchCancelsMidCollectionCleansUpAndStopsConsuming(t *testing.T) {
 				re.Empty(requestCh)
 				re.Equal(2, bc.GetCollectedRequestCount())
 
+				// Arm cancellation only after the goroutine is blocked waiting for tokenCh,
+				// so the very next ctx.Err() call (immediately after acquiring tokenCh) cancels.
+				ctx.armed.Store(true)
 				tokenCh <- struct{}{}
 				re.ErrorIs(<-resultCh, context.Canceled)
 				re.Len(tokenCh, 1)
