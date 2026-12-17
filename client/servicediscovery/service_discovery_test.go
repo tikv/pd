@@ -143,7 +143,7 @@ func TestServiceClientClientTestSuite(t *testing.T) {
 func TestServiceClientGetClientConnReturnsNilAfterClose(t *testing.T) {
 	re := require.New(t)
 
-	conn, err := grpc.Dial("localhost:0", grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
+	conn, err := grpc.Dial("127.0.0.1:0", grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
 	re.NoError(err)
 
 	client := &serviceClient{conn: conn}
@@ -446,7 +446,8 @@ func TestGRPCDialOption(t *testing.T) {
 		tlsCfg:            nil,
 		option:            opt.NewOption(),
 	}
-	cli.urls.Store([]string{"tmp://test.url:5255"})
+	// A numeric loopback address keeps this timeout test independent of DNS.
+	cli.urls.Store([]string{"http://127.0.0.1:0"})
 	cli.option.GRPCDialOptions = []grpc.DialOption{grpc.WithBlock()} //nolint:staticcheck
 	err := cli.updateMember()
 	re.Error(err)
