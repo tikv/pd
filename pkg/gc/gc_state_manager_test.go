@@ -1805,7 +1805,7 @@ func (s *gcStateManagerTestSuite) prepareGlobalGCBarrierRevisionConflict(ctx con
 	setTestTSOWindow(s.T(), s.storage, 2)
 
 	// Remove the last active barrier after the request reads it and before its first commit.
-	store := &barrierMetricsTestKV{Base: s.storage.Base}
+	store := &gcStateTestKV{Base: s.storage.Base}
 	store.beforeCommit = sync.OnceFunc(func() {
 		re.NoError(s.provider.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
 			return wb.DeleteGlobalGCBarrier("source")

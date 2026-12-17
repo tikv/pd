@@ -89,7 +89,7 @@ func gatherBarrierMetricNames(t testing.TB, registry prometheus.Gatherer) map[st
 
 // The wrapper keeps real etcd reads/transactions and controls only the commit
 // boundary, allowing assertions about failure publication and added storage IO.
-type barrierMetricsTestKV struct {
+type gcStateTestKV struct {
 	kv.Base
 	failReads, failWrites bool
 	beforeCommit          func()
@@ -98,38 +98,38 @@ type barrierMetricsTestKV struct {
 	loads, ranges         int
 }
 
-func (s *barrierMetricsTestKV) LoadWithContext(ctx context.Context, key string) (string, error) {
+func (s *gcStateTestKV) LoadWithContext(ctx context.Context, key string) (string, error) {
 	s.loads++
 	return s.Base.(kv.ReadWithContextCapable).LoadWithContext(ctx, key)
 }
 
-func (s *barrierMetricsTestKV) LoadRangeWithContext(ctx context.Context, key, end string, limit int) (keys, values []string, err error) {
+func (s *gcStateTestKV) LoadRangeWithContext(ctx context.Context, key, end string, limit int) (keys, values []string, err error) {
 	s.ranges++
 	return s.Base.(kv.ReadWithContextCapable).LoadRangeWithContext(ctx, key, end, limit)
 }
 
-func (s *barrierMetricsTestKV) CreateRawTxnWithContext(ctx context.Context) kv.RawTxn {
-	return &barrierMetricsTestTxn{RawTxn: s.Base.(kv.RawTxnWithContextCapable).CreateRawTxnWithContext(ctx), store: s}
+func (s *gcStateTestKV) CreateRawTxnWithContext(ctx context.Context) kv.RawTxn {
+	return &gcStateTestTxn{RawTxn: s.Base.(kv.RawTxnWithContextCapable).CreateRawTxnWithContext(ctx), store: s}
 }
 
-type barrierMetricsTestTxn struct {
+type gcStateTestTxn struct {
 	kv.RawTxn
-	store     *barrierMetricsTestKV
+	store     *gcStateTestKV
 	hasWrites bool
 }
 
-func (t *barrierMetricsTestTxn) If(conditions ...kv.RawTxnCondition) kv.RawTxn {
+func (t *gcStateTestTxn) If(conditions ...kv.RawTxnCondition) kv.RawTxn {
 	t.RawTxn = t.RawTxn.If(conditions...)
 	return t
 }
-func (t *barrierMetricsTestTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
+func (t *gcStateTestTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
 	for _, op := range ops {
 		t.hasWrites = t.hasWrites || op.OpType == kv.RawTxnOpPut || op.OpType == kv.RawTxnOpDelete
 	}
 	t.RawTxn = t.RawTxn.Then(ops...)
 	return t
 }
-func (t *barrierMetricsTestTxn) Commit() (kv.RawTxnResponse, error) {
+func (t *gcStateTestTxn) Commit() (kv.RawTxnResponse, error) {
 	if t.store.beforeCommit != nil {
 		t.store.beforeCommit()
 	}
@@ -158,7 +158,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsKVLeaderColdRead() {
 		}
 		return wb.SetGCSafePoint(2, 70)
 	}))
-	wrapped := &barrierMetricsTestKV{Base: s.storage.Base}
+	wrapped := &gcStateTestKV{Base: s.storage.Base}
 	s.manager.gcMetaStorage = endpoint.NewStorageEndpoint(wrapped, nil).GetGCStateProvider()
 	re.True(s.manager.nodeIsLeader())
 	_, cached := s.manager.gcStateCache.load(2)
@@ -186,7 +186,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsKVContextCancellation() {
 	defer cancel()
 	// Cancel after the provider's initial context check and transaction creation,
 	// so the real etcd transaction must observe the forwarded context.
-	wrapped := &barrierMetricsTestKV{Base: s.storage.Base, beforeCommit: cancel}
+	wrapped := &gcStateTestKV{Base: s.storage.Base, beforeCommit: cancel}
 	provider := endpoint.NewStorageEndpoint(wrapped, nil).GetGCStateProvider()
 	results, err := provider.LoadGCSafePointPairs(ctx, []uint32{2})
 	re.ErrorIs(err, context.Canceled)
@@ -513,7 +513,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsAdvancementAndWrites() {
 		re.NoError(err)
 	}
 	re.Empty(gatherBarrierMetrics(s.T(), registry), "set must not discover barriers")
-	counted := &barrierMetricsTestKV{Base: s.storage.Base}
+	counted := &gcStateTestKV{Base: s.storage.Base}
 	s.manager.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
 	result, err := s.manager.AdvanceTxnSafePoint(ctx, 2, ts(0), now)
 	re.NoError(err)
@@ -592,7 +592,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsDisabledKeyspace() {
 	core, logs := observer.New(zapcore.WarnLevel)
 	restore := log.ReplaceGlobals(zap.New(core), nil)
 	defer restore()
-	counted := &barrierMetricsTestKV{Base: s.storage.Base}
+	counted := &gcStateTestKV{Base: s.storage.Base}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
 	// State changes after a successful commit, including another keyspace's,
 	// must not fence the observation. Changes before commit now conflict.
@@ -634,7 +634,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsWarningCommitAndTTL() {
 	core, logs := observer.New(zapcore.WarnLevel)
 	restore := log.ReplaceGlobals(zap.New(core), nil)
 	defer restore()
-	counted := &barrierMetricsTestKV{Base: s.storage.Base, failWrites: true}
+	counted := &gcStateTestKV{Base: s.storage.Base, failWrites: true}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
 	_, err = m.AdvanceTxnSafePoint(ctx, 2, ts, now)
 	re.ErrorIs(err, errs.ErrEtcdTxnConflict)
@@ -711,7 +711,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsForceDeleteServiceGCSafePoin
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
 	re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 1)
 
-	counted := &barrierMetricsTestKV{Base: s.storage.Base, failWrites: true}
+	counted := &gcStateTestKV{Base: s.storage.Base, failWrites: true}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
 	re.Error(m.ForceDeleteServiceGCSafePoint(ctx, "force-delete"))
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry), "failed commit must retain the observation")
@@ -869,7 +869,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRejectedRequestsDoNotDiscove
 	core, logs := observer.New(zapcore.WarnLevel)
 	restore := log.ReplaceGlobals(zap.New(core), nil)
 	defer restore()
-	counted := &barrierMetricsTestKV{Base: s.storage.Base}
+	counted := &gcStateTestKV{Base: s.storage.Base}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
 	for _, id := range []uint32{2, 10000} {
 		_, err = m.AdvanceTxnSafePoint(s.T().Context(), id, ts, now)
@@ -913,7 +913,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRemovalFencesInflightPublica
 	groupManager := keyspace.NewKeyspaceGroupManager(context.Background(), s.storage, nil)
 	defer groupManager.Close()
 	re.NoError(groupManager.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: 101, UserKind: endpoint.Standard.String(), Keyspaces: []uint32{2}}}))
-	counted := &barrierMetricsTestKV{Base: s.storage.Base}
+	counted := &gcStateTestKV{Base: s.storage.Base}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
 	// Remove metadata after the GC commit succeeds but before metrics publication.
 	// The successful advancement must not restore the removed sample.

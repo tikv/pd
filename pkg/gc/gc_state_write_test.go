@@ -254,7 +254,7 @@ func TestGCWriteCancelAfterCommit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			wrapper := &barrierMetricsTestKV{Base: storage.Base, afterCommit: cancel, writeReplyErr: tc.replyErr}
+			wrapper := &gcStateTestKV{Base: storage.Base, afterCommit: cancel, writeReplyErr: tc.replyErr}
 			m.gcMetaStorage = endpoint.NewStorageEndpoint(wrapper, nil).GetGCStateProvider()
 			result, err := m.AdvanceTxnSafePoint(ctx, id, tc.target, now)
 			m.gcMetaStorage = provider
@@ -291,7 +291,7 @@ func TestGCWriteLegacyReadAfterDeleteCanceled(t *testing.T) {
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	wrapper := &barrierMetricsTestKV{Base: storage.Base, afterCommit: cancel}
+	wrapper := &gcStateTestKV{Base: storage.Base, afterCommit: cancel}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(wrapper, nil).GetGCStateProvider()
 	minimum, updated, err := m.CompatibleUpdateServiceGCSafePoint(ctx, 2, "backup", 0, 0, now)
 	require.ErrorIs(t, err, context.Canceled)
@@ -313,7 +313,7 @@ func TestGCWriteCancellationStopsAdmissionRetry(t *testing.T) {
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	wrapper := &barrierMetricsTestKV{Base: storage.Base, failWrites: true, beforeCommit: cancel}
+	wrapper := &gcStateTestKV{Base: storage.Base, failWrites: true, beforeCommit: cancel}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(wrapper, nil).GetGCStateProvider()
 	_, err = m.SetGlobalGCBarrier(ctx, "second", 0, time.Hour, now)
 	require.ErrorIs(t, err, context.Canceled)

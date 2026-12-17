@@ -446,7 +446,7 @@ func TestGCStateWatchRetryPublishesAfterCommitError(t *testing.T) {
 			re.NoError(err)
 			defer w.Close()
 
-			store := &barrierMetricsTestKV{Base: storage.Base, writeReplyErr: context.DeadlineExceeded}
+			store := &gcStateTestKV{Base: storage.Base, writeReplyErr: context.DeadlineExceeded}
 			manager.gcMetaStorage = endpoint.NewStorageEndpoint(store, nil).GetGCStateProvider()
 			_, _, err = tc.advance(manager)
 			manager.gcMetaStorage = provider
