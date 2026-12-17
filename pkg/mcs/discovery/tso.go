@@ -66,8 +66,12 @@ func (d *TSOServiceDiscovery) Close() {
 	if d == nil {
 		return
 	}
-	d.cancel()
-	d.wg.Wait()
+	if d.cancel != nil {
+		d.cancel()
+	}
+	if d.wg != nil {
+		d.wg.Wait()
+	}
 }
 
 // GetTSOServiceAddrs returns the registered TSO server addresses.

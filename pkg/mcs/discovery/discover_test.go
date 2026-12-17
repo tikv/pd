@@ -100,6 +100,11 @@ func TestServiceRegistryEntry(t *testing.T) {
 	re.Empty(endpoints)
 }
 
+func TestTSOServiceDiscoveryCloseZeroValue(t *testing.T) {
+	var d TSOServiceDiscovery
+	require.NotPanics(t, d.Close)
+}
+
 func TestTSOServiceDiscovery(t *testing.T) {
 	re := require.New(t)
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
