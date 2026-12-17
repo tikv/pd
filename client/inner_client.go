@@ -200,7 +200,7 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode) error {
 	c.tsoClient, c.tsoSvcDiscovery = newTSOCli, newTSOSvcDiscovery
 	c.Unlock()
 	// Stop connection updates before closing the old discovery's connections.
-	oldTSOClient.Close()
+	oldTSOClient.Retire()
 	if oldTSOSvcDiscovery != nil {
 		oldTSOSvcDiscovery.Close()
 	}

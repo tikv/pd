@@ -21,6 +21,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/errors"
+
+	"github.com/tikv/pd/client/errs"
+	"github.com/tikv/pd/client/opt"
+	sd "github.com/tikv/pd/client/servicediscovery"
 )
 
 func TestTsoRequestWait(t *testing.T) {
@@ -48,4 +52,32 @@ func TestTsoRequestWait(t *testing.T) {
 	cancel()
 	_, _, err = req.Wait()
 	re.ErrorIs(errors.Cause(err), context.Canceled)
+}
+
+func TestTSOProviderCancellationCause(t *testing.T) {
+	for _, shutdown := range []string{"close", "retire", "parent cancellation", "parent cause"} {
+		t.Run(shutdown, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			cli := NewClient(ctx, opt.NewOption(), sd.NewMockServiceDiscovery(nil, nil), &PDStreamBuilderFactory{})
+			t.Cleanup(cli.Close)
+			req := cli.GetTSORequest(t.Context())
+			switch shutdown {
+			case "close":
+				cli.Close()
+			case "retire":
+				cli.Retire()
+			case "parent cancellation":
+				cancel(nil)
+			case "parent cause":
+				cancel(errors.New("caller shutdown"))
+			}
+			_, _, err := req.Wait()
+			if shutdown == "retire" {
+				require.True(t, errs.ErrClientTSOStreamClosed.Equal(err))
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+		})
+	}
 }
