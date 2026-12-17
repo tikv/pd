@@ -150,6 +150,18 @@ func TestRecordConsumptionUsesActualRequestUnitCounters(t *testing.T) {
 		groupName:  groupName,
 		ruType:     defaultTypeLabel,
 	})
+
+	// Client RU timelines are merged without changing counter accounting.
+	now := time.Now()
+	report := timelineReport(1, now.Unix(), [][2]float64{{12, 8}})
+	report.keyspaceID, report.keyspaceName = keyspaceID, keyspaceName
+	report.resourceGroupName = groupName
+	m.recordConsumption(report, &ControllerConfig{}, now.Add(time.Second))
+	source := m.ruTimeline.groups[trackerKey{keyspaceID, groupName}].sources[1]
+	bucket := source.buckets[now.Unix()%int64(len(source.buckets))]
+	re.Equal(float64(20), bucket.ru)
+	re.Equal(float64(12), testutil.ToFloat64(counter.RRUMetrics))
+	re.Equal(float64(8), testutil.ToFloat64(counter.WRUMetrics))
 }
 
 func TestRecordConsumptionKeepsRecordForEmptyConsumption(t *testing.T) {
@@ -353,12 +365,20 @@ func TestMetricsResetAllClearsMapsAndLabelValues(t *testing.T) {
 		},
 	}, &ControllerConfig{}, time.Now())
 	m.setServiceLimitMetric(keyspaceName, 100)
+	timeline := m.ruTimeline
+	timeline.since = testTimelineStart - 3600
+	timeline.record(timelineReport(1, testTimelineStart, make([][2]float64, 60)), time.Unix(testTimelineStart+65, 0))
+	timeline.flush(time.Unix(testTimelineStart+90, 0))
+	re.Positive(testutil.CollectAndCount(ruPeakPerSec))
 	re.NotEmpty(m.consumptionRecordMap)
 	re.NotEmpty(m.counterMetricsMap)
 	re.NotEmpty(m.maxPerSecTrackerMap)
 
 	m.resetAll()
 
+	re.Empty(timeline.groups)
+	re.Zero(timeline.since)
+	re.Zero(testutil.CollectAndCount(ruPeakPerSec))
 	re.Empty(m.consumptionRecordMap)
 	re.Empty(m.counterMetricsMap)
 	re.Empty(m.gaugeMetricsMap)

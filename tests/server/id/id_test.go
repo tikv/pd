@@ -16,6 +16,7 @@ package id_test
 
 import (
 	"context"
+	"math"
 	"sync"
 	"testing"
 
@@ -79,12 +80,11 @@ func (s *idAllocatorTestSuite) checkID(cluster *tests.TestCluster) {
 	var m syncutil.Mutex
 	ids := make(map[uint64]struct{})
 	for range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 200 {
 				id, _, err := leaderServer.GetAllocator().Alloc(1)
-				if !as.NoError(err) {
+				if err != nil {
+					s.T().Errorf("allocate ID: %v", err)
 					return
 				}
 				m.Lock()
@@ -95,7 +95,7 @@ func (s *idAllocatorTestSuite) checkID(cluster *tests.TestCluster) {
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -109,7 +109,7 @@ func (s *idAllocatorTestSuite) checkCommand(cluster *tests.TestCluster) {
 	leaderServer := cluster.GetLeaderServer()
 	req := &pdpb.AllocIDRequest{Header: testutil.NewRequestHeader(leaderServer.GetClusterID())}
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(s.T().Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 	var last uint64
 	for range 2 * id.DefaultAllocStep {
@@ -153,6 +153,31 @@ func (s *idAllocatorTestSuite) TestBatchAllocID() {
 	s.env.RunTestInNonMicroserviceEnv(s.checkBatchAllocID)
 }
 
+func (s *idAllocatorTestSuite) TestBatchAllocIDRPC() {
+	s.env.RunTestInNonMicroserviceEnv(func(cluster *tests.TestCluster) {
+		re := s.Require()
+		leader := cluster.GetLeaderServer()
+		client, conn := testutil.MustNewGRPCClient(s.T().Context(), re, leader.GetAddr())
+		defer conn.Close()
+		var previous uint64
+		for _, count := range []uint32{0, 1, 10, 5000, math.MaxUint32, 1} {
+			resp, err := client.AllocID(s.T().Context(), &pdpb.AllocIDRequest{
+				Header: testutil.NewRequestHeader(leader.GetClusterID()), Count: count,
+			})
+			re.NoError(err)
+			re.Empty(resp.GetHeader().GetError())
+			actual := max(count, 1)
+			if actual == 1 {
+				re.Zero(resp.GetCount(), "single-ID responses must retain legacy encoding")
+			} else {
+				re.Equal(actual, resp.GetCount())
+			}
+			re.Greater(resp.GetId()-uint64(actual)+1, previous)
+			previous = resp.GetId()
+		}
+	})
+}
+
 func (s *idAllocatorTestSuite) checkBatchAllocID(cluster *tests.TestCluster) {
 	as := assert.New(s.T())
 	re := s.Require()
@@ -170,13 +195,12 @@ func (s *idAllocatorTestSuite) checkBatchAllocID(cluster *tests.TestCluster) {
 	var m syncutil.Mutex
 	ids := make(map[uint64]struct{})
 	for range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 200 {
 				id, count, err := leaderServer.GetAllocator().Alloc(10)
 				curID := id - uint64(count)
-				if !as.NoError(err) {
+				if err != nil {
+					s.T().Errorf("allocate ID batch: %v", err)
 					return
 				}
 				m.Lock()
@@ -191,7 +215,7 @@ func (s *idAllocatorTestSuite) checkBatchAllocID(cluster *tests.TestCluster) {
 				}
 				m.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

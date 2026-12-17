@@ -37,7 +37,10 @@ import (
 const (
 	// PDControlCallerID is used to set the caller ID for PD client
 	PDControlCallerID = "pd-ctl"
-	clusterPrefix     = "pd/api/v1/cluster"
+	// ErrorsToStderrAnnotation routes errors from a command and its subcommands to stderr when set to "true".
+	ErrorsToStderrAnnotation = "pd-ctl/errors-to-stderr"
+
+	clusterPrefix = "pd/api/v1/cluster"
 )
 
 func initTLSConfig(caPath, certPath, keyPath string) (*tls.Config, error) {
@@ -273,10 +276,16 @@ func getEndpoints(cmd *cobra.Command) []string {
 }
 
 func requestJSON(cmd *cobra.Command, method, prefix string, input map[string]any) {
+	if err := requestJSONE(cmd, method, prefix, input); err != nil {
+		cmd.Printf("Failed! %s\n", strings.TrimSpace(err.Error()))
+	}
+}
+
+// requestJSONE is like requestJSON but returns the error instead of printing it.
+func requestJSONE(cmd *cobra.Command, method, prefix string, input map[string]any) error {
 	data, err := json.Marshal(input)
 	if err != nil {
-		cmd.Println(err)
-		return
+		return err
 	}
 
 	endpoints := getEndpoints(cmd)
@@ -311,15 +320,19 @@ func requestJSON(cmd *cobra.Command, method, prefix string, input map[string]any
 		return nil
 	})
 	if err != nil {
-		cmd.Printf("Failed! %s\n", strings.TrimSpace(err.Error()))
-		return
+		return err
 	}
 	msg = bytes.Trim(bytes.TrimSpace(msg), "\"")
 	cmd.Printf("Success! %s\n", string(msg))
+	return nil
 }
 
 func postJSON(cmd *cobra.Command, prefix string, input map[string]any) {
 	requestJSON(cmd, http.MethodPost, prefix, input)
+}
+
+func postJSONE(cmd *cobra.Command, prefix string, input map[string]any) error {
+	return requestJSONE(cmd, http.MethodPost, prefix, input)
 }
 
 func patchJSON(cmd *cobra.Command, prefix string, input map[string]any) {

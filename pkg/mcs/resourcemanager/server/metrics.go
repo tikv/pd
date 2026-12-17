@@ -101,6 +101,14 @@ var (
 			Help:      "Counter of the TiFlash-side experimental v2 request unit cost for all resource groups.",
 		}, []string{resourceGroupNameLabel, newResourceGroupNameLabel, typeLabel, keyspaceNameLabel})
 
+	ruPeakPerSec = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: namespace,
+			Subsystem: ruSubsystem,
+			Name:      "peak_per_second_rolling_60s",
+			Help:      "Maximum net foreground RRU+WRU of a natural second in the 60-second window ending about 30 seconds ago, summed over the clients that reported it, in RU/s. RU is attributed to the second the client settles it; TiFlash, background task, SQL CPU RU and RUv2 are excluded.",
+		}, []string{newResourceGroupNameLabel, keyspaceNameLabel})
+
 	readRequestUnitMaxPerSecCost = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: namespace,
@@ -219,6 +227,7 @@ var (
 )
 
 type metrics struct {
+	ruTimeline *ruTimeline
 	// record update time of each resource group
 	consumptionRecordMap map[consumptionRecordKey]time.Time
 	// max per sec trackers for each keyspace and resource group.
@@ -264,6 +273,7 @@ func init() {
 	prometheus.MustRegister(sqlCPUCost)
 	prometheus.MustRegister(requestCount)
 	prometheus.MustRegister(availableRUCounter)
+	prometheus.MustRegister(ruPeakPerSec)
 	prometheus.MustRegister(readRequestUnitMaxPerSecCost)
 	prometheus.MustRegister(writeRequestUnitMaxPerSecCost)
 	prometheus.MustRegister(resourceGroupConfigGauge)
@@ -275,6 +285,7 @@ func init() {
 
 func newMetrics() *metrics {
 	return &metrics{
+		ruTimeline:           newRUTimeline(),
 		consumptionRecordMap: make(map[consumptionRecordKey]time.Time),
 		maxPerSecTrackerMap:  make(map[trackerKey]*maxPerSecCostTracker),
 		counterMetricsMap:    make(map[metricsKey]*counterMetrics),
@@ -361,6 +372,7 @@ func (m *metrics) recordConsumption(
 	if consumption == nil {
 		return
 	}
+	m.ruTimeline.record(consumptionInfo, now)
 	m.getMaxPerSecTracker(keyspaceID, keyspaceName, groupName).collect(consumption)
 	m.getCounterMetrics(keyspaceID, keyspaceName, groupName, ruLabelType).add(consumption, controllerConfig, keyspaceID)
 	m.insertConsumptionRecord(keyspaceID, groupName, ruLabelType, now)
@@ -376,6 +388,7 @@ func (m *metrics) cleanupStaleRecord(r consumptionRecordKey, keyspaceName string
 
 // resetAll clears this manager's cached RU metrics and their Prometheus label series.
 func (m *metrics) resetAll() {
+	m.ruTimeline.reset()
 	// The cached metric objects retain their labels, so reset can run after
 	// the leader context has been canceled without consulting storage.
 	for key, metric := range m.counterMetricsMap {

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -318,7 +319,10 @@ func TestGroupSettingsPathPrefixBytes(t *testing.T) {
 	re.Equal("resource_group/settings", string(prefix))
 	// Non-null keyspace should use the keyspace-specific prefix.
 	prefix = GroupSettingsPathPrefixBytes(1)
-	re.Contains(string(prefix), "resource_group/keyspace/settings/1")
+	re.Equal("resource_group/keyspace/settings/1/", string(prefix))
+	for _, other := range []string{"resource_group/keyspace/settings/10/g", "resource_group/keyspace/settings/11/g"} {
+		re.False(strings.HasPrefix(other, string(prefix)))
+	}
 }
 
 func TestResourceManagerWritesUsePDAndReadsUseRM(t *testing.T) {

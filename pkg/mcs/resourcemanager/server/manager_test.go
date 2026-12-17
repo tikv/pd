@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -26,12 +27,14 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
@@ -49,6 +52,8 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Pooled timers cannot cross synctest bubble boundaries.
+	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
@@ -303,7 +308,7 @@ func TestManagerInitDoesNotAcceptConsumptionAfterContextCancellation(t *testing.
 	re.False(m.acceptingConsumption)
 	re.Nil(m.consumptionTermDone)
 	m.consumptionMu.RUnlock()
-	re.Error(m.dispatchConsumption(&rmpb.TokenBucketRequest{}))
+	re.Error(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{}))
 }
 
 func TestLoadKeyspaceResourceGroupsRejectsMismatchedPayloadName(t *testing.T) {
@@ -526,7 +531,7 @@ func checkBackgroundMetricsFlush(ctx context.Context, re *require.Assertions, ma
 		},
 		KeyspaceId: keyspaceIDValue,
 	}
-	err = manager.dispatchConsumption(req)
+	err = manager.dispatchConsumption(1, req)
 	re.NoError(err)
 
 	keyspaceID := ExtractKeyspaceID(req.GetKeyspaceId())
@@ -538,6 +543,99 @@ func checkBackgroundMetricsFlush(ctx context.Context, re *require.Assertions, ma
 		return updatedGroup.RUConsumption.RRU == req.ConsumptionSinceLastRequest.RRU &&
 			updatedGroup.RUConsumption.WRU == req.ConsumptionSinceLastRequest.WRU
 	})
+}
+
+// TestBackgroundMetricsFlushResetsRUTimeline pins that the RU timeline belongs
+// to one leadership term: the published peaks stop being exposed and the term
+// state is cleared once the flush loop exits.
+func TestBackgroundMetricsFlushResetsRUTimeline(t *testing.T) {
+	re := require.New(t)
+	const start = testTimelineStart
+	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
+	timeline := m.metrics.ruTimeline
+	timeline.since = start - 3600
+	timeline.record(timelineReport(1, start, make([][2]float64, 60)), time.Unix(start+65, 0))
+	timeline.flush(time.Unix(start+90, 0))
+	re.Positive(promtestutil.CollectAndCount(ruPeakPerSec))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m.wg.Add(1)
+	go m.backgroundMetricsFlush(ctx, m.consumptionDispatcher)
+	cancel()
+	m.wg.Wait()
+	re.Zero(promtestutil.CollectAndCount(ruPeakPerSec))
+	re.Empty(timeline.groups)
+	re.Zero(timeline.since)
+}
+
+// TestInitDoesNotWaitForPreviousTerm checks that a blocked old flusher and
+// persist loop do not delay initialization or consume the new term's reports.
+func TestInitDoesNotWaitForPreviousTerm(t *testing.T) {
+	re := require.New(t)
+	m := prepareManager()
+	m.srv = &testBasicServer{}
+	processing, release := make(chan struct{}), make(chan struct{})
+	var processingOnce, releaseOnce sync.Once
+	const blocker = "github.com/tikv/pd/pkg/mcs/resourcemanager/server/beforeProcessConsumption"
+	re.NoError(failpoint.EnableCall(blocker, func(recordMetrics bool) {
+		if recordMetrics {
+			processingOnce.Do(func() {
+				close(processing)
+				<-release
+			})
+		}
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		m.Close()
+		re.NoError(failpoint.Disable(blocker))
+		deleteLabelValues("", DefaultResourceGroupName, defaultTypeLabel)
+	})
+	re.NoError(m.Init(t.Context()))
+	oldDispatcher := m.consumptionDispatcher
+	re.NoError(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{
+		ResourceGroupName:           DefaultResourceGroupName,
+		ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 2},
+	}))
+	select {
+	case <-processing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old term did not start processing consumption")
+	}
+	// Keep a previous persist loop alive as well as the blocked flusher.
+	persistExit := make(chan struct{})
+	var persistOnce sync.Once
+	t.Cleanup(func() { persistOnce.Do(func() { close(persistExit) }) })
+	m.wg.Go(func() { <-persistExit })
+	inited := make(chan error, 1)
+	go func() { inited <- m.Init(t.Context()) }()
+	select {
+	case err := <-inited:
+		re.NoError(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Init waited for the previous term")
+	}
+	re.NotEqual(oldDispatcher, m.consumptionDispatcher)
+	re.NoError(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{
+		ResourceGroupName:           DefaultResourceGroupName,
+		ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 3},
+	}))
+	re.Len(m.consumptionDispatcher, 1, "new flusher must wait for the old flusher")
+	releaseOnce.Do(func() { close(release) })
+	testutil.Eventually(re, func() bool {
+		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(
+			DefaultResourceGroupName, DefaultResourceGroupName, defaultTypeLabel, "")) == 3
+	})
+	// Old-term cleanup must leave the new term's admission gate open.
+	re.NoError(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{
+		ResourceGroupName:           DefaultResourceGroupName,
+		ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 1},
+	}))
+	persistOnce.Do(func() { close(persistExit) })
+	m.Close()
+	re.Empty(oldDispatcher)
+	re.Empty(m.consumptionDispatcher)
+	re.Equal(6.0, m.ruCollector.keyspaceRUMetering[""].oltpRU)
 }
 
 func TestDispatchConsumptionIncludesOnlyConsumption(t *testing.T) {
@@ -553,10 +651,11 @@ func TestDispatchConsumptionIncludesOnlyConsumption(t *testing.T) {
 		KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 42}},
 	}
 
-	err := m.dispatchConsumption(req)
+	err := m.dispatchConsumption(7, req)
 	re.NoError(err)
 
 	item := <-m.consumptionDispatcher
+	re.Equal(uint64(7), item.clientUniqueID)
 	re.Equal(uint32(42), item.keyspaceID)
 	re.Empty(item.keyspaceName)
 	re.Equal(req.GetResourceGroupName(), item.resourceGroupName)
@@ -736,6 +835,11 @@ func TestManagerInitResetsPreviousMetrics(t *testing.T) {
 
 	ctx := t.Context()
 	re.NoError(m.Init(ctx))
+	testutil.Eventually(re, func() bool {
+		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)) == 0 &&
+			promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)) == 0
+	})
+	m.Close()
 
 	re.Empty(m.metrics.consumptionRecordMap)
 	re.Empty(m.metrics.counterMetricsMap)
@@ -782,7 +886,7 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 		},
 	}))
 	re.NoError(m.SetKeyspaceServiceLimit(keyspaceID, 100))
-	re.NoError(m.dispatchConsumption(&rmpb.TokenBucketRequest{
+	re.NoError(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{
 		KeyspaceId:                  keyspaceIDValue,
 		ResourceGroupName:           groupName,
 		ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 1},
@@ -800,7 +904,7 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 	m.Close()
 
 	re.Nil(m.cancel)
-	re.Error(m.dispatchConsumption(&rmpb.TokenBucketRequest{}))
+	re.Error(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{}))
 	re.Empty(m.metrics.consumptionRecordMap)
 	re.Empty(m.metrics.counterMetricsMap)
 	re.Empty(m.metrics.gaugeMetricsMap)
@@ -844,7 +948,7 @@ func TestBackgroundMetricsFlushDrainsPendingConsumptionOnStepDown(t *testing.T) 
 	// Fill the queue before any worker has resolved this keyspace's name.
 	re.Empty(m.keyspaceNameLookup)
 	for range defaultConsumptionChanSize {
-		re.NoError(m.dispatchConsumption(&rmpb.TokenBucketRequest{
+		re.NoError(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{
 			KeyspaceId:                  &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}},
 			ResourceGroupName:           groupName,
 			ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 1},
@@ -852,7 +956,7 @@ func TestBackgroundMetricsFlushDrainsPendingConsumptionOnStepDown(t *testing.T) 
 	}
 	cancel()
 	m.wg.Add(1)
-	go m.backgroundMetricsFlush(ctx)
+	go m.backgroundMetricsFlush(ctx, m.consumptionDispatcher)
 	m.wg.Wait()
 
 	re.Empty(m.consumptionDispatcher)
@@ -897,7 +1001,7 @@ func TestDrainPendingConsumptionContinuesWithCachedReportsAfterCancellation(t *t
 	m.consumptionDispatcher <- &consumptionItem{keyspaceID: keyspaceID, Consumption: &rmpb.Consumption{RRU: 2}}
 	m.consumptionDispatcher <- &consumptionItem{keyspaceID: constant.NullKeyspaceID, Consumption: &rmpb.Consumption{RRU: 3}}
 
-	m.drainPendingConsumption(ctx, nil)
+	m.drainPendingConsumption(ctx, m.consumptionDispatcher, nil)
 
 	re.ErrorIs(ctx.Err(), context.Canceled)
 	re.Equal(1, lookupCalls)
@@ -936,7 +1040,7 @@ func TestBackgroundMetricsFlushRetriesInterruptedConsumptionOnStepDown(t *testin
 	}
 	m.consumptionDispatcher <- &consumptionItem{keyspaceID: keyspaceID, Consumption: &rmpb.Consumption{RRU: 1}}
 	m.wg.Add(1)
-	go m.backgroundMetricsFlush(ctx)
+	go m.backgroundMetricsFlush(ctx, m.consumptionDispatcher)
 	m.wg.Wait()
 
 	re.Equal(2, lookupCalls)
@@ -1220,4 +1324,56 @@ func TestKeyspaceResourceGroupManagerWriteRoleGates(t *testing.T) {
 	}))
 	re.Equal(1, metaOnlySettingsCount)
 	re.Equal(0, metaOnlyStatesCount)
+}
+
+func TestResourceGroupConsumptionPersistsAcrossReload(t *testing.T) {
+	for _, keyspaceID := range []uint32{constant.NullKeyspaceID, 42} {
+		for _, order := range []string{"same_snapshot", "settings_newer", "state_newer", "state_only"} {
+			t.Run(strconv.FormatUint(uint64(keyspaceID), 10)+"/"+order, func(t *testing.T) {
+				re := require.New(t)
+				m := prepareManager()
+				group := &rmpb.ResourceGroup{
+					Name: "persisted-consumption", Mode: rmpb.GroupMode_RUMode,
+					KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}},
+					RUSettings: &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 1000}}},
+				}
+				re.NoError(m.AddResourceGroup(group))
+				rg, err := m.GetMutableResourceGroup(keyspaceID, group.Name)
+				re.NoError(err)
+				persistState := func() { m.getKeyspaceResourceGroupManager(keyspaceID).persistResourceGroupRunningState() }
+				persistSettings := func() {
+					// Normal metadata updates do not need to include RUStats.
+					group.RUSettings.RU.Settings.FillRate++
+					re.NoError(m.ModifyResourceGroup(group))
+				}
+				rg.UpdateRUConsumption(&rmpb.Consumption{RRU: 3})
+				switch order {
+				case "settings_newer":
+					persistState()
+				case "state_newer":
+					persistSettings()
+				}
+				rg.UpdateRUConsumption(&rmpb.Consumption{RRU: 2})
+				switch order {
+				case "same_snapshot":
+					persistSettings()
+					persistState()
+				case "settings_newer":
+					persistSettings()
+				case "state_newer", "state_only":
+					persistState()
+				}
+				for range 2 {
+					reloaded := prepareManager()
+					reloaded.storage = m.storage
+					re.NoError(reloaded.loadKeyspaceResourceGroups())
+					actual, err := reloaded.GetResourceGroup(keyspaceID, group.Name, true)
+					re.NoError(err)
+					re.Equal(5.0, actual.RUConsumption.RRU)
+					re.Empty(reloaded.ruCollector.Aggregate(), "loading cumulative API stats must not create metering records")
+					m = reloaded
+				}
+			})
+		}
+	}
 }

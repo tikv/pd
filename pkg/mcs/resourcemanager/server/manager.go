@@ -92,6 +92,7 @@ type Manager struct {
 	syncutil.RWMutex
 	cancel                context.CancelFunc
 	wg                    sync.WaitGroup
+	flushMu               syncutil.Mutex // held by the running metrics flusher
 	srv                   bs.Server
 	writeRole             ResourceGroupWriteRole
 	enableMetadataWatcher bool
@@ -205,24 +206,26 @@ func NewMetadataOnlyManager[T metadataFactoryProvider](srv bs.Server) (*Manager,
 
 // Close stops the manager's leader-scoped workers and waits for them to exit.
 func (m *Manager) Close() {
-	m.stopLeaderWorkers()
+	m.cancelLeaderWorkers()
+	m.wg.Wait()
 }
 
-func (m *Manager) stopAcceptingConsumption() {
+func (m *Manager) stopAcceptingConsumption(termDone <-chan struct{}) {
 	m.consumptionMu.Lock()
-	m.acceptingConsumption = false
-	m.consumptionTermDone = nil
+	if termDone == nil || m.consumptionTermDone == termDone {
+		m.acceptingConsumption = false
+		m.consumptionTermDone = nil
+	}
 	m.consumptionMu.Unlock()
 }
 
-// stopLeaderWorkers closes this term's consumption gate and waits for its workers.
-func (m *Manager) stopLeaderWorkers() {
-	m.stopAcceptingConsumption()
+// cancelLeaderWorkers closes this term's consumption gate without delaying the next term.
+func (m *Manager) cancelLeaderWorkers() {
 	if m.cancel != nil {
 		m.cancel()
 		m.cancel = nil
 	}
-	m.wg.Wait()
+	m.stopAcceptingConsumption(nil)
 }
 
 // GetBasicServer returns the basic server.
@@ -330,9 +333,7 @@ func (m *Manager) accessKeyspaceResourceGroupManager(keyspaceID uint32, groupNam
 
 // Init initializes the resource group manager.
 func (m *Manager) Init(ctx context.Context) error {
-	// Stop any previous term before starting workers for the new term.
-	m.stopLeaderWorkers()
-	m.metrics.resetAll()
+	m.cancelLeaderWorkers()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -356,9 +357,22 @@ func (m *Manager) Init(ctx context.Context) error {
 		// from the outside loop when the leader/primary step down.
 		ctx, m.cancel = context.WithCancel(ctx)
 	}
+	m.consumptionMu.Lock()
+	if err := ctx.Err(); err != nil {
+		m.consumptionMu.Unlock()
+		m.Close()
+		return err
+	}
+	// Each term drains only its own accepted reports. A delayed old flusher
+	// must neither consume the new queue nor close the new term's gate.
+	dispatcher := make(chan *consumptionItem, defaultConsumptionChanSize)
+	m.consumptionDispatcher = dispatcher
+	m.consumptionTermDone = ctx.Done()
+	m.acceptingConsumption = true
+	m.consumptionMu.Unlock()
 	m.wg.Add(1)
 	// Start the background metrics flusher.
-	go m.backgroundMetricsFlush(ctx)
+	go m.backgroundMetricsFlush(ctx, dispatcher)
 	if m.writeRole.AllowsStateWrite() {
 		m.wg.Add(1)
 		go func() {
@@ -366,15 +380,6 @@ func (m *Manager) Init(ctx context.Context) error {
 			m.persistLoop(ctx)
 		}()
 	}
-	m.consumptionMu.Lock()
-	if err := ctx.Err(); err != nil {
-		m.consumptionMu.Unlock()
-		m.stopLeaderWorkers()
-		return err
-	}
-	m.consumptionTermDone = ctx.Done()
-	m.acceptingConsumption = true
-	m.consumptionMu.Unlock()
 	// TODO: Add a goroutine to loadKeyspaceResourceGroups periodically to avoid
 	// the resource group exists gap between PD server and resource manager service
 	// during redirection.
@@ -692,13 +697,14 @@ func (m *Manager) getKeyspaceResourceGroupManagers() []*keyspaceResourceGroupMan
 	return krgms
 }
 
-func (m *Manager) dispatchConsumption(req *rmpb.TokenBucketRequest) error {
+func (m *Manager) dispatchConsumption(clientUniqueID uint64, req *rmpb.TokenBucketRequest) error {
 	isBackground := req.GetIsBackground()
 	isTiFlash := req.GetIsTiflash()
 	if isBackground && isTiFlash {
 		return errors.New("background and tiflash cannot be true at the same time")
 	}
 	item := &consumptionItem{
+		clientUniqueID:    clientUniqueID,
 		keyspaceID:        ExtractKeyspaceID(req.GetKeyspaceId()),
 		resourceGroupName: req.GetResourceGroupName(),
 		Consumption:       req.GetConsumptionSinceLastRequest(),
@@ -799,9 +805,14 @@ func (m *Manager) GetKeyspaceIDByName(ctx context.Context, name string) (*rmpb.K
 	return &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: loadedID}}, nil
 }
 
-func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
+func (m *Manager) backgroundMetricsFlush(ctx context.Context, dispatcher <-chan *consumptionItem) {
 	defer logutil.LogPanic()
 	defer m.wg.Done()
+	// Successive terms share metric state, so only their flushers wait for
+	// each other. Init can finish while an old worker is blocked on storage.
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+	m.metrics.resetAll()
 	cleanUpTicker := time.NewTicker(metricsCleanupInterval)
 	defer cleanUpTicker.Stop()
 	metricsTicker := time.NewTicker(tickPerSecond)
@@ -831,13 +842,13 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 	}()
 
 	resetMetricsOnStepDown := func(pending *consumptionItem) {
-		m.stopAcceptingConsumption()
+		m.stopAcceptingConsumption(ctx.Done())
 		m.metrics.resetAll()
 		// Share one lookup budget across the queue, rather than allowing every
 		// uncached report to wait for a full etcd request timeout.
 		drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), etcdutil.DefaultRequestTimeout)
 		defer cancel()
-		m.drainPendingConsumption(drainCtx, pending)
+		m.drainPendingConsumption(drainCtx, dispatcher, pending)
 		log.Info("resource group manager background metrics flush loop exits")
 	}
 	for {
@@ -849,7 +860,8 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 		case <-ctx.Done():
 			resetMetricsOnStepDown(nil)
 			return
-		case consumptionInfo := <-m.consumptionDispatcher:
+
+		case consumptionInfo := <-dispatcher:
 			if err := m.processConsumption(ctx, consumptionInfo, true); err != nil && ctx.Err() != nil {
 				resetMetricsOnStepDown(consumptionInfo)
 				return
@@ -857,6 +869,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 		case <-cleanUpTicker.C:
 			m.cleanUpMetrics(ctx)
 		case <-metricsTicker.C:
+			m.metrics.ruTimeline.flush(time.Now())
 			// Prevent from holding the lock too long when there're many keyspaces and resource groups.
 			for _, krgm := range m.getKeyspaceResourceGroupManagers() {
 				// Conciliate the fill rates.
@@ -919,14 +932,14 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 }
 
 // drainPendingConsumption meters requests accepted by the old term without recreating its metrics.
-func (m *Manager) drainPendingConsumption(ctx context.Context, pending *consumptionItem) {
+func (m *Manager) drainPendingConsumption(ctx context.Context, dispatcher <-chan *consumptionItem, pending *consumptionItem) {
 	failedReports := 0
 	for {
 		if err := m.processConsumption(ctx, pending, false); err != nil {
 			failedReports++
 		}
 		select {
-		case pending = <-m.consumptionDispatcher:
+		case pending = <-dispatcher:
 		default:
 			if failedReports > 0 {
 				log.Warn("failed to meter queued consumption during leader step-down", zap.Int("failed-reports", failedReports), zap.Error(ctx.Err()))

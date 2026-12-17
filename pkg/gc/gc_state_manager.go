@@ -19,7 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,6 +34,7 @@ import (
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
@@ -147,7 +148,29 @@ func (c *gcStateCache) store(keyspaceID uint32, entry gcStateCacheEntry) {
 	shard := c.getShard(keyspaceID)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	shard.gcStateCache[keyspaceID] = entry
+	shard.storeLocked(keyspaceID, entry)
+}
+
+func (c *gcStateCache) storeWithContext(ctx context.Context, keyspaceID uint32, entry gcStateCacheEntry) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	shard := c.getShard(keyspaceID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	shard.storeLocked(keyspaceID, entry)
+	return nil
+}
+
+func (shard *gcStateCacheShard) storeLocked(keyspaceID uint32, entry gcStateCacheEntry) {
+	// Keep the two safe points from the same snapshot and only advance the cached pair.
+	current := shard.gcStateCache[keyspaceID]
+	if entry.TxnSafePoint >= current.TxnSafePoint && entry.GCSafePoint >= current.GCSafePoint {
+		shard.gcStateCache[keyspaceID] = entry
+	}
 }
 
 func (c *gcStateCache) remove(keyspaceID uint32) {
@@ -157,22 +180,33 @@ func (c *gcStateCache) remove(keyspaceID uint32) {
 	delete(shard.gcStateCache, keyspaceID)
 }
 
-func (c *gcStateCache) cloneAllAsGCStates() map[uint32]GCState {
+func (entry gcStateCacheEntry) asGCState(id uint32) GCState {
+	return GCState{
+		KeyspaceID:      id,
+		IsKeyspaceLevel: id != constant.NullKeyspaceID,
+		TxnSafePoint:    entry.TxnSafePoint,
+		GCSafePoint:     entry.GCSafePoint,
+	}
+}
+
+func (c *gcStateCache) cloneAllAsGCStates(ctx context.Context) (map[uint32]GCState, error) {
 	res := make(map[uint32]GCState)
 	for i := range c.shards {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		shard := &c.shards[i]
 		shard.mu.RLock()
 		for keyspaceID, entry := range shard.gcStateCache {
-			res[keyspaceID] = GCState{
-				KeyspaceID:      keyspaceID,
-				IsKeyspaceLevel: keyspaceID != constant.NullKeyspaceID,
-				TxnSafePoint:    entry.TxnSafePoint,
-				GCSafePoint:     entry.GCSafePoint,
+			if err := ctx.Err(); err != nil {
+				shard.mu.RUnlock()
+				return nil, err
 			}
+			res[keyspaceID] = entry.asGCState(keyspaceID)
 		}
 		shard.mu.RUnlock()
 	}
-	return res
+	return res, nil
 }
 
 func (c *gcStateCache) clearAll() {
@@ -191,19 +225,17 @@ type GCStateManager struct {
 	// concurrent operations happen on a single PD leader) it doesn't need to cause conflicts in etcd transactions
 	// layer. It can be more efficient and avoid failures due to transaction conflict in most cases.
 	// The etcd transactions is still necessary considering the possibility of rare cases like PD leader changes.
-	mu              syncutil.RWMutex
-	gcMetaStorage   endpoint.GCStateProvider
-	cfg             config.PDServerConfig
-	getConfig       func() *config.PDServerConfig
-	keyspaceManager *keyspace.Manager
-	barrierMetrics  *barrierMetrics
+	mu                      syncutil.RWMutex
+	gcMetaStorage           endpoint.GCStateProvider
+	cfg                     config.PDServerConfig
+	getConfig               func() *config.PDServerConfig
+	keyspaceManager         *keyspace.Manager
+	metaServiceGroupManager *keyspace.MetaServiceGroupManager
+	barrierMetrics          *barrierMetrics
 
 	// A read/write - update cache procedure must be done while holding the outer mutex `GCStateManager.mu`.
 	// A read-only operation can be done on gcStateCache directly without locking `GCStateManager.mu`.
 	gcStateCache *gcStateCache
-
-	allKeyspacesGCStatesSingleFlight                  *syncutil.OrderedSingleFlight[map[uint32]GCState]
-	allKeyspacesGCStatesExcludeGCBarriersSingleFlight *syncutil.OrderedSingleFlight[map[uint32]GCState]
 
 	// lifecycleMu serializes resets, while activeGeneration gates lock-free reads
 	// before a reset waits for mu. generation identifies the state owned under mu.
@@ -212,20 +244,40 @@ type GCStateManager struct {
 	generation       *gcStateGeneration
 	etcdClient       *clientv3.Client
 
+	// migrationCutoff is the CreateRevision of the GC migration cutoff key in PD etcd.
+	// An existing per-keyspace txn safe point needs verification if its
+	// ModRevision is at or below the cutoff.
+	// Zero disables the check.
+	migrationCutoff int64
+
+	// watchersMu protects the registry and ID allocation independently of storage I/O.
+	// When both locks are needed, acquire mu before watchersMu.
+	watchersMu    syncutil.Mutex
 	watchers      map[uint64]*GCStateWatcher
 	nextWatcherID uint64
 }
 
-// NewGCStateManager creates a GCStateManager of GC and services.
-func NewGCStateManager(store endpoint.GCStateProvider, cfg config.PDServerConfig, keyspaceManager *keyspace.Manager) *GCStateManager {
+// NewGCStateManager creates the GC state manager. Leader initialization starts
+// the keyspace index and warmup when the etcd client is non-nil and the term's
+// warmup concurrency is positive. A positive migration cutoff enables on-demand
+// transaction safe point migration.
+func NewGCStateManager(
+	store endpoint.GCStateProvider,
+	cfg config.PDServerConfig,
+	keyspaceManager *keyspace.Manager,
+	metaServiceGroupManager *keyspace.MetaServiceGroupManager,
+	etcdClient *clientv3.Client,
+	migrationCutoff int64,
+) *GCStateManager {
 	m := &GCStateManager{
-		gcMetaStorage:                    store,
-		cfg:                              cfg,
-		keyspaceManager:                  keyspaceManager,
-		gcStateCache:                     newGCStateCache(),
-		watchers:                         make(map[uint64]*GCStateWatcher),
-		allKeyspacesGCStatesSingleFlight: syncutil.NewOrderedSingleFlight[map[uint32]GCState](),
-		allKeyspacesGCStatesExcludeGCBarriersSingleFlight: syncutil.NewOrderedSingleFlight[map[uint32]GCState](),
+		gcMetaStorage:           store,
+		etcdClient:              etcdClient,
+		migrationCutoff:         migrationCutoff,
+		cfg:                     cfg,
+		keyspaceManager:         keyspaceManager,
+		metaServiceGroupManager: metaServiceGroupManager,
+		gcStateCache:            newGCStateCache(),
+		watchers:                make(map[uint64]*GCStateWatcher),
 	}
 	m.barrierMetrics = newBarrierMetrics(time.Now)
 	m.getConfig = func() *config.PDServerConfig { return &m.cfg }
@@ -265,45 +317,104 @@ func getKeyspaceNameFromCtx(ctx context.Context) string {
 // This function also returns the target keyspace name for diagnostic purpose. But note that it returns a user-friendly
 // string only for diagnostic purposes (it returns "<null_keyspace>" for NullKeyspaceID). DO NOT use it as the key for
 // identifying a keyspace.
-func (m *GCStateManager) redirectKeyspace(keyspaceID uint32, isUserAPI bool) (uint32, string, error) {
-	// Regard it as NullKeyspaceID if the given one is invalid (exceeds the valid range of keyspace id), no matter
-	// whether it exactly matches the NullKeyspaceID.
+func (m *GCStateManager) redirectKeyspace(ctx context.Context, keyspaceID uint32, isUserAPI bool) (uint32, string, error) {
+	// Regard IDs outside the valid range as NullKeyspace, including NullKeyspaceID itself.
 	if keyspaceID & ^constant.ValidKeyspaceIDMask != 0 {
 		return constant.NullKeyspaceID, "<null_keyspace>", nil
 	}
-
-	keyspaceMeta, err := m.keyspaceManager.LoadKeyspaceByID(keyspaceID)
+	meta, err := m.keyspaceManager.LoadKeyspaceByID(ctx, keyspaceID)
 	if err != nil {
 		return 0, "", err
 	}
-	if keyspaceMeta.Config[keyspace.GCManagementType] != keyspace.KeyspaceLevelGC {
+	return gcKeyspaceScope(keyspaceID, meta, isUserAPI)
+}
+
+// txnSafePointKeyspace retains the original metadata identity even when the effective GC scope is NullKeyspace.
+type txnSafePointKeyspace struct {
+	sourceID uint32
+	meta     *keyspacepb.KeyspaceMeta
+	revision int64
+}
+
+func (m *GCStateManager) loadTxnSafePointKeyspace(ctx context.Context, keyspaceID uint32, isUserAPI bool) (uint32, string, txnSafePointKeyspace, error) {
+	if keyspaceID & ^constant.ValidKeyspaceIDMask != 0 {
+		return constant.NullKeyspaceID, "<null_keyspace>", txnSafePointKeyspace{}, nil
+	}
+	meta, revision, err := m.keyspaceManager.LoadKeyspaceByIDWithRevision(ctx, keyspaceID)
+	if err != nil {
+		return 0, "", txnSafePointKeyspace{}, err
+	}
+	id, name, err := gcKeyspaceScope(keyspaceID, meta, isUserAPI)
+	return id, name, txnSafePointKeyspace{sourceID: keyspaceID, meta: meta, revision: revision}, err
+}
+
+func gcKeyspaceScope(keyspaceID uint32, meta *keyspacepb.KeyspaceMeta, isUserAPI bool) (uint32, string, error) {
+	if keyspace.EffectiveGCManagementType(meta.Config) != keyspace.KeyspaceLevelGC {
 		if isUserAPI {
 			// The user API is expected to always work. Operate on the state of unified GC instead.
 			return constant.NullKeyspaceID, "<null_keyspace>", nil
 		}
 		// Internal API should never be called on keyspaces without keyspace level GC. They won't perform any active
 		// GC operation and will be managed by the unified GC.
-		return 0, "", errs.ErrGCOnInvalidKeyspace.GenWithStackByArgs(keyspaceMeta.GetName(), keyspaceID)
+		return 0, "", errs.ErrGCOnInvalidKeyspace.GenWithStackByArgs(meta.GetName(), keyspaceID)
 	}
+	return keyspaceID, meta.GetName(), nil
+}
 
-	return keyspaceID, keyspaceMeta.GetName(), nil
+// lockForTxnSafePoint completes any pending transaction safe point migration
+// before acquiring the caller's lock. The migration reads its source outside
+// the manager lock.
+func (m *GCStateManager) lockForTxnSafePoint(ctx context.Context, id uint32, lock sync.Locker) error {
+	if m.migrationCutoff == 0 {
+		lock.Lock()
+		return nil
+	}
+	generation := m.activeGeneration.Load()
+	if err := m.ensureMigratedTxnSafePoint(ctx, generation, id); err != nil {
+		return err
+	}
+	lock.Lock()
+	if m.activeGeneration.Load() != generation {
+		lock.Unlock()
+		return errs.ErrNotLeader
+	}
+	return nil
+}
+
+// Unified GC state always lives in PD etcd. Followers can serve its legacy reads.
+func (m *GCStateManager) lockForTxnSafePointRead(ctx context.Context, id uint32) error {
+	if id == constant.NullKeyspaceID {
+		m.mu.RLock()
+		return nil
+	}
+	return m.lockForTxnSafePoint(ctx, id, m.mu.RLocker())
 }
 
 // CompatibleLoadGCSafePoint loads current GC safe point from storage for the legacy GC API `GetGCSafePoint`.
-func (m *GCStateManager) CompatibleLoadGCSafePoint(keyspaceID uint32) (uint64, error) {
-	keyspaceID, _, err := m.redirectKeyspace(keyspaceID, false)
+func (m *GCStateManager) CompatibleLoadGCSafePoint(ctx context.Context, keyspaceID uint32) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	keyspaceID, _, err := m.redirectKeyspace(ctx, keyspaceID, false)
 	if err != nil {
 		return 0, err
 	}
 
 	if generation := m.activeGeneration.Load(); generation != nil {
 		if cachedGCState, ok := m.gcStateCache.load(keyspaceID); ok && m.activeGeneration.Load() == generation {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			return cachedGCState.GCSafePoint, nil
 		}
 	}
 
 	// No need to acquire the lock as a single-key read operation is atomic.
-	return m.gcMetaStorage.LoadGCSafePoint(keyspaceID)
+	safePoint, err := m.gcMetaStorage.LoadGCSafePointWithContext(ctx, keyspaceID)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	return safePoint, err
 }
 
 // AdvanceGCSafePoint tries to advance the GC safe point to the given target. If the target is less than the current
@@ -313,14 +424,12 @@ func (m *GCStateManager) CompatibleLoadGCSafePoint(keyspaceID uint32) (uint64, e
 // have the responsibility to manage GC. It can only be called on NullKeyspace or keyspaces with keyspace level GC
 // enabled.
 func (m *GCStateManager) AdvanceGCSafePoint(keyspaceID uint32, target uint64) (oldGCSafePoint uint64, newGCSafePoint uint64, err error) {
-	keyspaceID, keyspaceNameForDiag, err := m.redirectKeyspace(keyspaceID, false)
+	ctx := context.Background()
+	keyspaceID, keyspaceNameForDiag, err := m.redirectKeyspace(ctx, keyspaceID, false)
 	if err != nil {
 		return
 	}
-	ctx := addKeyspaceNameToCtx(context.Background(), keyspaceNameForDiag)
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	ctx = addKeyspaceNameToCtx(ctx, keyspaceNameForDiag)
 
 	return m.advanceGCSafePointImpl(ctx, keyspaceID, target, false)
 }
@@ -330,19 +439,22 @@ func (m *GCStateManager) AdvanceGCSafePoint(keyspaceID uint32, target uint64) (o
 // This is provided for compatibility purpose, making the existing uses of the deprecated API `UpdateGCSafePoint`
 // still work.
 func (m *GCStateManager) CompatibleUpdateGCSafePoint(keyspaceID uint32, target uint64) (oldGCSafePoint uint64, newGCSafePoint uint64, err error) {
-	keyspaceID, keyspaceNameForDiag, err := m.redirectKeyspace(keyspaceID, false)
+	ctx := context.Background()
+	keyspaceID, keyspaceNameForDiag, err := m.redirectKeyspace(ctx, keyspaceID, false)
 	if err != nil {
 		return
 	}
-	ctx := addKeyspaceNameToCtx(context.Background(), keyspaceNameForDiag)
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	ctx = addKeyspaceNameToCtx(ctx, keyspaceNameForDiag)
 
 	return m.advanceGCSafePointImpl(ctx, keyspaceID, target, true)
 }
 
 func (m *GCStateManager) advanceGCSafePointImpl(ctx context.Context, keyspaceID uint32, target uint64, compatible bool) (oldGCSafePoint uint64, newGCSafePoint uint64, err error) {
+	if err = m.lockForTxnSafePoint(ctx, keyspaceID, &m.mu); err != nil {
+		return 0, 0, err
+	}
+	defer m.mu.Unlock()
+
 	newGCSafePoint = target
 	var txnSafePoint uint64
 
@@ -417,6 +529,8 @@ func (m *GCStateManager) advanceGCSafePointImpl(ctx context.Context, keyspaceID 
 }
 
 // AdvanceTxnSafePoint tries to advance the txn safe point to the given target.
+// The caller must ensure that target does not exceed a timestamp already issued
+// by the TSO for this GC scope.
 //
 // Returns a struct AdvanceTxnSafePointResult, which contains the old txn safe point, the target, and the new
 // txn safe point it finally made it to advance to. If there's something blocking the txn safe point from being
@@ -433,22 +547,40 @@ func (m *GCStateManager) advanceGCSafePointImpl(ctx context.Context, keyspaceID 
 func (m *GCStateManager) AdvanceTxnSafePoint(keyspaceID uint32, target uint64, now time.Time) (AdvanceTxnSafePointResult, error) {
 	observation := &barrierObservation{generation: m.barrierMetrics.generation()}
 	defer observation.logWarnings()
-	keyspaceID, keyspaceNameForDiag, err := m.redirectKeyspace(keyspaceID, false)
+	ctx := context.Background()
+	keyspaceID, keyspaceNameForDiag, keyspaceMeta, err := m.loadTxnSafePointKeyspace(ctx, keyspaceID, false)
 	if err != nil {
 		return AdvanceTxnSafePointResult{}, err
 	}
-	ctx := addKeyspaceNameToCtx(context.Background(), keyspaceNameForDiag)
+	ctx = addKeyspaceNameToCtx(ctx, keyspaceNameForDiag)
 	ctx = context.WithValue(ctx, barrierObservationKey{}, observation)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	return m.advanceTxnSafePointImpl(ctx, keyspaceID, target, now)
+	return m.advanceTxnSafePointImpl(ctx, keyspaceID, keyspaceMeta, target, now)
 }
 
-// advanceTxnSafePointImpl is the internal implementation of AdvanceTxnSafePoint, assuming keyspaceID has been checked
-// and the mutex has been acquired.
-func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID uint32, target uint64, now time.Time) (AdvanceTxnSafePointResult, error) {
+// advanceTxnSafePointImpl prepares external reports before acquiring the GC mutex, then advances the checked keyspace.
+// Local reports are read inside the transaction so queued requests use the latest local state.
+func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID uint32, keyspaceMeta txnSafePointKeyspace, target uint64, now time.Time) (AdvanceTxnSafePointResult, error) {
+	failpoint.InjectCall("txnSafePointKeyspaceLoaded")
+	generation := m.activeGeneration.Load()
+	if err := m.ensureMigratedTxnSafePoint(ctx, generation, keyspaceID); err != nil {
+		return AdvanceTxnSafePointResult{}, err
+	}
+	var externalMinStartTS *minStartTSInfo
+	groupID := keyspaceMeta.meta.GetConfig()[keyspace.MetaServiceGroupIDKey]
+	if keyspaceID != constant.NullKeyspaceID && groupID != "" {
+		var err error
+		externalMinStartTS, err = m.prepareExternalMinStartTSReport(ctx, keyspaceID, groupID)
+		if err != nil {
+			return AdvanceTxnSafePointResult{}, err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.migrationCutoff != 0 && m.activeGeneration.Load() != generation {
+		return AdvanceTxnSafePointResult{}, errs.ErrNotLeader
+	}
+
 	// Marks whether it's needed to provide the compatibility for old versions.
 	//
 	// In old versions, every time TiDB performs GC, it updates the service safe point of "gc_worker" new txn safe
@@ -471,6 +603,19 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 	)
 
 	err := m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+		if keyspaceMeta.meta != nil {
+			if err := wb.ExpectKeyspaceMetaRevision(keyspaceMeta.sourceID, keyspaceMeta.revision); err != nil {
+				return err
+			}
+		}
+		if externalMinStartTS != nil {
+			if err := wb.ExpectConfigRevision(externalMinStartTS.configRevision); err != nil {
+				return err
+			}
+			if err := wb.ExpectTxnSafePointRevision(keyspaceID, externalMinStartTS.scopeRevision); err != nil {
+				return err
+			}
+		}
 		var err1 error
 		oldTxnSafePoint, err1 = m.gcMetaStorage.LoadTxnSafePoint(keyspaceID)
 		if err1 != nil {
@@ -520,11 +665,17 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 		}
 
 		// Compatible with old TiDB nodes that use TiDBMinStartTS to block GC.
-		ownerKey, minStartTS, err1 := m.gcMetaStorage.CompatibleLoadTiDBMinStartTS(keyspaceID)
-		if err1 != nil {
-			return err1
+		var ownerKey string
+		var minStartTS uint64
+		if externalMinStartTS != nil {
+			ownerKey, minStartTS = externalMinStartTS.minStartTSOwner, externalMinStartTS.minStartTS
+		} else {
+			ownerKey, minStartTS, err1 = m.gcMetaStorage.CompatibleLoadTiDBMinStartTS(keyspaceID)
+			if err1 != nil {
+				return err1
+			}
+			failpoint.InjectCall("txnSafePointMinStartTSLoaded")
 		}
-
 		if minStartTS != 0 && len(ownerKey) != 0 && minStartTS < minBlocker {
 			// Note that txn safe point is defined inclusive: snapshots that exactly equals to the txn safe point are
 			// considered valid.
@@ -563,6 +714,7 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 				return err1
 			}
 		}
+		// Keep the Put for successful no-ops too: its revision invalidates older prepared reports.
 		return wb.SetTxnSafePoint(keyspaceID, newTxnSafePoint)
 	})
 	if err != nil {
@@ -625,6 +777,47 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 	return result, nil
 }
 
+// minStartTSInfo binds a pre-read min-start-ts report to its config and GC scope revisions.
+// Zero revisions guard missing persisted keys and remain part of the commit conditions.
+type minStartTSInfo struct {
+	scopeRevision   int64
+	configRevision  int64
+	minStartTSOwner string
+	minStartTS      uint64
+}
+
+// prepareExternalMinStartTSReport performs external report I/O without holding the GC mutex.
+// The scope revision and all GC writes use PD storage.
+func (m *GCStateManager) prepareExternalMinStartTSReport(ctx context.Context, keyspaceID uint32, groupID string) (*minStartTSInfo, error) {
+	revision, err := m.gcMetaStorage.LoadTxnSafePointRevision(ctx, keyspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if !config.IsValidMetaServiceGroupID(groupID) {
+		return nil, fmt.Errorf("invalid meta-service group ID %q", groupID)
+	}
+	if m.metaServiceGroupManager == nil {
+		return nil, fmt.Errorf("meta-service group manager unavailable for group %s", groupID)
+	}
+	client, configRevision, err := m.metaServiceGroupManager.GetEtcdClientWithConfigRevision(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	// This provider borrows the cached client and is used only for this read.
+	provider := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()
+	ownerKey, minStartTS, err := provider.CompatibleLoadTiDBMinStartTS(keyspaceID)
+	if err != nil {
+		return nil, err
+	}
+	failpoint.InjectCall("txnSafePointMinStartTSLoaded")
+	return &minStartTSInfo{
+		scopeRevision:   revision,
+		configRevision:  configRevision,
+		minStartTSOwner: ownerKey,
+		minStartTS:      minStartTS,
+	}, nil
+}
+
 func (*GCStateManager) logAdvancingTxnSafePoint(ctx context.Context, keyspaceID uint32, result AdvanceTxnSafePointResult, minBlocker uint64, downgradeCompatibleMode bool) {
 	keyspaceName := getKeyspaceNameFromCtx(ctx)
 	if result.NewTxnSafePoint != result.Target {
@@ -684,28 +877,36 @@ func (m *GCStateManager) SetGCBarrier(keyspaceID uint32, barrierID string, barri
 		return nil, errs.ErrInvalidArgument.GenWithStackByArgs("ttl", ttl)
 	}
 
-	keyspaceID, keyspaceNameForDiag, err := m.redirectKeyspace(keyspaceID, true)
+	ctx := context.Background()
+	keyspaceID, keyspaceNameForDiag, err := m.redirectKeyspace(ctx, keyspaceID, true)
 	if err != nil {
 		return nil, err
 	}
-	ctx := addKeyspaceNameToCtx(context.Background(), keyspaceNameForDiag)
+	if err := validateGCBarrierID(barrierID); err != nil {
+		return nil, err
+	}
+	ctx = addKeyspaceNameToCtx(ctx, keyspaceNameForDiag)
 
-	m.mu.Lock()
+	if err := m.lockForTxnSafePoint(ctx, keyspaceID, &m.mu); err != nil {
+		return nil, err
+	}
 	defer m.mu.Unlock()
 
 	return m.setGCBarrierImpl(ctx, keyspaceID, barrierID, barrierTS, ttl, now)
 }
 
-func (m *GCStateManager) setGCBarrierImpl(ctx context.Context, keyspaceID uint32, barrierID string, barrierTS uint64, ttl time.Duration, now time.Time) (*endpoint.GCBarrier, error) {
-	// The barrier ID (or service ID of the service safe points) is reserved for keeping backward compatibility.
+func validateGCBarrierID(barrierID string) error {
+	// Legacy service safe point APIs use gc_worker to advance the txn safe point.
 	if barrierID == keypath.GCWorkerServiceSafePointID {
-		return nil, errs.ErrReservedGCBarrierID.GenWithStackByArgs(barrierID)
+		return errs.ErrReservedGCBarrierID.GenWithStackByArgs(barrierID)
 	}
-	// Disallow empty barrierID
-	if len(barrierID) == 0 {
-		return nil, errs.ErrInvalidArgument.GenWithStackByArgs("barrierID", barrierID)
+	if barrierID == "" {
+		return errs.ErrInvalidArgument.GenWithStackByArgs("barrierID", barrierID)
 	}
+	return nil
+}
 
+func (m *GCStateManager) setGCBarrierImpl(ctx context.Context, keyspaceID uint32, barrierID string, barrierTS uint64, ttl time.Duration, now time.Time) (*endpoint.GCBarrier, error) {
 	var expirationTime *time.Time = nil
 	if ttl < time.Duration(math.MaxInt64) {
 		t := now.Add(ttl)
@@ -747,11 +948,15 @@ func (m *GCStateManager) setGCBarrierImpl(ctx context.Context, keyspaceID uint32
 // When this method is called on a keyspace without keyspace-level GC enabled, it will be equivalent to calling it on
 // the NullKeyspace.
 func (m *GCStateManager) DeleteGCBarrier(keyspaceID uint32, barrierID string) (*endpoint.GCBarrier, error) {
-	keyspaceID, keyspaceNameForDiag, err := m.redirectKeyspace(keyspaceID, true)
+	ctx := context.Background()
+	keyspaceID, keyspaceNameForDiag, err := m.redirectKeyspace(ctx, keyspaceID, true)
 	if err != nil {
 		return nil, err
 	}
-	ctx := addKeyspaceNameToCtx(context.Background(), keyspaceNameForDiag)
+	if err := validateGCBarrierID(barrierID); err != nil {
+		return nil, err
+	}
+	ctx = addKeyspaceNameToCtx(ctx, keyspaceNameForDiag)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -779,15 +984,6 @@ func (m *GCStateManager) ForceDeleteServiceGCSafePoint(serviceID string) error {
 }
 
 func (m *GCStateManager) deleteGCBarrierImpl(ctx context.Context, keyspaceID uint32, barrierID string) (*endpoint.GCBarrier, error) {
-	// The barrier ID (or service ID of the service safe points) is reserved for keeping backward compatibility.
-	if barrierID == keypath.GCWorkerServiceSafePointID {
-		return nil, errs.ErrReservedGCBarrierID.GenWithStackByArgs(barrierID)
-	}
-	// Disallow empty barrierID
-	if len(barrierID) == 0 {
-		return nil, errs.ErrInvalidArgument.GenWithStackByArgs("barrierID", barrierID)
-	}
-
 	var deletedBarrier *endpoint.GCBarrier
 	err := m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
 		var err1 error
@@ -825,15 +1021,16 @@ func (m *GCStateManager) getGCStateImpl(ctx context.Context, keyspaceID uint32, 
 	useCache := excludeGCBarriers
 	failpoint.Inject("getGCStateSkipCache", func() { useCache = false })
 	if generation := m.activeGeneration.Load(); useCache && generation != nil {
+		if err := ctx.Err(); err != nil {
+			return GCState{}, err
+		}
 		if cachedGCState, ok := m.gcStateCache.load(keyspaceID); ok && m.activeGeneration.Load() == generation {
 			failpoint.InjectCall("getGCStateCacheAccess", "hit")
 			gcStateCacheAccessHitCounter.Inc()
-			return GCState{
-				KeyspaceID:      keyspaceID,
-				IsKeyspaceLevel: keyspaceID != constant.NullKeyspaceID,
-				TxnSafePoint:    cachedGCState.TxnSafePoint,
-				GCSafePoint:     cachedGCState.GCSafePoint,
-			}, nil
+			if err := ctx.Err(); err != nil {
+				return GCState{}, err
+			}
+			return cachedGCState.asGCState(keyspaceID), nil
 		}
 	}
 
@@ -845,7 +1042,16 @@ func (m *GCStateManager) getGCStateImplSlow(ctx context.Context, keyspaceID uint
 	// not blocked while tests pin the request at the slow-path boundary.
 	failpoint.InjectCall("getGCStateBeforeSlowPath")
 
-	m.mu.RLock()
+	if err := ctx.Err(); err != nil {
+		return GCState{}, err
+	}
+	if generation := m.activeGeneration.Load(); excludeGCBarriers && generation != nil {
+		return m.loadGCState(ctx, generation, keyspaceID)
+	}
+	if err := m.lockForTxnSafePointRead(ctx, keyspaceID); err != nil {
+		return GCState{}, err
+	}
+	// Leadership may have started while this reader was waiting for the lock.
 	if generation := m.activeGeneration.Load(); excludeGCBarriers && generation != nil {
 		m.mu.RUnlock()
 		return m.loadGCState(ctx, generation, keyspaceID)
@@ -855,86 +1061,54 @@ func (m *GCStateManager) getGCStateImplSlow(ctx context.Context, keyspaceID uint
 	failpoint.InjectCall("getGCStateCacheAccess", "miss")
 	gcStateCacheAccessMissCounter.Inc()
 
-	var result GCState
-	err := m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
-		var err1 error
-		result, err1 = m.getGCStateInTransaction(keyspaceID, excludeGCBarriers, wb)
-		return err1
-	})
-	if err != nil {
-		return GCState{}, err
-	}
-
-	// Update cache on successfully load GC states from IO.
-	// Note that we don't update cache when excludeGCBarriers is set to false. The reason is that, when
-	// excludeGCBarrier is set and the code executes to here, it must be because that there was a cache miss; but if
-	// it's not set, as it won't go through the cache, here it's likely that the cache is actually valid, and updating
-	// it causes unnecessary overhead and locking.
-	if excludeGCBarriers {
-		m.gcStateCache.store(keyspaceID, gcStateCacheEntry{
-			TxnSafePoint: result.TxnSafePoint,
-			GCSafePoint:  result.GCSafePoint,
-		})
-	}
-
-	return result, nil
+	state, _, err := m.getGCStateSnapshotLocked(ctx, keyspaceID, !excludeGCBarriers, false)
+	return state, err
 }
 
-// getGCStateInTransaction gets all properties in GC states within a context of gcMetaStorage.RunInGCStateTransaction.
-// This read only and won't write anything to the GCStateWriteBatch. It still receives a write batch to ensure
-// it's running in a in-transaction context.
-// The parameter `keyspaceID` is expected to be either the NullKeyspaceID or the ID of a keyspace that has
-// keyspace-level GC enabled. Otherwise, the result would be undefined.
-func (m *GCStateManager) getGCStateInTransaction(keyspaceID uint32, excludeGCBarriers bool, _ *endpoint.GCStateWriteBatch) (GCState, error) {
-	result := GCState{
-		KeyspaceID: keyspaceID,
-	}
-	if keyspaceID != constant.NullKeyspaceID {
-		// Assuming the parameter `keyspaceID` is either the NullKeyspaceID or the ID of a keyspace that has
-		// keyspace-level GC enabled. So once the keyspaceID is not NullKeyspaceID, `IsKeyspaceLevel` must be true.
-		result.IsKeyspaceLevel = true
-	}
-
-	var err error
-	result.TxnSafePoint, err = m.gcMetaStorage.LoadTxnSafePoint(keyspaceID)
+// getGCStateSnapshotLocked reads the effective GC scope while the caller holds m.mu for reading.
+func (m *GCStateManager) getGCStateSnapshotLocked(ctx context.Context, keyspaceID uint32, includeLocal, includeGlobal bool) (GCState, []*endpoint.GlobalGCBarrier, error) {
+	snapshot, err := m.gcMetaStorage.LoadGCStateSnapshot(ctx, keyspaceID, includeLocal, includeGlobal)
 	if err != nil {
-		return GCState{}, err
+		return GCState{}, nil, err
+	}
+	if includeGlobal {
+		failpoint.InjectCall("getGCStateWithGlobalGCBarriersAfterRead")
 	}
 
-	result.GCSafePoint, err = m.gcMetaStorage.LoadGCSafePoint(keyspaceID)
-	if err != nil {
-		return GCState{}, err
-	}
-
-	if !excludeGCBarriers {
-		result.GCBarriers, err = m.gcMetaStorage.LoadAllGCBarriers(keyspaceID)
-		if err != nil {
-			return GCState{}, err
+	// A barrier snapshot can predate a write committed by the previous leader.
+	// Return it to this caller without publishing it to subsequent readers.
+	if !includeLocal && !includeGlobal {
+		if err := m.gcStateCache.storeWithContext(ctx, keyspaceID, gcStateCacheEntry{
+			TxnSafePoint: snapshot.TxnSafePoint,
+			GCSafePoint:  snapshot.GCSafePoint,
+		}); err != nil {
+			return GCState{}, nil, err
 		}
-
-		// Remove GC barrier whose barrierID is "gc_worker", which is only exists for providing compatibility with the old
-		// versions.
-		result.GCBarriers = slices.DeleteFunc(result.GCBarriers, func(b *endpoint.GCBarrier) bool {
-			return b.BarrierID == keypath.GCWorkerServiceSafePointID
-		})
+	} else if err := ctx.Err(); err != nil {
+		return GCState{}, nil, err
 	}
-
-	return result, nil
+	return GCState{
+		KeyspaceID:      keyspaceID,
+		IsKeyspaceLevel: keyspaceID != constant.NullKeyspaceID,
+		TxnSafePoint:    snapshot.TxnSafePoint,
+		GCSafePoint:     snapshot.GCSafePoint,
+		GCBarriers:      snapshot.GCBarriers,
+	}, snapshot.GlobalGCBarriers, nil
 }
 
 // GetGCState returns the GC state of the given keyspace.
 //
 // When this method is called on a keyspace without keyspace-level GC enabled, it will be equivalent to calling it on
 // the NullKeyspace.
-func (m *GCStateManager) GetGCState(keyspaceID uint32, excludeGCBarriers bool) (GCState, error) {
-	keyspaceID, keyspaceName, err := m.redirectKeyspace(keyspaceID, true)
+func (m *GCStateManager) GetGCState(ctx context.Context, keyspaceID uint32, excludeGCBarriers bool) (GCState, error) {
+	keyspaceID, keyspaceName, err := m.redirectKeyspace(ctx, keyspaceID, true)
 	if err != nil {
 		return GCState{}, err
 	}
 
-	gcState, err := m.getGCStateImpl(context.Background(), keyspaceID, excludeGCBarriers)
+	gcState, err := m.getGCStateImpl(ctx, keyspaceID, excludeGCBarriers)
 
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
 		log.Error("failed to get GC state", zap.Uint32("keyspace-id", keyspaceID),
 			zap.String("keyspace-name", keyspaceName), zap.Bool("exclude-gc-barriers", excludeGCBarriers), zap.Error(err))
 	}
@@ -943,134 +1117,149 @@ func (m *GCStateManager) GetGCState(keyspaceID uint32, excludeGCBarriers bool) (
 }
 
 // GetGCStateWithGlobalGCBarriers gets one keyspace's GC state and every global
-// GC barrier from one revision-validated storage transaction.
-func (m *GCStateManager) GetGCStateWithGlobalGCBarriers(keyspaceID uint32, excludeGCBarriers bool) (GCState, []*endpoint.GlobalGCBarrier, error) {
-	keyspaceID, keyspaceName, err := m.redirectKeyspace(keyspaceID, true)
+// GC barrier from one storage snapshot.
+func (m *GCStateManager) GetGCStateWithGlobalGCBarriers(ctx context.Context, keyspaceID uint32, excludeGCBarriers bool) (GCState, []*endpoint.GlobalGCBarrier, error) {
+	keyspaceID, keyspaceName, err := m.redirectKeyspace(ctx, keyspaceID, true)
 	if err != nil {
 		return GCState{}, nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return GCState{}, nil, err
+	}
 
-	m.mu.RLock()
+	if err := m.lockForTxnSafePointRead(ctx, keyspaceID); err != nil {
+		return GCState{}, nil, err
+	}
 	defer m.mu.RUnlock()
 
-	var (
-		state          GCState
-		globalBarriers []*endpoint.GlobalGCBarrier
-	)
-	err = m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
-		var err1 error
-		state, err1 = m.getGCStateInTransaction(keyspaceID, excludeGCBarriers, wb)
-		if err1 != nil {
-			return err1
-		}
-		globalBarriers, err1 = m.gcMetaStorage.LoadAllGlobalGCBarriers()
-		if err1 != nil {
-			return err1
-		}
-		failpoint.InjectCall("getGCStateWithGlobalGCBarriersAfterRead")
-		return nil
-	})
-	if err != nil {
+	state, globalBarriers, err := m.getGCStateSnapshotLocked(ctx, keyspaceID, !excludeGCBarriers, true)
+	if err != nil && ctx.Err() == nil {
 		log.Error("failed to get GC state with global GC barriers",
 			zap.Uint32("keyspace-id", keyspaceID),
 			zap.String("keyspace-name", keyspaceName),
 			zap.Bool("exclude-gc-barriers", excludeGCBarriers),
 			zap.Error(err))
-		return GCState{}, nil, err
 	}
-
-	if excludeGCBarriers {
-		m.gcStateCache.store(keyspaceID, gcStateCacheEntry{
-			TxnSafePoint: state.TxnSafePoint,
-			GCSafePoint:  state.GCSafePoint,
-		})
-	}
-	return state, globalBarriers, nil
+	return state, globalBarriers, err
 }
 
-// GetAllKeyspacesGCStates returns the GC state of all keyspaces.
-// Returns a map from keyspaceID to GCState. Keyspaces without keyspace-level GC enabled will not be included.
-// The result contains only the GC states of active keyspace. If a keyspace is in DISABLE/ARCHIVED/TOMBSTONE state,
-// it will be filtered out.
+// GetAllKeyspacesGCStates returns the NullKeyspace and all enabled keyspaces
+// in the active leadership generation. Unified keyspaces have no local state.
 //
-// Concurrent calls to this method might be internally merged, in which case the result will be shared. As a result,
-// the caller should NEVER change the content of the returned result and error. It's guaranteed that the returned result
-// must be fetched AFTER the beginning of the current invocation, and it never reuses the result of invocations that
-// started earlier than the current one.
+// Concurrent calls with the same options may share a read-only result. Each
+// call waits for a scan that starts after its invocation.
 func (m *GCStateManager) GetAllKeyspacesGCStates(ctx context.Context, excludeGCBarriers bool) (map[uint32]GCState, error) {
-	if !excludeGCBarriers {
-		return m.allKeyspacesGCStatesSingleFlight.Do(ctx, func(execCtx context.Context) (map[uint32]GCState, error) {
-			result := make(map[uint32]GCState)
-			err := m.iterateAllKeyspacesGCStates(execCtx, excludeGCBarriers,
-				func(_keyspaceID uint32) bool { return true },
-				func(gcState GCState) {
-					result[gcState.KeyspaceID] = gcState
-				},
-				nil)
-			failpoint.Inject("onGetAllKeyspacesGCStatesFinish", func() {})
-			return result, err
-		})
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	// If excludeGCBarriers is set, most required information should be available in the cache.
-	// Note that the invocation with and without `excludeGCBarriers` should go to different singleflights, otherwise
-	// invocation with different parameters may share their results incorrectly.
-	return m.allKeyspacesGCStatesExcludeGCBarriersSingleFlight.Do(ctx, func(execCtx context.Context) (map[uint32]GCState, error) {
-		gcStates := make(map[uint32]GCState)
-		if generation := m.activeGeneration.Load(); generation != nil {
-			gcStates = m.gcStateCache.cloneAllAsGCStates()
-			if m.activeGeneration.Load() != generation {
-				gcStates = make(map[uint32]GCState)
-			}
-		}
-
-		actualKeyspaces := make(map[uint32]struct{}, len(gcStates))
-
-		err := m.iterateAllKeyspacesGCStates(execCtx, excludeGCBarriers,
-			func(keyspaceID uint32) bool {
-				_, ok := gcStates[keyspaceID]
-				return !ok
-			},
-			func(gcState GCState) {
-				actualKeyspaces[gcState.KeyspaceID] = struct{}{}
-				gcStates[gcState.KeyspaceID] = gcState
-			},
-			func(meta *keyspacepb.KeyspaceMeta) {
-				keyspaceID := constant.NullKeyspaceID
-				if meta != nil {
-					keyspaceID = meta.GetId()
-				}
-				actualKeyspaces[keyspaceID] = struct{}{}
-			})
-
-		// Filter out invalid GC states that may be stale in the cache.
-		keyspacesToRemove := make([]uint32, 0)
-		for keyspaceID := range gcStates {
-			if _, ok := actualKeyspaces[keyspaceID]; !ok {
-				keyspacesToRemove = append(keyspacesToRemove, keyspaceID)
-			}
-		}
-		for _, keyspaceID := range keyspacesToRemove {
-			delete(gcStates, keyspaceID)
-			m.gcStateCache.remove(keyspaceID)
-		}
-
+	g := m.activeGeneration.Load()
+	if g == nil {
+		return nil, errs.ErrNotLeader
+	}
+	scan := g.scanWithBarriers
+	if excludeGCBarriers {
+		scan = g.scanWithoutBarriers
+	}
+	waitCtx, cancel := g.loadContext(ctx)
+	defer cancel()
+	states, err := scan.Do(waitCtx, func(execCtx context.Context) (map[uint32]GCState, error) {
+		// The last waiter or leadership loss cancels the shared scan.
+		scanCtx, cancelScan := g.loadContext(execCtx)
+		defer cancelScan()
+		result, err := m.scanGCStates(scanCtx, g, excludeGCBarriers)
 		failpoint.Inject("onGetAllKeyspacesGCStatesFinish", func() {})
-		return gcStates, err
+		return result, err
 	})
+	if err := m.checkGCScan(ctx, g); err != nil {
+		return nil, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	return states, nil
 }
 
-// iterateAllKeyspacesGCStates iterates GC states of all keyspaces, and calls the given callback on each of them.
-// `keyspacePred` will be used to filter keyspaces to be handled, including the null keyspace.
-// For unfiltered keyspaces, its GCState will be loaded and passed to `cb`; for keyspaces filtered by `keyspacePred`,
-// its keyspace meta (or nil for null keyspace) will be passed to `filteredKeyspaceCb`.
-// Keyspaces not in ENABLED state or keyspaces with keyspace-level GC disabled won't be used to call either callback.
+func (m *GCStateManager) checkGCScan(ctx context.Context, g *gcStateGeneration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.activeGeneration.Load() != g {
+		return errs.ErrNotLeader
+	}
+	return nil
+}
+
+func (m *GCStateManager) scanGCStates(ctx context.Context, g *gcStateGeneration, excludeGCBarriers bool) (map[uint32]GCState, error) {
+	if err := m.checkGCScan(ctx, g); err != nil {
+		return nil, err
+	}
+	if !excludeGCBarriers {
+		states := make(map[uint32]GCState)
+		err := m.iterateAllKeyspacesGCStates(ctx, g, false, nil, func(state GCState) {
+			states[state.KeyspaceID] = state
+		})
+		if err != nil {
+			return nil, err
+		}
+		return states, nil
+	}
+
+	states, err := m.gcStateCache.cloneAllAsGCStates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	active := make(map[uint32]struct{}, len(states))
+	err = m.iterateAllKeyspacesGCStates(ctx, g, true, func(id uint32) bool {
+		_, cached := states[id]
+		if cached {
+			active[id] = struct{}{}
+		}
+		return cached
+	}, func(state GCState) {
+		active[state.KeyspaceID] = struct{}{}
+		states[state.KeyspaceID] = state
+	})
+	if err != nil {
+		// An incomplete scan may not have reached an active keyspace yet.
+		return nil, err
+	}
+	for id := range states {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, ok := active[id]; ok {
+			continue
+		}
+		delete(states, id)
+		if err := m.evictInactiveGCState(ctx, g, id); err != nil {
+			return nil, err
+		}
+	}
+	return states, nil
+}
+
+func (m *GCStateManager) evictInactiveGCState(ctx context.Context, g *gcStateGeneration, id uint32) error {
+	failpoint.InjectCall("beforeGCStateScanEviction")
+	// Check ownership under the same shard lock used by clearAll so an old
+	// scan cannot remove an entry populated after the next leader's reset.
+	shard := m.gcStateCache.getShard(id)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if err := m.checkGCScan(ctx, g); err != nil {
+		return err
+	}
+	delete(shard.gcStateCache, id)
+	return nil
+}
+
+// iterateAllKeyspacesGCStates visits the NullKeyspace and enabled keyspaces.
+// skipCached may skip local reads. Unified metadata always replaces cached state.
 func (m *GCStateManager) iterateAllKeyspacesGCStates(
 	ctx context.Context,
+	g *gcStateGeneration,
 	excludeGCBarriers bool,
-	keyspacePred func(keyspaceID uint32) bool,
+	skipCached func(uint32) bool,
 	cb func(GCState),
-	filteredKeyspaceCb func(meta *keyspacepb.KeyspaceMeta),
 ) error {
 	failpoint.InjectCall("onGetAllKeyspacesGCStatesStart")
 	failpoint.Inject("iterateAllKeyspacesGCStatesError", func(val failpoint.Value) {
@@ -1080,73 +1269,81 @@ func (m *GCStateManager) iterateAllKeyspacesGCStates(
 		failpoint.Return(errors.New("mock iterate all keyspaces gc states error"))
 	})
 
-	keyspaceIterator := m.keyspaceManager.IterateKeyspaces()
-
-	if keyspacePred(constant.NullKeyspaceID) {
-		nullKeyspaceGCState, err := m.getGCStateImpl(ctx, constant.NullKeyspaceID, excludeGCBarriers)
+	visit := func(id uint32) error {
+		if skipCached != nil && skipCached(id) {
+			return nil
+		}
+		state, err := m.getGCStateForScan(ctx, g, id, excludeGCBarriers)
 		if err != nil {
 			return err
 		}
-		cb(nullKeyspaceGCState)
-	} else if filteredKeyspaceCb != nil {
-		filteredKeyspaceCb(nil)
+		cb(state)
+		return nil
 	}
-
+	if err := visit(constant.NullKeyspaceID); err != nil {
+		return err
+	}
+	it := m.keyspaceManager.IterateKeyspaces()
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		keyspaceMeta, ok, err := keyspaceIterator.Next()
-		if err != nil {
+		if err := m.checkGCScan(ctx, g); err != nil {
 			return err
 		}
-		if !ok {
-			break
-		}
-
-		if keyspaceMeta.State != keyspacepb.KeyspaceState_ENABLED {
-			continue
-		}
-
-		// Workaround: Check unified GC before checking `keyspacePred`. This breaks the semantics of
-		// the function, but it makes sure keyspaces that changed from keyspace-level GC to unified GC, the invalidated
-		// cached GC states (if any) are always overwritten by the unified GC ones.
-
-		if keyspaceMeta.Config[keyspace.GCManagementType] != keyspace.KeyspaceLevelGC {
-			gcState := GCState{
-				KeyspaceID:      keyspaceMeta.GetId(),
-				IsKeyspaceLevel: false,
-			}
-			cb(gcState)
-			continue
-		}
-
-		if !keyspacePred(keyspaceMeta.GetId()) {
-			if filteredKeyspaceCb != nil {
-				filteredKeyspaceCb(keyspaceMeta)
-			}
-			continue
-		}
-
-		gcState, err := m.getGCStateImpl(ctx, keyspaceMeta.GetId(), excludeGCBarriers)
-		if err != nil {
+		meta, ok, err := it.Next(ctx)
+		if err != nil || !ok {
 			return err
 		}
-		cb(gcState)
+		if meta.State != keyspacepb.KeyspaceState_ENABLED {
+			continue
+		}
+		if keyspace.EffectiveGCManagementType(meta.Config) != keyspace.KeyspaceLevelGC {
+			cb(GCState{KeyspaceID: meta.GetId()})
+			continue
+		}
+		if err := visit(meta.GetId()); err != nil {
+			return err
+		}
+	}
+}
+
+// A scan must never switch to a newer generation for a cache fill or migration.
+func (m *GCStateManager) getGCStateForScan(ctx context.Context, g *gcStateGeneration, id uint32, excludeGCBarriers bool) (GCState, error) {
+	if err := m.checkGCScan(ctx, g); err != nil {
+		return GCState{}, err
+	}
+	if excludeGCBarriers {
+		if cached, ok := m.gcStateCache.load(id); ok {
+			if err := m.checkGCScan(ctx, g); err != nil {
+				return GCState{}, err
+			}
+			failpoint.InjectCall("getGCStateCacheAccess", "hit")
+			gcStateCacheAccessHitCounter.Inc()
+			return cached.asGCState(id), nil
+		}
+		return m.loadGCState(ctx, g, id)
 	}
 
-	return nil
+	if err := m.ensureMigratedTxnSafePoint(ctx, g, id); err != nil {
+		return GCState{}, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := m.checkGCScan(ctx, g); err != nil {
+		return GCState{}, err
+	}
+	failpoint.InjectCall("getGCStateCacheAccess", "miss")
+	gcStateCacheAccessMissCounter.Inc()
+	state, _, err := m.getGCStateSnapshotLocked(ctx, id, true, false)
+	return state, err
 }
 
 // LoadAllGlobalGCBarriers returns global GC barriers.
-func (m *GCStateManager) LoadAllGlobalGCBarriers() ([]*endpoint.GlobalGCBarrier, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	return m.gcMetaStorage.LoadAllGlobalGCBarriers()
+func (m *GCStateManager) LoadAllGlobalGCBarriers(ctx context.Context) ([]*endpoint.GlobalGCBarrier, error) {
+	// A single prefix read gives a consistent snapshot without holding m.mu across storage I/O.
+	barriers, err := m.gcMetaStorage.LoadAllGlobalGCBarriersWithContext(ctx)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return barriers, err
 }
 
 // CompatibleUpdateServiceGCSafePoint updates the service safe point of the given serviceID. Service safe points are
@@ -1155,7 +1352,7 @@ func (m *GCStateManager) LoadAllGlobalGCBarriers() ([]*endpoint.GlobalGCBarrier,
 // and GC barriers. The behaviors are mapped as follows:
 //
 //   - The service safe point with service ID "gc_worker" is mapped to the txn safe point.
-//   - The service safe point with service ID "native_br" is mapped to global GC barrier.
+//   - The "native_br" service safe point is supported on keyspaces with independent GC.
 //   - The service safe point with other service IDs are mapped to GC barriers with barrier IDs equal to the given
 //     service IDs.
 //
@@ -1174,32 +1371,41 @@ func (m *GCStateManager) LoadAllGlobalGCBarriers() ([]*endpoint.GlobalGCBarrier,
 //     the minimal service safe point. Returns a simulated service safe point whose serviceID starts with
 //     "tidb_min_start_ts_" to simulate the minimal service safe point. It may actually be either a GC barrier or
 //     a *TiDB min start ts*.
-//  2. If the given serviceID is "native_br" and keyspaceID is NullKeyspaceID, it is mapped to global GC barriers.
-//     Otherwise if serviceID is "native_br" on other keyspaces, it internally calls SetGCBarrier or DeleteGCBarrier.
-//  3. If the given serviceID is anything else, it internally calls SetGCBarrier or DeleteGCBarrier, depending on
+//  2. If "native_br" resolves to NullKeyspace, the operation returns an error.
+//  3. For all other requests, it internally calls SetGCBarrier or DeleteGCBarrier, depending on
 //     whether the `ttl` is positive or not. As the txn safe point is always less or equal to any GC barriers, we
 //     simulate the case that the service safe point of "gc_worker" is the minimal one, and return a service safe point
 //     with the service ID equals to "gc_worker".
+//
+// Pass zero for now to use the PD host clock.
 func (m *GCStateManager) CompatibleUpdateServiceGCSafePoint(keyspaceID uint32, serviceID string, newServiceSafePoint uint64, ttl int64, now time.Time) (minServiceSafePoint *endpoint.ServiceSafePoint, updated bool, err error) {
 	observation := &barrierObservation{generation: m.barrierMetrics.generation()}
 	defer observation.logWarnings()
-	keyspaceID, keyspaceNameForDiag, err := m.redirectKeyspace(keyspaceID, true)
+	ctx := context.Background()
+	var keyspaceNameForDiag string
+	var keyspaceMeta txnSafePointKeyspace
+	if serviceID == keypath.GCWorkerServiceSafePointID {
+		keyspaceID, keyspaceNameForDiag, keyspaceMeta, err = m.loadTxnSafePointKeyspace(ctx, keyspaceID, true)
+	} else {
+		keyspaceID, keyspaceNameForDiag, err = m.redirectKeyspace(ctx, keyspaceID, true)
+	}
 	if err != nil {
 		return nil, false, err
 	}
-	ctx := addKeyspaceNameToCtx(context.Background(), keyspaceNameForDiag)
+	ctx = addKeyspaceNameToCtx(ctx, keyspaceNameForDiag)
 	ctx = context.WithValue(ctx, barrierObservationKey{}, observation)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	switch {
-	case serviceID == keypath.GCWorkerServiceSafePointID:
+	if serviceID == keypath.NativeBRServiceSafePointID && keyspaceID == constant.NullKeyspaceID {
+		return nil, false, errors.New("native_br cannot update a global GC barrier through UpdateServiceSafePointV2")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if serviceID == keypath.GCWorkerServiceSafePointID {
 		if ttl != math.MaxInt64 {
 			return nil, false, errors.New("TTL of gc_worker's service safe point must be infinity")
 		}
-
-		res, err := m.advanceTxnSafePointImpl(ctx, keyspaceID, newServiceSafePoint, now)
+		res, err := m.advanceTxnSafePointImpl(ctx, keyspaceID, keyspaceMeta, newServiceSafePoint, now)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1216,59 +1422,65 @@ func (m *GCStateManager) CompatibleUpdateServiceGCSafePoint(keyspaceID uint32, s
 				SafePoint: newServiceSafePoint,
 			}
 		}
-		updated = res.OldTxnSafePoint != res.NewTxnSafePoint
-	case serviceID == keypath.NativeBRServiceSafePointID && keyspaceID == constant.NullKeyspaceID:
-		if ttl > 0 {
-			_, err = m.setGlobalGCBarrierImpl(context.Background(), serviceID, newServiceSafePoint, typeutil.SaturatingStdDurationFromSeconds(ttl), now)
-		} else {
-			_, err = m.deleteGlobalGCBarrierImpl(context.Background(), serviceID)
-		}
-		if err != nil && !errors.Is(err, errs.ErrGlobalGCBarrierTSBehindTxnSafePoint) {
-			return nil, false, err
-		}
-		// The atomicity between setting/deleting GC barrier and loading the txn safe point is not guaranteed here.
-		// It doesn't matter much whether it's atomic, but it's important to ensure LoadTxnSafePoint happens *AFTER*
-		// setting/deleting global GC barrier.
-		var txnSafePoint uint64
-		err := m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
-			var err1 error
-			txnSafePoint, _, _, err1 = m.getMaxTxnSafePointAmongAllKeyspaces(wb)
-			return err1
-		})
-		if err != nil {
-			return nil, false, err
-		}
-		minServiceSafePoint = &endpoint.ServiceSafePoint{
-			ServiceID: keypath.GCWorkerServiceSafePointID,
-			ExpiredAt: math.MaxInt64,
-			SafePoint: txnSafePoint,
-		}
-		updated = ttl > 0 && txnSafePoint <= newServiceSafePoint
-	default:
-		if ttl > 0 {
-			_, err = m.setGCBarrierImpl(ctx, keyspaceID, serviceID, newServiceSafePoint, typeutil.SaturatingStdDurationFromSeconds(ttl), now)
-		} else {
-			_, err = m.deleteGCBarrierImpl(ctx, keyspaceID, serviceID)
-		}
-
-		if err != nil && !errors.Is(err, errs.ErrGCBarrierTSBehindTxnSafePoint) {
-			return nil, false, err
-		}
-		// The atomicity between setting/deleting GC barrier and loading the txn safe point is not guaranteed here.
-		// It doesn't matter much whether it's atomic, but it's important to ensure LoadTxnSafePoint happens *AFTER*
-		// setting/deleting GC barrier.
-		txnSafePoint, err := m.gcMetaStorage.LoadTxnSafePoint(keyspaceID)
-		if err != nil {
-			return nil, false, err
-		}
-		minServiceSafePoint = &endpoint.ServiceSafePoint{
-			ServiceID: keypath.GCWorkerServiceSafePointID,
-			ExpiredAt: math.MaxInt64,
-			SafePoint: txnSafePoint,
-		}
-		updated = ttl > 0 && txnSafePoint <= newServiceSafePoint
+		return minServiceSafePoint, res.OldTxnSafePoint != res.NewTxnSafePoint, nil
 	}
+	if err := validateGCBarrierID(serviceID); err != nil {
+		return nil, false, err
+	}
+	if keyspaceID == constant.NullKeyspaceID {
+		m.mu.Lock()
+	} else if err := m.lockForTxnSafePoint(ctx, keyspaceID, &m.mu); err != nil {
+		return nil, false, err
+	}
+	defer m.mu.Unlock()
+	if ttl > 0 {
+		_, err = m.setGCBarrierImpl(ctx, keyspaceID, serviceID, newServiceSafePoint, typeutil.SaturatingStdDurationFromSeconds(ttl), now)
+	} else {
+		_, err = m.deleteGCBarrierImpl(ctx, keyspaceID, serviceID)
+	}
+	if err != nil && !errors.Is(err, errs.ErrGCBarrierTSBehindTxnSafePoint) {
+		return nil, false, err
+	}
+	// The legacy response reports the txn safe point observed after setting or deleting the barrier.
+	txnSafePoint, err := m.gcMetaStorage.LoadTxnSafePoint(keyspaceID)
+	if err != nil {
+		return nil, false, err
+	}
+	minServiceSafePoint = &endpoint.ServiceSafePoint{
+		ServiceID: keypath.GCWorkerServiceSafePointID,
+		ExpiredAt: math.MaxInt64,
+		SafePoint: txnSafePoint,
+	}
+	updated = ttl > 0 && txnSafePoint <= newServiceSafePoint
 	return minServiceSafePoint, updated, nil
+}
+
+// UpdateServiceSafePointV1 handles the legacy UpdateServiceGCSafePoint RPC.
+// For "native_br", a positive TTL sets the global barrier and returns its stored timestamp.
+// If an explicit timestamp is too low, it returns the minimum accepted timestamp so the client can retry.
+// A non-positive TTL deletes the barrier and returns zero. Other services use the NullKeyspace GC scope.
+func (m *GCStateManager) UpdateServiceSafePointV1(ctx context.Context, serviceID string, ts uint64, ttl int64, now time.Time) (*endpoint.ServiceSafePoint, bool, error) {
+	if serviceID != keypath.NativeBRServiceSafePointID {
+		return m.CompatibleUpdateServiceGCSafePoint(constant.NullKeyspaceID, serviceID, ts, ttl, now)
+	}
+	minimum := &endpoint.ServiceSafePoint{ServiceID: keypath.GCWorkerServiceSafePointID, ExpiredAt: math.MaxInt64}
+	if ttl <= 0 {
+		if _, err := m.DeleteGlobalGCBarrier(ctx, serviceID); err != nil {
+			return nil, false, err
+		}
+		return minimum, false, nil
+	}
+	barrier, err := m.SetGlobalGCBarrier(ctx, serviceID, ts, typeutil.SaturatingStdDurationFromSeconds(ttl), now)
+	if err != nil {
+		rejection, ok := errors.AsType[*globalGCBarrierTSUnsafeError](err)
+		if !ok {
+			return nil, false, err
+		}
+		minimum.SafePoint = rejection.floor
+		return minimum, false, nil
+	}
+	minimum.SafePoint = barrier.BarrierTS
+	return minimum, true, nil
 }
 
 // AdvanceTxnSafePointResult represents the result of an invocation of GCStateManager.AdvanceTxnSafePoint.
@@ -1303,116 +1515,125 @@ type GCState struct {
 // Once a global GC barrier is set, it will block the txn safe point from being advanced over the barrierTS,
 // until the global GC barrier is expired (defined by ttl) or manually deleted (by calling DeleteGlobalGCBarrier).
 //
-// When this method is called on an existing global GC barrier, it updates the barrierTS and ttl of the existing global
-// GC barrier and the expiration time will become the current time plus the ttl.
-// This means that calling this method on an existing global GC barrier can extend its lifetime arbitrarily.
+// Updating an existing global GC barrier sets its barrierTS and refreshes its TTL.
 //
-// Passing non-positive value to ttl is not allowed. Passing `time.Duration(math.MaxInt64)` to ttl indicates that the
-// GC barrier should never expire. The ttl might be rounded up, and the actual ttl is guaranteed no less than the
-// specified duration.
+// The TTL must be positive. A TTL of time.Duration(math.MaxInt64) means the barrier never expires.
+// A finite TTL starts at the time PD uses to check existing barriers for expiration in the successful
+// admission attempt. PD adds the TTL to that time and rounds the expiration up to a whole second.
+// The TTL can elapse while PD reads the TSO windows or commits the barrier.
 //
 // The barrierID must be non-empty.
 //
-// The given barrierTS must be greater than or equal to the current txn safe point of all keyspaces,
-// otherwise an error will be returned.
+// A zero barrierTS selects the smallest active global barrier TS, including an active record with this ID.
+// With no active barriers, PD uses the greater of the persisted TSO window bound and the unified GC txn
+// safe point. An explicit barrierTS must meet the same threshold. A successful call returns the stored record.
 //
-// When this function executes successfully, its result is never nil.
+// Pass zero for now to sample the current time during each admission attempt. A supplied time is used as-is.
 func (m *GCStateManager) SetGlobalGCBarrier(ctx context.Context, barrierID string, barrierTS uint64, ttl time.Duration, now time.Time) (*endpoint.GlobalGCBarrier, error) {
 	if ttl <= 0 {
 		return nil, errs.ErrInvalidArgument.GenWithStackByArgs("ttl", ttl)
 	}
-	// Disallow empty barrierID
 	if len(barrierID) == 0 {
 		return nil, errs.ErrInvalidArgument.GenWithStackByArgs("barrierID", barrierID)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	failpoint.InjectCall("beforeSetGlobalGCBarrierLock")
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	return m.setGlobalGCBarrierImpl(ctx, barrierID, barrierTS, ttl, now)
-}
-
-// getMaxTxnSafePointAmongAllKeyspaces must be called inside a transaction,
-// The WriteBatch parameter in function signature is deliberate to the call safe, do not pass nil.
-func (m *GCStateManager) getMaxTxnSafePointAmongAllKeyspaces(_ *endpoint.GCStateWriteBatch) (maxTxnSafePoint uint64, keyspaceName string, keyspaceID uint32, err error) {
-	keyspaceIterator := m.keyspaceManager.IterateKeyspaces()
-	for {
-		keyspaceMeta, ok, err2 := keyspaceIterator.Next()
-		if err2 != nil {
-			err = err2
-			return
+	// A concurrent GC writer on another PD invalidates the entire admission decision.
+	const maxAttempts = 3
+	var err error
+	for range maxAttempts {
+		if err = ctx.Err(); err != nil {
+			return nil, err
 		}
-		if !ok {
+		var barrier *endpoint.GlobalGCBarrier
+		barrier, err = m.setGlobalGCBarrierImpl(ctx, barrierID, barrierTS, ttl, now)
+		if err == nil {
+			return barrier, nil
+		}
+		if !errors.Is(err, errs.ErrEtcdTxnConflict) {
 			break
 		}
-
-		if keyspaceMeta.State != keyspacepb.KeyspaceState_ENABLED {
-			continue
-		}
-		txnSafePoint, err2 := m.gcMetaStorage.LoadTxnSafePoint(keyspaceMeta.GetId())
-		if err2 != nil {
-			err = err2
-			return
-		}
-		if txnSafePoint > maxTxnSafePoint {
-			maxTxnSafePoint = txnSafePoint
-			keyspaceName = keyspaceMeta.Name
-			keyspaceID = keyspaceMeta.GetId()
-		}
 	}
-	// NOTE, allKeyspaces by LoadRangeKeyspace() do not contain the null keyspace!
-	txnSafePoint, err3 := m.gcMetaStorage.LoadTxnSafePoint(constant.NullKeyspaceID)
-	if err3 != nil {
-		err = err3
-		return
-	}
-	if txnSafePoint > maxTxnSafePoint {
-		maxTxnSafePoint = txnSafePoint
-		keyspaceName = ""
-		keyspaceID = constant.NullKeyspaceID
-	}
-	return
+	log.Error("failed to set global GC barrier", zap.String("barrier-id", barrierID), zap.Uint64("barrier-ts", barrierTS),
+		zap.Duration("ttl", ttl), zap.Error(err))
+	return nil, err
 }
 
-func (m *GCStateManager) setGlobalGCBarrierImpl(_ context.Context, barrierID string, barrierTS uint64, ttl time.Duration, now time.Time) (*endpoint.GlobalGCBarrier, error) {
-	var expirationTime *time.Time = nil
-	if ttl < time.Duration(math.MaxInt64) {
-		t := now.Add(ttl)
-		expirationTime = &t
-	}
-	newBarrier := endpoint.NewGlobalGCBarrier(barrierID, barrierTS, expirationTime)
+func (m *GCStateManager) setGlobalGCBarrierImpl(ctx context.Context, barrierID string, requestedTS uint64, ttl time.Duration, suppliedTime time.Time) (*endpoint.GlobalGCBarrier, error) {
+	var newBarrier *endpoint.GlobalGCBarrier
+	var rejectedFloor uint64
+	admissionTime := suppliedTime
 	err := m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
-		// Make sure global barrier ts is ahead of txn safe point of all keyspaces.
-		maxTxnSafePoint, keyspaceName, keyspaceID, err := m.getMaxTxnSafePointAmongAllKeyspaces(wb)
+		barriers, err := m.gcMetaStorage.LoadAllGlobalGCBarriers()
 		if err != nil {
 			return err
 		}
-		if barrierTS < maxTxnSafePoint {
-			if keyspaceID == constant.NullKeyspaceID {
-				return errs.ErrGlobalGCBarrierTSBehindTxnSafePoint.GenWithStackByArgs(barrierTS, maxTxnSafePoint, "<null_keyspace>")
-			}
-			return errs.ErrGlobalGCBarrierTSBehindTxnSafePoint.GenWithStackByArgs(barrierTS, maxTxnSafePoint, fmt.Sprintf("{ name: %q, id: %d }", keyspaceName, keyspaceID))
+		if admissionTime.IsZero() {
+			admissionTime = time.Now()
 		}
-		err1 := wb.SetGlobalGCBarrier(newBarrier)
-		return err1
+		var minimum *endpoint.GlobalGCBarrier
+		for _, barrier := range barriers {
+			if !barrier.IsExpired(admissionTime) && (minimum == nil || barrier.BarrierTS < minimum.BarrierTS) {
+				minimum = barrier
+			}
+		}
+		var floor uint64
+		if minimum != nil {
+			floor = minimum.BarrierTS
+		} else {
+			floor, err = m.gcMetaStorage.LoadGlobalGCBarrierTSFloor(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		selectedTS := requestedTS
+		if requestedTS == 0 {
+			selectedTS = floor
+		} else if requestedTS < floor {
+			// Validate the read-only transaction's revision before reporting this threshold.
+			rejectedFloor = floor
+			return nil
+		}
+		var expiresAt *time.Time
+		if ttl < time.Duration(math.MaxInt64) {
+			expiration := admissionTime.Add(ttl)
+			expiresAt = &expiration
+		}
+		newBarrier = endpoint.NewGlobalGCBarrier(barrierID, selectedTS, expiresAt)
+		return wb.SetGlobalGCBarrier(newBarrier)
 	})
 	if err != nil {
-		log.Error("failed to set global GC barrier",
-			zap.String("barrier-id", barrierID),
-			zap.Uint64("barrier-ts", barrierTS),
-			zap.Duration("ttl", ttl), zap.Error(err))
 		return nil, err
 	}
-	log.Info("global GC barrier set",
-		zap.String("barrier-id", barrierID),
-		zap.Uint64("barrier-ts", barrierTS),
-		zap.Duration("ttl", ttl),
-		zap.Stringer("new-gc-barrier", newBarrier))
-
-	m.barrierMetrics.updateMetrics(barrierMetricScope{global: true}, &endpoint.GCBarrier{BarrierID: newBarrier.BarrierID, BarrierTS: newBarrier.BarrierTS, ExpirationTime: newBarrier.ExpirationTime.Time}, now)
-
+	if rejectedFloor > 0 {
+		return nil, &globalGCBarrierTSUnsafeError{
+			error: errs.ErrGlobalGCBarrierTSUnsafe.GenWithStackByArgs(requestedTS, rejectedFloor),
+			floor: rejectedFloor,
+		}
+	}
+	log.Info("global GC barrier set", zap.String("barrier-id", barrierID), zap.Uint64("barrier-ts", newBarrier.BarrierTS),
+		zap.Duration("ttl", ttl), zap.Stringer("new-gc-barrier", newBarrier))
+	m.barrierMetrics.updateMetrics(barrierMetricScope{global: true}, &endpoint.GCBarrier{BarrierID: newBarrier.BarrierID, BarrierTS: newBarrier.BarrierTS, ExpirationTime: newBarrier.ExpirationTime.Time}, admissionTime)
 	return newBarrier, nil
 }
+
+// globalGCBarrierTSUnsafeError carries the committed admission floor for the legacy native_br response.
+type globalGCBarrierTSUnsafeError struct {
+	error
+	floor uint64
+}
+
+func (e *globalGCBarrierTSUnsafeError) Unwrap() error { return e.error }
 
 // DeleteGlobalGCBarrier deletes a global GC barrier by the given barrierID.
 // Returns the information of the deleted GC barrier, or nil if the barrier does not exist.

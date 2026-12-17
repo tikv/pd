@@ -19,8 +19,11 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/gogo/protobuf/proto"
+	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -39,7 +42,35 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Deadlock detection stays enabled; its timers must not cross synctest bubbles.
+	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
+func newTestRecoveryController(t *testing.T, storeCount uint64) *Controller {
+	t.Helper()
+	ctx := t.Context()
+	opts := mockconfig.NewTestOptions()
+	cluster := mockcluster.NewCluster(ctx, opts)
+	streams := hbstream.NewTestHeartbeatStreams(ctx, cluster, true)
+	t.Cleanup(streams.Close)
+	coordinator := schedule.NewCoordinator(ctx, cluster, streams)
+	t.Cleanup(coordinator.Stop)
+	coordinator.Run()
+	for _, store := range newTestStores(storeCount, "6.0.0") {
+		cluster.PutStore(store)
+	}
+	return NewController(cluster)
+}
+
+func newTestPeerReport(lastIndex uint64, region *metapb.Region) *pdpb.PeerReport {
+	return &pdpb.PeerReport{
+		RaftState: &raft_serverpb.RaftLocalState{
+			LastIndex: lastIndex,
+			HardState: &eraftpb.HardState{Term: 1, Commit: lastIndex},
+		},
+		RegionState: &raft_serverpb.RegionLocalState{Region: region},
+	}
 }
 
 func newStoreHeartbeat(storeID uint64, report *pdpb.StoreReport) *pdpb.StoreHeartbeatRequest {
@@ -413,16 +444,7 @@ func advanceUntilFinished(re *require.Assertions, recoveryController *Controller
 
 func TestFinished(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 3)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		2: {},
 		3: {},
@@ -430,14 +452,12 @@ func TestFinished(t *testing.T) {
 
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}},
+			}),
 		}},
 	}
 	re.Equal(CollectReport, recoveryController.GetStage())
@@ -492,16 +512,7 @@ func TestFinished(t *testing.T) {
 
 func TestFailed(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 3)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		2: {},
 		3: {},
@@ -509,14 +520,12 @@ func TestFailed(t *testing.T) {
 
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}},
+			}),
 		}},
 	}
 	re.Equal(CollectReport, recoveryController.GetStage())
@@ -584,16 +593,7 @@ func TestFailed(t *testing.T) {
 
 func TestForceLeaderFail(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(4, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 4)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		3: {},
 		4: {},
@@ -602,30 +602,26 @@ func TestForceLeaderFail(t *testing.T) {
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {
 			PeerReports: []*pdpb.PeerReport{
-				{
-					RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-					RegionState: &raft_serverpb.RegionLocalState{
-						Region: &metapb.Region{
-							Id:          1001,
-							StartKey:    []byte(""),
-							EndKey:      []byte("x"),
-							RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-							Peers: []*metapb.Peer{
-								{Id: 11, StoreId: 1}, {Id: 21, StoreId: 3}, {Id: 31, StoreId: 4}}}}},
+				newTestPeerReport(10, &metapb.Region{
+					Id:          1001,
+					StartKey:    []byte(""),
+					EndKey:      []byte("x"),
+					RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+					Peers: []*metapb.Peer{
+						{Id: 11, StoreId: 1}, {Id: 21, StoreId: 3}, {Id: 31, StoreId: 4}},
+				}),
 			},
 		},
 		2: {
 			PeerReports: []*pdpb.PeerReport{
-				{
-					RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-					RegionState: &raft_serverpb.RegionLocalState{
-						Region: &metapb.Region{
-							Id:          1002,
-							StartKey:    []byte("x"),
-							EndKey:      []byte(""),
-							RegionEpoch: &metapb.RegionEpoch{ConfVer: 10, Version: 1},
-							Peers: []*metapb.Peer{
-								{Id: 12, StoreId: 2}, {Id: 22, StoreId: 3}, {Id: 32, StoreId: 4}}}}},
+				newTestPeerReport(10, &metapb.Region{
+					Id:          1002,
+					StartKey:    []byte("x"),
+					EndKey:      []byte(""),
+					RegionEpoch: &metapb.RegionEpoch{ConfVer: 10, Version: 1},
+					Peers: []*metapb.Peer{
+						{Id: 12, StoreId: 2}, {Id: 22, StoreId: 3}, {Id: 32, StoreId: 4}},
+				}),
 			},
 		},
 	}
@@ -663,16 +659,7 @@ func TestForceLeaderFail(t *testing.T) {
 
 func TestAffectedTableID(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 3)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		2: {},
 		3: {},
@@ -681,15 +668,13 @@ func TestAffectedTableID(t *testing.T) {
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {
 			PeerReports: []*pdpb.PeerReport{
-				{
-					RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-					RegionState: &raft_serverpb.RegionLocalState{
-						Region: &metapb.Region{
-							Id:          1001,
-							StartKey:    codec.EncodeBytes(codec.GenerateTableKey(6)),
-							RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-							Peers: []*metapb.Peer{
-								{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}}}}},
+				newTestPeerReport(10, &metapb.Region{
+					Id:          1001,
+					StartKey:    codec.EncodeBytes(codec.GenerateTableKey(6)),
+					RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+					Peers: []*metapb.Peer{
+						{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}},
+				}),
 			},
 		},
 	}
@@ -703,16 +688,7 @@ func TestAffectedTableID(t *testing.T) {
 
 func TestForceLeaderForCommitMerge(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 3)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		2: {},
 		3: {},
@@ -721,16 +697,14 @@ func TestForceLeaderForCommitMerge(t *testing.T) {
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {
 			PeerReports: []*pdpb.PeerReport{
-				{
-					RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-					RegionState: &raft_serverpb.RegionLocalState{
-						Region: &metapb.Region{
-							Id:          1001,
-							StartKey:    []byte(""),
-							EndKey:      []byte("x"),
-							RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-							Peers: []*metapb.Peer{
-								{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}}}}},
+				newTestPeerReport(10, &metapb.Region{
+					Id:          1001,
+					StartKey:    []byte(""),
+					EndKey:      []byte("x"),
+					RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+					Peers: []*metapb.Peer{
+						{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}},
+				}),
 				{
 					RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
 					RegionState: &raft_serverpb.RegionLocalState{
@@ -778,28 +752,17 @@ func TestForceLeaderForCommitMerge(t *testing.T) {
 
 func TestAutoDetectMode(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(1, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 1)
 	re.NoError(recoveryController.RemoveFailedStores(nil, 60, true))
 
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}},
+			}),
 		}},
 	}
 
@@ -807,14 +770,12 @@ func TestAutoDetectMode(t *testing.T) {
 
 	expects := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner}},
+			}),
 		}},
 	}
 
@@ -830,28 +791,17 @@ func TestAutoDetectMode(t *testing.T) {
 // Failed learner replica store should be considered by auto-detect mode.
 func TestAutoDetectWithOneLearner(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(1, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 1)
 	re.NoError(recoveryController.RemoveFailedStores(nil, 60, true))
 
 	storeReport := pdpb.StoreReport{
 		PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner}},
+			}),
 		},
 	}
 	req := newStoreHeartbeat(1, &storeReport)
@@ -864,16 +814,7 @@ func TestAutoDetectWithOneLearner(t *testing.T) {
 
 func TestOneLearner(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 3)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		2: {},
 		3: {},
@@ -881,14 +822,12 @@ func TestOneLearner(t *testing.T) {
 
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1, Role: metapb.PeerRole_Learner}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1, Role: metapb.PeerRole_Learner}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}},
+			}),
 		}},
 	}
 
@@ -896,14 +835,12 @@ func TestOneLearner(t *testing.T) {
 
 	expects := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner}},
+			}),
 		}},
 	}
 
@@ -938,34 +875,30 @@ func TestTiflashLearnerPeer(t *testing.T) {
 
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1},
-							{Id: 12, StoreId: 3, Role: metapb.PeerRole_Learner},
-							{Id: 13, StoreId: 5},
-						}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("x"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1},
+					{Id: 12, StoreId: 3, Role: metapb.PeerRole_Learner},
+					{Id: 13, StoreId: 5},
+				},
+			}),
 		}},
 		2: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("x"),
-						EndKey:      []byte("z"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 3, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 21, StoreId: 2, Role: metapb.PeerRole_Learner},
-							{Id: 22, StoreId: 3, Role: metapb.PeerRole_Learner},
-							{Id: 23, StoreId: 4},
-						}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte("x"),
+				EndKey:      []byte("z"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 3, Version: 6},
+				Peers: []*metapb.Peer{
+					{Id: 21, StoreId: 2, Role: metapb.PeerRole_Learner},
+					{Id: 22, StoreId: 3, Role: metapb.PeerRole_Learner},
+					{Id: 23, StoreId: 4},
+				},
+			}),
 		}},
 		3: {PeerReports: []*pdpb.PeerReport{
 			{
@@ -981,32 +914,28 @@ func TestTiflashLearnerPeer(t *testing.T) {
 							{Id: 12, StoreId: 3, Role: metapb.PeerRole_Learner},
 							{Id: 13, StoreId: 5},
 						}}}},
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("x"),
-						EndKey:      []byte("z"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 3, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 21, StoreId: 2, Role: metapb.PeerRole_Learner},
-							{Id: 22, StoreId: 3, Role: metapb.PeerRole_Learner},
-							{Id: 23, StoreId: 4},
-						}}}},
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1003,
-						StartKey:    []byte("z"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 31, StoreId: 3, Role: metapb.PeerRole_Learner},
-							{Id: 32, StoreId: 4},
-							{Id: 33, StoreId: 5},
-						}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte("x"),
+				EndKey:      []byte("z"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 3, Version: 6},
+				Peers: []*metapb.Peer{
+					{Id: 21, StoreId: 2, Role: metapb.PeerRole_Learner},
+					{Id: 22, StoreId: 3, Role: metapb.PeerRole_Learner},
+					{Id: 23, StoreId: 4},
+				},
+			}),
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1003,
+				StartKey:    []byte("z"),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 31, StoreId: 3, Role: metapb.PeerRole_Learner},
+					{Id: 32, StoreId: 4},
+					{Id: 33, StoreId: 5},
+				},
+			}),
 		}},
 	}
 
@@ -1014,48 +943,42 @@ func TestTiflashLearnerPeer(t *testing.T) {
 
 	expects := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1},
-							{Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner},
-						}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("x"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1},
+					{Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner},
+				},
+			}),
 		}},
 		2: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("x"),
-						EndKey:      []byte("z"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 21, StoreId: 2, Role: metapb.PeerRole_Voter},
-							{Id: 22, StoreId: 3, Role: metapb.PeerRole_Learner},
-							{Id: 23, StoreId: 4, Role: metapb.PeerRole_Learner},
-						}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte("x"),
+				EndKey:      []byte("z"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
+				Peers: []*metapb.Peer{
+					{Id: 21, StoreId: 2, Role: metapb.PeerRole_Voter},
+					{Id: 22, StoreId: 3, Role: metapb.PeerRole_Learner},
+					{Id: 23, StoreId: 4, Role: metapb.PeerRole_Learner},
+				},
+			}),
 		}},
 		3: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("x"),
-						EndKey:      []byte("z"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 21, StoreId: 2, Role: metapb.PeerRole_Voter},
-							{Id: 22, StoreId: 3, Role: metapb.PeerRole_Learner},
-							{Id: 23, StoreId: 4, Role: metapb.PeerRole_Learner},
-						}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte("x"),
+				EndKey:      []byte("z"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
+				Peers: []*metapb.Peer{
+					{Id: 21, StoreId: 2, Role: metapb.PeerRole_Voter},
+					{Id: 22, StoreId: 3, Role: metapb.PeerRole_Learner},
+					{Id: 23, StoreId: 4, Role: metapb.PeerRole_Learner},
+				},
+			}),
 		}},
 	}
 
@@ -1091,16 +1014,7 @@ func TestTiflashLearnerPeer(t *testing.T) {
 
 func TestUninitializedPeer(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 3)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		2: {},
 		3: {},
@@ -1122,16 +1036,14 @@ func TestUninitializedPeer(t *testing.T) {
 
 	expects := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1,
-						StartKey:    []byte(""),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-						Peers: []*metapb.Peer{
-							{Id: 2, StoreId: 1}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1,
+				StartKey:    []byte(""),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers: []*metapb.Peer{
+					{Id: 2, StoreId: 1}},
+			}),
 		}},
 	}
 
@@ -1146,16 +1058,7 @@ func TestUninitializedPeer(t *testing.T) {
 
 func TestJointState(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(5, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 5)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		4: {},
 		5: {},
@@ -1163,170 +1066,70 @@ func TestJointState(t *testing.T) {
 
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-							{Id: 12, StoreId: 4, Role: metapb.PeerRole_DemotingVoter},
-							{Id: 13, StoreId: 5, Role: metapb.PeerRole_DemotingVoter},
-							{Id: 14, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
-							{Id: 15, StoreId: 3, Role: metapb.PeerRole_IncomingVoter},
-						}}}},
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("x"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 3, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 21, StoreId: 1, Role: metapb.PeerRole_DemotingVoter},
-							{Id: 22, StoreId: 4},
-							{Id: 23, StoreId: 5},
-							{Id: 24, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
-						}}}},
-		}},
-		2: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-							{Id: 12, StoreId: 4, Role: metapb.PeerRole_DemotingVoter},
-							{Id: 13, StoreId: 5, Role: metapb.PeerRole_DemotingVoter},
-							{Id: 14, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
-							{Id: 15, StoreId: 3, Role: metapb.PeerRole_IncomingVoter},
-						}}}},
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("x"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 3, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 21, StoreId: 1, Role: metapb.PeerRole_DemotingVoter},
-							{Id: 22, StoreId: 4},
-							{Id: 23, StoreId: 5},
-							{Id: 24, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
-						}}}},
-		}},
-		3: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-							{Id: 12, StoreId: 4, Role: metapb.PeerRole_DemotingVoter},
-							{Id: 13, StoreId: 5, Role: metapb.PeerRole_DemotingVoter},
-							{Id: 14, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
-							{Id: 15, StoreId: 3, Role: metapb.PeerRole_IncomingVoter},
-						}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("x"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
+					{Id: 12, StoreId: 4, Role: metapb.PeerRole_DemotingVoter},
+					{Id: 13, StoreId: 5, Role: metapb.PeerRole_DemotingVoter},
+					{Id: 14, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
+					{Id: 15, StoreId: 3, Role: metapb.PeerRole_IncomingVoter},
+				},
+			}),
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte("x"),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 3, Version: 6},
+				Peers: []*metapb.Peer{
+					{Id: 21, StoreId: 1, Role: metapb.PeerRole_DemotingVoter},
+					{Id: 22, StoreId: 4},
+					{Id: 23, StoreId: 5},
+					{Id: 24, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
+				},
+			}),
 		}},
 	}
 
+	reports[2] = proto.Clone(reports[1]).(*pdpb.StoreReport)
+	reports[3] = &pdpb.StoreReport{PeerReports: []*pdpb.PeerReport{proto.Clone(reports[1].PeerReports[0]).(*pdpb.PeerReport)}}
 	advanceUntilFinished(re, recoveryController, reports)
 
 	expects := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-							{Id: 12, StoreId: 4, Role: metapb.PeerRole_Learner},
-							{Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner},
-							{Id: 14, StoreId: 2, Role: metapb.PeerRole_Voter},
-							{Id: 15, StoreId: 3, Role: metapb.PeerRole_Voter},
-						}}}},
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("x"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 21, StoreId: 1, Role: metapb.PeerRole_Learner},
-							{Id: 22, StoreId: 4, Role: metapb.PeerRole_Learner},
-							{Id: 23, StoreId: 5, Role: metapb.PeerRole_Learner},
-							{Id: 24, StoreId: 2, Role: metapb.PeerRole_Voter},
-						}}}},
-		}},
-		2: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-							{Id: 12, StoreId: 4, Role: metapb.PeerRole_Learner},
-							{Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner},
-							{Id: 14, StoreId: 2, Role: metapb.PeerRole_Voter},
-							{Id: 15, StoreId: 3, Role: metapb.PeerRole_Voter},
-						}}}},
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("x"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 21, StoreId: 1, Role: metapb.PeerRole_Learner},
-							{Id: 22, StoreId: 4, Role: metapb.PeerRole_Learner},
-							{Id: 23, StoreId: 5, Role: metapb.PeerRole_Learner},
-							{Id: 24, StoreId: 2, Role: metapb.PeerRole_Voter},
-						}}}},
-		}},
-		3: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-							{Id: 12, StoreId: 4, Role: metapb.PeerRole_Learner},
-							{Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner},
-							{Id: 14, StoreId: 2, Role: metapb.PeerRole_Voter},
-							{Id: 15, StoreId: 3, Role: metapb.PeerRole_Voter},
-						}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("x"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
+					{Id: 12, StoreId: 4, Role: metapb.PeerRole_Learner},
+					{Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner},
+					{Id: 14, StoreId: 2, Role: metapb.PeerRole_Voter},
+					{Id: 15, StoreId: 3, Role: metapb.PeerRole_Voter},
+				},
+			}),
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte("x"),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
+				Peers: []*metapb.Peer{
+					{Id: 21, StoreId: 1, Role: metapb.PeerRole_Learner},
+					{Id: 22, StoreId: 4, Role: metapb.PeerRole_Learner},
+					{Id: 23, StoreId: 5, Role: metapb.PeerRole_Learner},
+					{Id: 24, StoreId: 2, Role: metapb.PeerRole_Voter},
+				},
+			}),
 		}},
 	}
 
+	expects[2] = proto.Clone(expects[1]).(*pdpb.StoreReport)
+	expects[3] = &pdpb.StoreReport{PeerReports: []*pdpb.PeerReport{proto.Clone(expects[1].PeerReports[0]).(*pdpb.PeerReport)}}
 	for storeID, report := range reports {
 		if result, ok := expects[storeID]; ok {
 			re.Equal(result.PeerReports, report.PeerReports)
@@ -1337,70 +1140,47 @@ func TestJointState(t *testing.T) {
 }
 
 func TestExecutionTimeout(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		recoveryController := newTestRecoveryController(t, 3)
+		re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
+			2: {},
+			3: {},
+		}, 1, false))
 
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
-	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
-		2: {},
-		3: {},
-	}, 1, false))
+		synctest.Sleep(time.Second + time.Nanosecond)
+		req := newStoreHeartbeat(1, nil)
+		resp := &pdpb.StoreHeartbeatResponse{}
+		recoveryController.HandleStoreHeartbeat(req, resp)
+		re.Equal(ExitForceLeader, recoveryController.GetStage())
+		req.StoreReport = &pdpb.StoreReport{Step: recoveryController.step}
+		recoveryController.HandleStoreHeartbeat(req, resp)
+		re.Equal(Failed, recoveryController.GetStage())
 
-	time.Sleep(time.Second)
-	req := newStoreHeartbeat(1, nil)
-	resp := &pdpb.StoreHeartbeatResponse{}
-	recoveryController.HandleStoreHeartbeat(req, resp)
-	re.Equal(ExitForceLeader, recoveryController.GetStage())
-	req.StoreReport = &pdpb.StoreReport{Step: recoveryController.step}
-	recoveryController.HandleStoreHeartbeat(req, resp)
-	re.Equal(Failed, recoveryController.GetStage())
-
-	output := recoveryController.Show()
-	re.Len(output, 3)
-	re.Contains(output[1].Details[0], "triggered by error: Exceeds timeout")
+		output := recoveryController.Show()
+		re.Len(output, 3)
+		re.Contains(output[1].Details[0], "triggered by error: Exceeds timeout")
+	})
 }
 
 func TestNoHeartbeatTimeout(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		recoveryController := newTestRecoveryController(t, 3)
+		re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
+			2: {},
+			3: {},
+		}, 1, false))
 
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
-	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
-		2: {},
-		3: {},
-	}, 1, false))
-
-	time.Sleep(time.Second)
-	recoveryController.Show()
-	re.Equal(ExitForceLeader, recoveryController.GetStage())
+		synctest.Sleep(time.Second + time.Nanosecond)
+		recoveryController.Show()
+		re.Equal(ExitForceLeader, recoveryController.GetStage())
+	})
 }
 
 func TestExitForceLeader(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 3)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		2: {},
 		3: {},
@@ -1445,14 +1225,12 @@ func TestExitForceLeader(t *testing.T) {
 	expects := map[uint64]*pdpb.StoreReport{
 		1: {
 			PeerReports: []*pdpb.PeerReport{
-				{
-					RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-					RegionState: &raft_serverpb.RegionLocalState{
-						Region: &metapb.Region{
-							Id:          1001,
-							RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-							Peers: []*metapb.Peer{
-								{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 31, StoreId: 3, Role: metapb.PeerRole_Learner}}}}},
+				newTestPeerReport(10, &metapb.Region{
+					Id:          1001,
+					RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+					Peers: []*metapb.Peer{
+						{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 31, StoreId: 3, Role: metapb.PeerRole_Learner}},
+				}),
 			},
 		},
 	}
@@ -1468,16 +1246,7 @@ func TestExitForceLeader(t *testing.T) {
 
 func TestStep(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 3)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		2: {},
 		3: {},
@@ -1486,14 +1255,12 @@ func TestStep(t *testing.T) {
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {
 			PeerReports: []*pdpb.PeerReport{
-				{
-					RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-					RegionState: &raft_serverpb.RegionLocalState{
-						Region: &metapb.Region{
-							Id:          1001,
-							RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-							Peers: []*metapb.Peer{
-								{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}}}}},
+				newTestPeerReport(10, &metapb.Region{
+					Id:          1001,
+					RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+					Peers: []*metapb.Peer{
+						{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}},
+				}),
 			},
 		},
 	}
@@ -1522,16 +1289,7 @@ func TestStep(t *testing.T) {
 
 func TestOnHealthyRegions(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(5, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 5)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		4: {},
 		5: {},
@@ -1539,34 +1297,28 @@ func TestOnHealthyRegions(t *testing.T) {
 
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}},
+			}),
 		}},
 		2: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}},
+			}),
 		}},
 		3: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}},
+			}),
 		}},
 	}
 	re.Equal(CollectReport, recoveryController.GetStage())
@@ -1597,43 +1349,27 @@ func TestOnHealthyRegions(t *testing.T) {
 
 func TestCreateEmptyRegion(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 3)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		2: {},
 		3: {},
 	}, 60, false))
 
+	firstRegion := &metapb.Region{
+		Id:          1001,
+		StartKey:    []byte("a"),
+		EndKey:      []byte("b"),
+		RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+		Peers:       []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}},
+	}
+	secondRegion := proto.Clone(firstRegion).(*metapb.Region)
+	secondRegion.Id = 1002
+	secondRegion.StartKey = []byte("e")
+	secondRegion.EndKey = []byte("")
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte("a"),
-						EndKey:      []byte("b"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}}}},
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("e"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}}}},
+			newTestPeerReport(10, firstRegion),
+			newTestPeerReport(10, secondRegion),
 		}},
 	}
 
@@ -1641,44 +1377,36 @@ func TestCreateEmptyRegion(t *testing.T) {
 
 	expects := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte("a"),
-						EndKey:      []byte("b"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner}}}}},
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("e"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner}}}}},
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1,
-						StartKey:    []byte(""),
-						EndKey:      []byte("a"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-						Peers:       []*metapb.Peer{{Id: 2, StoreId: 1}}}}},
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          3,
-						StartKey:    []byte("b"),
-						EndKey:      []byte("e"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-						Peers:       []*metapb.Peer{{Id: 4, StoreId: 1}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte("a"),
+				EndKey:      []byte("b"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner}},
+			}),
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte("e"),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner}},
+			}),
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1,
+				StartKey:    []byte(""),
+				EndKey:      []byte("a"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers:       []*metapb.Peer{{Id: 2, StoreId: 1}},
+			}),
+			newTestPeerReport(10, &metapb.Region{
+				Id:          3,
+				StartKey:    []byte("b"),
+				EndKey:      []byte("e"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers:       []*metapb.Peer{{Id: 4, StoreId: 1}},
+			}),
 		}},
 	}
 
@@ -1705,16 +1433,7 @@ func TestCreateEmptyRegion(t *testing.T) {
 
 func TestRangeOverlap1(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(5, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 5)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		4: {},
 		5: {},
@@ -1722,40 +1441,34 @@ func TestRangeOverlap1(t *testing.T) {
 
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 4}, {Id: 13, StoreId: 5}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("x"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 4}, {Id: 13, StoreId: 5}},
+			}),
 		}, Step: recoveryController.step},
 		2: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte(""),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 5, Version: 8},
-						Peers: []*metapb.Peer{
-							{Id: 21, StoreId: 2}, {Id: 22, StoreId: 4}, {Id: 23, StoreId: 5}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte(""),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 5, Version: 8},
+				Peers: []*metapb.Peer{
+					{Id: 21, StoreId: 2}, {Id: 22, StoreId: 4}, {Id: 23, StoreId: 5}},
+			}),
 		}, Step: recoveryController.step},
 		3: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1003,
-						StartKey:    []byte("x"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 31, StoreId: 3}, {Id: 32, StoreId: 4}, {Id: 33, StoreId: 5}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1003,
+				StartKey:    []byte("x"),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
+				Peers: []*metapb.Peer{
+					{Id: 31, StoreId: 3}, {Id: 32, StoreId: 4}, {Id: 33, StoreId: 5}},
+			}),
 		}, Step: recoveryController.step},
 	}
 
@@ -1763,28 +1476,24 @@ func TestRangeOverlap1(t *testing.T) {
 
 	expects := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 4, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("x"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 4, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner}},
+			}),
 		}},
 		3: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1003,
-						StartKey:    []byte("x"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 5, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 31, StoreId: 3}, {Id: 32, StoreId: 4, Role: metapb.PeerRole_Learner}, {Id: 33, StoreId: 5, Role: metapb.PeerRole_Learner}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1003,
+				StartKey:    []byte("x"),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 5, Version: 6},
+				Peers: []*metapb.Peer{
+					{Id: 31, StoreId: 3}, {Id: 32, StoreId: 4, Role: metapb.PeerRole_Learner}, {Id: 33, StoreId: 5, Role: metapb.PeerRole_Learner}},
+			}),
 		}},
 	}
 
@@ -1799,16 +1508,7 @@ func TestRangeOverlap1(t *testing.T) {
 
 func TestRangeOverlap2(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(5, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 5)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		4: {},
 		5: {},
@@ -1816,40 +1516,34 @@ func TestRangeOverlap2(t *testing.T) {
 
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 4}, {Id: 13, StoreId: 5}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("x"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 4}, {Id: 13, StoreId: 5}},
+			}),
 		}},
 		2: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte(""),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 5, Version: 8},
-						Peers: []*metapb.Peer{
-							{Id: 24, StoreId: 1}, {Id: 22, StoreId: 4}, {Id: 23, StoreId: 5}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte(""),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 5, Version: 8},
+				Peers: []*metapb.Peer{
+					{Id: 24, StoreId: 1}, {Id: 22, StoreId: 4}, {Id: 23, StoreId: 5}},
+			}),
 		}},
 		3: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("x"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
-						Peers: []*metapb.Peer{
-							{Id: 21, StoreId: 1}, {Id: 22, StoreId: 4}, {Id: 23, StoreId: 5}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte("x"),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 4, Version: 6},
+				Peers: []*metapb.Peer{
+					{Id: 21, StoreId: 1}, {Id: 22, StoreId: 4}, {Id: 23, StoreId: 5}},
+			}),
 		}},
 	}
 
@@ -1857,27 +1551,23 @@ func TestRangeOverlap2(t *testing.T) {
 
 	expects := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 12, StoreId: 4, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("x"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 8, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 12, StoreId: 4, Role: metapb.PeerRole_Learner}, {Id: 13, StoreId: 5, Role: metapb.PeerRole_Learner}},
+			}),
 			// newly created empty region
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1,
-						StartKey:    []byte("x"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-						Peers: []*metapb.Peer{
-							{Id: 2, StoreId: 1}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1,
+				StartKey:    []byte("x"),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers: []*metapb.Peer{
+					{Id: 2, StoreId: 1}},
+			}),
 		}},
 	}
 
@@ -1932,16 +1622,7 @@ func TestRemoveFailedStores(t *testing.T) {
 
 func TestAbortFailedStoresRemoval(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(2, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 2)
 	re.Error(recoveryController.AbortFailedStoresRemoval())
 
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
@@ -1968,16 +1649,7 @@ func TestAbortFailedStoresRemoval(t *testing.T) {
 
 func TestUnsafeRecoveryStepIsUniqueAcrossRuns(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(1, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 1)
 	re.NoError(recoveryController.RemoveFailedStores(nil, 60, true))
 	oldStep := recoveryController.step
 	recoveryController.changeStage(ExitForceLeader)
@@ -2020,16 +1692,7 @@ func TestRunning(t *testing.T) {
 
 func TestEpochComparison(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
+	recoveryController := newTestRecoveryController(t, 3)
 	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
 		2: {},
 		3: {},
@@ -2037,54 +1700,46 @@ func TestEpochComparison(t *testing.T) {
 
 	reports := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("b"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 10, Version: 1},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("b"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 10, Version: 1},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1}, {Id: 21, StoreId: 2}, {Id: 31, StoreId: 3}},
+			}),
 
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("a"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 12, StoreId: 1}, {Id: 22, StoreId: 2}, {Id: 32, StoreId: 3}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte("a"),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 12, StoreId: 1}, {Id: 22, StoreId: 2}, {Id: 32, StoreId: 3}},
+			}),
 		}},
 	}
 
 	advanceUntilFinished(re, recoveryController, reports)
 	expects := map[uint64]*pdpb.StoreReport{
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1002,
-						StartKey:    []byte("a"),
-						EndKey:      []byte(""),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 2, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 12, StoreId: 1}, {Id: 22, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 32, StoreId: 3, Role: metapb.PeerRole_Learner}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1002,
+				StartKey:    []byte("a"),
+				EndKey:      []byte(""),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 2, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 12, StoreId: 1}, {Id: 22, StoreId: 2, Role: metapb.PeerRole_Learner}, {Id: 32, StoreId: 3, Role: metapb.PeerRole_Learner}},
+			}),
 
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1,
-						StartKey:    []byte(""),
-						EndKey:      []byte("a"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-						Peers: []*metapb.Peer{
-							{Id: 2, StoreId: 1}}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1,
+				StartKey:    []byte(""),
+				EndKey:      []byte("a"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				Peers: []*metapb.Peer{
+					{Id: 2, StoreId: 1}},
+			}),
 		}},
 	}
 	for storeID, report := range reports {
@@ -2143,37 +1798,33 @@ func TestTiFlashOrphanedPeerDemote(t *testing.T) {
 	reports := map[uint64]*pdpb.StoreReport{
 		// Store 1: voter with older data than TiFlash learner (last index 10) - only live voter
 		1: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 10, HardState: &eraftpb.HardState{Term: 1, Commit: 10}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-							{Id: 12, StoreId: 2, Role: metapb.PeerRole_Voter},
-							{Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner},
-							{Id: 14, StoreId: 4, Role: metapb.PeerRole_Voter},
-						}}}},
+			newTestPeerReport(10, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("x"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
+					{Id: 12, StoreId: 2, Role: metapb.PeerRole_Voter},
+					{Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner},
+					{Id: 14, StoreId: 4, Role: metapb.PeerRole_Voter},
+				},
+			}),
 		}},
 		// Store 3: TiFlash learner with newer data (last index 12)
 		3: {PeerReports: []*pdpb.PeerReport{
-			{
-				RaftState: &raft_serverpb.RaftLocalState{LastIndex: 12, HardState: &eraftpb.HardState{Term: 1, Commit: 12}},
-				RegionState: &raft_serverpb.RegionLocalState{
-					Region: &metapb.Region{
-						Id:          1001,
-						StartKey:    []byte(""),
-						EndKey:      []byte("x"),
-						RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
-						Peers: []*metapb.Peer{
-							{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-							{Id: 12, StoreId: 2, Role: metapb.PeerRole_Voter},
-							{Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner},
-							{Id: 14, StoreId: 4, Role: metapb.PeerRole_Voter},
-						}}}},
+			newTestPeerReport(12, &metapb.Region{
+				Id:          1001,
+				StartKey:    []byte(""),
+				EndKey:      []byte("x"),
+				RegionEpoch: &metapb.RegionEpoch{ConfVer: 7, Version: 10},
+				Peers: []*metapb.Peer{
+					{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
+					{Id: 12, StoreId: 2, Role: metapb.PeerRole_Voter},
+					{Id: 13, StoreId: 3, Role: metapb.PeerRole_Learner},
+					{Id: 14, StoreId: 4, Role: metapb.PeerRole_Voter},
+				},
+			}),
 		}},
 	}
 
