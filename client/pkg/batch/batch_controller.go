@@ -35,15 +35,33 @@ type Controller[T any] struct {
 
 	collectedRequests     []T
 	collectedRequestCount int
+	requestFilter         func(T) bool
 
 	// The finisher function to cancel collected requests when an internal error occurs.
 	finisher FinisherFunc[T]
-	// Optional predicate to drop stale/canceled requests during collection and before dispatch.
-	requestFilter func(T) bool
 	// The observer to record the best batch size.
 	bestBatchObserver prometheus.Histogram
 	// The time after getting the first request and the token, and before performing extra batching.
 	extraBatchingStartTime time.Time
+}
+
+// SetRequestFilter sets a filter applied when collecting requests and by FilterCollectedRequests.
+// The filter must finish any request it rejects.
+func (bc *Controller[T]) SetRequestFilter(filter func(T) bool) {
+	bc.requestFilter = filter
+}
+
+// FilterCollectedRequests removes requests rejected by the filter while preserving their order.
+func (bc *Controller[T]) FilterCollectedRequests() {
+	if bc.requestFilter == nil {
+		return
+	}
+	count := bc.collectedRequestCount
+	bc.collectedRequestCount = 0
+	for _, req := range bc.collectedRequests[:count] {
+		bc.pushRequest(req)
+	}
+	clear(bc.collectedRequests[bc.collectedRequestCount:count])
 }
 
 // NewController creates a new batch controller.
@@ -124,9 +142,10 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 			case <-ctx.Done():
 				return ctx.Err()
 			case firstRequest := <-requestCh:
-				if !bc.pushRequest(firstRequest) {
-					continue
-				}
+				bc.pushRequest(firstRequest)
+			}
+			if bc.collectedRequestCount == 0 {
+				continue
 			}
 		}
 
@@ -137,8 +156,9 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 	bc.extraBatchingStartTime = time.Now()
 
 	// This loop is for trying best to collect more requests, so we use `bc.maxBatchSize` here.
+	// Bound dequeues as well so rejected requests cannot delay an already collected request indefinitely.
 fetchPendingRequestsLoop:
-	for bc.collectedRequestCount < bc.maxBatchSize {
+	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
 		select {
 		case req := <-requestCh:
 			bc.pushRequest(req)
@@ -175,7 +195,7 @@ fetchPendingRequestsLoop:
 	// Do an additional non-block try. Here we test the length with `bc.maxBatchSize` instead
 	// of `bc.bestBatchSize` because trying best to fetch more requests is necessary so that
 	// we can adjust the `bc.bestBatchSize` dynamically later.
-	for bc.collectedRequestCount < bc.maxBatchSize {
+	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
 		select {
 		case req := <-requestCh:
 			bc.pushRequest(req)
@@ -208,7 +228,7 @@ batchingLoop:
 
 	// Try to collect more requests in non-blocking way.
 nonWaitingBatchLoop:
-	for bc.collectedRequestCount < bc.maxBatchSize {
+	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -222,19 +242,12 @@ nonWaitingBatchLoop:
 	return ctx.Err()
 }
 
-func (bc *Controller[T]) pushRequest(req T) bool {
+func (bc *Controller[T]) pushRequest(req T) {
 	if bc.requestFilter != nil && !bc.requestFilter(req) {
-		return false
+		return
 	}
 	bc.collectedRequests[bc.collectedRequestCount] = req
 	bc.collectedRequestCount++
-	return true
-}
-
-// SetRequestFilter configures an optional predicate used to drop stale or
-// canceled requests both during collection and in FilterCollectedRequests.
-func (bc *Controller[T]) SetRequestFilter(filter func(T) bool) {
-	bc.requestFilter = filter
 }
 
 // IterCollectedRequests iterates the collected requests and calls the given function for each request.
@@ -255,23 +268,6 @@ func (bc *Controller[T]) GetCollectedRequests() []T {
 // GetCollectedRequestCount returns the number of collected requests.
 func (bc *Controller[T]) GetCollectedRequestCount() int {
 	return bc.collectedRequestCount
-}
-
-// FilterCollectedRequests compacts the collected requests in place using the
-// configured requestFilter, clearing trailing slots to avoid retaining pointers.
-func (bc *Controller[T]) FilterCollectedRequests() {
-	if bc.requestFilter == nil {
-		return
-	}
-	n := 0
-	for i := range bc.collectedRequestCount {
-		if bc.requestFilter(bc.collectedRequests[i]) {
-			bc.collectedRequests[n] = bc.collectedRequests[i]
-			n++
-		}
-	}
-	clear(bc.collectedRequests[n:bc.collectedRequestCount])
-	bc.collectedRequestCount = n
 }
 
 // AdjustBestBatchSize stabilizes the latency with the AIAD algorithm.

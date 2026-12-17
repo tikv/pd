@@ -15,19 +15,13 @@
 package cases
 
 import (
-	"time"
-
 	"github.com/docker/go-units"
-	"go.uber.org/zap"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	pdHttp "github.com/tikv/pd/client/http"
-	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	sc "github.com/tikv/pd/tools/pd-simulator/simulator/config"
-	"github.com/tikv/pd/tools/pd-simulator/simulator/info"
-	"github.com/tikv/pd/tools/pd-simulator/simulator/simutil"
 )
 
 func newRule1(_ *sc.SimConfig) *Case {
@@ -104,37 +98,7 @@ func newRule1(_ *sc.SimConfig) *Case {
 		})
 	}
 
-	storesLastUpdateTime := make(map[uint64]int64, storeNum)
-	storeLastAvailable := make(map[uint64]uint64, storeNum)
-	simCase.Checker = func(stores []*metapb.Store, _ *core.RegionsInfo, stats []info.StoreStats) bool {
-		for _, store := range stores {
-			if store.NodeState == metapb.NodeState_Removed {
-				delete(allStores, store.GetId())
-			}
-		}
-
-		res := true
-		curTime := time.Now().Unix()
-		storesAvailable := make([]uint64, 0, storeNum+1)
-		for storeID := range allStores {
-			available := stats[storeID].GetAvailable()
-			storesAvailable = append(storesAvailable, available)
-			if curTime-storesLastUpdateTime[storeID] > 360 {
-				if storeLastAvailable[storeID] != available {
-					res = false
-				}
-				if stats[storeID].ToCompactionSize != 0 {
-					res = false
-				}
-				storesLastUpdateTime[storeID] = curTime
-				storeLastAvailable[storeID] = available
-			} else {
-				res = false
-			}
-		}
-		simutil.Logger.Info("current counts", zap.Uint64s("storesAvailable", storesAvailable))
-		return res
-	}
+	simCase.Checker = newStoreStabilityChecker(allStores, storeNum)
 	return &simCase
 }
 
@@ -191,36 +155,6 @@ func newRule2(_ *sc.SimConfig) *Case {
 		})
 	}
 
-	storesLastUpdateTime := make([]int64, storeNum+1)
-	storeLastAvailable := make([]uint64, storeNum+1)
-	simCase.Checker = func(stores []*metapb.Store, _ *core.RegionsInfo, stats []info.StoreStats) bool {
-		for _, store := range stores {
-			if store.NodeState == metapb.NodeState_Removed {
-				delete(allStores, store.GetId())
-			}
-		}
-
-		res := true
-		curTime := time.Now().Unix()
-		storesAvailable := make([]uint64, 0, storeNum+1)
-		for storeID := range allStores {
-			available := stats[storeID].GetAvailable()
-			storesAvailable = append(storesAvailable, available)
-			if curTime-storesLastUpdateTime[storeID] > 360 {
-				if storeLastAvailable[storeID] != available {
-					res = false
-				}
-				if stats[storeID].ToCompactionSize != 0 {
-					res = false
-				}
-				storesLastUpdateTime[storeID] = curTime
-				storeLastAvailable[storeID] = available
-			} else {
-				res = false
-			}
-		}
-		simutil.Logger.Info("current counts", zap.Uint64s("storesAvailable", storesAvailable))
-		return res
-	}
+	simCase.Checker = newStoreStabilityChecker(allStores, storeNum)
 	return &simCase
 }

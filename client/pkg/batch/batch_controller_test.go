@@ -17,6 +17,7 @@ package batch
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -144,48 +145,153 @@ func TestFetchPendingRequests(t *testing.T) {
 	<-requestCh
 }
 
+func TestFetchPendingRequestsWithFilter(t *testing.T) {
+	for _, withToken := range []bool{false, true} {
+		name := "without token"
+		if withToken {
+			name = "with token"
+		}
+		t.Run(name, func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			bc := NewController[int](testMaxBatchSize, nil, nil)
+			rejected := make(chan struct{}, 1)
+			bc.SetRequestFilter(func(req int) bool {
+				if req < 0 {
+					rejected <- struct{}{}
+					return false
+				}
+				return true
+			})
+			var tokenCh chan struct{}
+			if withToken {
+				tokenCh = make(chan struct{}, 1)
+				tokenCh <- struct{}{}
+			}
+			requestCh := make(chan int, 1)
+			resultCh := make(chan error, 1)
+			go func() { resultCh <- bc.FetchPendingRequests(ctx, requestCh, tokenCh, 0) }()
+			if withToken {
+				re.Eventually(func() bool { return len(tokenCh) == 0 }, time.Second, time.Millisecond)
+			}
+			requestCh <- -1
+			select {
+			case <-rejected:
+			case <-ctx.Done():
+				t.Fatal("request was not filtered")
+			}
+			// Rejecting the first request must keep waiting with the token already acquired.
+			requestCh <- 1
+			re.NoError(<-resultCh)
+			re.Equal([]int{1}, bc.GetCollectedRequests())
+			re.Empty(requestCh)
+		})
+	}
+}
+
+func TestFetchPendingRequestsRejectsAllRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		bc := NewController[int](testMaxBatchSize, nil, nil)
+		bc.SetRequestFilter(func(int) bool {
+			cancel()
+			return false
+		})
+		requestCh := make(chan int, 1)
+		tokenCh := make(chan struct{}, 1)
+		tokenCh <- struct{}{}
+		resultCh := make(chan error, 1)
+		go func() { resultCh <- bc.FetchPendingRequests(ctx, requestCh, tokenCh, 0) }()
+		synctest.Wait()
+		re.Empty(tokenCh)
+		requestCh <- 1
+		synctest.Wait()
+		re.ErrorIs(<-resultCh, context.Canceled)
+		re.Zero(bc.GetCollectedRequestCount())
+		re.Empty(requestCh)
+		re.Len(tokenCh, 1)
+	})
+}
+
+func TestFetchPendingRequestsBoundsRejectedRequests(t *testing.T) {
+	for _, name := range []string{"initial drain", "post-wait drain"} {
+		t.Run(name, func(t *testing.T) {
+			re := require.New(t)
+			bc := NewController[int](testMaxBatchSize, nil, nil)
+			bc.bestBatchSize = 2
+			requestCh := make(chan int, 2)
+			requestCh <- 1
+			requestCh <- -1
+			rejected := 0
+			bc.SetRequestFilter(func(req int) bool {
+				if req >= 0 {
+					if req == 2 {
+						requestCh <- -1
+					}
+					return true
+				}
+				rejected++
+				if name == "post-wait drain" && rejected == testMaxBatchSize {
+					// The next active request ends the timed wait and starts the second drain.
+					requestCh <- 2
+				} else if rejected < 3*testMaxBatchSize {
+					// Keep canceled traffic available, with a cutoff so an unbounded drain fails promptly.
+					requestCh <- -1
+				}
+				return false
+			})
+			wait := time.Duration(0)
+			expected := []int{1}
+			expectedRejected := testMaxBatchSize
+			if name == "post-wait drain" {
+				wait = time.Hour
+				expected = append(expected, 2)
+				expectedRejected *= 2
+			}
+			re.NoError(bc.FetchPendingRequests(t.Context(), requestCh, nil, wait))
+			re.Equal(expected, bc.GetCollectedRequests())
+			re.Equal(expectedRejected, rejected)
+			re.Len(requestCh, 1)
+		})
+	}
+}
+
+func TestFetchRequestsWithTimerFiltersRequests(t *testing.T) {
+	re := require.New(t)
+	bc := NewController[int](2, nil, nil)
+	bc.SetRequestFilter(func(req int) bool { return req >= 0 })
+	requestCh := make(chan int, 4)
+	for _, req := range []int{-1, 1, -2, 2} {
+		requestCh <- req
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	re.NoError(bc.FetchRequestsWithTimer(context.Background(), requestCh, timer))
+	re.Equal([]int{1, 2}, bc.GetCollectedRequests())
+	re.Empty(requestCh)
+}
+
 func TestFilterCollectedRequests(t *testing.T) {
 	re := require.New(t)
-	ctx := context.Background()
-	bc := NewController[*int](8, nil, nil)
-	requestCh := make(chan *int, 8)
-	vals := make([]int, 5)
-	for i := range vals {
-		vals[i] = i
-		requestCh <- &vals[i]
+	bc := NewController[*testRequest](testMaxBatchSize, nil, nil)
+	requests := []*testRequest{{}, {}, {}, {}}
+	for _, req := range requests {
+		bc.pushRequest(req)
 	}
-	re.NoError(bc.FetchPendingRequests(ctx, requestCh, nil, 0))
-	re.Equal(5, bc.GetCollectedRequestCount())
-
-	bc.SetRequestFilter(func(v *int) bool {
-		return *v%2 == 1
-	})
+	// A controller without a filter retains every request.
 	bc.FilterCollectedRequests()
-	re.Equal(2, bc.GetCollectedRequestCount())
-	got := bc.GetCollectedRequests()
-	re.Equal(1, *got[0])
-	re.Equal(3, *got[1])
-	// Trailing slots are cleared to avoid retaining pointers.
-	for i := 2; i < 5; i++ {
-		re.Nil(bc.collectedRequests[i])
-	}
-
-	bc.SetRequestFilter(func(*int) bool { return false })
+	re.Equal(requests, bc.GetCollectedRequests())
+	requests[0].err = context.Canceled
+	requests[2].err = context.Canceled
+	bc.SetRequestFilter(func(req *testRequest) bool { return req.err == nil })
 	bc.FilterCollectedRequests()
-	re.Equal(0, bc.GetCollectedRequestCount())
-	re.Nil(bc.collectedRequests[0])
-	re.Nil(bc.collectedRequests[1])
-
-	// Filter during FetchPendingRequests skips rejected leading items without starving active ones.
-	bc.SetRequestFilter(func(v *int) bool { return *v >= 3 })
-	for i := range vals {
-		requestCh <- &vals[i]
+	re.Equal([]*testRequest{requests[1], requests[3]}, bc.GetCollectedRequests())
+	for _, req := range bc.collectedRequests[2:4] {
+		re.Nil(req)
 	}
-	re.NoError(bc.FetchPendingRequests(ctx, requestCh, nil, 0))
-	re.Equal(2, bc.GetCollectedRequestCount())
-	got = bc.GetCollectedRequests()
-	re.Equal(3, *got[0])
-	re.Equal(4, *got[1])
 }
 
 func TestFetchWithCanceledContextDoesNotConsumeWork(t *testing.T) {
