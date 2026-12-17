@@ -142,7 +142,8 @@ func (t *regionTree) overlaps(item *regionItem) []*RegionInfo {
 			return false
 		}
 		// The predecessor can end before this range when the tree has a gap.
-		if end := i.GetEndKey(); len(end) > 0 && bytes.Compare(end, startKey) <= 0 {
+		if end := i.GetEndKey(); len(end) > 0 && bytes.Compare(end, startKey) <= 0 &&
+			bytes.Compare(i.GetStartKey(), startKey) < 0 {
 			return true
 		}
 		overlaps = append(overlaps, i.RegionInfo)
