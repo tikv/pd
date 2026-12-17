@@ -129,6 +129,40 @@ func newServiceModeTestClient(t *testing.T, unimplemented bool, options ...opt.C
 	return cli.(*client), tsoServer
 }
 
+func TestServiceModeSwitchRetriesFailedInitialization(t *testing.T) {
+	c, server := newServiceModeTestClient(t, false)
+	oldClient := c.inner.getTSOClient()
+	server.failFind.Store(true)
+	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	require.Same(t, oldClient, c.inner.getTSOClient())
+	require.False(t, oldClient.IsClosed())
+	require.Equal(t, pdpb.ServiceMode_API_SVC_MODE, c.inner.serviceMode)
+	rmDiscovery := c.inner.getResourceManagerDiscovery()
+	require.NotNil(t, rmDiscovery, "RM discovery must not depend on TSO initialization")
+	require.Positive(t, server.finds.Load(), "the target discovery must have been attempted")
+	finds := server.finds.Load()
+	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	require.Greater(t, server.finds.Load(), finds, "the advertised mode must not suppress a failed TSO retry")
+	require.Same(t, oldClient, c.inner.getTSOClient())
+	require.Same(t, rmDiscovery, c.inner.getResourceManagerDiscovery(), "TSO retries must preserve RM discovery")
+	_, _, err := c.GetTS(t.Context())
+	require.NoError(t, err, "the old provider must remain usable")
+
+	server.failFind.Store(false)
+	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	require.NotSame(t, oldClient, c.inner.getTSOClient())
+	require.True(t, oldClient.IsClosed())
+	require.Equal(t, pdpb.ServiceMode_API_SVC_MODE, c.inner.serviceMode)
+	require.Equal(t, tsoProviderTSOServer, c.inner.getTSOProvider())
+	require.Same(t, rmDiscovery, c.inner.getResourceManagerDiscovery())
+
+	c.inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
+	require.Equal(t, tsoProviderPD, c.inner.getTSOProvider())
+	require.Nil(t, c.inner.getResourceManagerDiscovery())
+	_, _, err = c.GetTS(t.Context())
+	require.NoError(t, err)
+}
+
 func TestServiceModeSwitchCompatibility(t *testing.T) {
 	t.Run("older server", func(t *testing.T) {
 		c, server := newServiceModeTestClient(t, true)
@@ -167,57 +201,66 @@ func TestCloseUninitializedTSOClient(t *testing.T) {
 }
 
 func TestServiceModePreparationKeepsForegroundAvailable(t *testing.T) {
-	c, server := newServiceModeTestClient(t, false)
-	server.findStarted = make(chan struct{}, 1)
-	releaseFind := make(chan struct{})
-	server.releaseFind = releaseFind
-	release := sync.OnceFunc(func() { close(releaseFind) })
-	t.Cleanup(release)
-	switched := make(chan struct{})
-	go func() {
-		c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
-		close(switched)
-	}()
-	select {
-	case <-server.findStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("target discovery did not start")
+	for name, retry := range map[string]bool{"initial switch": false, "retry after failure": true} {
+		t.Run(name, func(t *testing.T) {
+			c, server := newServiceModeTestClient(t, false)
+			if retry {
+				server.failFind.Store(true)
+				c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+				server.failFind.Store(false)
+			}
+			server.findStarted = make(chan struct{}, 1)
+			releaseFind := make(chan struct{})
+			server.releaseFind = releaseFind
+			release := sync.OnceFunc(func() { close(releaseFind) })
+			t.Cleanup(release)
+			switched := make(chan struct{})
+			go func() {
+				c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+				close(switched)
+			}()
+			select {
+			case <-server.findStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("target discovery did not start")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			completed := make(chan error, 1)
+			go func() {
+				_, _, err := c.GetTS(ctx)
+				_ = c.GetResourceManagerServiceURL()
+				completed <- err
+			}()
+			select {
+			case err := <-completed:
+				require.NoError(t, err, "the old provider must serve while its successor is prepared")
+			case <-ctx.Done():
+				t.Fatal("foreground timestamp acquisition waited for target discovery")
+			}
+			reset := make(chan struct{})
+			go func() {
+				c.ResetTSOClient()
+				close(reset)
+			}()
+			release()
+			select {
+			case <-switched:
+			case <-time.After(5 * time.Second):
+				t.Fatal("service-mode switch did not finish")
+			}
+			select {
+			case <-reset:
+			case <-time.After(5 * time.Second):
+				t.Fatal("concurrent TSO reset did not finish")
+			}
+			require.Equal(t, tsoProviderTSOServer, c.inner.getTSOProvider())
+			rm := c.inner.getResourceManagerDiscovery()
+			c.ResetTSOClient()
+			require.Same(t, rm, c.inner.getResourceManagerDiscovery(), "a TSO reset must preserve the RM discovery")
+		})
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	completed := make(chan error, 1)
-	go func() {
-		_, _, err := c.GetTS(ctx)
-		completed <- err
-	}()
-	select {
-	case err := <-completed:
-		require.NoError(t, err, "the old provider must serve while its successor is prepared")
-	case <-ctx.Done():
-		t.Fatal("foreground timestamp acquisition waited for target discovery")
-	}
-	reset := make(chan struct{})
-	go func() {
-		c.ResetTSOClient()
-		close(reset)
-	}()
-	release()
-	select {
-	case <-switched:
-	case <-time.After(5 * time.Second):
-		t.Fatal("service-mode switch did not finish")
-	}
-	select {
-	case <-reset:
-	case <-time.After(5 * time.Second):
-		t.Fatal("concurrent TSO reset did not finish")
-	}
-	require.Equal(t, tsoProviderTSOServer, c.inner.getTSOProvider())
-	rm := c.inner.getResourceManagerDiscovery()
-	c.ResetTSOClient()
-	require.Same(t, rm, c.inner.getResourceManagerDiscovery(), "a TSO reset must preserve the RM discovery")
 }
-
 func TestServiceModePreparationCanceled(t *testing.T) {
 	c, server := newServiceModeTestClient(t, false)
 	oldClient := c.inner.getTSOClient()

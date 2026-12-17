@@ -149,7 +149,8 @@ func (c *innerClient) disableRouterClient() {
 func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 	c.serviceModeMu.Lock()
 	defer c.serviceModeMu.Unlock()
-	if newMode == c.serviceMode {
+	useTSOServer := newMode == pdpb.ServiceMode_API_SVC_MODE && !c.option.UseTSOServerProxy
+	if newMode == c.serviceMode && c.tsoClient != nil && (c.tsoSvcDiscovery != nil) == useTSOServer {
 		return
 	}
 	if newMode != pdpb.ServiceMode_PD_SVC_MODE && newMode != pdpb.ServiceMode_API_SVC_MODE {
@@ -162,16 +163,18 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 	if c.ctx.Err() != nil {
 		return
 	}
-	// Stop old callbacks before changing the RM route. RM discovery follows the
-	// advertised mode even when the TSO provider could not be replaced.
-	if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
-		rmDiscovery.Close()
+	if newMode != c.serviceMode {
+		// Stop old callbacks before changing the RM route. RM discovery follows
+		// the advertised mode independently of TSO initialization.
+		if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
+			rmDiscovery.Close()
+		}
+		c.Lock()
+		c.resetResourceManagerDiscoveryLocked(newMode)
+		c.serviceMode = newMode
+		c.Unlock()
+		log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 	}
-	c.Lock()
-	c.resetResourceManagerDiscoveryLocked(newMode)
-	c.serviceMode = newMode
-	c.Unlock()
-	log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 }
 
 // resetTSOClient requires serviceModeMu. Discovery, setup and teardown run
