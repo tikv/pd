@@ -103,14 +103,10 @@ func TestGCStateWatcherCancellationDoesNotCancelWarmup(t *testing.T) {
 	generation := m.activeGeneration.Load()
 	warmup := newGCStateWarmup(m, generation, nil, 4)
 	warmup.onInitialSnapshot(nil)
-	const registered = "github.com/tikv/pd/pkg/gc/watchGCStatesRegistered"
-	require.NoError(t, failpoint.EnableCall(registered, func() {
-		// Register before warmup holds the manager read lock across storage I/O,
-		// then keep that load in flight until the initial watcher joins it.
-		runGCWarmupTest(t, warmup)
-		gcWarmupWait(t, entered)
-	}))
-	defer func() { require.NoError(t, failpoint.Disable(registered)) }()
+	// Warmup holds the manager read lock across storage I/O. Registration and
+	// deferred stream cleanup must both make progress while that read is blocked.
+	runGCWarmupTest(t, warmup)
+	gcWarmupWait(t, entered)
 	joined := make(chan struct{})
 	var joinedOnce sync.Once
 	const onJoined = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
@@ -122,13 +118,28 @@ func TestGCStateWatcherCancellationDoesNotCancelWarmup(t *testing.T) {
 	defer func() { require.NoError(t, failpoint.Disable(onJoined)) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	w, err := m.WatchGCStates(ctx, false)
+	var w *GCStateWatcher
+	ready := make(chan struct{})
+	go func() {
+		w, err = m.WatchGCStates(ctx, false)
+		close(ready)
+	}()
+	gcWarmupWait(t, ready)
 	require.NoError(t, err)
 	t.Cleanup(w.Close)
 	gcWarmupWait(t, joined)
 	cancel()
 	_, err = w.RecvBatch(1)
 	require.ErrorIs(t, err, context.Canceled)
+	closed := make(chan struct{})
+	go func() {
+		w.Close()
+		close(closed)
+	}()
+	gcWarmupWait(t, closed)
+	registered := registeredGCStateWatchers(m)
+	require.NotContains(t, registered, w.id)
+	require.Contains(t, registered, live.id)
 	require.NoError(t, generation.ctx.Err())
 
 	unblock()

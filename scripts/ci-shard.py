@@ -17,12 +17,16 @@
 
 import argparse
 import collections
+import contextlib
+import io
 import json
 import math
 import os
 from pathlib import Path
+import signal
 import statistics
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
@@ -34,6 +38,8 @@ PLANNING_PARALLELISM = 4
 # A scheduling preference for keeping modules together; common dependency
 # compilation is already part of the runner's preparation step.
 MODULE_PENALTY_SECONDS = 30
+# Flush pending diagnostics and stream all output instead of retaining more text.
+OUTPUT_LIMIT = 1 << 20
 
 
 # The pinned Prow image provides Python 3.6; keep the planner dependency-free.
@@ -177,35 +183,201 @@ def merge_results(directory, root):
     (root / "covprofile").write_text("\n".join([mode or "mode: atomic", *coverage]) + "\n")
 
 
+class NativeJSONCapture:
+    """Optional per-module raw results, independent of the test command's status.
+
+    PD_NATIVE_JSON_DIR must be a fresh per-invocation directory. A started but
+    unfinished capture stays incomplete, including after a killed runner.
+    """
+
+    def __init__(self, module, limit=128 << 20):
+        self.directory = os.getenv("PD_NATIVE_JSON_DIR")
+        self.module = module
+        self.limit = limit
+        self.stream = None
+        self.size = 0
+        # Buffered-write cap accounting is not the final on-disk artifact size.
+        self.file_size = None
+        self.error = None
+        self.test_exit = None
+        self.interrupted = None
+
+    def fail(self, message):
+        if self.error is None:
+            self.error = message
+            try:
+                # Avoid buffered stderr: a failed final flush can replace the test exit code.
+                os.write(2, ("WARNING: incomplete native Go JSON: " + message + "\n").encode("utf-8", "backslashreplace"))
+            except OSError:
+                pass
+
+    def status(self):
+        if not self.directory:
+            return
+        status = {
+            "version": 1, "module": self.module,
+            "state": "complete" if self.test_exit is not None and self.test_exit >= 0 and not self.error and not self.interrupted else "incomplete",
+            "test_exit": self.test_exit, "bytes": self.file_size,
+            "error": self.error or ("interrupted by signal " + str(self.interrupted) if self.interrupted else None),
+        }
+        destination = Path(self.directory) / (self.module + ".status.json")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as output:
+                temporary = output.name
+                json.dump(status, output)
+                output.write("\n")
+            os.replace(temporary, destination)
+        except OSError as error:
+            message = "status write failed: " + str(error)
+            # A failed update must not leave an earlier complete snapshot trusted.
+            try:
+                destination.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as invalidation_error:
+                message += "; status invalidation failed: " + str(invalidation_error)
+            self.fail(message)
+        finally:
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    self.fail("status cleanup failed: " + str(error))
+
+    def __enter__(self):
+        if self.directory:
+            try:
+                Path(self.directory).mkdir(parents=True, exist_ok=True)
+                self.stream = open(Path(self.directory) / (self.module + ".jsonl"), "xb")
+                self.file_size = 0
+            except OSError as error:
+                self.fail("capture open failed: " + str(error))
+            self.status()
+        return self
+
+    def write(self, raw):
+        if self.stream is None or self.error:
+            return
+        try:
+            if self.size + len(raw) > self.limit:
+                raise OSError("per-module capture limit exceeded")
+            self.stream.write(raw)
+            self.size += len(raw)
+        except OSError as error:
+            self.fail("capture write failed: " + str(error))
+
+    def __exit__(self, *exception):
+        if self.stream is not None:
+            try:
+                self.stream.close()
+            except OSError as error:
+                self.fail("capture close failed: " + str(error))
+            try:
+                self.file_size = (Path(self.directory) / (self.module + ".jsonl")).stat().st_size
+                if self.file_size != self.size:
+                    self.fail(f"capture size mismatch: expected {self.size} bytes, got {self.file_size}")
+            except OSError as error:
+                self.file_size = None
+                self.fail("capture size unavailable: " + str(error))
+        self.status()
+
+
+class NativeOutputReader(io.RawIOBase):
+    """Capture bounded pipe chunks before stdlib UTF-8/newline decoding.
+
+    The subprocess context, not this wrapper, owns the underlying pipe.
+    """
+
+    def __init__(self, pipe, capture):
+        super().__init__()
+        self.pipe = pipe
+        self.capture = capture
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        raw = self.pipe.read1(min(len(buffer), io.DEFAULT_BUFFER_SIZE))
+        if raw:
+            self.capture.write(raw)
+            buffer[:len(raw)] = raw
+        return len(raw)
+
+
 def run_native_tests(command, directory, environment):
     timings = []
     cached = set()
     output = collections.defaultdict(list)
+    buffered = 0
+    streaming = False
     command = [*command[:2], "-json", *command[2:]]
-    with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE, universal_newlines=True) as process:
-        for line in process.stdout:
+    with contextlib.ExitStack() as cleanup:
+        capture = NativeJSONCapture(directory.name)
+        process = None
+        pending_signal = None
+
+        def forward_signal(signum, _frame):
+            nonlocal pending_signal
+            capture.interrupted = signum
+            if process is None:
+                pending_signal = signum
+                return
             try:
-                event = json.loads(line)
-            except ValueError:
-                print(line, end="", flush=True)
-                continue
-            package, test = event.get("Package", ""), event.get("Test", "")
-            key = (package, test.split("/", 1)[0])
-            message = event.get("Output", "")
-            if message:
-                if test:
-                    output[key].append(message)
-                else:
-                    if "(cached)" in message:
-                        cached.add(package)
-                    print(message, end="", flush=True)
-            if test and "/" not in test and event.get("Action") in ("pass", "fail", "skip"):
-                if event["Action"] == "fail":
-                    print("".join(output[key]), end="", flush=True)
-                output.pop(key, None)
-                if event["Action"] == "pass":
-                    timings.append((event.get("Elapsed", 0), package, test))
-        returncode = process.wait()
+                process.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+        handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        for signum, handler in handlers.items():
+            cleanup.callback(signal.signal, signum, handler)
+            signal.signal(signum, forward_signal)
+        with capture:
+            with subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE) as process:
+                if pending_signal is not None:
+                    forward_signal(pending_signal, None)
+                    pending_signal = None
+                with io.TextIOWrapper(io.BufferedReader(NativeOutputReader(process.stdout, capture)), encoding="utf-8") as decoded:
+                    for line in decoded:
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            print(line, end="", flush=True)
+                            continue
+                        package, test = event.get("Package", ""), event.get("Test", "")
+                        key = (package, test.split("/", 1)[0])
+                        message = event.get("Output", "")
+                        if message:
+                            if test and not streaming:
+                                if buffered + len(message.encode("utf-8")) > OUTPUT_LIMIT:
+                                    for messages in output.values():
+                                        print("".join(messages), end="", flush=True)
+                                    output.clear()
+                                    buffered = 0
+                                    streaming = True
+                                else:
+                                    output[key].append(message)
+                                    buffered += len(message.encode("utf-8"))
+                            if not test and "(cached)" in message:
+                                cached.add(package)
+                            if not test or streaming:
+                                print(message, end="", flush=True)
+                        if test and "/" not in test and event.get("Action") in ("pass", "fail", "skip"):
+                            messages = output.pop(key, [])
+                            buffered -= sum(len(message.encode("utf-8")) for message in messages)
+                            if event["Action"] == "fail":
+                                print("".join(messages), end="", flush=True)
+                            if event["Action"] == "pass":
+                                timings.append((event.get("Elapsed", 0), package, test))
+                returncode = process.wait()
+                capture.test_exit = returncode
+    if capture.interrupted:
+        # All handlers are restored: reconcile signals recorded even during their handoff.
+        capture.status()
+        # Cancellation still fails the runner even if the child handles it with exit 0.
+        returncode = 128 + capture.interrupted
     if returncode:
         for messages in output.values():
             print("".join(messages), end="", flush=True)
@@ -320,7 +492,22 @@ def available_parallelism():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Optional native JSON capture (run only):
+  Set PD_NATIVE_JSON_DIR to a fresh, empty directory per invocation, for example:
+    PD_NATIVE_JSON_DIR=/fresh/path python3 scripts/ci-shard.py run --index 1
+  Only modules actually run produce client.jsonl/client.status.json or
+  tools.jsonl/tools.status.json. Existing module JSONL files are not overwritten.
+  Sidecars expose state, test_exit, bytes and error. Incomplete or unfinished
+  captures may contain bytes: null when the artifact size is unknown.
+  test_exit records the actual native child's result (null before it is reaped).
+  Runner cancellation returns 130 (SIGINT) or 143 (SIGTERM), even if the child
+  handles the signal with exit 0; the capture remains incomplete.
+  Signals are forwarded only to the direct child, so active Go tests may finish
+  before cancellation completes; process-group/grandchild cleanup is not promised.
+""",
+    )
     parser.add_argument("action", choices=("plan", "run", "update", "prepare"))
     parser.add_argument("--count", type=int)
     parser.add_argument("--layout", default="standard", choices=("standard", "nextgen"))
@@ -376,4 +563,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # Native Go output and profile descriptions must not depend on the locale.
+    sys.stdout = io.TextIOWrapper(sys.stdout.detach(), encoding="utf-8", errors="backslashreplace")
     raise SystemExit(main())

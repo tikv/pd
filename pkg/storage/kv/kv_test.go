@@ -61,6 +61,59 @@ func TestEtcd(t *testing.T) {
 	}), context.Canceled)
 }
 
+func TestEtcdTxnLoadRange(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, &etcdutil.TestEtcdClusterOptions{
+		ClientCfgModifier: func(config *clientv3.Config) {
+			config.DialOptions = append(config.DialOptions, grpc.WithChainUnaryInterceptor(
+				func(rpcCtx context.Context, method string, req, reply any, cc *grpc.ClientConn,
+					invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+					if r, ok := req.(*etcdserverpb.RangeRequest); ok && string(r.Key) == "blocked/" {
+						cancel()
+						select {
+						case <-rpcCtx.Done():
+							return rpcCtx.Err()
+						case <-time.After(3 * time.Second):
+							return context.DeadlineExceeded
+						}
+					}
+					return invoker(rpcCtx, method, req, reply, cc, opts...)
+				},
+			))
+		},
+	})
+	defer clean()
+	re := require.New(t)
+	base := NewEtcdKVBase(client)
+	re.ErrorIs(base.RunInTxn(ctx, func(txn Txn) error {
+		_, _, err := txn.LoadRange("blocked/", "\x00", 1)
+		re.ErrorIs(err, context.Canceled)
+		return err
+	}), context.Canceled)
+
+	re.NoError(base.Save("range/a", "first"))
+	re.NoError(base.Save("range/b", "second"))
+	re.NoError(base.RunInTxn(t.Context(), func(txn Txn) error {
+		keys, values, err := txn.LoadRange("range/", "\x00", 1)
+		re.NoError(err)
+		re.Equal([]string{"range/a"}, keys)
+		re.Equal([]string{"first"}, values)
+		return txn.Save("copy", values[0])
+	}))
+	re.ErrorIs(base.RunInTxn(t.Context(), func(txn Txn) error {
+		keys, values, err := txn.LoadRange("range/a", "range/c", 0)
+		re.NoError(err)
+		re.Equal([]string{"range/a", "range/b"}, keys)
+		re.Equal([]string{"first", "second"}, values)
+		re.NoError(base.Save("range/b", "changed"))
+		return txn.Save("copy", values[1])
+	}), errs.ErrEtcdTxnConflict)
+	value, err := base.Load("copy")
+	re.NoError(err)
+	re.Equal("first", value)
+}
+
 func TestPrefetch(t *testing.T) {
 	re := require.New(t)
 	var rpcs, pointReads, batchReads atomic.Int64
