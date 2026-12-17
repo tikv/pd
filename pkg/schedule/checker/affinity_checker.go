@@ -376,8 +376,7 @@ func (c *AffinityChecker) mergeCheck(region *core.RegionInfo, group *affinity.Gr
 	affinityMergeCheckerCounter.Inc()
 
 	// Region is not small enough
-	maxSize := int64(maxAffinityMergeRegionSize)
-	maxKeys := maxSize * config.RegionSizeToKeysRatio
+	maxSize, maxKeys := config.AffinityRegionLimits(maxAffinityMergeRegionSize)
 	if !region.NeedMerge(maxSize, maxKeys) {
 		affinityMergeCheckerNoNeedCounter.Inc()
 		return nil
