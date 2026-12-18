@@ -2220,6 +2220,11 @@ func newRegionSizeCache(loader func(startKey, endKey []byte) int64) regionSizeCa
 	}
 }
 
+func (c regionSizeCache) has(startKey, endKey []byte) bool {
+	_, ok := c.sizes[regionSizeCacheKey{startKey: string(startKey), endKey: string(endKey)}]
+	return ok
+}
+
 func (c regionSizeCache) getRegionSize(startKey, endKey []byte) int64 {
 	key := regionSizeCacheKey{
 		startKey: string(startKey),
@@ -2232,6 +2237,19 @@ func (c regionSizeCache) getRegionSize(startKey, endKey []byte) int64 {
 	size := c.loader(startKey, endKey)
 	c.sizes[key] = size
 	return size
+}
+
+func (c *RaftCluster) preloadRegionSizes(regionSizes regionSizeCache, startKey, endKey []byte, splitKeys [][]byte) {
+	sizes := c.GetRegionSizesBySplitKeys(startKey, endKey, splitKeys)
+	segStart := startKey
+	for i, size := range sizes {
+		segEnd := endKey
+		if i < len(splitKeys) {
+			segEnd = splitKeys[i]
+		}
+		regionSizes.sizes[regionSizeCacheKey{startKey: string(segStart), endKey: string(segEnd)}] = size
+		segStart = segEnd
+	}
 }
 
 func (c *RaftCluster) checkStores() {
@@ -2353,16 +2371,51 @@ func (c *RaftCluster) getThreshold(
 	if len(keys) == 0 {
 		return c.calculateRange(stores, store, kr.StartKey, kr.EndKey, regionSizes) * 0.9
 	}
-
-	storeSize := 0.0
+	type matchedRange struct {
+		idx              int
+		startKey, endKey []byte
+		rules            []*placement.Rule
+	}
+	var matchedRanges []matchedRange
 	startKey := kr.StartKey
-	for _, key := range keys {
-		endKey := key
-		storeSize += c.calculateRange(stores, store, startKey, endKey, regionSizes)
+	for i := range len(keys) + 1 {
+		endKey := kr.EndKey
+		if i < len(keys) {
+			endKey = keys[i]
+		}
+		rules := matchRulesForStore(store, c.ruleManager.GetRulesForApplyRange(startKey, endKey))
+		if len(rules) > 0 {
+			matchedRanges = append(matchedRanges, matchedRange{i, startKey, endKey, rules})
+		}
 		startKey = endKey
 	}
-	// the range from the last split key to the last key
-	storeSize += c.calculateRange(stores, store, startKey, kr.EndKey, regionSizes)
+
+	// Batch consecutive cache misses without scanning across unmatched or cached ranges.
+	for i := 0; i < len(matchedRanges); {
+		first := matchedRanges[i]
+		if regionSizes.has(first.startKey, first.endKey) {
+			i++
+			continue
+		}
+		j := i
+		for j+1 < len(matchedRanges) {
+			next := matchedRanges[j+1]
+			if next.idx != matchedRanges[j].idx+1 || regionSizes.has(next.startKey, next.endKey) {
+				break
+			}
+			j++
+		}
+		if j > i {
+			last := matchedRanges[j]
+			c.preloadRegionSizes(regionSizes, first.startKey, last.endKey, keys[first.idx:last.idx])
+		}
+		i = j + 1
+	}
+
+	storeSize := 0.0
+	for _, r := range matchedRanges {
+		storeSize += calculateMatchedRules(stores, store, r.startKey, r.endKey, r.rules, regionSizes)
+	}
 	log.Debug("threshold calculation time", zap.Duration("cost", time.Since(start)))
 	return storeSize * 0.9
 }
@@ -2373,21 +2426,48 @@ func (c *RaftCluster) calculateRange(
 	startKey, endKey []byte,
 	regionSizes regionSizeCache,
 ) float64 {
-	rules := c.ruleManager.GetRulesForApplyRange(startKey, endKey)
-	var (
-		regionSize       int64
-		regionSizeLoaded bool
-		storeSize        float64
-	)
-	for _, rule := range rules {
-		if !placement.MatchLabelConstraints(store, rule.LabelConstraints) {
+	rules := matchRulesForStore(store, c.ruleManager.GetRulesForApplyRange(startKey, endKey))
+	return calculateMatchedRules(stores, store, startKey, endKey, rules, regionSizes)
+}
+
+func matchRulesForStore(store *core.StoreInfo, rules []*placement.Rule) []*placement.Rule {
+	var matched []*placement.Rule
+	for i, rule := range rules {
+		if placement.MatchLabelConstraints(store, rule.LabelConstraints) {
 			continue
 		}
-		if !regionSizeLoaded {
-			regionSize = regionSizes.getRegionSize(startKey, endKey)
-			regionSizeLoaded = true
+		for _, r := range rules[i+1:] {
+			if placement.MatchLabelConstraints(store, r.LabelConstraints) {
+				if matched == nil && i > 0 {
+					matched = append(make([]*placement.Rule, 0, i+1), rules[:i]...)
+				}
+				matched = append(matched, r)
+			}
 		}
+		if matched == nil && i > 0 {
+			return slices.Clone(rules[:i])
+		}
+		return matched
+	}
+	if len(rules) == 0 {
+		return nil
+	}
+	return rules
+}
 
+func calculateMatchedRules(
+	stores []*core.StoreInfo,
+	store *core.StoreInfo,
+	startKey, endKey []byte,
+	rules []*placement.Rule,
+	regionSizes regionSizeCache,
+) float64 {
+	if len(rules) == 0 {
+		return 0
+	}
+	regionSize := regionSizes.getRegionSize(startKey, endKey)
+	storeSize := 0.0
+	for _, rule := range rules {
 		var matchStores []*core.StoreInfo
 		for _, s := range stores {
 			if s.IsRemoving() || s.IsRemoved() {

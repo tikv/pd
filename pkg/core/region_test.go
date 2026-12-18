@@ -2119,3 +2119,128 @@ func TestValidateBatchSplitRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestGetRegionSizesBySplitKeys(t *testing.T) {
+	re := require.New(t)
+	sizeBySegment := func(regions *RegionsInfo, start, end []byte, splits [][]byte) []int64 {
+		sizes := make([]int64, len(splits)+1)
+		for i, split := range splits {
+			sizes[i] = regions.GetRegionSizeByRange(start, split)
+			start = split
+		}
+		sizes[len(splits)] = regions.GetRegionSizeByRange(start, end)
+		return sizes
+	}
+	const afterBatch = "github.com/tikv/pd/pkg/core/afterRegionSizeScanBatch"
+	splits := [][]byte{[]byte("b"), []byte("d"), []byte("f"), []byte("m")}
+	regions := NewRegionsInfo()
+	re.Equal(sizeBySegment(regions, nil, nil, splits), regions.GetRegionSizesBySplitKeys(nil, nil, splits))
+
+	// Internal gap [b, g) and trailing gap [m, +inf).
+	withHoles := NewRegionsInfo()
+	withHoles.SetRegion(NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), SetApproximateSize(10)))
+	withHoles.SetRegion(NewTestRegionInfo(2, 1, []byte("g"), []byte("m"), SetApproximateSize(20)))
+	re.Equal(sizeBySegment(withHoles, nil, nil, splits), withHoles.GetRegionSizesBySplitKeys(nil, nil, splits))
+
+	// Cross-split region [a, d) size=10, [d, g) size=20, [g, z) size=30
+	regions.SetRegion(NewTestRegionInfo(1, 1, []byte("a"), []byte("d"), SetApproximateSize(10)))
+	regions.SetRegion(NewTestRegionInfo(2, 1, []byte("d"), []byte("g"), SetApproximateSize(20)))
+	regions.SetRegion(NewTestRegionInfo(3, 1, []byte("g"), []byte("z"), SetApproximateSize(30)))
+
+	re.Equal(sizeBySegment(regions, nil, nil, splits), regions.GetRegionSizesBySplitKeys(nil, nil, splits))
+	re.Equal([]int64{60}, regions.GetRegionSizesBySplitKeys(nil, nil, nil))
+	start, end := []byte("e"), []byte("g")
+	re.Equal(sizeBySegment(regions, start, end, splits[2:3]), regions.GetRegionSizesBySplitKeys(start, end, splits[2:3]))
+
+	// Batch boundary + random differential check (> ScanRegionLimit regions).
+	large := NewRegionsInfo()
+	rng := mrand.New(mrand.NewPCG(42, 1))
+	total := ScanRegionLimit*2 + 37
+	var allKeys [][]byte
+	for i := range total {
+		s := []byte(fmt.Sprintf("k%06d", i*2))
+		e := []byte(fmt.Sprintf("k%06d", (i+1)*2))
+		if i == 0 {
+			s = nil
+		}
+		if i == total-1 {
+			e = nil
+		}
+		large.SetRegion(NewTestRegionInfo(uint64(i+1), 1, s, e, SetApproximateSize(int64(1+rng.IntN(100)))))
+		if i > 0 && rng.IntN(50) == 0 {
+			allKeys = append(allKeys, []byte(fmt.Sprintf("k%06d", i*2-rng.IntN(2))))
+		}
+	}
+	re.Equal(sizeBySegment(large, nil, nil, allKeys), large.GetRegionSizesBySplitKeys(nil, nil, allKeys))
+
+	// Merge the last region in the first batch with the first region in the next batch.
+	t.Run("merge between regions", func(t *testing.T) {
+		left := large.GetRegion(ScanRegionLimit)
+		right := large.GetRegion(ScanRegionLimit + 1)
+		split := left.GetEndKey()
+		wantLeft := large.GetRegionSizeByRange(nil, split)
+		wantRight := large.GetRegionSizeByRange(split, nil) + left.GetApproximateSize()
+		merged := right.Clone(WithStartKey(left.GetStartKey()),
+			SetApproximateSize(left.GetApproximateSize()+right.GetApproximateSize()))
+		require.NoError(t, failpoint.EnableCall(afterBatch, sync.OnceFunc(func() {
+			large.SetRegion(merged)
+		})))
+		t.Cleanup(func() { require.NoError(t, failpoint.Disable(afterBatch)) })
+		require.Equal(t, []int64{wantLeft, wantRight}, large.GetRegionSizesBySplitKeys(nil, nil, [][]byte{split}))
+	})
+
+	wideKeys := make([][]byte, ScanRegionLimit*2+3)
+	for i := range wideKeys {
+		wideKeys[i] = []byte(fmt.Sprintf("k%06d", i))
+	}
+	for _, tc := range []struct {
+		name     string
+		end      []byte
+		neighbor bool
+		update   func(*RegionsInfo, *RegionInfo)
+	}{
+		{name: "wide bounded region", end: []byte("z")},
+		{name: "wide unbounded region"},
+		{name: "split wide region", update: func(regions *RegionsInfo, wide *RegionInfo) {
+			// Split inside the first uncounted segment so both children contribute to it.
+			split := append(slices.Clone(wideKeys[ScanRegionLimit-1]), 'a')
+			regions.SetRegion(wide.Clone(WithEndKey(split), SetApproximateSize(3)))
+			regions.SetRegion(NewTestRegionInfo(2, 1, split, nil, SetApproximateSize(7)))
+		}},
+		{name: "merge wide region", end: wideKeys[ScanRegionLimit*2+1], neighbor: true, update: func(regions *RegionsInfo, wide *RegionInfo) {
+			right := regions.GetRegion(2)
+			regions.SetRegion(right.Clone(WithStartKey(wide.GetStartKey()), SetApproximateSize(30)))
+		}},
+		{name: "delete wide region", end: wideKeys[ScanRegionLimit*2+1], neighbor: true, update: func(regions *RegionsInfo, wide *RegionInfo) {
+			regions.RemoveRegion(wide)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			regions := NewRegionsInfo()
+			wide := NewTestRegionInfo(1, 1, nil, tc.end, SetApproximateSize(10))
+			regions.SetRegion(wide)
+			if tc.neighbor {
+				regions.SetRegion(NewTestRegionInfo(2, 1, tc.end, nil, SetApproximateSize(20)))
+			}
+			want := sizeBySegment(regions, nil, nil, wideKeys)
+			yields := 0
+			require.NoError(t, failpoint.EnableCall(afterBatch, func() {
+				yields++
+				if yields == 1 && tc.update != nil {
+					tc.update(regions, wide)
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(afterBatch)) })
+			got := regions.GetRegionSizesBySplitKeys(nil, nil, wideKeys)
+			if tc.update == nil {
+				require.GreaterOrEqual(t, yields, 2, "a single region should need at least three batches")
+			} else {
+				require.Positive(t, yields)
+				after := sizeBySegment(regions, nil, nil, wideKeys)
+				// Completed segments keep their sizes from before the first yield.
+				copy(want[ScanRegionLimit:], after[ScanRegionLimit:])
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}

@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2745,6 +2746,33 @@ func TestUpdateStorePendingPeerCount(t *testing.T) {
 		synctest.Sleep(50 * time.Millisecond)
 		checkPendingPeerCount([]int{0, 0, 0, 1}, tc.RaftCluster, re)
 	})
+}
+
+func TestMatchRulesForStore(t *testing.T) {
+	store := core.NewStoreInfo(&metapb.Store{})
+	first, second := &placement.Rule{ID: "first"}, &placement.Rule{ID: "second"}
+	miss := &placement.Rule{LabelConstraints: []placement.LabelConstraint{{Key: "zone", Op: placement.Exists}}}
+	for name, tc := range map[string]struct{ rules, want []*placement.Rule }{
+		"empty":           {[]*placement.Rule{}, nil},
+		"no matches":      {[]*placement.Rule{miss, miss}, nil},
+		"all match":       {[]*placement.Rule{first, second}, []*placement.Rule{first, second}},
+		"prefix only":     {[]*placement.Rule{first, second, miss}, []*placement.Rule{first, second}},
+		"prefix and tail": {[]*placement.Rule{first, miss, second}, []*placement.Rule{first, second}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := matchRulesForStore(store, tc.rules)
+			require.Equal(t, tc.want, got)
+			if len(got) == 0 || len(got) == len(tc.rules) {
+				require.Zero(t, testing.AllocsPerRun(100, func() { got = matchRulesForStore(store, tc.rules) }))
+				if len(got) > 0 {
+					require.Same(t, &tc.rules[0], &got[0])
+				}
+			} else {
+				got[0] = nil
+				require.Same(t, first, tc.rules[0])
+			}
+		})
+	}
 }
 
 func TestCalculateStoreSize1(t *testing.T) {
@@ -6714,4 +6742,126 @@ func BenchmarkHandleRegionHeartbeat(b *testing.B) {
 		err := c.HandleRegionHeartbeat(region)
 		re.NoError(err)
 	}
+}
+
+func TestGetThresholdPreloadsSplitKeysInSingleBatch(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.opt.SetPlacementRuleEnabled(true)
+	re.NoError(cluster.ruleManager.SetRules([]*placement.Rule{
+		{GroupID: "g1", ID: "r1", Role: placement.Follower, Count: 3, StartKeyHex: "61", EndKeyHex: "6d"},
+		{GroupID: "g1", ID: "r2", Role: placement.Follower, Count: 1, StartKeyHex: "6d", EndKeyHex: "7a"},
+	}))
+	cluster.GetBasicCluster().PutRegion(core.NewTestRegionInfo(1, 1, []byte("a"), []byte("m"), core.SetApproximateSize(100)))
+	cluster.GetBasicCluster().PutRegion(core.NewTestRegionInfo(2, 1, []byte("m"), []byte("z"), core.SetApproximateSize(200)))
+	for _, store := range newTestStores(2, "6.0.0") {
+		re.NoError(cluster.PutMetaStore(store.GetMeta()))
+	}
+
+	regionSizes := newRegionSizeCache(func(_, _ []byte) int64 {
+		t.Fatal("single-range loader should not be called when split keys are preloaded")
+		return 0
+	})
+	kr := keyutil.NewKeyRange("", "")
+	stores := cluster.GetStores()
+	t1 := cluster.getThreshold(stores, cluster.GetStore(1), &kr, regionSizes)
+	t2 := cluster.getThreshold(stores, cluster.GetStore(2), &kr, regionSizes)
+	re.InDelta(630.0, t1, 1e-6)
+	re.InDelta(630.0, t2, 1e-6)
+
+	t.Run("sparse TiFlash rules", func(t *testing.T) {
+		re := require.New(t)
+		_, opt, err := newTestScheduleConfig()
+		re.NoError(err)
+		opt.SetPlacementRuleEnabled(true)
+		cluster := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+		tiflash := placement.LabelConstraint{Key: core.EngineKey, Op: placement.In, Values: []string{core.EngineTiFlash}}
+		notTiflash := tiflash
+		notTiflash.Op = placement.NotIn
+		re.NoError(cluster.ruleManager.SetRule(&placement.Rule{
+			GroupID: placement.DefaultGroupID, ID: placement.DefaultRuleID, Role: placement.Voter, Count: 3,
+			LabelConstraints: []placement.LabelConstraint{notTiflash},
+		}))
+
+		tikvStore := core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving})
+		tiflashLabels := []*metapb.StoreLabel{{Key: core.EngineKey, Value: core.EngineTiFlash}}
+		tiflashStore := core.NewStoreInfo(&metapb.Store{Id: 2, NodeState: metapb.NodeState_Preparing, Labels: tiflashLabels})
+		secondTiflashStore := core.NewStoreInfo(&metapb.Store{Id: 3, NodeState: metapb.NodeState_Serving, Labels: tiflashLabels})
+		unmatchedStore := core.NewStoreInfo(&metapb.Store{Id: 4, Labels: []*metapb.StoreLabel{{Key: "exclusive", Value: "other"}}})
+		stores := []*core.StoreInfo{tikvStore, tiflashStore, secondTiflashStore, unmatchedStore}
+
+		var regionID uint64
+		addRegion := func(start, end string, size int64) {
+			regionID++
+			cluster.GetBasicCluster().PutRegion(core.NewTestRegionInfo(
+				regionID, tikvStore.GetID(), []byte(start), []byte(end), core.SetApproximateSize(size)))
+		}
+		for _, table := range []struct {
+			start, end string
+			size       int64
+		}{
+			{"b", "d", 20},
+			{"p", "t", 60},
+			{"t", "w", 120},
+		} {
+			re.NoError(cluster.ruleManager.SetRule(&placement.Rule{
+				GroupID: "tiflash", ID: table.start, Role: placement.Learner, Count: 1,
+				StartKeyHex: fmt.Sprintf("%x", table.start), EndKeyHex: fmt.Sprintf("%x", table.end),
+				LabelConstraints: []placement.LabelConstraint{tiflash},
+			}))
+			addRegion(table.start, table.end, table.size)
+		}
+		addRegion("", "b", 10)
+		addRegion("w", "", 30)
+		const gapRegions = core.ScanRegionLimit + 1
+		startKey := "d"
+		for i := 1; i < gapRegions; i++ {
+			endKey := fmt.Sprintf("g%06d", i)
+			addRegion(startKey, endKey, 10)
+			startKey = endKey
+		}
+		addRegion(startKey, "p", 10)
+
+		var singleLoads []regionSizeCacheKey
+		cache := newRegionSizeCache(func(startKey, endKey []byte) int64 {
+			singleLoads = append(singleLoads, regionSizeCacheKey{startKey: string(startKey), endKey: string(endKey)})
+			return cluster.GetRegionSizeByRange(startKey, endKey)
+		})
+		rootLocks := core.AcquireRegionsLockWaitCount.WithLabelValues("WaitRegionsLock")
+		cluster.CollectWaitLockMetrics()
+		checkThreshold := func(store *core.StoreInfo, wantThreshold, wantLocks float64) {
+			t.Helper()
+			before := promtestutil.ToFloat64(rootLocks)
+			re.Equal(wantThreshold, cluster.getThreshold(stores, store, &kr, cache))
+			cluster.CollectWaitLockMetrics()
+			re.Equal(wantLocks, promtestutil.ToFloat64(rootLocks)-before, "root lock acquisitions for store %d", store.GetID())
+		}
+
+		// [b, d) acquires the root lock twice, including the terminating scan.
+		// The adjacent [p, t) and [t, w) share a single acquisition.
+		checkThreshold(tiflashStore, 90, 3)
+		re.Equal([]regionSizeCacheKey{{startKey: "b", endKey: "d"}}, singleLoads)
+		re.Equal(map[regionSizeCacheKey]int64{
+			{startKey: "b", endKey: "d"}: 20,
+			{startKey: "p", endKey: "t"}: 60,
+			{startKey: "t", endKey: "w"}: 120,
+		}, cache.sizes)
+
+		checkThreshold(secondTiflashStore, 90, 0)
+		checkThreshold(unmatchedStore, 0, 0)
+		re.Len(singleLoads, 1)
+
+		// The three remaining ranges take two, three, and one acquisitions respectively.
+		const tikvThreshold = (10 + 20 + 10*gapRegions + 60 + 120 + 30) * 3 * 0.9
+		checkThreshold(tikvStore, tikvThreshold, 6)
+		re.Equal([]regionSizeCacheKey{
+			{startKey: "b", endKey: "d"},
+			{startKey: "", endKey: "b"},
+			{startKey: "d", endKey: "p"},
+			{startKey: "w", endKey: ""},
+		}, singleLoads)
+	})
 }
