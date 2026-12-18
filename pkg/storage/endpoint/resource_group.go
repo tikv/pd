@@ -17,12 +17,16 @@ package endpoint
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 
 	"github.com/gogo/protobuf/proto"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
@@ -49,6 +53,21 @@ func (se *StorageEndpoint) SaveResourceGroupSetting(keyspaceID uint32, name stri
 	return se.saveProto(keypath.KeyspaceResourceGroupSettingPath(keyspaceID, name), msg)
 }
 
+// SaveResourceGroupSettingWithCreateRevision saves settings together with their
+// generation identity. Backends without revisions return zero.
+func (se *StorageEndpoint) SaveResourceGroupSettingWithCreateRevision(keyspaceID uint32, name string, msg proto.Message) (int64, error) {
+	if versioned, ok := se.Base.(interface {
+		SaveWithCreateRevision(string, string) (int64, error)
+	}); ok {
+		value, err := proto.Marshal(msg)
+		if err != nil {
+			return 0, errs.ErrProtoMarshal.Wrap(err).GenWithStackByCause()
+		}
+		return versioned.SaveWithCreateRevision(keypath.KeyspaceResourceGroupSettingPath(keyspaceID, name), string(value))
+	}
+	return 0, se.SaveResourceGroupSetting(keyspaceID, name, msg)
+}
+
 // DeleteResourceGroupSetting removes a resource group from storage.
 func (se *StorageEndpoint) DeleteResourceGroupSetting(keyspaceID uint32, name string) error {
 	return se.Remove(keypath.KeyspaceResourceGroupSettingPath(keyspaceID, name))
@@ -71,6 +90,44 @@ func (se *StorageEndpoint) LoadResourceGroupSettings(f func(keyspaceID uint32, n
 		}
 		f(keyspaceID, name, value)
 	})
+}
+
+// LoadResourceGroupSettingsWithCreateRevision loads settings and their generation
+// from the same range response. Backends without revisions return zero.
+func (se *StorageEndpoint) LoadResourceGroupSettingsWithCreateRevision(f func(uint32, string, string, int64)) error {
+	versioned, ok := se.Base.(interface {
+		LoadRangeWithRevision(string, string, int) ([]*mvccpb.KeyValue, error)
+	})
+	if !ok {
+		return se.LoadResourceGroupSettings(func(keyspaceID uint32, name, value string) {
+			f(keyspaceID, name, value, 0)
+		})
+	}
+	for _, prefix := range []string{keypath.ResourceGroupSettingPrefix(), keypath.KeyspaceResourceGroupSettingPrefix()} {
+		nextKey, endKey := prefix, clientv3.GetPrefixRangeEnd(prefix)
+		for {
+			items, err := versioned.LoadRangeWithRevision(nextKey, endKey, MinKVRangeLimit)
+			if err != nil {
+				return err
+			}
+			for _, item := range items {
+				keyspaceID, name := constant.NullKeyspaceID, strings.TrimPrefix(string(item.Key), prefix)
+				if prefix == keypath.KeyspaceResourceGroupSettingPrefix() {
+					keyspaceID, name, err = keypath.ParseKeyspaceResourceGroupPath(name)
+					if err != nil {
+						log.Error("failed to parse the keyspace ID and resource group name", zap.ByteString("key", item.Key), zap.Error(err))
+						continue
+					}
+				}
+				f(keyspaceID, name, string(item.Value), item.CreateRevision)
+			}
+			if len(items) < MinKVRangeLimit {
+				break
+			}
+			nextKey = string(items[len(items)-1].Key) + "\x00"
+		}
+	}
+	return nil
 }
 
 // SaveResourceGroupStates stores a resource group to storage.

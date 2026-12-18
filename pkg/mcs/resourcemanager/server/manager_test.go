@@ -82,7 +82,7 @@ func (*mockRoleConfigProvider) AddStartCallback(...func()) {}
 
 func (*mockRoleConfigProvider) AddServiceReadyCallback(...func(context.Context) error) {}
 
-type testBasicServer struct{}
+type testBasicServer struct{ client *clientv3.Client }
 
 func (*testBasicServer) Name() string { return "test-rm" }
 
@@ -96,7 +96,7 @@ func (*testBasicServer) Close() {}
 
 func (*testBasicServer) GetServingUrls() []string { return nil }
 
-func (*testBasicServer) GetClient() *clientv3.Client { return nil }
+func (s *testBasicServer) GetClient() *clientv3.Client { return s.client }
 
 func (*testBasicServer) GetHTTPClient() *http.Client { return nil }
 
@@ -109,6 +109,12 @@ func (*testBasicServer) AddServiceReadyCallback(...func(context.Context) error) 
 type fakeMetadataLoopWatcher struct {
 	startWatchLoopFn func()
 	waitLoadFn       func() error
+	beforeLoadFn     func()
+	afterLoadFn      func(bool)
+}
+
+func (w *fakeMetadataLoopWatcher) SetSnapshotCallbacks(before func(), after func(bool)) {
+	w.beforeLoadFn, w.afterLoadFn = before, after
 }
 
 func (w *fakeMetadataLoopWatcher) StartWatchLoop() {

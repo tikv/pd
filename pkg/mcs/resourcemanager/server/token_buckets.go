@@ -77,6 +77,8 @@ type GroupTokenBucket struct {
 	// MaxTokens limits the number of tokens that can be accumulated
 	Settings              *rmpb.TokenLimitSettings `json:"settings,omitempty"`
 	GroupTokenBucketState `json:"state"`
+	// configuredSettings retains the input before init applies runtime defaults.
+	configuredSettings *rmpb.TokenLimitSettings
 }
 
 func (gtb *GroupTokenBucket) getFillRate() float64 {
@@ -126,6 +128,7 @@ func (gtb *GroupTokenBucket) clone() *GroupTokenBucket {
 	return &GroupTokenBucket{
 		Settings:              settings,
 		GroupTokenBucketState: stateClone,
+		configuredSettings:    gtb.configuredSettings,
 	}
 }
 
@@ -429,6 +432,7 @@ func NewGroupTokenBucket(resourceGroupName string, tokenBucket *rmpb.TokenBucket
 	settings := proto.Clone(tokenBucket.GetSettings()).(*rmpb.TokenLimitSettings)
 	return &GroupTokenBucket{
 		Settings:           settings,
+		configuredSettings: proto.Clone(settings).(*rmpb.TokenLimitSettings),
 		Tokens:             tokenBucket.GetTokens(),
 		resourceGroupName:  resourceGroupName,
 		tokenSlots:         make(map[uint64]*tokenSlot),
@@ -464,9 +468,18 @@ func (gtb *GroupTokenBucket) applySettings(tb *rmpb.TokenBucket) {
 	if tb == nil {
 		return
 	}
-	if settings := tb.GetSettings(); settings != nil {
-		setting := proto.Clone(settings).(*rmpb.TokenLimitSettings)
-		gtb.Settings = setting
+	configured := gtb.configuredSettings
+	if configured == nil {
+		configured = gtb.Settings
+	}
+	if settings := tb.GetSettings(); settings != nil && !proto.Equal(configured, settings) {
+		gtb.configuredSettings = proto.Clone(settings).(*rmpb.TokenLimitSettings)
+		// Persisting the normalized limits changes their configured identity,
+		// but does not change the effective limits or invalidate existing loans.
+		if proto.Equal(gtb.Settings, settings) {
+			return
+		}
+		gtb.Settings = proto.Clone(settings).(*rmpb.TokenLimitSettings)
 		gtb.settingChanged = true
 	}
 }

@@ -16,13 +16,19 @@ package storage
 
 import (
 	"math/rand/v2"
+	"strconv"
 	"testing"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/require"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
 	"github.com/tikv/pd/pkg/keyspace/constant"
+	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
 func TestResourceGroupStorage(t *testing.T) {
@@ -78,6 +84,51 @@ func TestResourceGroupStorage(t *testing.T) {
 		re.Fail("should not load any resource group state")
 	})
 	re.NoError(err)
+}
+
+func TestResourceGroupSettingsGeneration(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	for _, backend := range []struct {
+		name string
+		base kv.Base
+	}{
+		{name: "memory", base: kv.NewMemoryKV()},
+		{name: "etcd", base: kv.NewEtcdKVBase(client)},
+	} {
+		t.Run(backend.name, func(t *testing.T) {
+			re := require.New(t)
+			store := endpoint.NewStorageEndpoint(backend.base, nil)
+			expected := make(map[string]int64)
+			for _, keyspaceID := range []uint32{constant.NullKeyspaceID, 10} {
+				// Exercise pagination in both the legacy and keyspace paths.
+				for i := range endpoint.MinKVRangeLimit + 1 {
+					name := "group-" + strconv.Itoa(i)
+					group := &rmpb.ResourceGroup{Name: name}
+					revision, err := store.SaveResourceGroupSettingWithCreateRevision(keyspaceID, name, group)
+					re.NoError(err)
+					if backend.name == "etcd" {
+						re.Positive(revision)
+					} else {
+						re.Zero(revision)
+					}
+					expected[keypath.KeyspaceResourceGroupSettingPath(keyspaceID, name)] = revision
+					// An update changes the modification revision, but not the generation.
+					re.NoError(store.SaveResourceGroupSetting(keyspaceID, name, group))
+				}
+			}
+			re.NoError(store.LoadResourceGroupSettingsWithCreateRevision(func(keyspaceID uint32, name, rawValue string, revision int64) {
+				key := keypath.KeyspaceResourceGroupSettingPath(keyspaceID, name)
+				re.Contains(expected, key)
+				re.Equal(expected[key], revision)
+				group := &rmpb.ResourceGroup{}
+				re.NoError(proto.Unmarshal([]byte(rawValue), group))
+				re.Equal(name, group.Name)
+				delete(expected, key)
+			}))
+			re.Empty(expected)
+		})
+	}
 }
 
 const (

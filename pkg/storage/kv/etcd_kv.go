@@ -85,6 +85,25 @@ func (kv *etcdKVBase) LoadRange(key, endKey string, limit int) (keys, values []s
 
 // LoadRangeWithContext loads a range of keys from etcd using the caller's context.
 func (kv *etcdKVBase) LoadRangeWithContext(ctx context.Context, key, endKey string, limit int) (keys, values []string, err error) {
+	items, err := kv.loadRangeWithMetadata(ctx, key, endKey, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	keys = make([]string, 0, len(items))
+	values = make([]string, 0, len(items))
+	for _, item := range items {
+		keys = append(keys, string(item.Key))
+		values = append(values, string(item.Value))
+	}
+	return keys, values, nil
+}
+
+// LoadRangeWithRevision loads a range together with the keys' etcd revisions.
+func (kv *etcdKVBase) LoadRangeWithRevision(key, endKey string, limit int) ([]*mvccpb.KeyValue, error) {
+	return kv.loadRangeWithMetadata(kv.client.Ctx(), key, endKey, limit)
+}
+
+func (kv *etcdKVBase) loadRangeWithMetadata(ctx context.Context, key, endKey string, limit int) ([]*mvccpb.KeyValue, error) {
 	var OpOption []clientv3.OpOption
 	// If endKey is "\x00", it means to scan with prefix.
 	// If the key is empty and endKey is "\x00", it means to scan all keys.
@@ -97,34 +116,48 @@ func (kv *etcdKVBase) LoadRangeWithContext(ctx context.Context, key, endKey stri
 	OpOption = append(OpOption, clientv3.WithLimit(int64(limit)))
 	resp, err := etcdutil.EtcdKVGetWithContext(ctx, kv.client, key, OpOption...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	keys = make([]string, 0, len(resp.Kvs))
-	values = make([]string, 0, len(resp.Kvs))
-	for _, item := range resp.Kvs {
-		keys = append(keys, string(item.Key))
-		values = append(values, string(item.Value))
-	}
-	return keys, values, nil
+	return resp.Kvs, nil
 }
 
 // Save puts a key-value pair to etcd.
 func (kv *etcdKVBase) Save(key, value string) error {
+	_, err := kv.saveValue(key, value, false)
+	return err
+}
+
+// SaveWithCreateRevision saves a value and returns the key's creation revision
+// from the same transaction, including when the key already exists.
+func (kv *etcdKVBase) SaveWithCreateRevision(key, value string) (int64, error) {
+	return kv.saveValue(key, value, true)
+}
+
+func (kv *etcdKVBase) saveValue(key, value string, withCreateRevision bool) (int64, error) {
 	failpoint.Inject("etcdSaveFailed", func() {
-		failpoint.Return(errors.New("save failed"))
+		failpoint.Return(int64(0), errors.New("save failed"))
 	})
 
+	var opts []clientv3.OpOption
+	if withCreateRevision {
+		opts = append(opts, clientv3.WithPrevKV())
+	}
 	txn := NewSlowLogTxn(kv.client)
-	resp, err := txn.Then(clientv3.OpPut(key, value)).Commit()
+	resp, err := txn.Then(clientv3.OpPut(key, value, opts...)).Commit()
 	if err != nil {
 		e := errs.ErrEtcdKVPut.Wrap(err).GenWithStackByCause()
 		log.Error("save to etcd meet error", zap.String("key", key), zap.String("value", value), errs.ZapError(e))
-		return e
+		return 0, e
 	}
 	if !resp.Succeeded {
-		return errs.ErrEtcdTxnConflict.FastGenByArgs()
+		return 0, errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
-	return nil
+	if withCreateRevision {
+		if previous := resp.Responses[0].GetResponsePut().PrevKv; previous != nil {
+			return previous.CreateRevision, nil
+		}
+	}
+	return resp.Header.Revision, nil
 }
 
 // Remove removes the key from etcd.
