@@ -247,8 +247,13 @@ func (s *Server) campaignLeader(expectedPrimary string) bool {
 
 	// Monitor the lease while the election loop runs the callbacks synchronously.
 	initializing, finishInitialization := context.WithCancel(ctx)
-	defer finishInitialization()
-	go func() {
+	var leasePoller sync.WaitGroup
+	stopLeasePolling := func() {
+		finishInitialization()
+		leasePoller.Wait()
+	}
+	defer stopLeasePolling()
+	leasePoller.Go(func() {
 		ticker := time.NewTicker(constant.LeaderTickInterval)
 		defer ticker.Stop()
 		for {
@@ -262,7 +267,7 @@ func (s *Server) campaignLeader(expectedPrimary string) bool {
 				}
 			}
 		}
-	}()
+	})
 	log.Info("campaign resource manager primary ok", zap.String("campaign-resource-manager-primary-name", s.participant.Name()))
 
 	// We have won the campaign, so the expected primary flag (if any) has served its
@@ -287,11 +292,11 @@ func (s *Server) campaignLeader(expectedPrimary string) bool {
 	// PD's campaignLeader: between the promotion and the loop below nothing
 	// checks the lease, so nothing that can block may sit there.
 	log.Info("resource manager primary is ready to serve", zap.String("resource-manager-primary-name", s.participant.Name()))
+	stopLeasePolling()
 	if ctx.Err() != nil || !leadership.Check() {
 		return false
 	}
 	s.participant.PromoteSelf()
-	finishInitialization()
 	member.ServiceMemberGauge.WithLabelValues(serviceName).Set(1)
 
 	leaderTicker := time.NewTicker(constant.LeaderTickInterval)

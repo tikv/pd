@@ -94,9 +94,12 @@ func TestResourceManagerCampaignCancelsInitializationOnLeaseExpiry(t *testing.T)
 	leadership := s.GetParticipant().GetLeadership()
 	lease := leadership.GetLease()
 	re.NotNil(lease)
-	re.Eventually(lease.IsExpired, 10*time.Second, constant.LeaderTickInterval)
+	re.Eventually(func() bool {
+		return lease.IsExpired() || campaignCtx.Err() != nil
+	}, 10*time.Second, constant.LeaderTickInterval)
 	select {
 	case <-campaignCtx.Done():
+		re.True(lease.IsExpired(), "campaign context was canceled before the local lease expired")
 	case <-time.After(2 * time.Second):
 		t.Fatal("campaign context stayed live after the local lease expired")
 	}

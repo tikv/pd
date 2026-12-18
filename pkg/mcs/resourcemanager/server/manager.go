@@ -193,7 +193,7 @@ func NewMetadataOnlyManager[T metadataFactoryProvider](srv bs.Server) (*Manager,
 		nil,
 	)
 	m.srv = srv
-	if err := m.initMetadata(); err != nil {
+	if err := m.initMetadata(srv.Context()); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -313,7 +313,7 @@ func (m *Manager) accessKeyspaceResourceGroupManager(keyspaceID uint32, groupNam
 // Init initializes the resource group manager.
 func (m *Manager) Init(ctx context.Context) error {
 	if m.enableMetadataWatcher {
-		if err := m.initControllerConfig(); err != nil {
+		if err := m.initControllerConfig(ctx); err != nil {
 			return err
 		}
 		// This context is derived from the leader/primary context, it will be canceled
@@ -325,7 +325,7 @@ func (m *Manager) Init(ctx context.Context) error {
 			return err
 		}
 	} else {
-		if err := m.initMetadata(); err != nil {
+		if err := m.initMetadata(ctx); err != nil {
 			return err
 		}
 		// This context is derived from the leader/primary context, it will be canceled
@@ -349,8 +349,11 @@ func (m *Manager) Init(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) initControllerConfig() error {
+func (m *Manager) initControllerConfig(ctx context.Context) error {
 	v, err := m.storage.LoadControllerConfig()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if err != nil {
 		log.Error("resource controller config load failed", zap.Error(err), zap.String("v", v))
 		return err
@@ -368,8 +371,8 @@ func (m *Manager) initControllerConfig() error {
 	return nil
 }
 
-func (m *Manager) initMetadata() error {
-	if err := m.initControllerConfig(); err != nil {
+func (m *Manager) initMetadata(ctx context.Context) error {
+	if err := m.initControllerConfig(ctx); err != nil {
 		return err
 	}
 
