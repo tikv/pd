@@ -86,7 +86,7 @@ type Server struct {
 
 	service *Service
 
-	// primaryCallbacks will be called after the server becomes leader.
+	// primaryCallbacks run after winning the campaign and before serving.
 	primaryCallbacks []func(context.Context) error
 
 	// for service registry
@@ -242,8 +242,27 @@ func (s *Server) campaignLeader(expectedPrimary string) bool {
 	}
 	defer resetLeaderOnce.Do(resetLeader)
 
-	// maintain the leadership, after this, Resource Manager could be ready to provide service.
-	s.participant.GetLeadership().Keep(ctx)
+	leadership := s.participant.GetLeadership()
+	leadership.Keep(ctx)
+
+	// Monitor the lease while the election loop runs the callbacks synchronously.
+	initializing, finishInitialization := context.WithCancel(ctx)
+	defer finishInitialization()
+	go func() {
+		ticker := time.NewTicker(constant.LeaderTickInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-initializing.Done():
+				return
+			case <-ticker.C:
+				if !leadership.Check() {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 	log.Info("campaign resource manager primary ok", zap.String("campaign-resource-manager-primary-name", s.participant.Name()))
 
 	// We have won the campaign, so the expected primary flag (if any) has served its
@@ -253,6 +272,9 @@ func (s *Server) campaignLeader(expectedPrimary string) bool {
 
 	log.Info("triggering the primary callback functions")
 	for _, cb := range s.primaryCallbacks {
+		if ctx.Err() != nil || !leadership.Check() {
+			return false
+		}
 		if err := cb(ctx); err != nil {
 			log.Error("failed to trigger the primary callback function", errs.ZapError(err))
 			// Do not promote a half-initialized primary: callback failures mean the
@@ -265,7 +287,11 @@ func (s *Server) campaignLeader(expectedPrimary string) bool {
 	// PD's campaignLeader: between the promotion and the loop below nothing
 	// checks the lease, so nothing that can block may sit there.
 	log.Info("resource manager primary is ready to serve", zap.String("resource-manager-primary-name", s.participant.Name()))
+	if ctx.Err() != nil || !leadership.Check() {
+		return false
+	}
 	s.participant.PromoteSelf()
+	finishInitialization()
 	member.ServiceMemberGauge.WithLabelValues(serviceName).Set(1)
 
 	leaderTicker := time.NewTicker(constant.LeaderTickInterval)
