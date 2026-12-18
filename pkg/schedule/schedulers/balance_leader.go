@@ -428,6 +428,25 @@ func makeInfluence(op *operator.Operator, plan *solver, usedRegions map[uint64]s
 	}
 }
 
+type iaLeaderBalanceFilter struct {
+	scheduler *balanceLeaderScheduler
+	target    uint64
+}
+
+var (
+	iaBalanceAllowed = plan.NewStatus(plan.StatusOK)
+	iaBalanceBlocked = plan.NewStatus(plan.StatusRegionStickyLeader)
+)
+
+// Select skips protected Regions within the sample. For transfer-out, target
+// is zero until createOperator rechecks the move with a chosen follower.
+func (f iaLeaderBalanceFilter) Select(r *core.RegionInfo) *plan.Status {
+	if f.scheduler.OpController.AllowLeaderBalance(f.scheduler.GetName(), r, f.target) {
+		return iaBalanceAllowed
+	}
+	return iaBalanceBlocked
+}
+
 // transferLeaderOut transfers leader from the source store.
 // It randomly selects a health region from the source store, then picks
 // the best follower peer and transfers the leader.
@@ -441,7 +460,8 @@ func (s *balanceLeaderScheduler) transferLeaderOut(solver *solver, collector *pl
 		}
 	}
 	solver.Region = filter.SelectOneRegion(solver.RandLeaderRegions(solver.sourceStoreID(), rs),
-		collector, filter.NewRegionPendingFilter(), filter.NewRegionDownFilter(), filter.NewAffinityFilter(solver.SchedulerCluster))
+		collector, filter.NewRegionPendingFilter(), filter.NewRegionDownFilter(),
+		filter.NewAffinityFilter(solver.SchedulerCluster), iaLeaderBalanceFilter{scheduler: s})
 	if solver.Region == nil {
 		log.Debug("store has no leader", zap.String("scheduler", s.GetName()), zap.Uint64("store-id", solver.sourceStoreID()))
 		balanceLeaderNoLeaderRegionCounter.Inc()
@@ -492,7 +512,8 @@ func (s *balanceLeaderScheduler) transferLeaderIn(solver *solver, collector *pla
 		}
 	}
 	solver.Region = filter.SelectOneRegion(solver.RandFollowerRegions(solver.targetStoreID(), rs),
-		nil, filter.NewRegionPendingFilter(), filter.NewRegionDownFilter(), filter.NewAffinityFilter(solver.SchedulerCluster))
+		nil, filter.NewRegionPendingFilter(), filter.NewRegionDownFilter(),
+		filter.NewAffinityFilter(solver.SchedulerCluster), iaLeaderBalanceFilter{scheduler: s, target: solver.targetStoreID()})
 	if solver.Region == nil {
 		log.Debug("store has no follower", zap.String("scheduler", s.GetName()), zap.Uint64("store-id", solver.targetStoreID()))
 		balanceLeaderNoFollowerRegionCounter.Inc()
@@ -544,6 +565,10 @@ func (s *balanceLeaderScheduler) transferLeaderIn(solver *solver, collector *pla
 // no new operator need to be created, otherwise create an operator that transfers
 // the leader from the source store to the target store for the region.
 func (s *balanceLeaderScheduler) createOperator(solver *solver, collector *plan.Collector) *operator.Operator {
+	if !s.OpController.AllowLeaderBalance(s.GetName(), solver.Region, solver.targetStoreID()) {
+		return nil
+	}
+
 	solver.Step++
 	defer func() { solver.Step-- }()
 	solver.sourceScore, solver.targetScore = solver.sourceStoreScore(s.GetName()), solver.targetStoreScore(s.GetName())

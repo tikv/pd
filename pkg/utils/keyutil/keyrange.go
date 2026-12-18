@@ -127,6 +127,18 @@ func (rs *KeyRanges) IsEmpty() bool {
 	return len(rs.krs) == 0
 }
 
+// Intersects reports whether [start, end) shares keys with any range.
+// Touching boundaries are disjoint. An empty end key is unbounded.
+func (rs *KeyRanges) Intersects(start, end []byte) bool {
+	for _, r := range rs.krs {
+		right := MinEndKey(r.EndKey, end)
+		if len(right) == 0 || bytes.Compare(MaxKey(r.StartKey, start), right) < 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Append appends a KeyRange.
 func (rs *KeyRanges) Append(startKey, endKey []byte) {
 	rs.krs = append(rs.krs, &KeyRange{

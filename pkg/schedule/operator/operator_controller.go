@@ -34,6 +34,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
+	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -147,6 +148,25 @@ func (oc *Controller) GetHBStreams() *hbstream.HeartbeatStreams {
 	return oc.hbStreams
 }
 
+// AllowLeaderBalance keeps ordinary balance from moving a preferred IA leader
+// or bypassing patrol's quiet period. Administrative transfers remain independent.
+func (oc *Controller) AllowLeaderBalance(name string, region *core.RegionInfo, target uint64) bool {
+	if name != types.BalanceLeaderScheduler.String() || !oc.config.IsIAStickyLeaderEnabled() {
+		return true
+	}
+	if !region.HasReportedIAStats() {
+		return false
+	}
+	home := region.PreferredIALeaderStore()
+	return home == 0 || (home != region.GetLeader().GetStoreId() && home != target)
+}
+
+// An election can change the actual transfer source without changing the epoch.
+func (oc *Controller) staleLeaderBalance(op *Operator, step OpStep, region *core.RegionInfo) bool {
+	tl, ok := step.(TransferLeader)
+	return ok && !oc.AllowLeaderBalance(op.Desc(), region, tl.ToStore)
+}
+
 // Dispatch is used to dispatch the operator of a region.
 func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpStepWithTTL func(regionID uint64)) {
 	// Check existed
@@ -166,6 +186,12 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 		switch op.Status() {
 		case STARTED:
 			operatorCounter.WithLabelValues(op.Desc(), "check").Inc()
+			if oc.staleLeaderBalance(op, step, region) {
+				if oc.RemoveOperator(op, StaleStatus) {
+					oc.PromoteWaitingOperator()
+				}
+				return
+			}
 			if source == DispatchFromHeartBeat && oc.checkStaleOperator(op, step, region) {
 				return
 			}
@@ -479,6 +505,11 @@ func (oc *Controller) checkAddOperator(isPromoting bool, ops ...*Operator) (bool
 			operatorCounter.WithLabelValues(op.Desc(), "epoch-not-match").Inc()
 			return false, EpochNotMatch
 		}
+		// An election can invalidate a queued balance without changing the epoch.
+		// Reject it before taking store tokens. Dispatch checks again for later elections.
+		if oc.staleLeaderBalance(op, op.Step(0), region) {
+			return false, StaleStatus
+		}
 		if oldi, ok := oc.operators.Load(op.RegionID()); ok && oldi.(*Operator) != nil && !isHigherPriorityOperator(op, oldi.(*Operator)) {
 			old := oldi.(*Operator)
 			log.Debug("already have operator, cancel add operator",
@@ -627,6 +658,10 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 	var step OpStep
 	if region := oc.cluster.GetRegion(op.RegionID()); region != nil {
 		if step = op.Check(region); step != nil {
+			if oc.staleLeaderBalance(op, step, region) {
+				oc.RemoveOperator(op, StaleStatus)
+				return false
+			}
 			oc.SendScheduleCommand(region, step, DispatchFromCreate)
 		}
 	}

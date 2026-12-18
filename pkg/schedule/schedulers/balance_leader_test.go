@@ -33,6 +33,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
@@ -775,5 +776,143 @@ func updateAndResortStoresInCandidateStores(tc *mockcluster.Cluster) {
 			deltaMap[store.GetID()] = int64(-rand.Int32N(10000))
 		}
 		cs.resortStoreWithPos(offsets[0])
+	}
+}
+
+func (suite *balanceLeaderSchedulerTestSuite) TestStickyIALeaderIsPreservedByBalance() {
+	tc := suite.tc
+	peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}
+	hb := &pdpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 9, RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1}, Peers: peers}, Leader: peers[0], ApproximateIaKvSize: 7, ApproximateSize: 10 * units.MiB}
+	home := core.RegionFromHeartbeat(hb, 0).PreferredIALeaderStore()
+	for _, p := range peers {
+		if p.StoreId == home {
+			hb.Leader = p
+			tc.AddLeaderStore(p.StoreId, 100)
+		} else {
+			tc.AddLeaderStore(p.StoreId, 1)
+		}
+	}
+	tc.PutRegion(core.RegionFromHeartbeat(hb, 0))
+	suite.NotEmpty(suite.schedule())
+	cfg := tc.GetScheduleConfig().Clone()
+	cfg.EnableIAStickyLeader = true
+	tc.SetScheduleConfig(cfg)
+	suite.Empty(suite.schedule())
+	plans := suite.dryRun()
+	suite.Require().NotEmpty(plans)
+	suite.Equal(plan.StatusRegionStickyLeader, int(plans[0].GetStatus().StatusCode))
+	synced := core.NewRegionInfo(hb.Region, hb.Leader, core.SetSource(core.Sync), core.SetApproximateSize(10))
+	tc.PutRegion(synced)
+	suite.Empty(suite.schedule())
+	tc.PutRegion(core.RegionFromHeartbeat(hb, 0))
+	// Administrative range scattering can still move this leader.
+	scatter := newBalanceLeaderScheduler(suite.oc, suite.lb.(*balanceLeaderScheduler).conf, WithBalanceLeaderName("scatter-range-leader"))
+	ops, _ := scatter.Schedule(tc, false)
+	suite.NotEmpty(ops)
+	hb.ApproximateIaKvSize = 0
+	tc.PutRegion(core.RegionFromHeartbeat(hb, 0))
+	suite.NotEmpty(suite.schedule())
+}
+
+func TestBalanceLeaderRechecksIAAfterElection(t *testing.T) {
+	for _, source := range []string{operator.DispatchFromCreate, operator.DispatchFromHeartBeat, operator.DispatchFromNotifierQueue} {
+		t.Run(source, func(t *testing.T) {
+			cancel, _, tc, oc := prepareSchedulersTest(false)
+			defer cancel()
+			cfg := tc.GetScheduleConfig().Clone()
+			cfg.EnableIAStickyLeader = true
+			tc.SetScheduleConfig(cfg)
+			tc.AddLeaderStore(1, 100)
+			tc.AddLeaderStore(2, 8)
+			tc.AddLeaderStore(3, 1)
+			peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}
+			hb := &pdpb.RegionHeartbeatRequest{
+				Region: &metapb.Region{Id: 10, RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1}, Peers: peers},
+				Term:   8, Leader: peers[0], ApproximateIaKvSize: 1, ApproximateSize: 10 * units.MiB,
+			}
+			r := core.RegionFromHeartbeat(hb, 0)
+			require.Equal(t, uint64(2), r.PreferredIALeaderStore())
+			tc.PutRegion(r)
+			s, err := CreateScheduler(types.BalanceLeaderScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceLeaderScheduler, []string{"", ""}))
+			require.NoError(t, err)
+			ops, _ := s.Schedule(tc, false)
+			require.Len(t, ops, 1)
+			stream := oc.GetHBStreams()
+			if source != operator.DispatchFromCreate {
+				oc.AddWaitingOperator(ops...)
+				require.Equal(t, 1, stream.MsgLength())
+				cmd := stream.PopMsg().(*pdpb.RegionHeartbeatResponse).GetTransferLeader()
+				require.Equal(t, uint64(3), cmd.GetPeer().GetStoreId())
+			}
+
+			// The preferred voter wins a new term without changing the epoch.
+			hb.Term++
+			hb.Leader = peers[1]
+			r = core.RegionFromHeartbeat(hb, 0)
+			tc.PutRegion(r)
+			if source == operator.DispatchFromCreate {
+				// Reject the obsolete plan before charging its only inbound token.
+				tc.SetStoreLimit(3, storelimit.TransferLeaderIn, 1)
+				tc.ResetStoreLimit(3, storelimit.TransferLeaderIn, 1.0/60)
+				oc.AddWaitingOperator(ops...)
+				require.True(t, tc.GetStore(3).IsAvailable(storelimit.TransferLeaderIn, constant.High))
+			} else {
+				oc.Dispatch(r, source, nil)
+			}
+			require.Zero(t, stream.MsgLength())
+			require.Nil(t, oc.GetOperator(r.GetID()))
+			require.Zero(t, oc.OperatorCount(operator.OpLeader))
+		})
+	}
+}
+
+type iaLeaderSampleCluster struct {
+	*mockcluster.Cluster
+	sample []*core.RegionInfo
+}
+
+func (c *iaLeaderSampleCluster) RandLeaderRegions(uint64, []keyutil.KeyRange) []*core.RegionInfo {
+	return c.sample
+}
+
+func (c *iaLeaderSampleCluster) RandFollowerRegions(uint64, []keyutil.KeyRange) []*core.RegionInfo {
+	return c.sample
+}
+
+func (suite *balanceLeaderSchedulerTestSuite) TestSkipStickyIAWithinLeaderSample() {
+	tc := suite.tc
+	cfg := tc.GetScheduleConfig().Clone()
+	cfg.EnableIAStickyLeader = true
+	tc.SetScheduleConfig(cfg)
+	s := suite.lb.(*balanceLeaderScheduler)
+	for _, dir := range []string{transferOut, transferIn} {
+		suite.Run(dir, func() {
+			// Store 2 is the preferred voter. Protect it as source or target.
+			source, target := uint64(2), uint64(1)
+			if dir == transferIn {
+				source, target = target, source
+			}
+			tc.AddLeaderStore(source, 100)
+			tc.AddLeaderStore(target, 1)
+			tc.AddLeaderStore(3, 1)
+			sticky := tc.AddLeaderRegion(10, source, target, 3).Clone(core.SetApproximateIAKvSize(1))
+			suite.Require().Equal(uint64(2), sticky.PreferredIALeaderStore())
+			movable := tc.AddLeaderRegion(11, source, target, 3).Clone(core.SetApproximateIAKvSize(0))
+			tc.PutRegion(sticky)
+			tc.PutRegion(movable)
+			cluster := &iaLeaderSampleCluster{tc, []*core.RegionInfo{sticky, movable}}
+			kind := constant.NewScheduleKind(constant.LeaderKind, tc.GetSchedulerConfig().GetLeaderSchedulePolicy())
+			solver := newSolver(plan.NewBalanceSchedulerPlan(), kind, cluster, suite.oc.GetOpInfluence(tc.GetBasicCluster()))
+			var op *operator.Operator
+			if dir == transferOut {
+				solver.Source = tc.GetStore(source)
+				op = s.transferLeaderOut(solver, nil)
+			} else {
+				solver.Target = tc.GetStore(target)
+				op = s.transferLeaderIn(solver, nil)
+			}
+			suite.Require().NotNil(op)
+			suite.Equal(movable.GetID(), op.RegionID())
+		})
 	}
 }

@@ -2119,3 +2119,29 @@ func TestValidateBatchSplitRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestIAAffinityFromBothHeartbeatTypes(t *testing.T) {
+	voters := []*metapb.Peer{{Id: 10, StoreId: 1}, {Id: 20, StoreId: 2}, {Id: 30, StoreId: 3}}
+	meta := &metapb.Region{Id: 101, Peers: voters}
+	single := &pdpb.RegionHeartbeatRequest{Region: meta, Leader: voters[0]}
+	require.Zero(t, RegionFromHeartbeat(single, 0).PreferredIALeaderStore())
+	// Field 22 is already emitted by CSE TiKV. A sub-MiB Region still qualifies.
+	cold := RegionFromHeartbeat(single, 0)
+	synced := NewRegionInfo(meta, single.Leader, SetSource(Sync))
+	require.False(t, synced.Clone().HasReportedIAStats())
+	require.True(t, cold.Clone().HasReportedIAStats())
+	_, updateCache, _, _ := GenerateRegionGuideFunc(false)(ContextTODO(), cold, synced)
+	require.True(t, updateCache)
+	require.NoError(t, single.Unmarshal([]byte{0xb0, 0x01, 0x01}))
+	_, update, _, _ := GenerateRegionGuideFunc(false)(ContextTODO(), RegionFromHeartbeat(single, 0), cold)
+	require.True(t, update)
+	home := RegionFromHeartbeat(single, 0).PreferredIALeaderStore()
+	require.NotZero(t, home)
+	meta.Peers = []*metapb.Peer{voters[2], voters[0], voters[1], {Id: 40, StoreId: 4, IsWitness: true}, {Id: 50, StoreId: 5, Role: metapb.PeerRole_Learner}}
+	mcs := &schedulingpb.RegionHeartbeatRequest{Region: meta, Leader: voters[1], ApproximateIaKvSize: 1}
+	require.Equal(t, home, RegionFromHeartbeat(mcs, 0).Clone().PreferredIALeaderStore())
+	for _, p := range voters {
+		p.Id += 100
+	}
+	require.Equal(t, home, RegionFromHeartbeat(mcs, 0).PreferredIALeaderStore())
+}

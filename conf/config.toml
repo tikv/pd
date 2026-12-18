@@ -148,6 +148,12 @@
 # hot-regions-reserved-days= 7
 ## The number of Leader scheduling tasks performed at the same time.
 # leader-schedule-limit = 4
+## After a minute of stable leadership, patrol may send one best-effort transfer
+## to the preferred IA voter per minute. Hints respect placement, schedule=deny,
+## affinity, health, heat and store reservations. A zero leader-schedule-limit
+## stops them. Hints use no operator slots or transfer-leader-in tokens.
+## If the heartbeat writer is busy, patrol rechecks eligibility on a later pass.
+# enable-ia-sticky-leader = false
 ## The number of Region scheduling tasks performed at the same time.
 # region-schedule-limit = 2048
 ## The number of Replica scheduling tasks performed at the same time.

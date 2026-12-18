@@ -29,6 +29,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/dgryski/go-farm"
 	"github.com/docker/go-units"
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
@@ -134,9 +135,10 @@ type RegionInfo struct {
 	readBytes                 uint64
 	readKeys                  uint64
 	approximateSize           int64
-	approximateKvSize         int64 // Unit: MiB
-	approximateIAKvSize       int64 // Unit: MiB
-	approximateColumnarKvSize int64 // Unit: MiB
+	approximateKvSize         int64        // Unit: MiB
+	approximateIAKvSize       int64        // Unit: MiB
+	iaData                    iaDataStatus // PD follower sync omits the IA byte count.
+	approximateColumnarKvSize int64        // Unit: MiB
 	approximateKeys           int64
 	interval                  *pdpb.TimeInterval
 	replicationStatus         *replication_modepb.RegionReplicationStatus
@@ -305,6 +307,7 @@ type RegionHeartbeatRequest interface {
 	GetQueryStats() *pdpb.QueryStats
 	GetApproximateSize() uint64
 	GetApproximateKeys() uint64
+	GetApproximateIaKvSize() uint64
 	GetBucketMeta() *metapb.BucketMeta
 }
 
@@ -319,28 +322,29 @@ func RegionFromHeartbeat(heartbeat RegionHeartbeatRequest, flowRoundDivisor uint
 	}
 
 	region := &RegionInfo{
-		term:             heartbeat.GetTerm(),
-		meta:             heartbeat.GetRegion(),
-		leader:           heartbeat.GetLeader(),
-		downPeers:        heartbeat.GetDownPeers(),
-		pendingPeers:     heartbeat.GetPendingPeers(),
-		writtenBytes:     heartbeat.GetBytesWritten(),
-		writtenKeys:      heartbeat.GetKeysWritten(),
-		readBytes:        heartbeat.GetBytesRead(),
-		readKeys:         heartbeat.GetKeysRead(),
-		approximateSize:  int64(regionSize),
-		approximateKeys:  int64(heartbeat.GetApproximateKeys()),
-		interval:         heartbeat.GetInterval(),
-		queryStats:       heartbeat.GetQueryStats(),
-		source:           Heartbeat,
-		flowRoundDivisor: flowRoundDivisor,
-		bucketMeta:       heartbeat.GetBucketMeta(),
+		term:                heartbeat.GetTerm(),
+		meta:                heartbeat.GetRegion(),
+		leader:              heartbeat.GetLeader(),
+		downPeers:           heartbeat.GetDownPeers(),
+		pendingPeers:        heartbeat.GetPendingPeers(),
+		writtenBytes:        heartbeat.GetBytesWritten(),
+		writtenKeys:         heartbeat.GetKeysWritten(),
+		readBytes:           heartbeat.GetBytesRead(),
+		readKeys:            heartbeat.GetKeysRead(),
+		approximateSize:     int64(regionSize),
+		approximateIAKvSize: int64(heartbeat.GetApproximateIaKvSize() / units.MiB),
+		iaData:              reportedIAData(heartbeat.GetApproximateIaKvSize() > 0),
+		approximateKeys:     int64(heartbeat.GetApproximateKeys()),
+		interval:            heartbeat.GetInterval(),
+		queryStats:          heartbeat.GetQueryStats(),
+		source:              Heartbeat,
+		flowRoundDivisor:    flowRoundDivisor,
+		bucketMeta:          heartbeat.GetBucketMeta(),
 	}
 
 	// scheduling service doesn't need the following fields.
 	if h, ok := heartbeat.(*pdpb.RegionHeartbeatRequest); ok {
 		region.approximateKvSize = int64(h.GetApproximateKvSize() / units.MiB)
-		region.approximateIAKvSize = int64(h.GetApproximateIaKvSize() / units.MiB)
 		region.approximateColumnarKvSize = int64(h.GetApproximateColumnarKvSize() / units.MiB)
 		region.replicationStatus = h.GetReplicationStatus()
 		region.cpuStats = h.GetCpuStats()
@@ -419,6 +423,7 @@ func (r *RegionInfo) Clone(opts ...RegionCreateOption) *RegionInfo {
 		approximateSize:           r.approximateSize,
 		approximateKvSize:         r.approximateKvSize,
 		approximateIAKvSize:       r.approximateIAKvSize,
+		iaData:                    r.iaData,
 		approximateColumnarKvSize: r.approximateColumnarKvSize,
 		approximateKeys:           r.approximateKeys,
 		interval:                  typeutil.DeepClone(r.interval, TimeIntervalFactory),
@@ -799,6 +804,47 @@ func (r *RegionInfo) GetApproximateKvSize() int64 {
 	return r.approximateKvSize
 }
 
+type iaDataStatus uint8
+
+const (
+	iaDataUnknown iaDataStatus = iota
+	iaDataAbsent
+	iaDataPresent
+)
+
+func reportedIAData(present bool) iaDataStatus {
+	if present {
+		return iaDataPresent
+	}
+	return iaDataAbsent
+}
+
+// HasReportedIAStats reports whether a TiKV heartbeat supplied the IA byte count.
+func (r *RegionInfo) HasReportedIAStats() bool { return r.iaData != iaDataUnknown }
+
+// PreferredIALeaderStore returns the preferred data voter for a Region with
+// reported IA row data. Hash Store IDs so replacing a peer preserves affinity.
+func (r *RegionInfo) PreferredIALeaderStore() uint64 {
+	if r.iaData != iaDataPresent {
+		return 0
+	}
+	var key [16]byte
+	binary.LittleEndian.PutUint64(key[:8], r.GetID())
+	var best, bestScore uint64
+	for _, p := range r.GetPeers() {
+		if p.GetRole() != metapb.PeerRole_Voter || p.GetIsWitness() {
+			continue
+		}
+		id := p.GetStoreId()
+		binary.LittleEndian.PutUint64(key[8:], id)
+		score := farm.Fingerprint64(key[:])
+		if best == 0 || score > bestScore || (score == bestScore && id > best) {
+			best, bestScore = id, score
+		}
+	}
+	return best
+}
+
 // GetApproximateIAKvSize returns the approximate IA row-based logical KV size in MiB.
 func (r *RegionInfo) GetApproximateIAKvSize() int64 {
 	return r.approximateIAKvSize
@@ -1079,7 +1125,7 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 			if region.GetApproximateSize() != origin.GetApproximateSize() ||
 				region.GetApproximateKeys() != origin.GetApproximateKeys() ||
 				region.GetApproximateKvSize() != origin.GetApproximateKvSize() ||
-				region.GetApproximateIAKvSize() != origin.GetApproximateIAKvSize() ||
+				region.iaData != origin.iaData || region.GetApproximateIAKvSize() != origin.GetApproximateIAKvSize() ||
 				region.GetApproximateColumnarKvSize() != origin.GetApproximateColumnarKvSize() {
 				saveCache = true
 				return

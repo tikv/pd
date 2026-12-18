@@ -75,6 +75,7 @@ type Controller struct {
 	mergeChecker            *MergeChecker
 	affinityChecker         *AffinityChecker
 	jointStateChecker       *JointStateChecker
+	iaLeader                *iaLeaderChecker
 	priorityInspector       *PriorityInspector
 	splitScatter            *splitScatterController
 	pendingProcessedRegions *cache.TTLUint64
@@ -113,6 +114,7 @@ func NewController(ctx context.Context, cluster sche.CheckerCluster, conf config
 		mergeChecker:            NewMergeChecker(ctx, cluster, conf),
 		affinityChecker:         NewAffinityChecker(ctx, cluster, conf),
 		jointStateChecker:       NewJointStateChecker(cluster),
+		iaLeader:                newIALeaderChecker(ctx),
 		priorityInspector:       NewPriorityInspector(cluster, conf),
 		pendingProcessedRegions: pendingProcessedRegions,
 		suspectKeyRanges:        cache.NewStringTTL(ctx, time.Minute, 3*time.Minute),
@@ -132,6 +134,8 @@ func (c *Controller) PatrolRegions() {
 	c.patrolRegionContext.init(c.ctx)
 	c.patrolRegionContext.startPatrolRegionWorkers(c)
 	defer c.splitScatter.clearPendingSplitScatter()
+	// Stop all producers before joining the asynchronous IA checks.
+	defer c.iaLeader.jobs.Wait()
 	defer c.patrolRegionContext.stop()
 	ticker := time.NewTicker(c.interval)
 	defer ticker.Stop()
@@ -406,6 +410,12 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 	}
 	ops := c.CheckRegion(region)
 	if len(ops) == 0 {
+		// Repairs take precedence over voluntary leader returns.
+		if c.conf.IsIAStickyLeaderEnabled() {
+			measure(c.metrics.checkRegionHistograms[iaLeaderCheckerName], func() {
+				c.iaLeader.tryReturn(c, region, time.Now())
+			})
+		}
 		return
 	}
 
