@@ -307,6 +307,9 @@ var (
 	evictLeaderPickUnhealthyCounter = evictLeaderCounterWithEvent("pick-unhealthy-region")
 	evictLeaderNoTargetStoreCounter = evictLeaderCounterWithEvent("no-target-store")
 	evictLeaderNewOperatorCounter   = evictLeaderCounterWithEvent("new-operator")
+	// evictLeaderLoadAwareTargetCounter counts the operators whose preferred
+	// target was chosen by read load, not at random.
+	evictLeaderLoadAwareTargetCounter = evictLeaderCounterWithEvent("load-aware-target")
 
 	evictSlowStoreCounter     = schedulerCounter.WithLabelValues(types.EvictSlowStoreScheduler.String(), "schedule")
 	evictStoppingStoreCounter = schedulerCounter.WithLabelValues(types.EvictStoppingStoreScheduler.String(), "schedule")
