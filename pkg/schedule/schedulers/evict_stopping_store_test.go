@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
@@ -106,12 +107,14 @@ func (suite *evictStoppingStoreTestSuite) TestEvictStoppingStoreRecovery() {
 	re.NotEmpty(ops)
 	operatorutil.CheckMultiTargetTransferLeader(re, ops[0], operator.OpLeader, 1, []uint64{2})
 
-	// Set store 1 as recovered (not stopping)
-	storeInfo = suite.tc.GetStore(1)
-	newStoreInfo = storeInfo.Clone(func(store *core.StoreInfo) {
-		store.GetStoreStats().IsStopping = false
-	})
-	suite.tc.PutStore(newStoreInfo)
+	// Store metadata loaded by a new primary has no heartbeat stats yet.
+	suite.tc.PutStore(suite.tc.GetStore(1).Clone(core.SetStoreStats(&pdpb.StoreStats{})))
+	ops, _ = suite.es.Schedule(suite.tc, false)
+	re.NotEmpty(ops)
+	re.True(suite.tc.GetStore(1).EvictedAsStoppingStore())
+
+	// The first heartbeat confirms that the store has stopped reporting the state.
+	suite.tc.PutStore(suite.tc.GetStore(1).Clone(core.SetStoreStats(&pdpb.StoreStats{StoreId: 1})))
 
 	// Should not generate evict leader operator after recovery
 	ops, _ = suite.es.Schedule(suite.tc, false)
@@ -161,6 +164,8 @@ func (suite *evictStoppingStoreTestSuite) TestEvictedStoreMetricsCleanup() {
 			metric.Set(1)
 			store := suite.tc.GetStore(storeID)
 			switch state {
+			case "recovered":
+				suite.tc.PutStore(store.Clone(core.SetStoreStats(&pdpb.StoreStats{StoreId: storeID})))
 			case "tombstone":
 				suite.tc.PutStore(store.Clone(core.SetStoreState(metapb.StoreState_Tombstone)))
 				gauge.DeleteLabelValues("5") // Simulate metric cleanup before the scheduler runs.

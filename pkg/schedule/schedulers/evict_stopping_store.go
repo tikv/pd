@@ -16,6 +16,7 @@ package schedulers
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/gorilla/mux"
@@ -104,9 +105,11 @@ func (conf *evictStoppingStoreSchedulerConfig) clearEvictedAndPersist() (oldID u
 	conf.Lock()
 	defer conf.Unlock()
 	if oldID > 0 {
-		err = conf.persistLocked(func() {
+		if err = conf.persistLocked(func() {
 			conf.EvictedStores = []uint64{}
-		})
+		}); err != nil {
+			return 0, err
+		}
 	}
 	return
 }
@@ -148,11 +151,19 @@ func (handler *evictStoppingStoreHandler) updateConfig(w http.ResponseWriter, r 
 	handler.config.Lock()
 	defer handler.config.Unlock()
 
-	if err := handler.config.persistLocked(func() {
+	var stored evictStoppingStoreSchedulerConfig
+	loadErr := handler.config.load(&stored)
+	localStores := handler.config.EvictedStores
+	err := handler.config.persistLocked(func() {
+		if loadErr == nil {
+			handler.config.EvictedStores = stored.EvictedStores
+		}
 		if inputBatch {
 			handler.config.Batch = int(batchFloat)
 		}
-	}); err != nil {
+	})
+	handler.config.EvictedStores = localStores
+	if err != nil {
 		handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -193,7 +204,10 @@ func (s *evictStoppingStoreScheduler) EncodeConfig() ([]byte, error) {
 func (s *evictStoppingStoreScheduler) ReloadConfig() error {
 	s.conf.Lock()
 	defer s.conf.Unlock()
+	return s.reloadConfigLocked()
+}
 
+func (s *evictStoppingStoreScheduler) reloadConfigLocked() error {
 	newCfg := &evictStoppingStoreSchedulerConfig{}
 	if err := s.conf.load(newCfg); err != nil {
 		return err
@@ -202,6 +216,20 @@ func (s *evictStoppingStoreScheduler) ReloadConfig() error {
 		newCfg.Batch = EvictLeaderBatchSize
 	}
 
+	if cluster := s.conf.cluster; cluster != nil {
+		for _, id := range newCfg.EvictedStores {
+			if !slices.Contains(s.conf.EvictedStores, id) {
+				if err := cluster.StoppingStoreEvicted(id); err != nil {
+					return err
+				}
+			}
+		}
+		for _, id := range s.conf.EvictedStores {
+			if !slices.Contains(newCfg.EvictedStores, id) {
+				cluster.StoppingStoreRecovered(id)
+			}
+		}
+	}
 	s.conf.EvictedStores = newCfg.EvictedStores
 	s.conf.Batch = newCfg.Batch
 	return nil
@@ -209,6 +237,7 @@ func (s *evictStoppingStoreScheduler) ReloadConfig() error {
 
 // PrepareConfig implements the Scheduler interface.
 func (s *evictStoppingStoreScheduler) PrepareConfig(cluster sche.SchedulerCluster) error {
+	s.conf.cluster = cluster.GetBasicCluster()
 	evictStore := s.conf.evictStore()
 	if evictStore != 0 {
 		if err := cluster.StoppingStoreEvicted(evictStore); err != nil {
@@ -292,8 +321,8 @@ func (s *evictStoppingStoreScheduler) scheduleStoppingStore(cluster sche.Schedul
 			return
 		}
 
-		// recover stopping store if it's no longer in stopping state.
-		if !store.IsStopping() {
+		// A restored eviction must wait for the first store heartbeat.
+		if stats := store.GetStoreStats(); stats.GetStoreId() != 0 && !stats.GetIsStopping() {
 			log.Info("stopping store has been recovered", zap.Uint64("store-id", store.GetID()))
 			s.cleanupEvictLeader(cluster)
 			return

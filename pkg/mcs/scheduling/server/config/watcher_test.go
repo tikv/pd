@@ -15,6 +15,7 @@
 package config
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -27,7 +28,33 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/operator"
+	"github.com/tikv/pd/pkg/schedule/types"
 )
+
+func TestMergeSchedulerEvictions(t *testing.T) {
+	re := require.New(t)
+	for _, tc := range []struct {
+		name types.CheckerSchedulerType
+		live string
+	}{
+		{types.EvictSlowStoreScheduler, `{"evict-stores":[1],"evict-group-stores":[2],"paused-network-slow-stores":[3],"evicted-network-slow-stores":[]}`},
+		{types.EvictSlowTrendScheduler, `{"evict-by-trend-stores":[]}`},
+		{types.EvictStoppingStoreScheduler, `{"evicted-stores":[1]}`},
+	} {
+		incoming := []byte(`{"batch":5,"evict-stores":[],"evicted-stores":[],"evict-by-trend-stores":[9]}`)
+		merged, err := MergeSchedulerEvictions(tc.name.String(), incoming, []byte(tc.live))
+		re.NoError(err)
+		var actual map[string]any
+		var expected map[string]any
+		re.NoError(json.Unmarshal(incoming, &expected))
+		re.NoError(json.Unmarshal([]byte(tc.live), &expected))
+		re.NoError(json.Unmarshal(merged, &actual))
+		re.Equal(expected, actual)
+		echo, err := MergeSchedulerEvictions(tc.name.String(), merged, []byte(tc.live))
+		re.NoError(err)
+		re.Equal(merged, echo)
+	}
+}
 
 type storeLimitReadHook struct {
 	sc.SharedConfigProvider

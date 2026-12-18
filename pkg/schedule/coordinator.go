@@ -204,8 +204,11 @@ func (c *Coordinator) driveSlowNodeScheduler() {
 				if c.GetCluster().GetStoreConfig().IsRaftKV2() {
 					typ := types.EvictSlowTrendScheduler
 					args := []string{}
-
-					s, err := schedulers.CreateScheduler(typ, c.opController, c.cluster.GetStorage(), schedulers.ConfigSliceDecoder(typ, args), c.schedulers.RemoveScheduler)
+					decode := schedulers.ConfigSliceDecoder(typ, args)
+					if data, err := c.cluster.GetStorage().LoadSchedulerConfig(typ.String()); err == nil && len(data) > 0 {
+						decode = schedulers.ConfigJSONDecoderForRestore([]byte(data))
+					}
+					s, err := schedulers.CreateScheduler(typ, c.opController, c.cluster.GetStorage(), decode, c.schedulers.RemoveScheduler)
 					if err != nil {
 						log.Warn("initializing evict-slow-trend scheduler failed", errs.ZapError(err))
 					} else if err = c.schedulers.AddScheduler(s, args...); err != nil {
