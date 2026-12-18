@@ -32,6 +32,7 @@ type ServiceRegistryEntry struct {
 	GitHash        string `json:"git-hash"`
 	DeployPath     string `json:"deploy-path"`
 	StartTimestamp int64  `json:"start-timestamp"`
+	MaxRecvMsgSize int    `json:"max-recv-msg-size,omitempty"`
 }
 
 // Serialize this service registry entry
