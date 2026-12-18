@@ -133,6 +133,17 @@ func (s failingControllerConfigStorage) SaveControllerConfig(any) error {
 	return s.err
 }
 
+type cancelOnControllerConfigLoad struct {
+	storage.Storage
+	cancel context.CancelFunc
+}
+
+func (s cancelOnControllerConfigLoad) LoadControllerConfig() (string, error) {
+	value, err := s.Storage.LoadControllerConfig()
+	s.cancel()
+	return value, err
+}
+
 type testMetadataLoopWatcherFactory func(
 	ctx context.Context,
 	wg *sync.WaitGroup,
@@ -175,6 +186,28 @@ func TestManagerMetadataWatcherLifecycle(t *testing.T) {
 			cfg:        &Config{},
 		})
 		re.True(m.enableMetadataWatcher)
+	})
+
+	t.Run("skips_controller_config_writeback_when_read_is_canceled", func(t *testing.T) {
+		re := require.New(t)
+		m := prepareMetadataWatcherManager()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		memStorage := storage.NewStorageWithMemoryBackend()
+		re.NoError(memStorage.SaveControllerConfig(struct{}{}))
+		m.storage = cancelOnControllerConfigLoad{Storage: memStorage, cancel: cancel}
+		withMetadataLoopWatcherFactory(t, func(
+			ctx context.Context, _ *sync.WaitGroup, _ *clientv3.Client, _, _ string,
+			_ func([]*clientv3.Event) error, _, _ func(*mvccpb.KeyValue) error,
+			_ func([]*clientv3.Event) error, _ bool,
+		) metadataLoopWatcher {
+			return &fakeMetadataLoopWatcher{waitLoadFn: ctx.Err}
+		})
+
+		re.ErrorIs(m.Init(ctx), context.Canceled)
+		storedConfig, err := memStorage.LoadControllerConfig()
+		re.NoError(err)
+		re.Equal("{}", storedConfig)
 	})
 
 	t.Run("cancels_metadata_watcher_context_on_init_error", func(t *testing.T) {
