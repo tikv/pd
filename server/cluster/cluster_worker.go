@@ -139,9 +139,8 @@ func (c *RaftCluster) HandleAskBatchSplit(request *pdpb.AskBatchSplitRequest) (*
 		return nil, errors.New("region split is paused by replication mode")
 	}
 
-	region := c.GetRegion(reqRegion.GetId())
-	splitRegion := region
-	if reqRegion != nil && (splitRegion == nil || reqRegion.GetRegionEpoch().GetVersion() > splitRegion.GetRegionEpoch().GetVersion()) {
+	splitRegion := c.GetRegion(reqRegion.GetId())
+	if splitRegion == nil || reqRegion.GetRegionEpoch().GetVersion() > splitRegion.GetRegionEpoch().GetVersion() {
 		// A child may request a split before its first heartbeat, even if it keeps the parent's ID.
 		splitRegion = core.NewRegionInfo(reqRegion, nil)
 	}
