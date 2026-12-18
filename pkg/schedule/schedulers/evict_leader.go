@@ -361,7 +361,10 @@ type pendingReadLoad struct {
 	// preferred is the target store PD preferred.
 	preferred uint64
 	load      float64
-	expire    time.Time
+	// kind is what load measures: read CPU, or read queries when TiKV does
+	// not report read CPU.
+	kind   utils.StoreLoadKind
+	expire time.Time
 }
 
 // evictTargetPicker chooses the preferred target store for the leader of a
@@ -389,9 +392,9 @@ func newEvictTargetPicker() *evictTargetPicker {
 	return &evictTargetPicker{now: time.Now}
 }
 
-// pendingLoads returns, for each store, the read load of the hot leaders
-// evicted to it recently, and drops the entries that have expired.
-func (p *evictTargetPicker) pendingLoads(cluster sche.SchedulerCluster, now time.Time) map[uint64]float64 {
+// pendingLoads returns, for each store, the read load of the given kind of the
+// hot leaders evicted to it recently, and drops the entries that have expired.
+func (p *evictTargetPicker) pendingLoads(cluster sche.SchedulerCluster, now time.Time, kind utils.StoreLoadKind) map[uint64]float64 {
 	loads := make(map[uint64]float64)
 	kept := p.pending[:0]
 	for _, e := range p.pending {
@@ -399,6 +402,9 @@ func (p *evictTargetPicker) pendingLoads(cluster sche.SchedulerCluster, now time
 			continue
 		}
 		kept = append(kept, e)
+		if e.kind != kind {
+			continue
+		}
 		storeID := e.preferred
 		// While PD still sees the leader on the source store, the transfer
 		// has not finished or PD has not heard of it yet, so the preferred
@@ -415,20 +421,27 @@ func (p *evictTargetPicker) pendingLoads(cluster sche.SchedulerCluster, now time
 }
 
 // pick returns the candidate with the lowest read load for the leader of a
-// read-hot region, and the read load of that leader. It returns nil when the
-// region is not read-hot or there is no choice to make; the caller then picks
-// at random as before.
-func (p *evictTargetPicker) pick(cluster sche.SchedulerCluster, region *core.RegionInfo, candidates []*core.StoreInfo) (*core.StoreInfo, float64) {
+// read-hot region, with the read load of that leader and its kind. It returns
+// nil when the region is not read-hot or there is no choice to make; the
+// caller then picks at random as before.
+//
+// The load is read CPU, which is what the hot-region scheduler balances reads
+// by first. A region whose TiKV does not report read CPU is ranked by read
+// queries instead.
+func (p *evictTargetPicker) pick(cluster sche.SchedulerCluster, region *core.RegionInfo, candidates []*core.StoreInfo) (*core.StoreInfo, float64, utils.StoreLoadKind) {
 	if p == nil || len(candidates) < 2 {
-		return nil, 0
+		return nil, 0, 0
 	}
 	stat := cluster.GetHotPeerStat(utils.Read, region.GetID(), region.GetLeader().GetStoreId())
 	if stat == nil || stat.HotDegree < cluster.GetSchedulerConfig().GetHotRegionCacheHitsThreshold() {
-		return nil, 0
+		return nil, 0, 0
 	}
-	regionLoad := stat.GetLoad(utils.QueryDim)
+	regionLoad, kind := stat.GetLoad(utils.CPUDim), utils.StoreReadCPU
 	if regionLoad <= 0 {
-		return nil, 0
+		regionLoad, kind = stat.GetLoad(utils.QueryDim), utils.StoreReadQuery
+	}
+	if regionLoad <= 0 {
+		return nil, 0, 0
 	}
 	storesLoads := cluster.GetStoresLoads()
 	p.Lock()
@@ -437,11 +450,11 @@ func (p *evictTargetPicker) pick(cluster sche.SchedulerCluster, region *core.Reg
 		best     []*core.StoreInfo
 		bestLoad float64
 	)
-	pendingLoads := p.pendingLoads(cluster, p.now())
+	pendingLoads := p.pendingLoads(cluster, p.now(), kind)
 	for _, store := range candidates {
 		load := pendingLoads[store.GetID()]
 		if loads, ok := storesLoads[store.GetID()]; ok {
-			load += loads[utils.StoreReadQuery]
+			load += loads[kind]
 		}
 		switch {
 		case len(best) == 0 || load < bestLoad:
@@ -450,12 +463,12 @@ func (p *evictTargetPicker) pick(cluster sche.SchedulerCluster, region *core.Reg
 			best = append(best, store)
 		}
 	}
-	return best[rand.IntN(len(best))], regionLoad
+	return best[rand.IntN(len(best))], regionLoad, kind
 }
 
 // addPending records the read load of a hot leader that is being evicted from
 // the source store, with the target store PD preferred for it.
-func (p *evictTargetPicker) addPending(regionID, source, preferred uint64, load float64) {
+func (p *evictTargetPicker) addPending(regionID, source, preferred uint64, load float64, kind utils.StoreLoadKind) {
 	p.Lock()
 	defer p.Unlock()
 	p.pending = append(p.pending, pendingReadLoad{
@@ -463,6 +476,7 @@ func (p *evictTargetPicker) addPending(regionID, source, preferred uint64, load 
 		source:    source,
 		preferred: preferred,
 		load:      load,
+		kind:      kind,
 		expire:    p.now().Add(evictPendingLoadTTL),
 	})
 }
@@ -549,7 +563,7 @@ func scheduleEvictLeaderOnce(name string, cluster sche.SchedulerCluster, conf ev
 		// equally caught up, to `target` if it is one of them. A TiKV without
 		// that rule picks among the equally caught-up ones at random, and an
 		// old TiKV that does not know `targets` uses `target` alone.
-		target, hotLoad := picker.pick(cluster, region, targets)
+		target, hotLoad, loadKind := picker.pick(cluster, region, targets)
 		if target == nil {
 			target = candidates.RandomPick()
 		}
@@ -570,7 +584,7 @@ func scheduleEvictLeaderOnce(name string, cluster sche.SchedulerCluster, conf ev
 		op.SetPriorityLevel(constant.Urgent)
 		op.Counters = append(op.Counters, evictLeaderNewOperatorCounter)
 		if hotLoad > 0 {
-			picker.addPending(region.GetID(), storeID, target.GetID(), hotLoad)
+			picker.addPending(region.GetID(), storeID, target.GetID(), hotLoad, loadKind)
 			op.Counters = append(op.Counters, evictLeaderLoadAwareTargetCounter)
 		}
 		ops = append(ops, op)

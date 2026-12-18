@@ -816,16 +816,24 @@ func TestControllerAddSchedulerRollbackOnPrepareFailure(t *testing.T) {
 }
 
 // addReadHotRegions adds read-hot regions whose leader is on store 1 and whose
-// followers are on stores 2 and 3, and returns their IDs.
+// followers are on stores 2 and 3, and returns their IDs. The regions report
+// read CPU.
 func addReadHotRegions(tc *mockcluster.Cluster, n int) []uint64 {
 	ids := make([]uint64, 0, n)
 	for i := range n {
 		id := uint64(i + 1)
-		tc.AddRegionWithReadInfo(id, 1, 512*units.KiB*utils.StoreHeartBeatReportInterval, 0, 1000*utils.StoreHeartBeatReportInterval,
+		tc.AddRegionWithReadCPUInfo(id, 1, 512*units.KiB*utils.StoreHeartBeatReportInterval, 50*utils.StoreHeartBeatReportInterval,
 			utils.StoreHeartBeatReportInterval, []uint64{2, 3})
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+// addReadQueryHotRegion adds a read-hot region like addReadHotRegions does,
+// but one that reports read queries and no read CPU, as an older TiKV does.
+func addReadQueryHotRegion(tc *mockcluster.Cluster, id uint64) {
+	tc.AddRegionWithReadInfo(id, 1, 512*units.KiB*utils.StoreHeartBeatReportInterval, 0, 1000*utils.StoreHeartBeatReportInterval,
+		utils.StoreHeartBeatReportInterval, []uint64{2, 3})
 }
 
 func TestEvictLeaderPrefersColdStoreForHotRegion(t *testing.T) {
@@ -837,8 +845,8 @@ func TestEvictLeaderPrefersColdStoreForHotRegion(t *testing.T) {
 	tc.AddLeaderStore(2, 0)
 	tc.AddLeaderStore(3, 0)
 	// Store 2 is busy and store 3 is idle.
-	tc.UpdateStorageReadQuery(2, 100000*utils.StoreHeartBeatReportInterval)
-	tc.UpdateStorageReadQuery(3, 1000*utils.StoreHeartBeatReportInterval)
+	tc.UpdateStorageReadCPUUsage(2, 2000)
+	tc.UpdateStorageReadCPUUsage(3, 100)
 	addReadHotRegions(tc, 1)
 
 	// A fresh scheduler each time, so that the choice does not depend on the
@@ -860,20 +868,20 @@ func TestEvictTargetPickerIgnoresColdRegion(t *testing.T) {
 	tc.AddLeaderStore(1, 0)
 	tc.AddLeaderStore(2, 0)
 	tc.AddLeaderStore(3, 0)
-	tc.UpdateStorageReadQuery(2, 100000*utils.StoreHeartBeatReportInterval)
+	tc.UpdateStorageReadCPUUsage(2, 2000)
 	tc.AddLeaderRegion(1, 1, 2, 3)
 
 	picker := newEvictTargetPicker()
 	region := tc.GetRegion(1)
-	target, load := picker.pick(tc, region, tc.GetFollowerStores(region))
+	target, load, _ := picker.pick(tc, region, tc.GetFollowerStores(region))
 	re.Nil(target)
 	re.Zero(load)
 	// A nil picker and a single candidate leave the choice to the caller too.
-	target, _ = (*evictTargetPicker)(nil).pick(tc, region, tc.GetFollowerStores(region))
+	target, _, _ = (*evictTargetPicker)(nil).pick(tc, region, tc.GetFollowerStores(region))
 	re.Nil(target)
 	addReadHotRegions(tc, 1)
 	region = tc.GetRegion(1)
-	target, _ = picker.pick(tc, region, tc.GetFollowerStores(region)[:1])
+	target, _, _ = picker.pick(tc, region, tc.GetFollowerStores(region)[:1])
 	re.Nil(target)
 }
 
@@ -887,14 +895,14 @@ func TestEvictTargetPickerCountsPendingLoad(t *testing.T) {
 	tc.AddLeaderStore(3, 0)
 	const regions = 40
 	ids := addReadHotRegions(tc, regions)
-	regionLoad := tc.GetHotPeerStat(utils.Read, ids[0], 1).GetLoad(utils.QueryDim)
+	regionLoad := tc.GetHotPeerStat(utils.Read, ids[0], 1).GetLoad(utils.CPUDim)
 	re.Positive(regionLoad)
 	// Store 3 starts with the read load of 10 of these regions and store 2
 	// with none. PD's view of the store loads does not change during the test,
 	// as it does not during a burst of evictions.
-	tc.UpdateStorageReadQuery(2, 0)
-	tc.UpdateStorageReadQuery(3, 10*1000*utils.StoreHeartBeatReportInterval)
-	re.InDelta(10*regionLoad, tc.GetStoresLoads()[3][utils.StoreReadQuery], regionLoad/2)
+	tc.UpdateStorageReadCPUUsage(2, 0)
+	tc.UpdateStorageReadCPUUsage(3, uint64(10*regionLoad))
+	re.InDelta(10*regionLoad, tc.GetStoresLoads()[3][utils.StoreReadCPU], regionLoad/2)
 
 	now := time.Now()
 	picker := newEvictTargetPicker()
@@ -903,10 +911,11 @@ func TestEvictTargetPickerCountsPendingLoad(t *testing.T) {
 		got := make(map[uint64]int)
 		for _, id := range ids {
 			region := tc.GetRegion(id)
-			target, load := picker.pick(tc, region, tc.GetFollowerStores(region))
+			target, load, kind := picker.pick(tc, region, tc.GetFollowerStores(region))
 			re.NotNil(target)
 			re.InDelta(regionLoad, load, 1e-6)
-			picker.addPending(id, 1, target.GetID(), load)
+			re.Equal(utils.StoreReadCPU, kind)
+			picker.addPending(id, 1, target.GetID(), load, kind)
 			got[target.GetID()]++
 		}
 		return got
@@ -922,7 +931,7 @@ func TestEvictTargetPickerCountsPendingLoad(t *testing.T) {
 	// The pending load is dropped once it has expired.
 	now = now.Add(evictPendingLoadTTL + time.Second)
 	picker.Lock()
-	re.Empty(picker.pendingLoads(tc, now))
+	re.Empty(picker.pendingLoads(tc, now, utils.StoreReadCPU))
 	re.Empty(picker.pending)
 	picker.Unlock()
 	got = evict()
@@ -949,10 +958,10 @@ func TestEvictTargetPickerFollowsActualLeader(t *testing.T) {
 	pendingLoads := func() map[uint64]float64 {
 		picker.Lock()
 		defer picker.Unlock()
-		return picker.pendingLoads(tc, now)
+		return picker.pendingLoads(tc, now, utils.StoreReadCPU)
 	}
 	// PD preferred store 2 for the leader of region 1, which is on store 1.
-	picker.addPending(1, 1, 2, load)
+	picker.addPending(1, 1, 2, load, utils.StoreReadCPU)
 
 	// PD still sees the leader on the source store.
 	re.Equal(map[uint64]float64{2: load}, pendingLoads())
@@ -967,9 +976,51 @@ func TestEvictTargetPickerFollowsActualLeader(t *testing.T) {
 	re.Equal(map[uint64]float64{2: load}, pendingLoads())
 
 	// PD no longer knows the region.
-	picker.addPending(100, 1, 3, load)
+	picker.addPending(100, 1, 3, load, utils.StoreReadCPU)
 	re.Equal(map[uint64]float64{2: load, 3: load}, pendingLoads())
 
 	now = now.Add(evictPendingLoadTTL + time.Second)
 	re.Empty(pendingLoads())
+}
+
+// A read-hot region that reports no read CPU is ranked by read queries, and
+// its pending load is kept apart from the read CPU of other regions.
+func TestEvictTargetPickerFallsBackToReadQuery(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, _ := prepareSchedulersTest()
+	defer cancel()
+
+	tc.AddLeaderStore(1, 0)
+	tc.AddLeaderStore(2, 0)
+	tc.AddLeaderStore(3, 0)
+	// Store 2 has the lower read CPU; neither store reports read queries.
+	tc.UpdateStorageReadCPUUsage(2, 100)
+	tc.UpdateStorageReadCPUUsage(3, 2000)
+	addReadQueryHotRegion(tc, 1)
+	re.Zero(tc.GetHotPeerStat(utils.Read, 1, 1).GetLoad(utils.CPUDim))
+
+	now := time.Now()
+	picker := newEvictTargetPicker()
+	picker.now = func() time.Time { return now }
+	region := tc.GetRegion(1)
+	// The stores are tied on read queries; pending read CPU on store 2 must
+	// not break the tie.
+	picker.addPending(100, 1, 2, 1e9, utils.StoreReadCPU)
+	got := make(map[uint64]int)
+	for range 40 {
+		target, load, kind := picker.pick(tc, region, tc.GetFollowerStores(region))
+		re.NotNil(target)
+		re.Positive(load)
+		re.Equal(utils.StoreReadQuery, kind)
+		got[target.GetID()]++
+	}
+	re.Positive(got[2])
+	re.Positive(got[3])
+
+	// Pending read queries on store 2 do.
+	picker.addPending(101, 1, 2, 1e9, utils.StoreReadQuery)
+	for range 20 {
+		target, _, _ := picker.pick(tc, region, tc.GetFollowerStores(region))
+		re.Equal(uint64(3), target.GetID())
+	}
 }
