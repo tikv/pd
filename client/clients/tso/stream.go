@@ -28,6 +28,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
@@ -80,7 +81,7 @@ func (b *pdStreamBuilder) build(ctx context.Context, cancel context.CancelFunc, 
 	stream, err := b.client.Tso(ctx)
 	done <- struct{}{}
 	if err == nil {
-		return newTSOStream(ctx, b.serverURL, pdTSOStreamAdapter{stream}), nil
+		return newTSOStream(ctx, cancel, b.serverURL, pdTSOStreamAdapter{stream}), nil
 	}
 	return nil, err
 }
@@ -99,7 +100,7 @@ func (b *msStreamBuilder) build(
 	stream, err := b.client.Tso(ctx)
 	done <- struct{}{}
 	if err == nil {
-		return newTSOStream(ctx, b.serverURL, tsoTSOStreamAdapter{
+		return newTSOStream(ctx, cancel, b.serverURL, tsoTSOStreamAdapter{
 			stream:   stream,
 			calleeID: grpcutil.GetCalleeID(b.serverURL),
 		}), nil
@@ -220,8 +221,9 @@ type tsoStream struct {
 
 	pendingRequests chan batchedRequests
 
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	cancel               context.CancelFunc
+	cancelOnBatchTimeout context.CancelFunc
+	wg                   sync.WaitGroup
 
 	// For syncing between sender and receiver to guarantee all requests are finished when closing.
 	state          atomic.Int32
@@ -229,6 +231,8 @@ type tsoStream struct {
 	// evicted is set before the connection manager cancels the stream for evicting it, so
 	// that its pending requests fail with a retryable error instead of context.Canceled.
 	evicted atomic.Bool
+	// cancelTrigger records the first explicit cancellation trigger for diagnostics.
+	cancelTrigger atomic.Int32
 
 	estimatedLatencyMicros atomic.Uint64
 
@@ -241,6 +245,12 @@ const (
 	streamStateClosing
 )
 
+const (
+	streamCancelUnspecified int32 = iota
+	streamCancelEvicted
+	streamCancelBatchTimeout
+)
+
 var streamIDAlloc atomic.Int32
 
 const (
@@ -248,7 +258,8 @@ const (
 	maxPendingRequestsInTSOStream = 64
 )
 
-func newTSOStream(ctx context.Context, serverURL string, stream grpcTSOStreamAdapter) *tsoStream {
+func newTSOStream(ctx context.Context, cancelStream context.CancelFunc, serverURL string, stream grpcTSOStreamAdapter) *tsoStream {
+	createdAt := time.Now()
 	streamID := fmt.Sprintf("%s-%d", serverURL, streamIDAlloc.Add(1))
 	// To make error handling in `tsoDispatcher` work, the internal `cancel` and external `cancel` is better to be
 	// distinguished.
@@ -264,8 +275,13 @@ func newTSOStream(ctx context.Context, serverURL string, stream grpcTSOStreamAda
 
 		ongoingRequestCountGauge: metrics.OngoingRequestCountGauge.WithLabelValues(streamID),
 	}
+	// Reuse the same deadline callback for all batches on this stream.
+	s.cancelOnBatchTimeout = func() {
+		s.cancelTrigger.CompareAndSwap(streamCancelUnspecified, streamCancelBatchTimeout)
+		cancelStream()
+	}
 	s.wg.Add(1)
-	go s.recvLoop(ctx)
+	go s.recvLoop(ctx, createdAt)
 	return s
 }
 
@@ -334,10 +350,13 @@ func (s *tsoStream) processRequests(
 	return nil
 }
 
-func (s *tsoStream) recvLoop(ctx context.Context) {
+func (s *tsoStream) recvLoop(ctx context.Context, createdAt time.Time) {
 	var finishWithErr error
+	var closeReason string
+	grpcCode := zap.Skip()
 	var currentReq batchedRequests
 	var hasReq bool
+	var receivedResponse bool
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -350,6 +369,7 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 			log.Fatal("tsoStream.recvLoop exited without error info", zap.String("stream", s.streamID))
 		}
 
+		closedAt := time.Now()
 		if hasReq {
 			// There's an unfinished request, cancel it, otherwise it will be blocked forever.
 			currentReq.callback(tsoRequestResult{}, currentReq.reqKeyspaceGroupID, finishWithErr)
@@ -370,14 +390,30 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 			}
 		}
 
-		log.Info("tsoStream.recvLoop ended", zap.String("stream", s.streamID), zap.Error(finishWithErr))
-
 		close(s.pendingRequests)
+		failedBatches := len(s.pendingRequests)
+		var failedRequests int64
+		if hasReq {
+			failedBatches++
+			failedRequests = currentReq.count
+		}
 
-		// Cancel remaining pending requests.
+		// Cancel remaining pending requests and count all requests in the failed batches.
 		for req := range s.pendingRequests {
+			failedRequests += req.count
 			req.callback(tsoRequestResult{}, req.reqKeyspaceGroupID, errors.WithStack(finishWithErr))
 		}
+
+		log.Info("tsoStream.recvLoop ended",
+			zap.String("stream", s.streamID),
+			zap.Time("closed-at", closedAt),
+			zap.Bool("evicted", s.evicted.Load()),
+			zap.Bool("received-response", receivedResponse),
+			zap.String("close-reason", closeReason),
+			grpcCode,
+			zap.Int("failed-batches", failedBatches),
+			zap.Int64("failed-requests", failedRequests),
+			zap.Error(finishWithErr))
 
 		s.ongoingRequestCountGauge.Set(0)
 		metrics.OngoingRequestCountGauge.DeleteLabelValues(s.streamID)
@@ -410,6 +446,7 @@ recvLoop:
 	for {
 		select {
 		case <-ctx.Done():
+			closeReason = s.contextCloseReason()
 			finishWithErr = s.canceledErr()
 			break recvLoop
 		default:
@@ -426,7 +463,8 @@ recvLoop:
 			hasReq = false
 		}
 
-		latency := time.Since(currentReq.startTime)
+		receivedAt := time.Now()
+		latency := receivedAt.Sub(currentReq.startTime)
 		latencySeconds := latency.Seconds()
 
 		if err != nil {
@@ -436,15 +474,23 @@ recvLoop:
 			if hasReq {
 				metrics.RequestFailedDurationTSO.Observe(latencySeconds)
 			}
+			ctxErr := ctx.Err()
 			// `evicted` is set before the stream is canceled, but the transport may report the cancellation
 			// before `ctx` is canceled, so a cancellation error of an evicted stream also counts as closed.
-			if err == io.EOF || (s.evicted.Load() && (ctx.Err() != nil || isCanceledErr(err))) {
+			if err == io.EOF || (s.evicted.Load() && (ctxErr != nil || isCanceledErr(err))) {
 				finishWithErr = errors.WithStack(errs.ErrClientTSOStreamClosed)
 			} else {
 				finishWithErr = errors.WithStack(err)
 			}
+			rpcStatus, ok := status.FromError(err)
+			code := rpcStatus.Code()
+			if ok {
+				grpcCode = zap.String("grpc-code", code.String())
+			}
+			closeReason = s.recvCloseReason(err, code, ctxErr)
 			break recvLoop
 		} else if !hasReq {
+			closeReason = "unexpected_response"
 			finishWithErr = errors.New("tsoStream timing order broken")
 			break recvLoop
 		}
@@ -454,12 +500,26 @@ recvLoop:
 		updateEstimatedLatency(currentReq.startTime, latency)
 
 		if res.count != uint32(currentReq.count) {
+			closeReason = "response_count_mismatch"
 			finishWithErr = errors.WithStack(errs.ErrTSOLength)
 			break recvLoop
 		}
 
 		s.ongoingRequestCountGauge.Dec()
 		currentReq.callback(res, currentReq.reqKeyspaceGroupID, nil)
+		if !receivedResponse {
+			receivedResponse = true
+			log.Info("[tso] received first response on stream",
+				zap.String("stream", s.streamID),
+				zap.String("target-url", s.serverURL),
+				zap.String("forwarded-to", grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext)),
+				zap.Uint32("keyspace-group-id", res.respKeyspaceGroupID),
+				zap.Time("stream-created-at", createdAt),
+				zap.Time("first-response-at", receivedAt),
+				zap.Duration("time-to-first-response", receivedAt.Sub(createdAt)),
+				zap.Duration("rpc-duration", latency))
+		}
+
 		// After finishing the requests, unset these variables which will be checked in the defer block.
 		currentReq = batchedRequests{}
 		hasReq = false
@@ -472,7 +532,36 @@ func isCanceledErr(err error) bool {
 
 // markEvicted marks the stream as evicted by the connection manager. Call it before canceling the stream.
 func (s *tsoStream) markEvicted() {
+	s.cancelTrigger.CompareAndSwap(streamCancelUnspecified, streamCancelEvicted)
 	s.evicted.Store(true)
+}
+
+func (s *tsoStream) contextCloseReason() string {
+	switch s.cancelTrigger.Load() {
+	case streamCancelEvicted:
+		return "evicted"
+	case streamCancelBatchTimeout:
+		return "batch_timeout"
+	default:
+		return "context_canceled"
+	}
+}
+
+func (s *tsoStream) recvCloseReason(err error, code codes.Code, ctxErr error) string {
+	switch {
+	case errs.IsCalleeMismatch(err):
+		return "callee_mismatch"
+	case s.cancelTrigger.Load() != streamCancelUnspecified && isCanceledErr(err):
+		return s.contextCloseReason()
+	case ctxErr != nil && (err == io.EOF || goerrors.Is(err, ctxErr) || code == status.FromContextError(ctxErr).Code()):
+		return s.contextCloseReason()
+	case err == io.EOF:
+		return "eof"
+	case errs.IsLeaderChange(err):
+		return "leader_changed"
+	default:
+		return "recv_error"
+	}
 }
 
 // canceledErr returns the error to finish the pending requests with after the stream is canceled.
