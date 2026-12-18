@@ -20,6 +20,8 @@ import (
 	"slices"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
@@ -108,6 +110,24 @@ func (*BaseScheduler) PrepareConfig(sche.SchedulerCluster) error { return nil }
 
 // CleanConfig does some cleanup work about config.
 func (*BaseScheduler) CleanConfig(sche.SchedulerCluster) {}
+
+func (s *BaseScheduler) removeConfig(remove func() error) error {
+	if conf, ok := s.conf.(lockedEvictionConfig); ok {
+		conf.Lock()
+		defer conf.Unlock()
+		if err := remove(); err != nil {
+			return err
+		}
+		conf.evictionState().closing = true
+		return nil
+	}
+
+	// Independent config deletion supersedes the best-effort disable.
+	if err := s.SetDisable(true); err != nil {
+		log.Warn("can not update scheduler status", zap.String("scheduler-name", s.GetName()), errs.ZapError(err))
+	}
+	return remove()
+}
 
 // GetName returns the name of the scheduler
 func (s *BaseScheduler) GetName() string {
