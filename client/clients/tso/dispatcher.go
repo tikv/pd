@@ -193,11 +193,12 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 	}()
 
 	var (
-		err       error
-		streamCtx context.Context
-		cancel    context.CancelFunc
-		streamURL string
-		stream    *tsoStream
+		err           error
+		connectionCtx *cctx.ConnectionCtx[*tsoStream]
+		streamCtx     context.Context
+		cancel        context.CancelFunc
+		streamURL     string
+		stream        *tsoStream
 	)
 	// Loop through each batch of TSO requests and send them for processing.
 	streamLoopTimer := time.NewTimer(option.Timeout)
@@ -209,6 +210,12 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 	defer batchingTimer.Stop()
 
 	bo := retry.InitialBackoffer(sd.UpdateMemberBackOffBaseTime, sd.UpdateMemberMaxBackoffTime, sd.UpdateMemberTimeout)
+	cancelOnStreamTimeout := func() {
+		err := errs.ErrClientCreateTSOStream.FastGenByArgs(errs.RetryTimeoutErr)
+		log.Warn("[tso] create tso stream error", errs.ZapError(err))
+		svcDiscovery.ScheduleCheckMemberChanged()
+		td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(err))
+	}
 tsoBatchLoop:
 	for {
 		select {
@@ -253,12 +260,26 @@ tsoBatchLoop:
 		// Choose a stream to send the TSO gRPC request.
 	streamChoosingLoop:
 		for {
-			connectionCtx := conCtxMgr.RandomlyPick()
-			if connectionCtx != nil {
+			if current := conCtxMgr.RandomlyPick(); current != nil {
+				connectionCtx = current
 				streamCtx, cancel, streamURL, stream = connectionCtx.Ctx, connectionCtx.Cancel, connectionCtx.StreamURL, connectionCtx.Stream
 			}
 			// Check stream and retry if necessary.
 			if stream == nil {
+				// A successful refresh may publish nothing. Check the deadline before
+				// starting another refresh, while still reselecting streams immediately.
+				select {
+				case <-ctx.Done():
+					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(ctx.Err()))
+					return
+				case <-streamLoopTimer.C:
+					cancelOnStreamTimeout()
+					if retryPending {
+						retryTimer.Stop()
+					}
+					continue tsoBatchLoop
+				default:
+				}
 				if conCtxMgr.Size() > 0 {
 					continue streamChoosingLoop
 				}
@@ -288,11 +309,7 @@ tsoBatchLoop:
 					retryTimer.Stop()
 					return
 				case <-streamLoopTimer.C:
-					err = errs.ErrClientCreateTSOStream.FastGenByArgs(errs.RetryTimeoutErr)
-					log.Warn("[tso] create tso stream error", errs.ZapError(err))
-					svcDiscovery.ScheduleCheckMemberChanged()
-					// Finish the collected requests if the stream is failed to be created.
-					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(err))
+					cancelOnStreamTimeout()
 					retryTimer.Stop()
 					continue tsoBatchLoop
 				case <-updated:
@@ -308,7 +325,7 @@ tsoBatchLoop:
 			case <-streamCtx.Done():
 				log.Info("[tso] tso stream is canceled", zap.String("stream-url", streamURL))
 				// Set `stream` to nil and remove this stream from the `connectionCtxs` due to being canceled.
-				conCtxMgr.Release(streamURL)
+				conCtxMgr.ReleaseIfCurrent(connectionCtx)
 				stream = nil
 				continue
 			default:
@@ -316,7 +333,7 @@ tsoBatchLoop:
 
 			// Check if any error has occurred on this stream when receiving asynchronously.
 			if err = stream.GetRecvError(); err != nil {
-				exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, streamURL, err)
+				exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, connectionCtx, err)
 				stream = nil
 				if exit {
 					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(err))
@@ -402,7 +419,7 @@ tsoBatchLoop:
 			// finishes. Get another controller for the next batch. On error, no asynchronous work was started.
 			tsoBatchController = nil
 		} else {
-			exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, streamURL, err)
+			exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, connectionCtx, err)
 			stream = nil
 			if exit {
 				return
@@ -417,9 +434,10 @@ func (td *tsoDispatcher) handleProcessRequestError(
 	ctx context.Context,
 	bo *retry.Backoffer,
 	conCtxMgr *cctx.Manager[*tsoStream],
-	streamURL string,
+	connectionCtx *cctx.ConnectionCtx[*tsoStream],
 	err error,
 ) bool {
+	streamURL := connectionCtx.StreamURL
 	log.Error("[tso] getTS error after processing requests",
 		zap.String("stream-url", streamURL),
 		zap.Error(errs.ErrClientGetTSO.FastGenByArgs(err.Error())))
@@ -431,7 +449,7 @@ func (td *tsoDispatcher) handleProcessRequestError(
 	}
 
 	// Release this stream from the manager due to error.
-	conCtxMgr.Release(streamURL)
+	conCtxMgr.ReleaseIfCurrent(connectionCtx)
 	// Update the member list to ensure the latest topology is used before the next batch.
 	svcDiscovery := td.provider.getServiceDiscovery()
 	switch {
