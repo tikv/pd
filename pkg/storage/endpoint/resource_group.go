@@ -118,7 +118,7 @@ func (se *StorageEndpoint) LoadServiceLimit(keyspaceID uint32) (float64, error) 
 	if err != nil || value == "" {
 		return 0, err
 	}
-	return loadJSON[float64](se, keypath.KeyspaceServiceLimitPath(keyspaceID))
+	return decodeJSON[float64](value)
 }
 
 // SaveServiceLimit stores the service limit for the given keyspace.
