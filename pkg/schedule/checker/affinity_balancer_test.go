@@ -598,6 +598,38 @@ func TestAffinityBalanceRegionFits(t *testing.T) {
 		f.applyBalanceMove(second[0], 3)
 		re.EqualValues(3, f.snapshot().Group(id).LeaderStoreID)
 	})
+	t.Run("leader balance across overlapping location rules", func(t *testing.T) {
+		re := require.New(t)
+		f := newAffinityBalanceTestWithFastStoreScan(t, 4, "a", "a", "a", "b")
+		for i, id := range []string{"pair-a", "pair-b"} {
+			f.setRules(&placement.Rule{ID: id, Index: i + 1, Override: i == 0, Role: placement.Voter,
+				Count: 2, LocationLabels: []string{"zone"}})
+		}
+		voters := []uint64{1, 2, 3, 4}
+		ids := f.seedRegions("100", 1, 1, voters, 1, 1)
+		f.waitForStoreScan(ids[0])
+		re.True(f.step())
+		after := f.snapshot()
+		re.NotEqual(after.Group(ids[0]).LeaderStoreID, after.Group(ids[1]).LeaderStoreID)
+		for _, group := range after.Groups {
+			re.Equal(voters, group.VoterStoreIDs)
+		}
+	})
+	t.Run("trailing learner only excludes its store in its own group", func(t *testing.T) {
+		re := require.New(t)
+		f := newAffinityBalanceTestWithFastStoreScan(t, 4)
+		ids := f.seedRegions("100", 1, 2, []uint64{1, 2, 3}, 1, 2)
+		last := putLearners(f.Cluster, 2, 4)
+		rule := newLearnerRule()
+		rule.StartKeyHex = hex.EncodeToString(last.GetStartKey())
+		rule.EndKeyHex = hex.EncodeToString(last.GetEndKey())
+		f.setRules(rule)
+		f.waitForStoreScan(ids[0])
+		re.True(f.step())
+		after := f.snapshot()
+		re.NotContains(after.Group(ids[0]).VoterStoreIDs, uint64(4))
+		re.Contains(after.Group(ids[1]).VoterStoreIDs, uint64(4))
+	})
 	t.Run("overlapping voter rules", func(t *testing.T) {
 		re := require.New(t)
 		f := newAffinityBalanceTest(t, 3)
