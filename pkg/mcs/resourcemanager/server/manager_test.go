@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
@@ -32,7 +33,6 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 
-	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
@@ -127,6 +127,16 @@ func (w *fakeMetadataLoopWatcher) WaitLoad() error {
 type failingControllerConfigStorage struct {
 	storage.Storage
 	err error
+}
+
+type cancelControllerConfigStorage struct {
+	storage.Storage
+	cancel context.CancelFunc
+}
+
+func (s cancelControllerConfigStorage) LoadControllerConfig() (string, error) {
+	s.cancel()
+	return s.Storage.LoadControllerConfig()
 }
 
 func (s failingControllerConfigStorage) SaveControllerConfig(any) error {
@@ -480,23 +490,28 @@ func checkBackgroundMetricsFlush(ctx context.Context, re *require.Assertions, ma
 // to one leadership term: the published peaks stop being exposed and the term
 // state is cleared once the flush loop exits.
 func TestBackgroundMetricsFlushResetsRUTimeline(t *testing.T) {
-	re := require.New(t)
-	const start = testTimelineStart
-	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
-	timeline := m.metrics.ruTimeline
-	timeline.since = start - 3600
-	timeline.record(timelineReport(1, start, make([][2]float64, 60)), time.Unix(start+65, 0))
-	timeline.flush(time.Unix(start+90, 0))
-	re.Positive(promtestutil.CollectAndCount(ruPeakPerSec))
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		const start = testTimelineStart
+		m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		m.wg.Add(1)
+		go m.backgroundMetricsFlush(ctx)
+		synctest.Wait()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	m.wg.Add(1)
-	go m.backgroundMetricsFlush(ctx)
-	cancel()
-	m.wg.Wait()
-	re.Zero(promtestutil.CollectAndCount(ruPeakPerSec))
-	re.Empty(timeline.groups)
-	re.Zero(timeline.since)
+		timeline := m.metrics.ruTimeline
+		timeline.since = start - 3600
+		timeline.record(timelineReport(1, start, make([][2]float64, 60)), time.Unix(start+65, 0))
+		timeline.flush(time.Unix(start+90, 0))
+		re.Positive(promtestutil.CollectAndCount(ruPeakPerSec))
+
+		cancel()
+		m.wg.Wait()
+		re.Zero(promtestutil.CollectAndCount(ruPeakPerSec))
+		re.Empty(timeline.groups)
+		re.Zero(timeline.since)
+	})
 }
 
 // TestBackgroundMetricsFlushLeavesQueueAfterCancel pins that a flusher whose
@@ -636,48 +651,64 @@ func checkAddAndModifyResourceGroup(re *require.Assertions, manager *Manager, ke
 	})
 }
 
-func TestCleanUpTicker(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		re := require.New(t)
-		m := prepareManager()
+func TestCleanUpMetrics(t *testing.T) {
+	re := require.New(t)
+	m := prepareManager()
 
-		ctx := t.Context()
-		// Put a keyspace meta.
-		keyspaceID := uint32(1)
-		prepareKeyspaceName(ctx, re, m, &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}, "test_keyspace")
-		// Insert two consumption records manually.
-		m.metrics.consumptionRecordMap[consumptionRecordKey{
-			keyspaceID: keyspaceID,
-			groupName:  "test_group_1",
-			ruType:     defaultTypeLabel,
-		}] = time.Now().Add(-metricsCleanupTimeout * 2)
-		m.metrics.consumptionRecordMap[consumptionRecordKey{
-			keyspaceID: keyspaceID,
-			groupName:  "test_group_2",
-			ruType:     defaultTypeLabel,
-		}] = time.Now().Add(-metricsCleanupTimeout / 2)
-		// Start the background metrics flush loop.
-		re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/mcs/resourcemanager/server/fastCleanupTicker", `return(true)`))
-		defer func() {
-			re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/mcs/resourcemanager/server/fastCleanupTicker"))
-		}()
-		err := m.Init(ctx)
-		re.NoError(err)
-		// Ensure the cleanup ticker is triggered.
-		synctest.Sleep(200 * time.Millisecond)
-		// Close the manager to avoid the data race.
-		m.close()
+	ctx := t.Context()
+	// Put a keyspace meta.
+	keyspaceID := uint32(1)
+	prepareKeyspaceName(ctx, re, m, &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}, "test_keyspace")
+	t.Cleanup(m.metrics.resetAll)
+	// Insert two consumption records manually.
+	m.metrics.consumptionRecordMap[consumptionRecordKey{
+		keyspaceID: keyspaceID,
+		groupName:  "test_group_1",
+		ruType:     defaultTypeLabel,
+	}] = time.Now().Add(-metricsCleanupTimeout * 2)
+	m.metrics.consumptionRecordMap[consumptionRecordKey{
+		keyspaceID: keyspaceID,
+		groupName:  "test_group_2",
+		ruType:     defaultTypeLabel,
+	}] = time.Now().Add(-metricsCleanupTimeout / 2)
+	const sharedGroup = "cleanup-shared-group"
+	for _, background := range []bool{false, true} {
+		updated := time.Now()
+		if !background {
+			updated = updated.Add(-metricsCleanupTimeout * 2)
+		}
+		m.metrics.recordConsumption(&consumptionItem{
+			keyspaceID: keyspaceID, keyspaceName: "test_keyspace", resourceGroupName: sharedGroup,
+			isBackground: background,
+			Consumption:  &rmpb.Consumption{RRU: 1, ReadCrossAzTrafficBytes: 2},
+		}, &ControllerConfig{}, updated)
+	}
+	gauge := m.metrics.getGaugeMetrics(keyspaceID, "test_keyspace", sharedGroup).availableRUCounter
+	gauge.Set(3)
+	m.cleanUpMetrics(ctx)
 
-		re.Len(m.metrics.consumptionRecordMap, 1)
-		re.Contains(m.metrics.consumptionRecordMap, consumptionRecordKey{
-			keyspaceID: keyspaceID,
-			groupName:  "test_group_2",
-			ruType:     defaultTypeLabel,
-		})
-		keyspaceName, err := m.getKeyspaceNameByID(ctx, keyspaceID)
-		re.NoError(err)
-		re.Equal("test_keyspace", keyspaceName)
+	re.Len(m.metrics.consumptionRecordMap, 2)
+	re.Contains(m.metrics.consumptionRecordMap, consumptionRecordKey{
+		keyspaceID: keyspaceID,
+		groupName:  "test_group_2",
+		ruType:     defaultTypeLabel,
 	})
+	keyspaceName, err := m.getKeyspaceNameByID(ctx, keyspaceID)
+	re.NoError(err)
+	re.Equal("test_keyspace", keyspaceName)
+	re.Equal(4.0, promtestutil.ToFloat64(crossAZTrafficCost.WithLabelValues(sharedGroup, "read", keyspaceName)))
+	re.Equal(3.0, promtestutil.ToFloat64(gauge))
+	re.Contains(m.metrics.gaugeMetricsMap, metricsKey{keyspaceID, sharedGroup, ""})
+	re.Contains(m.metrics.maxPerSecTrackerMap, trackerKey{keyspaceID, sharedGroup})
+	activeRecord := consumptionRecordKey{keyspaceID, sharedGroup, backgroundTypeLabel}
+	re.Contains(m.metrics.consumptionRecordMap, activeRecord)
+	re.NotContains(m.metrics.consumptionRecordMap, consumptionRecordKey{keyspaceID, sharedGroup, defaultTypeLabel})
+	m.metrics.consumptionRecordMap[activeRecord] = time.Now().Add(-metricsCleanupTimeout * 2)
+	m.cleanUpMetrics(ctx)
+	re.Len(m.metrics.consumptionRecordMap, 1)
+	re.NotContains(m.metrics.counterMetricsMap, metricsKey{keyspaceID, sharedGroup, backgroundTypeLabel})
+	re.NotContains(m.metrics.gaugeMetricsMap, metricsKey{keyspaceID, sharedGroup, ""})
+	re.False(crossAZTrafficCost.DeleteLabelValues(sharedGroup, "read", keyspaceName), "expired shared series must be removed before its cached labels are discarded")
 }
 
 func TestKeyspaceServiceLimit(t *testing.T) {
@@ -957,6 +988,132 @@ func TestResourceGroupConsumptionPersistsAcrossReload(t *testing.T) {
 					m = reloaded
 				}
 			})
+		}
+	}
+}
+
+func TestManagerInitResetsPreviousMetrics(t *testing.T) {
+	re := require.New(t)
+	m := prepareManager()
+	t.Cleanup(m.close)
+
+	const (
+		keyspaceName = "reinit-metrics-keyspace"
+		groupName    = "reinit-metrics-group"
+		keyspaceID   = uint32(511)
+	)
+	m.metrics.recordConsumption(&consumptionItem{
+		keyspaceID:        keyspaceID,
+		keyspaceName:      keyspaceName,
+		resourceGroupName: groupName,
+		Consumption:       &rmpb.Consumption{RRU: 1},
+	}, &ControllerConfig{}, time.Now())
+	m.metrics.setServiceLimitMetric(keyspaceName, 100)
+
+	ctx := t.Context()
+	re.NoError(m.Init(ctx))
+	testutil.Eventually(re, func() bool {
+		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)) == 0 &&
+			promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)) == 0
+	})
+	m.close()
+
+	re.Empty(m.metrics.consumptionRecordMap)
+	re.Empty(m.metrics.counterMetricsMap)
+	re.Empty(m.metrics.maxPerSecTrackerMap)
+	re.NotContains(m.metrics.serviceLimitNameSet, keyspaceName)
+	re.Zero(promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)))
+	re.Zero(promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)))
+	t.Cleanup(func() {
+		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
+		serviceLimit.DeleteLabelValues(keyspaceName)
+	})
+}
+
+func TestManagerInitRejectsCanceledContext(t *testing.T) {
+	for _, phase := range []string{"before", "during-load"} {
+		t.Run(phase, func(t *testing.T) {
+			re := require.New(t)
+			m := prepareManager()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			t.Cleanup(m.close)
+			m.storage = cancelControllerConfigStorage{Storage: storage.NewStorageWithMemoryBackend(), cancel: cancel}
+			if phase == "before" {
+				cancel()
+			}
+			re.ErrorIs(m.Init(ctx), context.Canceled)
+		})
+	}
+}
+
+func TestMetricsResetOnStepDown(t *testing.T) {
+	re := require.New(t)
+	m := prepareManager()
+	t.Cleanup(m.close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const (
+		keyspaceName = "step-down-keyspace"
+		groupName    = "step-down-group"
+		keyspaceID   = uint32(507)
+	)
+	keyspaceIDValue := &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}
+	prepareKeyspaceName(ctx, re, m, keyspaceIDValue, keyspaceName)
+	m.updateKeyspaceNameLookup(keyspaceID, keyspaceName)
+	t.Cleanup(func() {
+		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
+		deleteLabelValues(keyspaceName, DefaultResourceGroupName, defaultTypeLabel)
+		serviceLimit.DeleteLabelValues(keyspaceName)
+	})
+
+	re.NoError(m.Init(ctx))
+	re.NoError(m.AddResourceGroup(&rmpb.ResourceGroup{
+		Name:       groupName,
+		Mode:       rmpb.GroupMode_RUMode,
+		KeyspaceId: keyspaceIDValue,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 200}},
+		},
+	}))
+	re.NoError(m.SetKeyspaceServiceLimit(keyspaceID, 100))
+	re.NoError(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{
+		KeyspaceId:                  keyspaceIDValue,
+		ResourceGroupName:           groupName,
+		ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 1},
+	}))
+
+	// Wait for both consumption and the periodic gauges in the live term.
+	// Prometheus children are safe to inspect while the worker updates them.
+	testutil.Eventually(re, func() bool {
+		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)) == 1 &&
+			promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)) == 100 &&
+			promtestutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(groupName, ruPerSecLabel, keyspaceName)) > 0
+	})
+
+	cancel()
+	m.close()
+
+	re.Empty(m.metrics.consumptionRecordMap)
+	re.Empty(m.metrics.counterMetricsMap)
+	re.Empty(m.metrics.gaugeMetricsMap)
+	re.Empty(m.metrics.maxPerSecTrackerMap)
+	re.Empty(m.metrics.serviceLimitNameSet)
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(readRequestUnitCost, writeRequestUnitCost, availableRUCounter,
+		resourceGroupConfigGauge, serviceLimit, readRequestUnitMaxPerSecCost, writeRequestUnitMaxPerSecCost)
+	families, err := registry.Gather()
+	re.NoError(err)
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == keyspaceNameLabel {
+					re.NotEqual(keyspaceName, label.GetValue(), "stale metric series: %s", family.GetName())
+				}
+			}
 		}
 	}
 }
