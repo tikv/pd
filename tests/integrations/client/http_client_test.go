@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -34,6 +35,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	pdClient "github.com/tikv/pd/client"
 	pd "github.com/tikv/pd/client/http"
@@ -46,6 +48,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -1380,26 +1383,27 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 	ctx, cancel := context.WithCancel(suite.ctx)
 	defer cancel()
 
-	// Test key encoding: use raw keys that will be properly encoded
-	testKey1 := []byte("test_key_1")
-	testKey2 := []byte("test_key_2")
-	testKey3 := []byte("test_key_3")
-	testKey4 := []byte("test_key_4")
+	for id := uint64(1); id <= 3; id++ {
+		tests.MustHandleStoreHeartbeat(re, suite.cluster, &pdpb.StoreHeartbeatRequest{
+			Header: &pdpb.RequestHeader{ClusterId: keypath.ClusterID()},
+			Stats: &pdpb.StoreStats{
+				StoreId:   id,
+				Capacity:  10 * units.GiB,
+				UsedSize:  units.GiB,
+				Available: 9 * units.GiB,
+			},
+		})
+	}
+
+	testKey1 := testutil.TxnKeyspaceKey([]byte("test_key_1"))
+	testKey2 := testutil.TxnKeyspaceKey([]byte("test_key_2"))
+	testKey3 := testutil.TxnKeyspaceKey([]byte("test_key_3"))
+	testKey4 := testutil.TxnKeyspaceKey([]byte("test_key_4"))
 
 	// Test 1: Create affinity groups
 	affinityGroups := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-1": {
-			{
-				StartKey: testKey1,
-				EndKey:   testKey2,
-			},
-		},
-		"test-group-2": {
-			{
-				StartKey: testKey3,
-				EndKey:   testKey4,
-			},
-		},
+		"test-group-1": {{StartKey: testKey1, EndKey: testKey2}},
+		"test-group-2": {{StartKey: testKey3, EndKey: testKey4}},
 	}
 
 	createResp, err := client.CreateAffinityGroups(ctx, affinityGroups)
@@ -1409,16 +1413,12 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 	re.Contains(createResp, "test-group-1")
 	re.Contains(createResp, "test-group-2")
 
-	// Verify the created groups
-	group1 := createResp["test-group-1"]
-	re.NotNil(group1)
-	re.Equal("test-group-1", group1.ID)
-	re.Equal(1, group1.RangeCount)
-
-	group2 := createResp["test-group-2"]
-	re.NotNil(group2)
-	re.Equal("test-group-2", group2.ID)
-	re.Equal(1, group2.RangeCount)
+	for _, id := range []string{"test-group-1", "test-group-2"} {
+		group := createResp[id]
+		re.NotNil(group)
+		re.Equal(id, group.ID)
+		re.Equal(1, group.RangeCount)
+	}
 
 	// Test 2: Get single affinity group
 	getGroup, err := client.GetAffinityGroup(ctx, "test-group-1")
@@ -1436,16 +1436,11 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 	re.Contains(allGroups, "test-group-2")
 
 	// Test 4: Add key ranges to affinity groups
-	testKey5 := []byte("test_key_5")
-	testKey6 := []byte("test_key_6")
+	testKey5 := testutil.TxnKeyspaceKey([]byte("test_key_5"))
+	testKey6 := testutil.TxnKeyspaceKey([]byte("test_key_6"))
 
 	addRanges := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-1": {
-			{
-				StartKey: testKey5,
-				EndKey:   testKey6,
-			},
-		},
+		"test-group-1": {{StartKey: testKey5, EndKey: testKey6}},
 	}
 
 	modifyResp, err := client.AddAffinityGroupKeyRanges(ctx, addRanges)
@@ -1463,16 +1458,7 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 	re.Equal([]uint64{1, 2, 3}, updatedGroup.VoterStoreIDs)
 
 	// Test 6: Remove key ranges from affinity groups
-	removeRanges := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-1": {
-			{
-				StartKey: testKey5,
-				EndKey:   testKey6,
-			},
-		},
-	}
-
-	removeResp, err := client.RemoveAffinityGroupKeyRanges(ctx, removeRanges)
+	removeResp, err := client.RemoveAffinityGroupKeyRanges(ctx, addRanges)
 	re.NoError(err)
 	re.NotNil(removeResp)
 	re.Contains(removeResp, "test-group-1")
@@ -1497,12 +1483,7 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 
 	// Test 9: Test force delete with non-empty group
 	affinityGroups2 := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-3": {
-			{
-				StartKey: testKey1,
-				EndKey:   testKey2,
-			},
-		},
+		"test-group-3": {{StartKey: testKey1, EndKey: testKey2}},
 	}
 
 	_, err = client.CreateAffinityGroups(ctx, affinityGroups2)

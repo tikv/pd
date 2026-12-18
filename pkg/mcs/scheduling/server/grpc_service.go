@@ -36,7 +36,6 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/registry"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/meta"
-	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/logutil"
@@ -401,9 +400,13 @@ func (s *Service) AskBatchSplit(_ context.Context, request *schedulingpb.AskBatc
 			Header: wrapErrorToHeader(schedulingpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
 	}
-	region := c.GetRegion(reqRegion.GetId())
-	if affinityManager := c.GetAffinityManager(); affinityManager != nil && !affinityManager.AllowSplit(region, request.GetReason()) {
-		c.GetCoordinator().GetHeartbeatStreams().SendMsg(region, &hbstream.Operation{ChangeSplit: &pdpb.ChangeSplit{AutoSplitEnabled: false}})
+	splitRegion := c.GetRegion(reqRegion.GetId())
+	if splitRegion == nil || reqRegion.GetRegionEpoch().GetVersion() > splitRegion.GetRegionEpoch().GetVersion() {
+		// A child may request a split before its first heartbeat, even if it keeps the parent's ID.
+		splitRegion = core.NewRegionInfo(reqRegion, nil)
+	}
+	// Unlike c.GetHeartbeatStreams, the coordinator's streams stay set after the cluster stops.
+	if affinityManager := c.GetAffinityManager(); affinityManager != nil && !affinityManager.CheckSplit(splitRegion, request.GetReason(), c.GetCoordinator().GetHeartbeatStreams()) {
 		return &schedulingpb.AskBatchSplitResponse{
 			Header: wrapErrorToHeader(schedulingpb.ErrorType_UNKNOWN, "cannot split affinity region"),
 		}, nil
