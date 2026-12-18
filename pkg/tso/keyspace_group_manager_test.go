@@ -45,7 +45,9 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mcs/discovery"
@@ -105,7 +107,6 @@ func TestDeletedGroupCleanerPreservesTimestamp(t *testing.T) {
 	window := time.Now().Add(time.Hour)
 	re.NoError(manager.storage.Save(keypath.TimestampPath(groupID), string(typeutil.Uint64ToBytes(uint64(window.UnixNano())))))
 	manager.deletedGroups[groupID] = struct{}{}
-	manager.requestedGroups[groupID] = struct{}{}
 
 	manager.wg.Add(1)
 	go manager.deletedGroupCleaner()
@@ -113,10 +114,6 @@ func TestDeletedGroupCleanerPreservesTimestamp(t *testing.T) {
 	re.Eventually(func() bool {
 		return manager.getDeletedGroupNum() == 0
 	}, 5*time.Second, 10*time.Millisecond)
-	manager.RLock()
-	_, requested := manager.requestedGroups[groupID]
-	manager.RUnlock()
-	re.False(requested)
 	persisted, err := manager.storage.LoadTimestamp(groupID)
 	re.NoError(err)
 	re.Equal(window.UnixNano(), persisted.UnixNano())
@@ -1274,6 +1271,579 @@ func (suite *keyspaceGroupManagerTestSuite) TestGroupSplitUpdateRetry() {
 		assignedGroupIDs := collectAssignedKeyspaceGroupIDs(re, mgr)
 		return reflect.DeepEqual(expectedGroupIDs, assignedGroupIDs)
 	})
+}
+
+func (suite *keyspaceGroupManagerTestSuite) TestTSORequestRechecksKeyspaceOwnership() {
+	for _, stage := range []string{"initialization", "allocation"} {
+		suite.Run(stage, func() {
+			re := suite.Require()
+			cfg := suite.createConfig()
+			cfg.TSOUpdatePhysicalInterval = time.Hour
+			keypath.SetClusterID(rand.Uint64())
+			mgr := suite.newKeyspaceGroupManager(0, cfg)
+			defer mgr.Close()
+			mgr.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})}
+			members := []endpoint.KeyspaceGroupMember{
+				{Address: mgr.tsoServiceID.ServiceAddr},
+				{Address: mgr.tsoServiceID.ServiceAddr},
+			}
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+				ID: 1, Members: members, Keyspaces: []uint32{101},
+				SplitState: &endpoint.SplitState{SplitSource: 1},
+			})
+			source, err := mgr.GetAllocator(1)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return source.isServing() && source.IsInitialize() })
+			sourceTS := pdpb.Timestamp{Physical: time.Now().Add(time.Hour).UnixMilli()}
+			re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
+
+			entered, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			var blocked atomic.Bool
+			pause := func() {
+				if blocked.CompareAndSwap(false, true) {
+					close(entered)
+					<-resume
+				}
+			}
+			fp := "github.com/tikv/pd/pkg/tso/"
+			if stage == "initialization" {
+				fp += "beforeAllocatorInitialize"
+				re.NoError(failpoint.EnableCall(fp, func(groupID uint32) {
+					if groupID == 1 {
+						pause()
+					}
+				}))
+			} else {
+				fp += "afterGenerateTSOServingCheck"
+				re.NoError(failpoint.EnableCall(fp, pause))
+			}
+			defer func() { re.NoError(failpoint.Disable(fp)) }()
+			var oldTS pdpb.Timestamp
+			var oldErr error
+			done := make(chan struct{})
+			go func() {
+				oldTS, _, oldErr = mgr.HandleTSORequest(suite.ctx, 101, 1, 100)
+				close(done)
+			}()
+			defer func() {
+				release()
+				<-done
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				re.FailNow("source request did not reach the pause")
+			}
+
+			// Deliver the target first. The source allocator and its group metadata
+			// remain unchanged, but the canonical assignment now names the target.
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+				ID: 2, Members: members, Keyspaces: []uint32{101},
+				SplitState: &endpoint.SplitState{SplitSource: 1},
+			})
+			target, err := mgr.GetAllocator(2)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return target.isServing() && target.IsInitialize() })
+			targetTS := pdpb.Timestamp{Physical: sourceTS.Physical - 1}
+			re.NoError(target.SetTSO(suite.ctx, tsoutil.GenerateTS(&targetTS), false, true))
+			_, _, _, err = mgr.GetMinTS(suite.ctx)
+			re.NoError(err)
+			before, groupID, err := mgr.HandleTSORequest(suite.ctx, 101, 2, 1)
+			re.NoError(err)
+			re.Equal(uint32(2), groupID)
+			release()
+			<-done
+			re.ErrorContains(oldErr, errs.NotServedErr)
+			re.Zero(oldTS.Physical, "the stale route must not publish a timestamp")
+			after, _, err := mgr.HandleTSORequest(suite.ctx, 101, 2, 1)
+			re.NoError(err)
+			re.Positive(tsoutil.CompareTimestamp(&after, &before))
+		})
+	}
+}
+
+func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSDuringSplitFinish() {
+	for _, tc := range []struct {
+		name       string
+		sourceID   uint32
+		finishCode int
+	}{
+		{name: "source before target", sourceID: 0, finishCode: http.StatusOK},
+		{name: "target before source", sourceID: 2, finishCode: http.StatusOK},
+		{name: "finish request fails", sourceID: 0, finishCode: http.StatusInternalServerError},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			const targetID = uint32(1)
+			mgr := suite.newUniqueKeyspaceGroupManager(0)
+			defer mgr.Close()
+
+			finishEntered := make(chan struct{})
+			releaseFinish := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseFinish) }) }
+			mgr.httpClient = &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					close(finishEntered)
+					select {
+					case <-releaseFinish:
+						return &http.Response{StatusCode: tc.finishCode, Body: http.NoBody}, nil
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+				}),
+			}
+			members := []endpoint.KeyspaceGroupMember{
+				{Address: mgr.tsoServiceID.ServiceAddr},
+				{Address: mgr.tsoServiceID.ServiceAddr},
+			}
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+				ID: tc.sourceID, Members: members, Keyspaces: []uint32{10},
+				SplitState: &endpoint.SplitState{SplitSource: tc.sourceID},
+			})
+			source, err := mgr.GetAllocator(tc.sourceID)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return source.isServing() && source.IsInitialize() })
+			// Keep both physical clocks ahead of wall time so background updates cannot
+			// hide the gap created while the finish request is blocked.
+			sourceTS := pdpb.Timestamp{Physical: time.Now().Add(time.Hour).UnixMilli()}
+			re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+				ID: targetID, Members: members, Keyspaces: []uint32{100},
+				SplitState: &endpoint.SplitState{SplitSource: tc.sourceID},
+			})
+			target, err := mgr.GetAllocator(targetID)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return target.isServing() && target.IsInitialize() })
+
+			finished := make(chan struct{})
+			var splitErr error
+			go func() {
+				defer close(finished)
+				splitErr = mgr.checkTSOSplit(suite.ctx, targetID)
+			}()
+			defer func() {
+				release()
+				<-finished
+			}()
+			select {
+			case <-finishEntered:
+			case <-time.After(5 * time.Second):
+				re.FailNow("split did not reach its finish request")
+			}
+
+			// Advance the source after the split's one-time synchronization, then
+			// read the minimum before the target leaves the split state.
+			sourceTS.Physical += time.Second.Milliseconds()
+			re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
+			before, asked, total, err := mgr.GetMinTS(suite.ctx)
+			re.NoError(err)
+			re.Equal(uint32(2), asked)
+			re.Equal(uint32(2), total)
+			re.GreaterOrEqual(before.Physical, sourceTS.Physical)
+
+			release()
+			<-finished
+			_, group := mgr.getKeyspaceGroupMeta(targetID)
+			if tc.finishCode == http.StatusOK {
+				re.NoError(splitErr)
+				re.False(group.IsSplitting())
+			} else {
+				re.Error(splitErr)
+				re.True(group.IsSplitTarget())
+			}
+			after, _, _, err := mgr.GetMinTS(suite.ctx)
+			re.NoError(err)
+			re.Positive(tsoutil.CompareTimestamp(&after, &before), "minimum timestamp must advance across split completion")
+			for _, allocator := range []*Allocator{source, target} {
+				ts, err := allocator.GenerateTSO(suite.ctx, 1)
+				re.NoError(err)
+				re.Positive(tsoutil.CompareTimestamp(&ts, &after), "minimum timestamp must remain below both timelines")
+			}
+		})
+	}
+}
+
+func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSReusesSourceSample() {
+	for _, sourceID := range []uint32{0, 2} {
+		suite.Run(fmt.Sprintf("source-%d", sourceID), func() {
+			re := suite.Require()
+			const targetID = uint32(1)
+			mgr := suite.newUniqueKeyspaceGroupManager(0)
+			defer mgr.Close()
+			members := []endpoint.KeyspaceGroupMember{
+				{Address: mgr.tsoServiceID.ServiceAddr},
+				{Address: mgr.tsoServiceID.ServiceAddr},
+			}
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+				ID: sourceID, Members: members, Keyspaces: []uint32{10},
+				SplitState: &endpoint.SplitState{SplitSource: sourceID},
+			})
+			source, err := mgr.GetAllocator(sourceID)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return source.isServing() && source.IsInitialize() })
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+				ID: targetID, Members: members, Keyspaces: []uint32{100},
+				SplitState: &endpoint.SplitState{SplitSource: sourceID},
+			})
+			target, err := mgr.GetAllocator(targetID)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return target.isServing() && target.IsInitialize() })
+			sourceTS := pdpb.Timestamp{Physical: time.Now().Add(time.Hour).UnixMilli()}
+			re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
+			targetTS := pdpb.Timestamp{Physical: sourceTS.Physical + time.Second.Milliseconds()}
+			re.NoError(target.SetTSO(suite.ctx, tsoutil.GenerateTS(&targetTS), false, true))
+
+			var samples atomic.Int32
+			fp := "github.com/tikv/pd/pkg/tso/afterGetMinTSSample"
+			re.NoError(failpoint.EnableCall(fp, func() {
+				if samples.Add(1) == 2 {
+					// Both timelines have been sampled successfully. Losing the
+					// source primary must not invalidate those samples.
+					source.GetMember().Resign()
+				}
+			}))
+			defer func() { re.NoError(failpoint.Disable(fp)) }()
+			minimum, asked, total, err := mgr.GetMinTS(suite.ctx)
+			re.NoError(err)
+			re.Equal(int32(2), samples.Load())
+			re.Equal(uint32(2), asked)
+			re.Equal(asked, total)
+			re.Equal(sourceTS.Physical, minimum.Physical)
+		})
+	}
+}
+
+func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSStopsRecollecting() {
+	for _, cancelled := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("cancelled=%t", cancelled), func() {
+			re := suite.Require()
+			mgr := suite.newUniqueKeyspaceGroupManager(0)
+			defer mgr.Close()
+			members := []endpoint.KeyspaceGroupMember{
+				{Address: mgr.tsoServiceID.ServiceAddr},
+				{Address: mgr.tsoServiceID.ServiceAddr},
+			}
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{ID: 0, Members: members, Keyspaces: []uint32{10}})
+			allocator, err := mgr.GetAllocator(0)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return allocator.isServing() && allocator.IsInitialize() })
+			ctx, cancel := context.WithCancel(suite.ctx)
+			defer cancel()
+			var samples atomic.Int32
+			fp := "github.com/tikv/pd/pkg/tso/afterGetMinTSSample"
+			re.NoError(failpoint.EnableCall(fp, func() {
+				if samples.Add(1) <= 4 {
+					// Keep changing an unrelated group's metadata. Stop after
+					// four updates so an unbounded implementation also terminates.
+					mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+						ID: 1, Members: []endpoint.KeyspaceGroupMember{{Address: "other"}}, Keyspaces: []uint32{20},
+					})
+				}
+				if cancelled {
+					cancel()
+				}
+			}))
+			defer func() { re.NoError(failpoint.Disable(fp)) }()
+			_, _, _, err = mgr.GetMinTS(ctx)
+			if cancelled {
+				re.ErrorIs(err, context.Canceled)
+				re.Equal(int32(1), samples.Load())
+			} else {
+				re.ErrorContains(err, "keyspace group state changed")
+				re.Equal(int32(3), samples.Load())
+			}
+		})
+	}
+}
+
+type blockedTSOStorage struct {
+	endpoint.TSOStorage
+	entered chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (s *blockedTSOStorage) SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership) error {
+	s.once.Do(func() { close(s.entered) })
+	select {
+	case <-s.release:
+		return s.TSOStorage.SaveTimestamp(ctx, groupID, ts, leadership)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type committedTSOStorage struct {
+	endpoint.TSOStorage
+	committed chan struct{}
+	intercept atomic.Bool
+}
+
+func (s *committedTSOStorage) SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership) error {
+	if err := s.TSOStorage.SaveTimestamp(ctx, groupID, ts, leadership); err != nil {
+		return err
+	}
+	if s.intercept.CompareAndSwap(false, true) {
+		close(s.committed)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSRecoversCommittedWindowAfterCancellation() {
+	re := suite.Require()
+	cfg := suite.createConfig()
+	cfg.TSOUpdatePhysicalInterval = time.Hour
+	keypath.SetClusterID(rand.Uint64())
+	mgr := suite.newKeyspaceGroupManager(0, cfg)
+	defer mgr.Close()
+	members := []endpoint.KeyspaceGroupMember{
+		{Address: mgr.tsoServiceID.ServiceAddr},
+		{Address: mgr.tsoServiceID.ServiceAddr},
+	}
+	for _, id := range []uint32{1, 2} {
+		mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+			ID: id, Members: members, Keyspaces: []uint32{id + 100},
+			SplitState: &endpoint.SplitState{SplitSource: 1},
+		})
+		allocator, err := mgr.GetAllocator(id)
+		re.NoError(err)
+		testutil.Eventually(re, func() bool { return allocator.isServing() && allocator.IsInitialize() })
+	}
+	source, err := mgr.GetAllocator(1)
+	re.NoError(err)
+	target, err := mgr.GetAllocator(2)
+	re.NoError(err)
+	sourceTS := pdpb.Timestamp{Physical: time.Now().Add(2 * time.Hour).UnixMilli()}
+	re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
+	storage := &committedTSOStorage{TSOStorage: target.timestampOracle.storage, committed: make(chan struct{})}
+	target.timestampStateMu.Lock()
+	target.timestampOracle.tsoMux.Lock()
+	target.timestampOracle.storage = storage
+	target.timestampOracle.tsoMux.Unlock()
+	target.timestampStateMu.Unlock()
+	oldWindow := target.timestampOracle.getLastSavedTime()
+	ctx, cancel := context.WithCancel(suite.ctx)
+	done := make(chan struct{})
+	var minErr error
+	go func() {
+		_, _, _, minErr = mgr.GetMinTS(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-storage.committed:
+	case <-time.After(5 * time.Second):
+		re.FailNow("GetMinTS did not commit its target window")
+	}
+	cancel()
+	<-done
+	re.ErrorIs(minErr, context.Canceled)
+	persisted, err := storage.LoadTimestamp(2)
+	re.NoError(err)
+	re.Greater(persisted.UnixNano(), oldWindow.UnixNano())
+	re.Equal(oldWindow, target.timestampOracle.getLastSavedTime())
+
+	// The updater proposes a window ahead of its old cache but below the committed
+	// catch-up window. It must adopt that larger stored bound instead of failing.
+	fp := "github.com/tikv/pd/pkg/tso/fallBackUpdate"
+	re.NoError(failpoint.Enable(fp, "return(true)"))
+	func() {
+		defer func() { re.NoError(failpoint.Disable(fp)) }()
+		re.NoError(target.UpdateTSO())
+	}()
+	re.True(target.isServing())
+	re.Equal(persisted, target.timestampOracle.getLastSavedTime())
+	minimum, _, _, err := mgr.GetMinTS(suite.ctx)
+	re.NoError(err)
+	re.GreaterOrEqual(minimum.Physical, sourceTS.Physical)
+	target.Reset(false)
+	re.NoError(target.Initialize())
+	after, err := target.GenerateTSO(suite.ctx, 1)
+	re.NoError(err)
+	re.Positive(tsoutil.CompareTimestamp(&after, &minimum), "reinitialization must respect the persisted window")
+}
+
+func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSWhileTargetSaveIsBlocked() {
+	for _, change := range []string{"metadata update", "split finishes", "group added", "first target request", "request cancelled", "target removed"} {
+		suite.Run(change, func() {
+			re := suite.Require()
+			cfg := suite.createConfig()
+			cfg.TSOUpdatePhysicalInterval = time.Hour
+			keypath.SetClusterID(rand.Uint64())
+			mgr := suite.newKeyspaceGroupManager(0, cfg)
+			defer mgr.Close()
+			mgr.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})}
+			members := []endpoint.KeyspaceGroupMember{
+				{Address: mgr.tsoServiceID.ServiceAddr},
+				{Address: mgr.tsoServiceID.ServiceAddr},
+			}
+			for _, id := range []uint32{1, 2, 3} {
+				group := &endpoint.KeyspaceGroup{ID: id, Members: members, Keyspaces: []uint32{id + 100}}
+				if id != 3 {
+					group.SplitState = &endpoint.SplitState{SplitSource: 1}
+				}
+				mgr.updateKeyspaceGroup(group)
+				allocator, err := mgr.GetAllocator(id)
+				re.NoError(err)
+				testutil.Eventually(re, func() bool { return allocator.isServing() && allocator.IsInitialize() })
+			}
+			source, err := mgr.GetAllocator(1)
+			re.NoError(err)
+			target, err := mgr.GetAllocator(2)
+			re.NoError(err)
+			unrelated, err := mgr.GetAllocator(3)
+			re.NoError(err)
+			_, _, err = mgr.HandleTSORequest(suite.ctx, 103, 3, 1)
+			re.NoError(err)
+			sourceTS := pdpb.Timestamp{Physical: time.Now().Add(time.Minute).UnixMilli()}
+			re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
+			unrelatedTS := pdpb.Timestamp{Physical: sourceTS.Physical + time.Minute.Milliseconds()}
+			re.NoError(unrelated.SetTSO(suite.ctx, tsoutil.GenerateTS(&unrelatedTS), false, true))
+
+			releaseSave := make(chan struct{})
+			release := sync.OnceFunc(func() { close(releaseSave) })
+			storage := &blockedTSOStorage{
+				TSOStorage: target.timestampOracle.storage, entered: make(chan struct{}),
+				release: releaseSave,
+			}
+			// Exclude initialization and timestamp updates while replacing the storage.
+			target.timestampStateMu.Lock()
+			target.timestampOracle.tsoMux.Lock()
+			target.timestampOracle.storage = storage
+			target.timestampOracle.tsoMux.Unlock()
+			target.timestampStateMu.Unlock()
+			var minimum pdpb.Timestamp
+			var asked, total uint32
+			var minErr error
+			minDone := make(chan struct{})
+			minCtx, cancelMin := context.WithCancel(suite.ctx)
+			defer cancelMin()
+			go func() {
+				minimum, asked, total, minErr = mgr.GetMinTS(minCtx)
+				close(minDone)
+			}()
+			defer func() {
+				release()
+				<-minDone
+			}()
+			select {
+			case <-storage.entered:
+			case <-time.After(5 * time.Second):
+				re.FailNow("GetMinTS did not reach the target timestamp save")
+			}
+			if change == "request cancelled" {
+				cancelMin()
+				select {
+				case <-minDone:
+					re.ErrorIs(minErr, context.Canceled)
+				case <-time.After(time.Second):
+					re.FailNow("cancelled GetMinTS did not stop its timestamp save")
+				}
+				return
+			}
+
+			var updateErr error
+			updateDone := make(chan struct{})
+			go func() {
+				switch change {
+				case "metadata update":
+					mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{ID: 3, Members: members, Keyspaces: []uint32{103}})
+				case "split finishes", "first target request":
+					updateErr = mgr.finishSplitKeyspaceGroup(2)
+				case "group added":
+					mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{ID: 0, Members: members, Keyspaces: []uint32{100}})
+				case "target removed":
+					mgr.deleteKeyspaceGroup(2)
+				}
+				close(updateDone)
+			}()
+			defer func() {
+				release()
+				<-updateDone
+			}()
+			select {
+			case <-updateDone:
+				re.NoError(updateErr)
+			case <-time.After(time.Second):
+				re.FailNow("group update was blocked by the target timestamp save")
+			}
+			if change == "first target request" {
+				initializing := make(chan struct{})
+				var initializeOnce sync.Once
+				fp := "github.com/tikv/pd/pkg/tso/beforeAllocatorInitialize"
+				re.NoError(failpoint.EnableCall(fp, func(groupID uint32) {
+					if groupID == 2 {
+						initializeOnce.Do(func() { close(initializing) })
+					}
+				}))
+				defer func() { re.NoError(failpoint.Disable(fp)) }()
+				firstRequest := make(chan error, 1)
+				go func() {
+					_, _, err := mgr.HandleTSORequest(suite.ctx, 102, 2, 1)
+					firstRequest <- err
+				}()
+				defer func() {
+					release()
+					re.NoError(<-firstRequest)
+				}()
+				select {
+				case <-initializing:
+				case <-time.After(time.Second):
+					re.FailNow("first target request did not enter initialization")
+				}
+			}
+			allocators := []*Allocator{source, target, unrelated}
+			if change == "target removed" {
+				allocators = []*Allocator{source, unrelated}
+			}
+			if change == "group added" {
+				added, err := mgr.GetAllocator(0)
+				re.NoError(err)
+				testutil.Eventually(re, func() bool { return added.isServing() && added.IsInitialize() })
+				allocators = append(allocators, added)
+			}
+			requestDone := make(chan error, 1)
+			go func() {
+				_, _, err := mgr.HandleTSORequest(suite.ctx, 103, 3, 1)
+				requestDone <- err
+			}()
+			select {
+			case err := <-requestDone:
+				re.NoError(err)
+			case <-time.After(time.Second):
+				re.FailNow("unrelated TSO request was blocked by the target timestamp save")
+			}
+			if change != "target removed" {
+				re.False(isSignaled(minDone), "target save must still be pending")
+			}
+			release()
+			<-minDone
+			re.NoError(minErr)
+			re.Equal(uint32(len(allocators)), asked)
+			re.Equal(asked, total)
+			if change == "group added" {
+				re.Less(minimum.Physical, sourceTS.Physical, "minimum must include the new group")
+			} else {
+				re.GreaterOrEqual(minimum.Physical, sourceTS.Physical)
+			}
+			for _, allocator := range allocators {
+				ts, err := allocator.GenerateTSO(suite.ctx, 1)
+				re.NoError(err)
+				re.Positive(tsoutil.CompareTimestamp(&ts, &minimum), "minimum must remain below every timeline")
+			}
+		})
+	}
 }
 
 // TestPrimaryPriorityChange tests the case that the primary priority of a keyspace group changes
