@@ -238,6 +238,15 @@ func AllowMerge(cluster sche.SharedCluster, region, adjacent *core.RegionInfo) b
 		return false
 	}
 
+	if manager := cluster.GetAffinityManager(); manager != nil {
+		for _, r := range []*core.RegionInfo{region, adjacent} {
+			group, _ := manager.GetRegionAffinityGroupState(r)
+			if group != nil && !group.RegularSchedulingAllowed {
+				return false
+			}
+		}
+	}
+
 	l := cluster.GetRegionLabeler()
 	if !allowMergeAcrossBoundaries(cluster, l, start, middle, end) {
 		return false

@@ -27,6 +27,8 @@ import (
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/goleak"
 
+	"github.com/pingcap/failpoint"
+
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/affinity"
@@ -113,13 +115,23 @@ func TestAffinityWatcherLifecycle(t *testing.T) {
 	})
 }
 
-// TestOnlyProcessAffinityGroupLabelRules verifies that only label rules with "affinity_group/" prefix are processed.
-// Even if the watcher receives events for other prefixes (e.g., "affinity_group_v2/"), the business logic should filter them out.
+// TestOnlyProcessAffinityGroupLabelRules verifies that the watcher loads and
+// watches only rules with the "affinity_group/" prefix.
 func TestOnlyProcessAffinityGroupLabelRules(t *testing.T) {
 	re := require.New(t)
 	ctx, client, clean := prepare(t)
 	defer clean()
 
+	// An expired ordinary rule shares the prefix up to the slash. It must not
+	// reach the affinity parser during the initial load.
+	re.NoError(putLabelRule(ctx, client, &labeler.LabelRule{
+		ID: "affinity_group_extra",
+		Labels: []labeler.RegionLabel{{
+			Key: "schedule", Value: "deny", TTL: "1h", StartAt: time.Now().Add(-2 * time.Hour).Format(time.UnixDate),
+		}},
+		RuleType: labeler.KeyRange,
+		Data:     labeler.MakeKeyRanges("01", "02"),
+	}))
 	affinityManager, watcher, err := setupAffinityManager(ctx, client)
 	re.NoError(err)
 	defer watcher.Close()
@@ -131,9 +143,7 @@ func TestOnlyProcessAffinityGroupLabelRules(t *testing.T) {
 		return affinityManager.IsGroupExist(testGroup.ID)
 	})
 
-	// Write a label rule with non-standard prefix "affinity_group_v2/"
-	// Watcher will receive this event (matches etcd prefix /pd/0/region_label/affinity_group*),
-	// but business logic should filter it out (ID doesn't start with "affinity_group/")
+	// This ordinary rule also falls outside the watch prefix.
 	nonStandardRule := &labeler.LabelRule{
 		ID:       "affinity_group_v2/" + testGroup.ID,
 		Labels:   []labeler.RegionLabel{{Key: "affinity_group", Value: testGroup.ID}},
@@ -141,11 +151,7 @@ func TestOnlyProcessAffinityGroupLabelRules(t *testing.T) {
 		Data:     labeler.MakeKeyRanges("7480000000000000ff0000000000000000f8", "7480000000000000ff1000000000000000f8"),
 	}
 
-	labelKey := keypath.RegionLabelKeyPath(nonStandardRule.ID)
-	labelValue, err := json.Marshal(nonStandardRule)
-	re.NoError(err)
-	_, err = client.Put(ctx, labelKey, string(labelValue))
-	re.NoError(err)
+	re.NoError(putLabelRule(ctx, client, nonStandardRule))
 
 	testutil.Eventually(re, func() bool {
 		groupState := affinityManager.GetAffinityGroupState(testGroup.ID)
@@ -194,6 +200,173 @@ func TestWatcherLoadExistingData(t *testing.T) {
 	re.Equal(uint64(1), groupState.LeaderStoreID)
 	re.Equal([]uint64{1, 2, 3}, groupState.VoterStoreIDs)
 	re.Equal(1, groupState.RangeCount)
+
+	watcher.Close()
+	affinityManager.RestoreAffinityGroup(testGroup.ID)
+	re.True(affinityManager.GetAffinityGroupState(testGroup.ID).AffinitySchedulingAllowed)
+	_, err = client.Put(ctx, keypath.RegionLabelKeyPath(labelRule.ID), "invalid JSON")
+	re.NoError(err)
+	_, err = NewWatcher(ctx, client, affinityManager)
+	re.Error(err)
+	// A failed label load must end the batch so later changes can reconcile.
+	data, err := json.Marshal(makeTestLabelRule(testGroup.ID, "61", "64", "62", "63"))
+	re.NoError(err)
+	rule, err := labeler.NewLabelRuleFromJSON(data)
+	re.NoError(err)
+	re.NoError(affinityManager.SyncKeyRangesFromEtcd(rule))
+	affinityManager.ReconcileRangeConflicts()
+	re.False(affinityManager.GetAffinityGroupState(testGroup.ID).AffinitySchedulingAllowed)
+}
+
+func TestAffinityLabelWatcherEvictsExpiredRule(t *testing.T) {
+	re := require.New(t)
+	ctx, client, clean := prepare(t)
+	defer clean()
+
+	group := makeTestGroup("expiring", 1, []uint64{1})
+	peer := makeTestGroup("overlapping", 2, []uint64{2})
+	re.NoError(putGroup(ctx, client, group))
+	re.NoError(putGroup(ctx, client, peer))
+	re.NoError(putLabelRule(ctx, client, makeTestLabelRule(peer.ID, "62", "64")))
+
+	expiredStart := time.Now().UTC().Add(-2 * time.Hour).Format(time.UnixDate)
+	ordinaryRule := makeTestLabelRule(group.ID, "61", "63")
+	ordinaryRule.Labels = []labeler.RegionLabel{{Key: "schedule", Value: "deny", TTL: "1h", StartAt: expiredStart}}
+	re.NoError(putLabelRule(ctx, client, ordinaryRule))
+
+	manager, watcher, err := setupAffinityManager(ctx, client)
+	re.NoError(err)
+	defer watcher.Close()
+	re.Zero(manager.GetAffinityGroupState(group.ID).RangeCount)
+	manager.RestoreAffinityGroup(group.ID)
+	manager.RestoreAffinityGroup(peer.ID)
+	re.True(manager.GetAffinityGroupState(group.ID).AffinitySchedulingAllowed)
+	re.True(manager.GetAffinityGroupState(peer.ID).AffinitySchedulingAllowed)
+
+	rule := makeTestLabelRule(group.ID, "61", "63")
+	rule.Labels[0].TTL = "1h"
+	re.NoError(putLabelRule(ctx, client, rule))
+	testutil.Eventually(re, func() bool {
+		state := manager.GetAffinityGroupState(group.ID)
+		peerState := manager.GetAffinityGroupState(peer.ID)
+		return state.RangeCount == 1 && !state.AffinitySchedulingAllowed &&
+			peerState.RangeCount == 1 && !peerState.AffinitySchedulingAllowed
+	})
+
+	rule.Labels[0].StartAt = expiredStart
+	re.NoError(putLabelRule(ctx, client, rule))
+	testutil.Eventually(re, func() bool {
+		state := manager.GetAffinityGroupState(group.ID)
+		peerState := manager.GetAffinityGroupState(peer.ID)
+		return state.RangeCount == 0 && state.AffinitySchedulingAllowed &&
+			peerState.RangeCount == 1 && peerState.AffinitySchedulingAllowed
+	})
+	resp, err := client.Get(ctx, keypath.RegionLabelKeyPath(rule.ID))
+	re.NoError(err)
+	re.Len(resp.Kvs, 1)
+}
+
+func TestAffinityLabelWatcherReloadsAfterCompaction(t *testing.T) {
+	re := require.New(t)
+	ctx, client, clean := prepare(t)
+	defer clean()
+
+	keepGroup := makeTestGroup("compaction-keep", 1, []uint64{1})
+	deleteGroup := makeTestGroup("compaction-delete", 2, []uint64{2})
+	keepRule := makeTestLabelRule(keepGroup.ID, "7480000000000000ff0000000000000000f8", "7480000000000000ff1000000000000000f8")
+	deleteRule := makeTestLabelRule(deleteGroup.ID, "7480000000000000ff2000000000000000f8", "7480000000000000ff3000000000000000f8")
+	bufferedRule := makeTestLabelRule("compaction-buffered", "7480000000000000ff4000000000000000f8", "7480000000000000ff5000000000000000f8")
+	re.NoError(putGroup(ctx, client, keepGroup))
+	re.NoError(putGroup(ctx, client, deleteGroup))
+	re.NoError(putLabelRule(ctx, client, keepRule))
+	re.NoError(putLabelRule(ctx, client, deleteRule))
+	re.NoError(putLabelRule(ctx, client, bufferedRule))
+
+	manager, watcher, err := setupAffinityManager(ctx, client)
+	re.NoError(err)
+	failpointEnabled := false
+	defer func() {
+		if failpointEnabled {
+			_ = failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock")
+		}
+		watcher.Close()
+	}()
+
+	re.Equal(1, manager.GetAffinityGroupState(keepGroup.ID).RangeCount)
+	re.Equal(1, manager.GetAffinityGroupState(deleteGroup.ID).RangeCount)
+
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock", "return(true)"))
+	failpointEnabled = true
+
+	updatedKeepRule := makeTestLabelRule(keepGroup.ID,
+		"7480000000000000ff0000000000000000f8", "7480000000000000ff1000000000000000f8",
+		"7480000000000000ff2000000000000000f8", "7480000000000000ff3000000000000000f8",
+	)
+	re.NoError(putLabelRule(ctx, client, updatedKeepRule))
+	_, err = client.Delete(ctx, keypath.RegionLabelKeyPath(deleteRule.ID))
+	re.NoError(err)
+	deleteResp, err := client.Delete(ctx, keypath.RegionLabelKeyPath(bufferedRule.ID))
+	re.NoError(err)
+	_, err = client.Compact(ctx, deleteResp.Header.Revision)
+	re.NoError(err)
+
+	testutil.Eventually(re, func() bool {
+		watcher.labelWatcher.ForceLoad()
+		keepState := manager.GetAffinityGroupState(keepGroup.ID)
+		deleteState := manager.GetAffinityGroupState(deleteGroup.ID)
+		return keepState != nil && keepState.RangeCount == 2 &&
+			deleteState != nil && deleteState.RangeCount == 0
+	})
+	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock"))
+	failpointEnabled = false
+
+	re.NoError(putGroup(ctx, client, makeTestGroup("compaction-buffered", 3, []uint64{3})))
+	testutil.Eventually(re, func() bool {
+		groupState := manager.GetAffinityGroupState("compaction-buffered")
+		return groupState != nil && groupState.RangeCount == 0
+	})
+}
+
+func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
+	re := require.New(t)
+	ctx, client, clean := prepare(t)
+	defer clean()
+
+	keepGroup := makeTestGroup("group-compaction-keep", 1, []uint64{1})
+	deleteGroup := makeTestGroup("group-compaction-delete", 2, []uint64{2})
+	re.NoError(putGroup(ctx, client, keepGroup))
+	re.NoError(putGroup(ctx, client, deleteGroup))
+
+	manager, watcher, err := setupAffinityManager(ctx, client)
+	re.NoError(err)
+	failpointEnabled := false
+	defer func() {
+		if failpointEnabled {
+			_ = failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock")
+		}
+		watcher.Close()
+	}()
+
+	re.NotNil(manager.GetAffinityGroupState(keepGroup.ID))
+	re.NotNil(manager.GetAffinityGroupState(deleteGroup.ID))
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock", "return(true)"))
+	failpointEnabled = true
+
+	keepGroup.LeaderStoreID = 3
+	re.NoError(putGroup(ctx, client, keepGroup))
+	deleteResp, err := client.Delete(ctx, keypath.AffinityGroupPath(deleteGroup.ID))
+	re.NoError(err)
+	_, err = client.Compact(ctx, deleteResp.Header.Revision)
+	re.NoError(err)
+
+	testutil.Eventually(re, func() bool {
+		watcher.groupWatcher.ForceLoad()
+		keepState := manager.GetAffinityGroupState(keepGroup.ID)
+		return keepState != nil && keepState.LeaderStoreID == keepGroup.LeaderStoreID &&
+			!manager.IsGroupExist(deleteGroup.ID)
+	})
+	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock"))
+	failpointEnabled = false
 }
 
 // TestConcurrentLabelRuleUpdates tests multiple label rule updates happening concurrently.
