@@ -1646,6 +1646,276 @@ func TestBucketHeartbeat(t *testing.T) {
 	re.Empty(cluster.GetRegion(uint64(1)).GetBuckets().GetKeys())
 }
 
+func TestReportBucketsSync(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	opt.SetRegionBucketEnabled(true)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+
+	region := core.NewTestRegionInfo(1, 1, []byte("a"), []byte("z"))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+	re.Len(cluster.changedRegions, 1)
+	<-cluster.changedRegions
+
+	// When region bucket is disabled, ReportBuckets still updates reportBuckets locally
+	// and returns applied=true, without publishing buckets through RegionSyncer.
+	opt.SetRegionBucketEnabled(false)
+	bucketsDisabled := &metapb.Buckets{
+		RegionId: 1,
+		Version:  1,
+		Keys:     [][]byte{[]byte("a"), []byte("z")},
+	}
+	applied, err := cluster.processRegionBuckets(bucketsDisabled)
+	re.NoError(err)
+	re.True(applied)
+	re.Equal(bucketsDisabled, cluster.GetRegion(1).GetBuckets())
+	re.Empty(cluster.changedRegions)
+
+	// Re-enable region buckets on a fresh region with no buckets.
+	region2 := core.NewTestRegionInfo(2, 1, []byte("z"), []byte("zz"))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region2))
+	re.Len(cluster.changedRegions, 1)
+	<-cluster.changedRegions
+	opt.SetRegionBucketEnabled(true)
+
+	// Version 0 buckets are ignored by downstream SetBuckets and do not trigger sync.
+	applied, err = cluster.processRegionBuckets(&metapb.Buckets{
+		RegionId: 2,
+		Version:  0,
+		Keys:     [][]byte{[]byte("z"), []byte("zz")},
+	})
+	re.NoError(err)
+	re.True(applied)
+	re.Empty(cluster.changedRegions)
+
+	// Initial positive-version ReportBuckets enqueues a sync record carrying the reported buckets.
+	bucketsV1 := &metapb.Buckets{
+		RegionId: 2,
+		Version:  1,
+		Keys:     [][]byte{[]byte("z"), []byte("zm"), []byte("zz")},
+	}
+	applied, err = cluster.processRegionBuckets(bucketsV1)
+	re.NoError(err)
+	re.True(applied)
+	re.Len(cluster.changedRegions, 1)
+	synced := <-cluster.changedRegions
+	re.Equal(bucketsV1, synced.GetBuckets())
+
+	// Same-version and stale-version reports keep returning applied=true (for hotStat)
+	// without generating redundant RegionSyncer records.
+	applied, err = cluster.processRegionBuckets(&metapb.Buckets{
+		RegionId: 2,
+		Version:  1,
+		Keys:     [][]byte{[]byte("z"), []byte("zm"), []byte("zz")},
+	})
+	re.NoError(err)
+	re.True(applied)
+	re.Empty(cluster.changedRegions)
+
+	applied, err = cluster.processRegionBuckets(&metapb.Buckets{
+		RegionId: 2,
+		Version:  0,
+		Keys:     [][]byte{[]byte("z"), []byte("zz")},
+	})
+	re.NoError(err)
+	re.True(applied)
+	re.Empty(cluster.changedRegions)
+
+	// A newer bucket version enqueues another sync record with the updated buckets.
+	bucketsV2 := &metapb.Buckets{
+		RegionId: 2,
+		Version:  2,
+		Keys:     [][]byte{[]byte("z"), []byte("zg"), []byte("zm"), []byte("zz")},
+	}
+	applied, err = cluster.processRegionBuckets(bucketsV2)
+	re.NoError(err)
+	re.True(applied)
+	re.Len(cluster.changedRegions, 1)
+	synced = <-cluster.changedRegions
+	re.Equal(bucketsV2, synced.GetBuckets())
+
+	// When heartbeat-provided bucketMeta shadows reportBuckets, ReportBuckets updates
+	// reportBuckets without emitting a redundant RegionSyncer record.
+	bucketsV3 := &metapb.Buckets{
+		RegionId: 2,
+		Version:  3,
+		Keys:     [][]byte{[]byte("z"), []byte("zz")},
+	}
+	withMeta := region2.Clone(core.WithIncVersion(), core.SetBuckets(bucketsV3))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), withMeta))
+	re.Len(cluster.changedRegions, 1)
+	<-cluster.changedRegions
+
+	bucketsV4 := &metapb.Buckets{
+		RegionId: 2,
+		Version:  4,
+		Keys:     [][]byte{[]byte("z"), []byte("zz")},
+	}
+	applied, err = cluster.processRegionBuckets(bucketsV4)
+	re.NoError(err)
+	re.True(applied)
+	re.Equal(bucketsV4, cluster.GetRegion(2).GetReportBuckets())
+	re.Empty(cluster.changedRegions)
+}
+
+type gatedRunner struct {
+	ratelimit.Runner
+	beforeRun func()
+}
+
+func (g *gatedRunner) RunTask(id uint64, name string, f func(context.Context), opts ...ratelimit.TaskOption) error {
+	if g.beforeRun != nil {
+		g.beforeRun()
+	}
+	return g.Runner.RunTask(id, name, f, opts...)
+}
+
+func TestReportBucketsSyncUsesLatestRegionOnConcurrentHeartbeat(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	opt.SetRegionBucketEnabled(true)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+	opt.GetScheduleConfig().EnableHeartbeatConcurrentRunner = true
+
+	newMetaCtx := func(syncRunner ratelimit.Runner) *core.MetaProcessContext {
+		return &core.MetaProcessContext{
+			Context:          ctx,
+			Tracer:           core.NewNoopHeartbeatProcessTracer(),
+			TaskRunner:       ratelimit.NewSyncRunner(),
+			MiscRunner:       ratelimit.NewSyncRunner(),
+			LogRunner:        ratelimit.NewSyncRunner(),
+			SyncRegionRunner: syncRunner,
+		}
+	}
+
+	regionV1 := core.NewTestRegionInfo(1, 1, []byte("a"), []byte("z"))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), regionV1))
+	<-cluster.changedRegions
+
+	// Case 1: bucket sync sits pending behind the taskChan slot, then a split heartbeat
+	// updates BasicCluster and replaces the pending task under the same dedup key.
+	runner1 := ratelimit.NewConcurrentRunner(syncRegionTaskRunner, ratelimit.NewConcurrencyLimiter(1), time.Minute)
+	cluster.syncRegionRunner = runner1
+	// Occupy taskChan (capacity 1) before starting the runner so subsequent tasks
+	// land deterministically in pendingTasks/existTasks.
+	re.NoError(runner1.RunTask(0, "head", func(context.Context) {}, ratelimit.WithRetained(true)))
+
+	bucketsV1 := &metapb.Buckets{
+		RegionId: 1,
+		Version:  1,
+		Keys:     [][]byte{[]byte("a"), []byte("m"), []byte("z")},
+	}
+	applied, err := cluster.processRegionBuckets(bucketsV1)
+	re.NoError(err)
+	re.True(applied)
+
+	regionV2 := regionV1.Clone(core.WithIncVersion(), core.WithEndKey([]byte("m")))
+	re.NoError(cluster.processRegionHeartbeat(newMetaCtx(runner1), regionV2))
+
+	runner1.Start(ctx)
+	t.Cleanup(runner1.Stop)
+	select {
+	case synced := <-cluster.changedRegions:
+		re.Equal(regionV2.GetRegionEpoch().GetVersion(), synced.GetRegionEpoch().GetVersion())
+		re.Equal(regionV2.GetEndKey(), synced.GetEndKey())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for region bucket sync")
+	}
+
+	// Case 2: a late heartbeat A (saveKV=true) replaces a pending bucket sync task
+	// that was queued after a cache-only heartbeat B + ReportBuckets(v98).
+	// Because both paths resolve the latest region at execution time, v98 is preserved.
+	runner2 := ratelimit.NewConcurrentRunner(syncRegionTaskRunner, ratelimit.NewConcurrencyLimiter(1), time.Minute)
+	cluster.syncRegionRunner = runner2
+	re.NoError(runner2.RunTask(0, "head", func(context.Context) {}, ratelimit.WithRetained(true)))
+
+	hbAPaused := make(chan struct{})
+	hbARelease := make(chan struct{})
+	hbADone := make(chan error, 1)
+	regionA := regionV2.Clone(core.WithIncVersion(), core.SetApproximateSize(10))
+	go func() {
+		hbADone <- cluster.processRegionHeartbeat(newMetaCtx(&gatedRunner{
+			Runner: runner2,
+			beforeRun: func() {
+				close(hbAPaused)
+				<-hbARelease
+			},
+		}), regionA)
+	}()
+	<-hbAPaused
+
+	// Heartbeat B only updates ApproximateSize (saveCache=true, saveKV=false, needSync=false),
+	// replacing regionA in BasicCluster without enqueueing a sync task.
+	regionB := regionA.Clone(core.SetApproximateSize(20))
+	re.NoError(cluster.processRegionHeartbeat(newMetaCtx(runner2), regionB))
+
+	// ReportBuckets updates regionB and queues a pending sync task under (1, SyncRegionToFollower).
+	bucketsV98 := &metapb.Buckets{
+		RegionId: 1,
+		Version:  98,
+		Keys:     [][]byte{[]byte("a"), []byte("f"), []byte("m")},
+	}
+	applied, err = cluster.processRegionBuckets(bucketsV98)
+	re.NoError(err)
+	re.True(applied)
+
+	// Unblock late heartbeat A so it calls RunTask on the shared runner, replacing the pending task.
+	close(hbARelease)
+	re.NoError(<-hbADone)
+
+	runner2.Start(ctx)
+	t.Cleanup(runner2.Stop)
+	select {
+	case synced := <-cluster.changedRegions:
+		re.Equal(regionB.GetApproximateSize(), synced.GetApproximateSize())
+		re.Equal(bucketsV98, synced.GetBuckets())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for coalesced region sync")
+	}
+
+	// Case 3: when region buckets are disabled, a delayed heartbeat sync task reading
+	// a later cached region updated by ReportBuckets must not publish reportBuckets.
+	opt.SetRegionBucketEnabled(false)
+	runner3 := ratelimit.NewConcurrentRunner(syncRegionTaskRunner, ratelimit.NewConcurrencyLimiter(1), time.Minute)
+	cluster.syncRegionRunner = runner3
+	re.NoError(runner3.RunTask(0, "head", func(context.Context) {}, ratelimit.WithRetained(true)))
+
+	regionC := regionB.Clone(core.WithIncVersion(), core.SetApproximateSize(30), core.WithoutReportBuckets())
+	re.NoError(cluster.processRegionHeartbeat(newMetaCtx(runner3), regionC))
+
+	regionD := regionC.Clone(core.SetApproximateSize(40))
+	re.NoError(cluster.processRegionHeartbeat(newMetaCtx(runner3), regionD))
+
+	bucketsV99 := &metapb.Buckets{
+		RegionId: 1,
+		Version:  99,
+		Keys:     [][]byte{[]byte("a"), []byte("f"), []byte("m")},
+	}
+	applied, err = cluster.processRegionBuckets(bucketsV99)
+	re.NoError(err)
+	re.True(applied)
+	re.Equal(bucketsV99, cluster.GetRegion(1).GetBuckets())
+
+	runner3.Start(ctx)
+	t.Cleanup(runner3.Stop)
+	select {
+	case synced := <-cluster.changedRegions:
+		re.Equal(regionD.GetApproximateSize(), synced.GetApproximateSize())
+		re.Nil(synced.GetBuckets())
+		re.Equal(bucketsV99, cluster.GetRegion(1).GetBuckets())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for disabled-bucket region sync")
+	}
+}
+
 func TestRegionHeartbeat(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
