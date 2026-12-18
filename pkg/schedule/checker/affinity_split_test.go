@@ -21,7 +21,6 @@ import (
 	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -743,19 +742,18 @@ func checkAffinitySplitLearnerMove(t *testing.T) {
 	}
 }
 
-// splitCleanupCluster pauses a GetRegion read and optionally acknowledges a concurrent read.
+// splitCleanupCluster pauses an armed GetRegion read.
 type splitCleanupCluster struct {
 	*mockcluster.Cluster
-	pause, ack          atomic.Bool
-	read, acked, resume chan struct{}
+	pause        atomic.Bool
+	read, resume chan struct{}
 }
 
 func (c *splitCleanupCluster) GetRegion(id uint64) *core.RegionInfo {
 	if c.pause.CompareAndSwap(true, false) {
-		close(c.read)
-		<-c.resume
-	} else if c.ack.CompareAndSwap(true, false) {
-		close(c.acked)
+		read, resume := c.read, c.resume
+		close(read)
+		<-resume
 	}
 	return c.Cluster.GetRegion(id)
 }
@@ -806,50 +804,62 @@ func TestAffinitySplitConcurrentCleanup(t *testing.T) {
 	})
 }
 
+type hookedSplitCluster struct {
+	*mockcluster.Cluster
+	inHook atomic.Bool
+	reads  atomic.Int32
+	onRead func(int32)
+}
+
+func (c *hookedSplitCluster) GetRegion(id uint64) *core.RegionInfo {
+	if id == 1 && c.onRead != nil && c.inHook.CompareAndSwap(false, true) {
+		defer c.inHook.Store(false)
+		c.onRead(c.reads.Add(1))
+	}
+	return c.Cluster.GetRegion(id)
+}
+
 func TestAffinitySplitStalePreparationInterleaving(t *testing.T) {
 	requireClassicAffinitySplit(t)
 	synctest.Test(t, func(t *testing.T) {
 		f := newAffinitySplitTest(t)
-		oldTarget, _ := f.manager.GetRegionAffinityGroupState(f.region)
-		cluster := &splitCleanupCluster{
-			Cluster: f.cluster, read: make(chan struct{}), acked: make(chan struct{}), resume: make(chan struct{}),
+		var (
+			split       *operator.Operator
+			attempt     affinitySplitAttempt
+			checkedLock bool
+		)
+		f.checker.cluster = &hookedSplitCluster{
+			Cluster: f.cluster,
+			onRead: func(n int32) {
+				switch n {
+				case 1:
+					// Outer Check has already captured old target {1, 2, 3}.
+					f.replaceTarget(t, 1, 5)
+					f.controller.tryAddOperators(f.region)
+					split = requireAffinitySplit(t, []*operator.Operator{f.ops.GetOperator(1)})
+					require.Empty(t, f.checker.Check(f.region))
+					attempt = f.checker.splitAttempts[1]
+					require.Equal(t, []uint64{1, 2, 5}, attempt.voterStoreIDs)
+					require.Equal(t, split.GetStartTime(), attempt.startedAt)
+					advanceAffinitySplitTime(f.cluster, time.Second)
+				case 3:
+					// Read 3 is prepareAffinityPeerMove's GetRegion before stale-target validation.
+					// Probe from another goroutine because sync.Mutex.Lock is not durably blocked in synctest.
+					acquired := make(chan bool, 1)
+					go func() {
+						locked := f.checker.splitMu.TryLock()
+						if locked {
+							f.checker.splitMu.Unlock()
+						}
+						acquired <- locked
+					}()
+					require.False(t, <-acquired, "stale target validation must stay serialized under splitMu")
+					checkedLock = true
+				}
+			},
 		}
-		cluster.pause.Store(true)
-		f.checker.cluster = cluster
-
-		staleDone, admitDone := make(chan struct{}), make(chan struct{})
-		go func() {
-			defer close(staleDone)
-			op, latest, ready := f.checker.prepareAffinityPeerMove(f.region, oldTarget, affinityRoles(f.region, oldTarget))
-			assert.Nil(t, op)
-			assert.Nil(t, latest)
-			assert.False(t, ready)
-		}()
-		<-cluster.read
-		func() {
-			defer close(cluster.resume)
-			f.replaceTarget(t, 1, 5)
-			cluster.ack.Store(true)
-			go func() {
-				defer close(admitDone)
-				f.controller.tryAddOperators(f.region)
-			}()
-			<-cluster.acked
-		}()
-		<-staleDone
-		<-admitDone
-
-		split := requireAffinitySplit(t, []*operator.Operator{f.ops.GetOperator(1)})
 		require.Empty(t, f.checker.Check(f.region))
-		attempt := f.checker.splitAttempts[1]
-		require.Equal(t, []uint64{1, 2, 5}, attempt.voterStoreIDs)
-		require.Equal(t, split.GetStartTime(), attempt.startedAt)
-
-		advanceAffinitySplitTime(f.cluster, time.Second)
-		op, latest, ready := f.checker.prepareAffinityPeerMove(f.region, oldTarget, affinityRoles(f.region, oldTarget))
-		require.Nil(t, op)
-		require.Nil(t, latest)
-		require.False(t, ready)
+		require.True(t, checkedLock, "prepareAffinityPeerMove must re-read Region 1")
 		require.Equal(t, attempt, f.checker.splitAttempts[1])
 
 		advanceAffinitySplitTime(f.cluster, affinitySplitTimeout-2*time.Second)
@@ -861,6 +871,7 @@ func TestAffinitySplitStalePreparationInterleaving(t *testing.T) {
 		requireAffinityMove(t, f.controller.CheckRegion(f.region))
 	})
 }
+
 func TestAffinitySplitBeforeMoveStaleSnapshots(t *testing.T) {
 	requireClassicAffinitySplit(t)
 	for _, tc := range []struct {
