@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/cache"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/id"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -71,6 +72,8 @@ const (
 	// MetaServiceGroupAddressesKey is the key for meta-service group addresses in keyspace config.
 	MetaServiceGroupAddressesKey = "meta_service_group_addrs"
 )
+
+const keyspaceMetaRevisionCacheSize = 1024
 
 // Config is the interface for keyspace config.
 type Config interface {
@@ -114,6 +117,7 @@ type Manager struct {
 	keyspaceNameLookup   sync.Map // store as ID(uint32) -> name(string)
 	keyspaceStateLookup  sync.Map // store as ID(uint32) -> state(keyspacepb.KeyspaceState)
 	cache                *Cache
+	metaRevisions        cache.Cache // ID -> last successfully validated modification revision.
 	gcBarrierInvalidator atomic.Pointer[func(uint32)]
 }
 
@@ -179,6 +183,7 @@ func NewKeyspaceManager(
 		mgm:               mgm,
 		nextPatrolStartID: constant.StartKeyspaceID,
 		cache:             NewCache(),
+		metaRevisions:     cache.NewCache(keyspaceMetaRevisionCacheSize, cache.LRUCache),
 	}
 	// Let the meta-service group manager validate group deletion against actual
 	// keyspace assignments instead of the drift-prone persisted counter.
@@ -882,6 +887,32 @@ func (manager *Manager) LoadKeyspaceByID(ctx context.Context, spaceID uint32) (*
 		manager.mgm.AttachEndpoints(meta.GetConfig())
 	}
 	return meta, nil
+}
+
+// CheckKeyspaceMeta checks for a persisted metadata record in any keyspace
+// state. Storage verifies cached revisions before they can satisfy a lookup.
+func (manager *Manager) CheckKeyspaceMeta(ctx context.Context, id uint32) error {
+	ctx, cancel := manager.newLoadContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	var knownRevision int64
+	if cached, ok := manager.metaRevisions.Get(uint64(id)); ok {
+		knownRevision = cached.(int64)
+	}
+	revision, err := manager.store.CheckKeyspaceMeta(ctx, id, knownRevision)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err != nil {
+		return err
+	}
+	if revision > 0 && revision != knownRevision {
+		manager.metaRevisions.Put(uint64(id), revision)
+	}
+	return nil
 }
 
 func (manager *Manager) loadKeyspaceMetaByID(ctx context.Context, spaceID uint32) (*keyspacepb.KeyspaceMeta, error) {
