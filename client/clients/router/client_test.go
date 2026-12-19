@@ -20,6 +20,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -856,5 +857,133 @@ func TestUpdateConnectionGCsNonLeaderStreamsDuringLeaderCooldown(t *testing.T) {
 		re.Empty(streamURL)
 		re.False(client.conCtxMgr.Exist(followerURL))
 		re.ErrorIs(followerCtx.Err(), context.Canceled)
+	})
+}
+
+type countingDiscovery struct {
+	sd.ServiceDiscovery
+	conns        sync.Map
+	getConnCalls atomic.Int32
+}
+
+func (*countingDiscovery) GetServingURL() string {
+	return queryRegionTestLeaderURL
+}
+
+func (d *countingDiscovery) GetClientConns() *sync.Map {
+	d.getConnCalls.Add(1)
+	return &d.conns
+}
+
+func TestRouterConnectionChooseBackoffAndWake(t *testing.T) {
+	t.Run("connection selection retries use bounded backoff and honor timeout", func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		o := opt.NewOption()
+		o.Timeout = 120 * time.Millisecond
+		disc := &countingDiscovery{ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil)}
+
+		cli := &Cli{
+			ctx:             ctx,
+			cancel:          cancel,
+			option:          o,
+			svcDiscovery:    disc,
+			conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
+			msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
+			requestCh:       make(chan *Request, 8),
+			batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
+			reqPool: &sync.Pool{
+				New: func() any {
+					return &Request{done: make(chan error, 1)}
+				},
+			},
+		}
+		cli.leaderURL.Store(queryRegionTestLeaderURL)
+
+		cli.wg.Add(1)
+		go cli.dispatcher()
+		t.Cleanup(func() {
+			cancel()
+			cli.wg.Wait()
+		})
+
+		reqCtx, reqCancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer reqCancel()
+		start := time.Now()
+		_, err := cli.GetRegion(reqCtx, []byte("k-no-conn"))
+		elapsed := time.Since(start)
+		re.ErrorIs(err, errs.ErrClientRouterConnectionTimeout)
+		// With 10ms->100ms exponential backoff clamped to remaining timeout over 120ms,
+		// retries occur a few times (bounded) without overshooting the timeout by another 100ms.
+		calls := disc.getConnCalls.Load()
+		re.GreaterOrEqual(calls, int32(2))
+		re.Less(calls, int32(20))
+		re.Less(elapsed, 200*time.Millisecond)
+	})
+
+	t.Run("publishing connection wakes dispatcher immediately during backoff", func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		o := opt.NewOption()
+		o.Timeout = 500 * time.Millisecond
+		disc := &countingDiscovery{ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil)}
+
+		cli := &Cli{
+			ctx:             ctx,
+			cancel:          cancel,
+			option:          o,
+			svcDiscovery:    disc,
+			conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
+			msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
+			requestCh:       make(chan *Request, 8),
+			batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
+			reqPool: &sync.Pool{
+				New: func() any {
+					return &Request{done: make(chan error, 1)}
+				},
+			},
+		}
+		cli.leaderURL.Store(queryRegionTestLeaderURL)
+
+		cli.wg.Add(1)
+		go cli.dispatcher()
+		t.Cleanup(func() {
+			cancel()
+			cli.wg.Wait()
+			cli.conCtxMgr.ReleaseAll()
+		})
+
+		// Wait until dispatcher has attempted at least once and entered backoff,
+		// then publish a healthy stream; it should wake promptly via Manager.Updated().
+		var pubWG sync.WaitGroup
+		t.Cleanup(pubWG.Wait)
+		pubWG.Go(func() {
+			for disc.getConnCalls.Load() < 2 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(2 * time.Millisecond):
+				}
+			}
+			streamCtx, streamCancel := context.WithCancel(ctx)
+			stream := &queryRegionTestStream{
+				response: &pdpb.QueryRegionResponse{
+					Header:   &pdpb.ResponseHeader{},
+					KeyIdMap: []uint64{7},
+					RegionsById: map[uint64]*pdpb.RegionResponse{
+						7: newMockRegionResponse(7),
+					},
+				},
+			}
+			cli.conCtxMgr.Store(streamCtx, streamCancel, queryRegionTestLeaderURL, stream)
+		})
+
+		reqCtx, reqCancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer reqCancel()
+		start := time.Now()
+		region, err := cli.GetRegion(reqCtx, []byte("k-wake"))
+		re.NoError(err)
+		re.Equal(uint64(7), region.Meta.GetId())
+		re.Less(time.Since(start), 250*time.Millisecond)
 	})
 }
