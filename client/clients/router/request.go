@@ -16,6 +16,7 @@ package router
 
 import (
 	"context"
+	goerrors "errors"
 	"runtime/trace"
 	"sync"
 	"time"
@@ -69,7 +70,10 @@ func (req *Request) wait() (*Region, error) {
 		defer trace.StartRegion(req.requestCtx, "pdclient.regionReqDone").End()
 		now := time.Now()
 		if err != nil {
-			if errs.IsUnimplemented(err) {
+			if req.clientCtx.Err() != nil && req.requestCtx.Err() == nil {
+				return nil, errs.ErrClientRouterClosed
+			}
+			if errs.IsUnimplemented(err) || goerrors.Is(err, errs.ErrClientRouterClosed) {
 				return nil, err
 			}
 			metrics.CmdFailedDurationQueryRegionWait.Observe(now.Sub(start).Seconds())
@@ -82,8 +86,21 @@ func (req *Request) wait() (*Region, error) {
 	case <-req.requestCtx.Done():
 		return nil, errors.WithStack(req.requestCtx.Err())
 	case <-req.clientCtx.Done():
-		return nil, errors.WithStack(req.clientCtx.Err())
+		if req.requestCtx.Err() != nil {
+			return nil, errors.WithStack(req.requestCtx.Err())
+		}
+		return nil, errs.ErrClientRouterClosed
 	}
+}
+
+func (c *Cli) checkEnqueueCtx(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	if c.ctx.Err() != nil {
+		return errs.ErrClientRouterClosed
+	}
+	return nil
 }
 
 // GetRegion implements the Client interface.
@@ -97,6 +114,9 @@ func (c *Cli) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOp
 func (c *Cli) GetRegionWithOp(ctx context.Context, key []byte, op opt.GetRegionOp) (*Region, error) {
 	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
+	}
+	if err := c.checkEnqueueCtx(ctx); err != nil {
+		return nil, err
 	}
 	req := c.newRequest(ctx, op)
 	// handle nil key as empty key
@@ -121,6 +141,9 @@ func (c *Cli) GetPrevRegionWithOp(ctx context.Context, key []byte, op opt.GetReg
 	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
 	}
+	if err := c.checkEnqueueCtx(ctx); err != nil {
+		return nil, err
+	}
 	req := c.newRequest(ctx, op)
 	// handle nil key as empty key
 	if key == nil {
@@ -143,6 +166,9 @@ func (c *Cli) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt.Ge
 func (c *Cli) GetRegionByIDWithOp(ctx context.Context, regionID uint64, op opt.GetRegionOp) (*Region, error) {
 	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
+	}
+	if err := c.checkEnqueueCtx(ctx); err != nil {
+		return nil, err
 	}
 	req := c.newRequest(ctx, op)
 	req.id = regionID

@@ -1000,3 +1000,166 @@ func TestQueryRegionRecordsLegacyCmdFailedMetrics(t *testing.T) {
 		}
 	})
 }
+
+func TestRouterClientDynamicDisableFallbackAndToggle(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	servers, _ := startMockCompatibilityPDCluster(t, true)
+	srv0 := servers[0]
+
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv0.url}, SecurityOption{})
+	re.NoError(err)
+	t.Cleanup(cli.Close)
+
+	// Confirm QueryRegion streaming works initially.
+	re.Eventually(func() bool {
+		r, callErr := cli.GetRegion(ctx, []byte("b"))
+		return callErr == nil && r.Meta.GetId() == 2 && srv0.queryRegionFrameCount.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Deterministic barrier: block the server mid-QueryRegion using the shared queryRegionHook,
+	// then disable the router client while the request is in flight and assert transparent
+	// unary fallback without recording legacy failure metrics.
+	frameEntered := make(chan struct{}, 1)
+	releaseFrame := make(chan struct{})
+	srv0.mu.Lock()
+	srv0.queryRegionHook = func(stream pdpb.PD_QueryRegionServer, _ *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error) {
+		select {
+		case frameEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseFrame:
+		case <-stream.Context().Done():
+			return nil, stream.Context().Err()
+		}
+		return nil, nil
+	}
+	srv0.mu.Unlock()
+
+	unaryBeforeDisable := srv0.getRegionCount.Load()
+	metricsBeforeDisable := snapshotLegacyRegionCmdFailMetrics(re)
+	callResCh := make(chan error, 1)
+	go func() {
+		r, callErr := cli.GetRegion(ctx, []byte("b"))
+		if callErr != nil {
+			callResCh <- callErr
+			return
+		}
+		if r.Meta.GetId() != 2 {
+			callResCh <- fmt.Errorf("unexpected region id: %d", r.Meta.GetId())
+			return
+		}
+		callResCh <- nil
+	}()
+	select {
+	case <-frameEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for QueryRegion frame to reach server")
+	}
+	re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
+	select {
+	case callErr := <-callResCh:
+		re.NoError(callErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight GetRegion did not fall back to unary on disable")
+	}
+	re.Greater(srv0.getRegionCount.Load(), unaryBeforeDisable)
+	re.Equal(metricsBeforeDisable, snapshotLegacyRegionCmdFailMetrics(re))
+
+	srv0.mu.Lock()
+	srv0.queryRegionHook = nil
+	srv0.mu.Unlock()
+	close(releaseFrame)
+	re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
+	re.Eventually(func() bool {
+		return cli.(*client).getRouterClient() != nil
+	}, time.Second, 10*time.Millisecond)
+
+	// Rapidly toggle EnableRouterClient ON/OFF while issuing concurrent requests.
+	// In-flight requests interrupted by disable must transparently fall back to unary.
+	var (
+		wg        sync.WaitGroup
+		stopCalls atomic.Bool
+	)
+	errCh := make(chan error, 16)
+	recordErr := func(callErr error) {
+		select {
+		case errCh <- callErr:
+		default:
+		}
+	}
+	for range 4 {
+		wg.Go(func() {
+			for !stopCalls.Load() {
+				r, callErr := cli.GetRegion(ctx, []byte("b"))
+				if callErr != nil || r.Meta.GetId() != 2 {
+					recordErr(fmt.Errorf("GetRegion failed: err=%v, region=%v", callErr, r))
+					return
+				}
+				pr, callErr := cli.GetPrevRegion(ctx, []byte("b"))
+				if callErr != nil || pr.Meta.GetId() != 2 {
+					recordErr(fmt.Errorf("GetPrevRegion failed: err=%v, region=%v", callErr, pr))
+					return
+				}
+				ir, callErr := cli.GetRegionByID(ctx, 2)
+				if callErr != nil || ir.Meta.GetId() != 2 {
+					recordErr(fmt.Errorf("GetRegionByID failed: err=%v, region=%v", callErr, ir))
+					return
+				}
+			}
+		})
+	}
+
+	for i := range 20 {
+		re.NoError(cli.UpdateOption(opt.EnableRouterClient, i%2 == 1))
+		time.Sleep(5 * time.Millisecond)
+	}
+	stopCalls.Store(true)
+	wg.Wait()
+	select {
+	case callErr := <-errCh:
+		re.NoError(callErr)
+	default:
+	}
+
+	// Full pd.Client.Close() with an in-flight QueryRegion request must preserve
+	// context.Canceled (not leak ErrClientRouterClosed) and skip unary fallback.
+	re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
+	re.Eventually(func() bool {
+		return cli.(*client).getRouterClient() != nil
+	}, time.Second, 10*time.Millisecond)
+
+	closeFrameEntered := make(chan struct{}, 1)
+	srv0.mu.Lock()
+	srv0.queryRegionHook = func(stream pdpb.PD_QueryRegionServer, _ *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error) {
+		select {
+		case closeFrameEntered <- struct{}{}:
+		default:
+		}
+		<-stream.Context().Done()
+		return nil, stream.Context().Err()
+	}
+	srv0.mu.Unlock()
+
+	unaryBeforeClose := srv0.getRegionCount.Load()
+	closeErrCh := make(chan error, 1)
+	go func() {
+		_, callErr := cli.GetRegion(ctx, []byte("b"))
+		closeErrCh <- callErr
+	}()
+	select {
+	case <-closeFrameEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for QueryRegion frame before Close()")
+	}
+	cli.Close()
+	select {
+	case callErr := <-closeErrCh:
+		re.ErrorIs(callErr, context.Canceled)
+		re.NotErrorIs(callErr, errs.ErrClientRouterClosed)
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight GetRegion did not unblock on pd.Client.Close()")
+	}
+	re.Equal(unaryBeforeClose, srv0.getRegionCount.Load())
+}

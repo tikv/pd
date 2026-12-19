@@ -758,9 +758,9 @@ func (c *Cli) dispatcher() {
 		if timeoutTimer != nil {
 			timeoutTimer.Stop()
 		}
-		cancelErr := ctx.Err()
+		c.batchController.FinishCollectedRequests(requestFinisher(nil, nil), errs.ErrClientRouterClosed)
 		for len(leaderRetryCh) > 0 {
-			finishRegionRequest(<-leaderRetryCh, nil, cancelErr)
+			finishRegionRequest(<-leaderRetryCh, nil, errs.ErrClientRouterClosed)
 		}
 		log.Info("[router] dispatcher exited")
 	}()
@@ -833,6 +833,9 @@ batchLoop:
 		// TODO: timeout handling if the stream takes too long to process the requests.
 		retryRequests, err := processQueryFunc()
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			if !c.handleProcessRequestError(ctx, streamURL, isMsStream, err) {
 				return
 			}
