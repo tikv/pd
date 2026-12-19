@@ -296,15 +296,15 @@ func (m *Manager) getKeyspaceResourceGroupManager(keyspaceID uint32) *keyspaceRe
 	return m.krgms[keyspaceID]
 }
 
+// accessKeyspaceResourceGroupManager returns the manager even if default
+// initialization fails so token requests can retry and report consumption.
+// Metadata reads and writes must propagate the error.
 func (m *Manager) accessKeyspaceResourceGroupManager(keyspaceID uint32, groupName string) (*keyspaceResourceGroupManager, error) {
-	var krgm *keyspaceResourceGroupManager
 	if groupName == DefaultResourceGroupName {
-		// For the default resource group, if the keyspace manager doesn't exist yet
-		// and the group name is the default resource group name, we try to get or create it.
-		krgm = m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, true)
-	} else {
-		krgm = m.getKeyspaceResourceGroupManager(keyspaceID)
+		krgm := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, false)
+		return krgm, krgm.ensureDefaultResourceGroup(context.Background())
 	}
+	krgm := m.getKeyspaceResourceGroupManager(keyspaceID)
 	if krgm == nil {
 		return nil, errs.ErrKeyspaceNotExists.FastGenByArgs(keyspaceID)
 	}
@@ -396,14 +396,7 @@ func (m *Manager) loadKeyspaceResourceGroups() error {
 	}
 	// Load keyspace resource group states from the storage.
 	if err := m.storage.LoadResourceGroupStates(func(keyspaceID uint32, name string, rawValue string) {
-		krgm := m.getKeyspaceResourceGroupManager(keyspaceID)
-		if krgm == nil {
-			log.Warn("failed to get the corresponding keyspace resource group manager",
-				zap.Uint32("keyspace-id", keyspaceID), zap.String("group-name", name))
-			return
-		}
-		err := krgm.setRawStatesIntoResourceGroup(name, rawValue)
-		if err != nil {
+		if err := m.applyResourceGroupStatesFromRaw(keyspaceID, name, rawValue, 0); err != nil {
 			log.Error("failed to set resource group state",
 				zap.Uint32("keyspace-id", keyspaceID), zap.String("group-name", name), zap.Error(err))
 		}
@@ -445,18 +438,10 @@ func (m *Manager) applyControllerConfigFromRaw(rawValue string) error {
 	return nil
 }
 
-func (m *Manager) applyResourceGroupSettingFromRaw(keyspaceID uint32, name, rawValue string) error {
+func (m *Manager) applyResourceGroupSettingFromRaw(keyspaceID uint32, name, rawValue string, revision int64) error {
 	krgm := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, false)
 	krgm.ensureReservedDefaultGroupInCache()
-	if err := krgm.upsertResourceGroupFromRaw(name, rawValue); err != nil {
-		log.Error("failed to apply resource group settings from watcher",
-			zap.Uint32("keyspace-id", keyspaceID),
-			zap.String("group-name", name),
-			zap.String("raw-value", rawValue),
-			zap.Error(err))
-		return err
-	}
-	return nil
+	return krgm.upsertResourceGroupFromRaw(name, rawValue, revision)
 }
 
 func (m *Manager) applyServiceLimitFromRaw(keyspaceID uint32, rawValue string) error {
@@ -474,7 +459,7 @@ func (m *Manager) applyServiceLimitFromRaw(keyspaceID uint32, rawValue string) e
 	return nil
 }
 
-func (m *Manager) applyResourceGroupStatesFromRaw(keyspaceID uint32, name, rawValue string) error {
+func (m *Manager) applyResourceGroupStatesFromRaw(keyspaceID uint32, name, rawValue string, revision int64) error {
 	krgm := m.getKeyspaceResourceGroupManager(keyspaceID)
 	if krgm == nil {
 		// LoopWatcher bootstrap loads keys in lexicographic order, so settings are loaded
@@ -484,15 +469,7 @@ func (m *Manager) applyResourceGroupStatesFromRaw(keyspaceID uint32, name, rawVa
 			zap.Uint32("keyspace-id", keyspaceID), zap.String("group-name", name))
 		return nil
 	}
-	if err := krgm.setRawStatesIntoResourceGroup(name, rawValue); err != nil {
-		log.Error("failed to apply resource group states from watcher",
-			zap.Uint32("keyspace-id", keyspaceID),
-			zap.String("group-name", name),
-			zap.String("raw-value", rawValue),
-			zap.Error(err))
-		return err
-	}
-	return nil
+	return krgm.applyGroupStates(name, rawValue, revision)
 }
 
 func (m *Manager) initReserved() {
@@ -609,14 +586,25 @@ func (m *Manager) GetResourceGroup(keyspaceID uint32, name string, withStats boo
 	if err != nil {
 		return nil, err
 	}
+	if name == DefaultResourceGroupName {
+		group := krgm.getInitializedDefaultGroup()
+		if group == nil {
+			return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(name)
+		}
+		return group.Clone(withStats), nil
+	}
 	return krgm.getResourceGroup(name, withStats), nil
 }
 
 // GetMutableResourceGroup returns a mutable resource group.
 func (m *Manager) GetMutableResourceGroup(keyspaceID uint32, name string) (*ResourceGroup, error) {
 	krgm, err := m.accessKeyspaceResourceGroupManager(keyspaceID, name)
-	if err != nil {
+	if krgm == nil {
 		return nil, err
+	}
+	if err != nil {
+		// Consumption still belongs to the live group during a storage outage.
+		log.Warn("init default group failed", zap.Uint32("keyspace-id", keyspaceID), zap.Error(err))
 	}
 	return krgm.getMutableResourceGroup(name), nil
 }
@@ -627,7 +615,11 @@ func (m *Manager) GetResourceGroupList(keyspaceID uint32, withStats bool) ([]*Re
 	if err != nil {
 		return nil, err
 	}
-	return krgm.getResourceGroupList(withStats, true), nil
+	groups, ready := krgm.getResourceGroupList(withStats, true)
+	if !ready {
+		return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(DefaultResourceGroupName)
+	}
+	return groups, nil
 }
 
 func (m *Manager) persistLoop(ctx context.Context) {
@@ -660,7 +652,7 @@ func (m *Manager) getKeyspaceResourceGroupManagers() []*keyspaceResourceGroupMan
 	return krgms
 }
 
-func (m *Manager) dispatchConsumption(clientUniqueID uint64, req *rmpb.TokenBucketRequest) error {
+func (m *Manager) dispatchConsumption(clientUniqueID uint64, groupName string, req *rmpb.TokenBucketRequest) error {
 	isBackground := req.GetIsBackground()
 	isTiFlash := req.GetIsTiflash()
 	if isBackground && isTiFlash {
@@ -669,7 +661,7 @@ func (m *Manager) dispatchConsumption(clientUniqueID uint64, req *rmpb.TokenBuck
 	m.consumptionDispatcher <- &consumptionItem{
 		clientUniqueID:    clientUniqueID,
 		keyspaceID:        ExtractKeyspaceID(req.GetKeyspaceId()),
-		resourceGroupName: req.GetResourceGroupName(),
+		resourceGroupName: groupName,
 		Consumption:       req.GetConsumptionSinceLastRequest(),
 		isBackground:      isBackground,
 		isTiFlash:         isTiFlash,
@@ -810,9 +802,12 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 			consumptionInfo.keyspaceName = keyspaceName
 			m.ruCollector.Collect(consumptionInfo)
 			m.metrics.recordConsumption(consumptionInfo, m.GetControllerConfig(), time.Now())
-			// TODO: maybe we need to distinguish background ru.
-			if rg, _ := m.GetMutableResourceGroup(keyspaceID, consumptionInfo.resourceGroupName); rg != nil {
-				rg.UpdateRUConsumption(consumptionInfo.Consumption)
+			// The token path already resolved the physical group. Retrying default
+			// initialization here would stall accounting for every keyspace.
+			if krgm := m.getKeyspaceResourceGroupManager(keyspaceID); krgm != nil {
+				if rg := krgm.getMutableResourceGroup(consumptionInfo.resourceGroupName); rg != nil {
+					rg.UpdateRUConsumption(consumptionInfo.Consumption)
+				}
 			}
 		case <-cleanUpTicker.C:
 			// Clean up the metrics that have not been updated for a long time.
@@ -829,7 +824,8 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 			}
 			// Clean up the stale RU trackers.
 			for _, krgm := range m.getKeyspaceResourceGroupManagers() {
-				for _, group := range krgm.getResourceGroupList(false, true) {
+				groups, _ := krgm.getResourceGroupList(false, true)
+				for _, group := range groups {
 					grt := krgm.getGroupRUTracker(group.Name)
 					if grt == nil {
 						continue
@@ -857,7 +853,8 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 				}
 				setOrRemoveServiceLimitMetrics(keyspaceName, krgm.getServiceLimiter().getServiceLimit())
 
-				for _, group := range krgm.getResourceGroupList(true, true) {
+				groups, _ := krgm.getResourceGroupList(true, true)
+				for _, group := range groups {
 					groupName := group.Name
 					// Record the sum of RRU and WRU every second.
 					m.metrics.getMaxPerSecTracker(krgm.keyspaceID, keyspaceName, groupName).flushMetrics()

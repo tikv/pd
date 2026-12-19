@@ -165,6 +165,12 @@ func LoadWithRevision(txn Txn, key string) (string, int64, error) {
 	return value, 0, err
 }
 
+// RevisionTxnRunner returns the storage revision at which a transaction
+// succeeded. For keys written by the transaction this is their ModRevision.
+type RevisionTxnRunner interface {
+	RunInTxnWithRevision(ctx context.Context, f func(txn Txn) error) (int64, error)
+}
+
 // ConditionalTxnRunner runs a transaction with additional etcd comparisons.
 // The comparisons and the transaction operations are committed atomically.
 type ConditionalTxnRunner interface {

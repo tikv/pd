@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -29,8 +30,10 @@ import (
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
@@ -45,10 +48,6 @@ func (transactionalDeleteGuardStorage) DeleteResourceGroupSetting(uint32, string
 
 func (transactionalDeleteGuardStorage) DeleteResourceGroupStates(uint32, string) error {
 	return errors.New("direct state delete should use a transaction")
-}
-
-func (s transactionalDeleteGuardStorage) RunInTxn(ctx context.Context, f func(txn kv.Txn) error) error {
-	return s.Storage.RunInTxn(ctx, f)
 }
 
 func newTestResourceGroup(name string, priority uint32, fillRate uint64, burstLimit int64) *rmpb.ResourceGroup {
@@ -72,6 +71,13 @@ func mustMarshalResourceGroup(t *testing.T, group *rmpb.ResourceGroup) string {
 	data, err := proto.Marshal(group)
 	require.NoError(t, err)
 	return string(data)
+}
+
+func mustLoadGroupKey(t *testing.T, store kv.BaseReadWrite, key string) string {
+	t.Helper()
+	value, err := store.Load(key)
+	require.NoError(t, err)
+	return value
 }
 
 func TestInitDefaultResourceGroup(t *testing.T) {
@@ -99,6 +105,29 @@ func TestInitDefaultResourceGroup(t *testing.T) {
 	// Verify the default resource group has unlimited rate and burst limit.
 	re.Equal(float64(UnlimitedRate), defaultGroup.getFillRate())
 	re.Equal(int64(UnlimitedBurstLimit), defaultGroup.getBurstLimit())
+}
+
+type groupTxnStorage struct {
+	storage.Storage
+	beforeCommit func() error
+	afterCommit  func(int64) error
+	attempts     int
+}
+
+func (s *groupTxnStorage) RunInTxnWithRevision(ctx context.Context, f func(kv.Txn) error) (int64, error) {
+	s.attempts++
+	before, after := s.beforeCommit, s.afterCommit
+	s.beforeCommit, s.afterCommit = nil, nil
+	revision, err := s.Storage.RunInTxnWithRevision(ctx, func(txn kv.Txn) error {
+		if err := f(txn); err != nil || before == nil {
+			return err
+		}
+		return before()
+	})
+	if err == nil && after != nil {
+		err = after(revision)
+	}
+	return revision, err
 }
 
 func TestAddResourceGroup(t *testing.T) {
@@ -151,6 +180,38 @@ func TestAddResourceGroup(t *testing.T) {
 	re.Equal(group.GetRUSettings().GetRU().GetSettings().GetBurstLimit(), addedGroup.RUSettings.RU.getBurstLimitSetting())
 }
 
+func TestAddDuringCSELookup(t *testing.T) {
+	const name = DefaultResourceGroupName
+	for _, request := range []float64{0, 7} {
+		t.Run(fmt.Sprintf("request=%g", request), func(t *testing.T) {
+			re := require.New(t)
+			svc, store := newCSETestService(t)
+			krgm := svc.manager.getOrCreateKeyspaceResourceGroupManager(100, false)
+			re.NoError(krgm.addResourceGroup(newTestResourceGroup(name, 5, 300, 600)))
+			live := krgm.getMutableResourceGroup(name)
+			bucket := live.RUSettings.RU
+			added := newTestResourceGroup(name, 5, 700, 600)
+			added.RUSettings.RU.Tokens = 40
+			want := 40.0
+			store.afterCommit = func(int64) error {
+				// The alias publishes the new settings before Add returns.
+				re.Equal(added.RUSettings.RU.Settings, getCSETestGroup(t, svc, "100").RUSettings.RU.Settings)
+				re.Equal(request, live.RequestRU(time.Now(), request, 1000, 1, nil, nil).GetGrantedTokens().GetTokens())
+				if request > 0 {
+					want = live.getRUToken()
+				}
+				live.UpdateRUConsumption(&rmpb.Consumption{RRU: 7})
+				return nil
+			}
+			re.NoError(krgm.addResourceGroup(added))
+			re.Same(bucket, krgm.getMutableResourceGroup(name).RUSettings.RU)
+			re.True(bucket.Initialized)
+			re.Equal(want, live.getRUToken())
+			re.Equal(7.0, live.RUConsumption.GetRRU())
+		})
+	}
+}
+
 func TestResourceGroupRejectsUnsupportedModes(t *testing.T) {
 	for _, mode := range []rmpb.GroupMode{
 		rmpb.GroupMode_Unknown,
@@ -168,10 +229,10 @@ func TestResourceGroupRejectsUnsupportedModes(t *testing.T) {
 				return krgm.addResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group))
 			}},
 			{name: "watch_insert", apply: func(krgm *keyspaceResourceGroupManager, group *rmpb.ResourceGroup) error {
-				return krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group))
+				return krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group), 1)
 			}},
 			{name: "watch_update", existing: true, apply: func(krgm *keyspaceResourceGroupManager, group *rmpb.ResourceGroup) error {
-				return krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group))
+				return krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, group), 3)
 			}},
 			{name: "modify", existing: true, apply: (*keyspaceResourceGroupManager).modifyResourceGroup},
 		} {
@@ -271,6 +332,187 @@ func TestModifyResourceGroup(t *testing.T) {
 	re.Error(err)
 }
 
+func TestModifyInitializedFillRate(t *testing.T) {
+	re := require.New(t)
+	for _, watch := range []bool{false, true} {
+		store := &groupTxnStorage{Storage: storage.NewStorageWithMemoryBackend()}
+		krgm := newKeyspaceResourceGroupManager(100, store)
+		key := keypath.KeyspaceResourceGroupSettingPath(100, "g")
+		re.NoError(krgm.addResourceGroup(&rmpb.ResourceGroup{Name: "g", Mode: rmpb.GroupMode_RUMode}))
+		re.Nil(krgm.getMutableResourceGroup("g").RequestRU(time.Now(), 10, 1000, 1, nil, nil))
+		re.NoError(krgm.modifyResourceGroup(newTestResourceGroup("g", 5, 0, 200)))
+		if !watch { // Embedded PD bootstraps without settings revisions.
+			krgm = newKeyspaceResourceGroupManager(100, store)
+			re.NoError(krgm.addResourceGroupFromRaw("g", mustLoadGroupKey(t, store, key)))
+		}
+		live := krgm.getMutableResourceGroup("g")
+		grant := func() float64 {
+			return live.RequestRU(time.Now(), 10, 1000, 1, nil, nil).GetGrantedTokens().GetTokens()
+		}
+		re.Equal(10.0, grant())
+		patch := newTestResourceGroup("g", 7, 0, 200)
+		if watch {
+			// A priority-only watch still carries the original zero. The watch
+			// for the subsequent explicit zero arrives before Modify returns.
+			re.NoError(store.SaveResourceGroupSetting(100, "g", patch))
+			re.NoError(krgm.upsertResourceGroupFromRaw("g", mustLoadGroupKey(t, store, key), krgm.settingsRevisions["g"]+1))
+			store.afterCommit = func(rev int64) error {
+				return krgm.upsertResourceGroupFromRaw("g", mustLoadGroupKey(t, store, key), rev)
+			}
+		} else {
+			patch.RUSettings.RU.Settings = nil
+			re.NoError(krgm.modifyResourceGroup(patch))
+		}
+		re.Equal(7.0, live.getPriority())
+		re.Equal(float64(defaultRefillRate), live.getFillRate())
+		re.Equal(10.0, grant())
+		re.NoError(krgm.modifyResourceGroup(newTestResourceGroup("g", 7, 0, 200)))
+		re.Zero(live.getFillRate())
+		stored, err := parseResourceGroupFromRaw(100, "g", mustLoadGroupKey(t, store, key))
+		re.NoError(err)
+		re.Zero(stored.RUSettings.RU.Settings.FillRate)
+		// An explicitly configured 10,000 is not the first-use default.
+		for _, rate := range []uint64{defaultRefillRate, 0} {
+			raw := mustMarshalResourceGroup(t, newTestResourceGroup("g", 7, rate, 200))
+			re.NoError(krgm.upsertResourceGroupFromRaw("g", raw, krgm.settingsRevisions["g"]+1))
+			re.Equal(float64(rate), live.getFillRate())
+		}
+	}
+}
+
+func TestConcurrentModifyTokenDeltas(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		store := &groupTxnStorage{Storage: storage.NewStorageWithMemoryBackend()}
+		krgm := newKeyspaceResourceGroupManager(100, store, ResourceGroupWriteRolePDMetaOnly)
+		group := newTestResourceGroup("g", 5, 300, 600)
+		group.RUSettings.RU.Tokens = 10
+		re.NoError(krgm.addResourceGroup(group))
+		release := make(chan struct{})
+		store.afterCommit = func(int64) error {
+			<-release
+			return nil
+		}
+		done := make(chan error, 2)
+		modify := func(delta float64) {
+			patch := newTestResourceGroup("g", 5, 300, 600)
+			patch.RUSettings.RU.Tokens = delta
+			done <- krgm.modifyResourceGroup(patch)
+		}
+		go modify(11)
+		synctest.Wait() // First delta committed but not yet published.
+		go modify(7)
+		synctest.Wait()
+		close(release)
+		re.NoError(<-done)
+		re.NoError(<-done)
+		re.Equal(28.0, krgm.getMutableResourceGroup("g").getRUToken())
+
+		// A cold load relies on the settings balance in metadata-only mode.
+		stored, err := resolveResourceGroupSettings(t.Context(), store, 100, "g", krgm.writeRole)
+		re.NoError(err)
+		re.Equal(28.0, stored.group.RUSettings.RU.Tokens)
+	})
+}
+
+func TestModifyDefaultDuringCSELookup(t *testing.T) {
+	const name = DefaultResourceGroupName
+	for order, wantRate := range map[string]float64{
+		"modify_first": 700, "lookup_before_response": 700, "newer_watch": 900, "save_failed": 300,
+	} {
+		t.Run(order, func(t *testing.T) {
+			re := require.New(t)
+			svc, store := newCSETestService(t)
+			re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, "100", newTestResourceGroup("100", 5, 300, 0)))
+			krgm := svc.manager.getOrCreateKeyspaceResourceGroupManager(100, false)
+			krgm.ensureReservedDefaultGroupInCache()
+			live := krgm.getMutableResourceGroup(name)
+			live.SetStatesIntoResourceGroup(&GroupStates{RU: &GroupTokenBucketState{Tokens: 13}})
+			// Pause migration between the settings commit and cache publication.
+			resolved, err := resolveResourceGroupSettings(t.Context(), store, 100, "100", krgm.writeRole)
+			re.NoError(err)
+			store.beforeCommit = func() error {
+				re.True(krgm.TryLock(), "storage I/O must not block accounting")
+				krgm.Unlock()
+				live.UpdateRUConsumption(&rmpb.Consumption{RRU: 7})
+				if order == "save_failed" {
+					return context.DeadlineExceeded
+				}
+				return nil
+			}
+			store.afterCommit = func(rev int64) error {
+				switch order {
+				case "lookup_before_response":
+					getCSETestGroup(t, svc, "100")
+				case "newer_watch":
+					newer := newTestResourceGroup(name, 9, 900, 0)
+					return krgm.upsertResourceGroupFromRaw(name, mustMarshalResourceGroup(t, newer), rev+1)
+				}
+				return nil
+			}
+			patch := newTestResourceGroup(name, 7, 700, 0)
+			patch.RUSettings.RU.Tokens = 11
+			err = krgm.modifyResourceGroup(patch)
+			if order == "save_failed" {
+				re.ErrorIs(err, context.DeadlineExceeded)
+				re.Nil(krgm.getTokenResourceGroup(keyspaceIDValue(100), "100"))
+				re.Equal(13.0, live.getRUToken())
+			} else {
+				re.NoError(err)
+				re.Same(live, krgm.getTokenResourceGroup(keyspaceIDValue(100), "100"))
+				re.Equal(24.0, live.getRUToken())
+			}
+			re.Same(live, krgm.cacheResolvedGroup("100", resolved))
+			re.Equal(wantRate, live.getFillRate())
+			re.Equal(7.0, live.RUConsumption.GetRRU())
+		})
+	}
+}
+
+func TestModifyResourceGroupRevisionConflict(t *testing.T) {
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	for name, want := range map[string]uint64{"partial": 700, "explicit": 500} {
+		store := &groupTxnStorage{Storage: storage.NewStorageWithEtcdBackend(client)}
+		krgm := newKeyspaceResourceGroupManager(100, store)
+		re.NoError(krgm.addResourceGroup(newTestResourceGroup(name, 5, 300, 0)))
+		// An unseen writer changes the rate between the transaction read and commit.
+		store.beforeCommit = func() error {
+			return store.SaveResourceGroupSetting(100, name, newTestResourceGroup(name, 5, 700, 0))
+		}
+		patch := newTestResourceGroup(name, 5, 500, 0)
+		patch.RUSettings.RU.Tokens = 11
+		if name == "partial" {
+			patch.RUSettings.RU.Settings = nil
+		}
+		re.NoError(krgm.modifyResourceGroup(patch))
+		re.Equal(3, store.attempts, "Add and two Modify attempts")
+		stored, err := resolveResourceGroupSettings(t.Context(), store, 100, name, krgm.writeRole)
+		re.NoError(err)
+		re.Equal(want, stored.group.RUSettings.RU.Settings.FillRate)
+		re.Equal(stored.revision, krgm.settingsRevisions[name])
+		live := krgm.getMutableResourceGroup(name)
+		re.Equal(float64(want), live.getFillRate())
+		re.Equal(11.0, live.getRUToken())
+	}
+}
+
+func TestModifyResourceGroupRecreated(t *testing.T) {
+	re := require.New(t)
+	store := &groupTxnStorage{Storage: storage.NewStorageWithMemoryBackend()}
+	krgm := newKeyspaceResourceGroupManager(100, store)
+	patch := newTestResourceGroup("g", 5, 300, 0)
+	re.NoError(krgm.addResourceGroup(patch))
+	store.afterCommit = func(int64) error {
+		re.NoError(krgm.deleteResourceGroup("g"))
+		return krgm.addResourceGroup(newTestResourceGroup("g", 5, 900, 0))
+	}
+	patch.RUSettings.RU.Tokens = 11
+	re.NoError(krgm.modifyResourceGroup(patch))
+	re.Zero(krgm.getMutableResourceGroup("g").getRUToken())
+}
+
 func TestDeleteResourceGroupBehavior(t *testing.T) {
 	t.Run("removes_group_and_tracker_from_cache", func(t *testing.T) {
 		re := require.New(t)
@@ -355,7 +597,7 @@ func TestDeleteResourceGroupBehavior(t *testing.T) {
 		re.NoError(krgm.addResourceGroup(group))
 		krgm.groupRUTrackers[group.Name] = newGroupRUTracker()
 
-		krgm.deleteResourceGroupFromCache(group.Name)
+		krgm.deleteResourceGroupFromCache(group.Name, 3)
 		re.Nil(krgm.getMutableResourceGroup(group.Name))
 		_, ok := krgm.groupRUTrackers[group.Name]
 		re.False(ok)
@@ -414,7 +656,8 @@ func TestGetResourceGroupList(t *testing.T) {
 	}
 
 	// Get all resource groups.
-	groups := krgm.getResourceGroupList(false, false)
+	groups, ready := krgm.getResourceGroupList(false, false)
+	re.False(ready)
 	re.Len(groups, 3)
 
 	// Verify groups are sorted by name.
@@ -423,10 +666,15 @@ func TestGetResourceGroupList(t *testing.T) {
 	re.Equal("group3", groups[2].Name)
 
 	krgm.initDefaultResourceGroup()
-	groups = krgm.getResourceGroupList(false, true)
+	groups, ready = krgm.getResourceGroupList(false, true)
+	re.True(ready)
 	re.Len(groups, 4)
-	groups = krgm.getResourceGroupList(false, false)
+	groups, _ = krgm.getResourceGroupList(false, false)
 	re.Len(groups, 3)
+
+	krgm.deleteResourceGroupFromCache(DefaultResourceGroupName, 100)
+	_, ready = krgm.getResourceGroupList(false, true)
+	re.False(ready)
 }
 
 func TestResourceGroupFromRawBehavior(t *testing.T) {
@@ -476,7 +724,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 		mutableGroup.RUConsumption = &rmpb.Consumption{RRU: 12, WRU: 34}
 
 		updatedGroup := newTestResourceGroup(group.Name, 9, 500, 600)
-		re.NoError(krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, updatedGroup)))
+		re.NoError(krgm.upsertResourceGroupFromRaw(group.Name, mustMarshalResourceGroup(t, updatedGroup), 3))
 
 		current := krgm.getMutableResourceGroup(group.Name)
 		re.NotNil(current)
@@ -493,7 +741,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 		group := newTestResourceGroup("new_group", 3, 111, 222)
-		re.NoError(krgm.upsertResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group)))
+		re.NoError(krgm.upsertResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group), 1))
 		re.NotNil(krgm.getMutableResourceGroup(group.GetName()))
 	})
 
@@ -501,7 +749,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 		re := require.New(t)
 
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
-		err := krgm.upsertResourceGroupFromRaw("test_group", "invalid_data")
+		err := krgm.upsertResourceGroupFromRaw("test_group", "invalid_data", 1)
 		re.Error(err)
 	})
 
@@ -510,7 +758,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 		group := newTestResourceGroup("payload_name", 1, 100, 200)
-		err := krgm.upsertResourceGroupFromRaw("key_name", mustMarshalResourceGroup(t, group))
+		err := krgm.upsertResourceGroupFromRaw("key_name", mustMarshalResourceGroup(t, group), 1)
 		re.Error(err)
 		re.Nil(krgm.getMutableResourceGroup("key_name"))
 		re.Nil(krgm.getMutableResourceGroup(group.GetName()))
@@ -521,7 +769,7 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 
 		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 		group := newTestResourceGroup("invalid_priority_group", maxPriority+1, 100, 200)
-		err := krgm.upsertResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group))
+		err := krgm.upsertResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group), 1)
 		re.ErrorIs(err, errs.ErrInvalidGroup)
 		re.Nil(krgm.getMutableResourceGroup(group.GetName()))
 	})
@@ -568,7 +816,7 @@ func TestSetRawStatesIntoResourceGroup(t *testing.T) {
 	re.NoError(err)
 
 	// Set raw states.
-	err = krgm.setRawStatesIntoResourceGroup(group.GetName(), string(data))
+	err = krgm.applyGroupStates(group.GetName(), string(data), 0)
 	re.NoError(err)
 
 	// Verify states were updated.
@@ -578,7 +826,7 @@ func TestSetRawStatesIntoResourceGroup(t *testing.T) {
 	re.Equal(states.RUConsumption.WRU, updatedGroup.RUConsumption.WRU)
 
 	// Test with invalid raw value.
-	err = krgm.setRawStatesIntoResourceGroup(group.GetName(), "invalid_data")
+	err = krgm.applyGroupStates(group.GetName(), "invalid_data", 0)
 	re.Error(err)
 }
 
@@ -766,7 +1014,7 @@ func TestPersistAndReloadIntegrity(t *testing.T) {
 	re.NoError(err)
 	err = storage.LoadResourceGroupStates(func(kid uint32, name string, rawValue string) {
 		if kid == keyspaceID {
-			re.NoError(reloadedManager.setRawStatesIntoResourceGroup(name, rawValue))
+			re.NoError(reloadedManager.applyGroupStates(name, rawValue, 0))
 		}
 	})
 	re.NoError(err)
@@ -784,6 +1032,7 @@ func TestGetPriorityQueues(t *testing.T) {
 	re := require.New(t)
 
 	krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
+	re.Empty(krgm.getPriorityQueues())
 
 	// Add some resource groups with different priorities.
 	groups := map[uint32]*rmpb.ResourceGroup{
@@ -819,6 +1068,19 @@ func TestGetPriorityQueues(t *testing.T) {
 		group := queue[0]
 		re.Equal(groups[group.Priority].Name, group.Name)
 	}
+
+	// The top group must stay first regardless of when its priority changes.
+	re.NoError(krgm.addResourceGroup(newTestResourceGroup("low", 0, 100, 0)))
+	re.NoError(krgm.addResourceGroup(newTestResourceGroup("mid", 2, 100, 0)))
+	top := priorityQueues[0][0]
+	done := make(chan error, 1)
+	go func() { done <- top.PatchSettings(newTestResourceGroup(top.Name, maxPriority, 100, 0)) }()
+	queues := krgm.getPriorityQueues()
+	re.NoError(<-done)
+	re.Len(queues, 4)
+	re.Same(top, queues[0][0])
+	re.Len(queues[1], 2)
+	re.Equal("low", queues[3][0].Name)
 }
 
 func TestOverrideFillRate(t *testing.T) {
