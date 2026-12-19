@@ -16,17 +16,233 @@ package schedulers
 
 import (
 	"context"
+	"encoding/hex"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
+
+	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/errs"
 	sche "github.com/tikv/pd/pkg/schedule/core"
+	"github.com/tikv/pd/pkg/schedule/labeler"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 )
+
+type evictionRegionSampler struct {
+	sche.SchedulerCluster
+	mu         sync.Mutex
+	samples    [][]*core.RegionInfo
+	nextSample int
+	calls      int
+}
+
+func (c *evictionRegionSampler) RandLeaderRegions(uint64, []keyutil.KeyRange) []*core.RegionInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sample := c.samples[c.nextSample]
+	c.nextSample = (c.nextSample + 1) % len(c.samples)
+	c.calls++
+	return sample
+}
+
+func (c *evictionRegionSampler) setSamples(samples ...[]*core.RegionInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.samples = samples
+	c.nextSample = 0
+}
+
+func (c *evictionRegionSampler) sampleCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func TestAutomaticEvictionLeaderLimitAndEmptySampleRetry(t *testing.T) {
+	for typ, isEvicted := range map[types.CheckerSchedulerType]func(*core.StoreInfo) bool{
+		types.EvictSlowStoreScheduler:     (*core.StoreInfo).EvictedAsSlowStore,
+		types.EvictStoppingStoreScheduler: (*core.StoreInfo).EvictedAsStoppingStore,
+		types.EvictSlowTrendScheduler:     (*core.StoreInfo).IsEvictedAsSlowTrend,
+	} {
+		t.Run(typ.String(), func(t *testing.T) {
+			t.Run("zero", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { checkAutomaticEvictionTicks(t, typ, isEvicted, 0) })
+			})
+			t.Run("saturated", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { checkAutomaticEvictionTicks(t, typ, isEvicted, 1) })
+			})
+		})
+	}
+}
+
+func checkAutomaticEvictionTicks(t *testing.T, typ types.CheckerSchedulerType, isEvicted func(*core.StoreInfo) bool, limit int) {
+	t.Helper()
+	re := require.New(t)
+	clean, _, cluster, oc := prepareSchedulersTest(true)
+	defer clean()
+	for id := uint64(1); id <= 4; id++ {
+		cluster.AddLeaderStore(id, 0)
+		cluster.PutStore(cluster.GetStore(id).Clone(func(s *core.StoreInfo) {
+			s.GetStoreStats().SlowTrend = &pdpb.SlowTrend{CauseValue: 5, ResultRate: -1}
+		}, core.SetLastHeartbeatTS(time.Now())))
+	}
+	re.NoError(cluster.PauseLeaderTransfer(2, constant.In))
+	re.NoError(cluster.PauseLeaderTransfer(3, constant.In))
+	blocked := cluster.AddLeaderRegion(1, 1, 2, 3)
+	movable := cluster.AddLeaderRegion(2, 1, 2, 4)
+	denied := cluster.AddLeaderRegion(3, 1, 2, 4)
+	sampler := &evictionRegionSampler{SchedulerCluster: cluster, samples: [][]*core.RegionInfo{{blocked}}}
+	config := storage.NewStorageWithMemoryBackend()
+	scheduler, err := CreateScheduler(typ, oc, config, ConfigSliceDecoder(typ, nil))
+	re.NoError(err)
+	switch s := scheduler.(type) {
+	case *evictSlowStoreScheduler:
+		s.conf.RecoverySec = 1
+	case *evictSlowTrendScheduler:
+		s.conf.RecoverySec = 1
+	}
+	setSlow := func(score uint64, stopping bool, trend pdpb.SlowTrend) {
+		cluster.PutStore(cluster.GetStore(1).Clone(func(s *core.StoreInfo) {
+			stats := s.GetStoreStats()
+			stats.SlowScore, stats.IsStopping, stats.SlowTrend = score, stopping, &trend
+		}))
+	}
+	setSlow(100, true, pdpb.SlowTrend{CauseValue: 50, CauseRate: 1, ResultRate: -1})
+	cluster.SetLeaderScheduleLimit(0)
+	ctx, cancel := context.WithCancel(t.Context())
+	c := NewController(ctx, sampler, config, oc)
+	defer func() {
+		cancel()
+		c.Wait()
+	}()
+	re.NoError(c.AddScheduler(scheduler))
+	synctest.Wait()
+
+	probe := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "pd_schedule_operator_limit", Help: "Counter of operator meeting limit"}, []string{"type", "name"})
+	var registered prometheus.AlreadyRegisteredError
+	re.ErrorAs(prometheus.Register(probe), &registered)
+	counters, ok := registered.ExistingCollector.(*prometheus.CounterVec)
+	re.True(ok)
+	counter := counters.WithLabelValues(typ.String(), operator.OpLeader.String())
+	base := BaseScheduler{}
+	interval := MinScheduleInterval
+	backoff := func() { interval = base.GetNextInterval(interval) }
+	tick := func(wantLimitCount float64, wantSamples int) {
+		t.Helper()
+		before, calls := promtestutil.ToFloat64(counter), sampler.sampleCount()
+		synctest.Sleep(interval - time.Nanosecond)
+		re.Equal(before, promtestutil.ToFloat64(counter), "leader limit count before the next tick")
+		re.Equal(calls, sampler.sampleCount(), "samples before the next tick")
+		synctest.Sleep(time.Nanosecond)
+		re.Equal(wantLimitCount, promtestutil.ToFloat64(counter)-before, "leader limit count per tick")
+		re.Equal(wantSamples, sampler.sampleCount()-calls, "samples per tick")
+	}
+	if typ == types.EvictSlowTrendScheduler {
+		tick(0, 0)
+		backoff()
+		re.False(isEvicted(cluster.GetStore(1)))
+		re.Nil(oc.GetOperator(movable.GetID()))
+		for id := uint64(2); id <= 4; id++ {
+			cluster.PutStore(cluster.GetStore(id).Clone(core.SetLastHeartbeatTS(time.Now())))
+		}
+	}
+	for range 2 {
+		tick(1, 0)
+		backoff()
+		re.True(isEvicted(cluster.GetStore(1)))
+		re.Nil(oc.GetOperator(movable.GetID()), "the first eviction must respect the zero leader limit")
+	}
+
+	var op *operator.Operator
+	if limit > 0 {
+		cluster.SetLeaderScheduleLimit(limit)
+		labels := cluster.GetRegionLabeler()
+		re.NoError(labels.SetLabelRule(&labeler.LabelRule{
+			ID:       "deny-eviction",
+			Labels:   []labeler.RegionLabel{{Key: "schedule", Value: "deny"}},
+			RuleType: labeler.KeyRange,
+			Data: []any{map[string]any{
+				"start_key": hex.EncodeToString(denied.GetStartKey()),
+				"end_key":   hex.EncodeToString(denied.GetEndKey()),
+			}},
+		}))
+		re.True(labels.ScheduleDisabled(denied))
+		re.False(labels.ScheduleDisabled(movable))
+
+		sampler.setSamples([]*core.RegionInfo{denied})
+		sampledDenials := promtestutil.ToFloat64(denySchedulersByLabelerCounter)
+		noLeader := promtestutil.ToFloat64(evictLeaderNoLeaderCounter)
+		tick(0, maxScheduleRetries)
+		backoff()
+		re.Equal(float64(maxScheduleRetries), promtestutil.ToFloat64(denySchedulersByLabelerCounter)-sampledDenials)
+		re.Equal(noLeader, promtestutil.ToFloat64(evictLeaderNoLeaderCounter))
+		re.Nil(oc.GetOperator(denied.GetID()))
+
+		// The sampled region can have older keys than the controller's latest region.
+		stale := denied.Clone(core.WithStartKey(movable.GetStartKey()), core.WithEndKey(movable.GetEndKey()))
+		samples := make([][]*core.RegionInfo, maxScheduleRetries)
+		for i := range samples {
+			samples[i] = []*core.RegionInfo{blocked}
+		}
+		// The last sample lets a partly filled batch finish.
+		samples[maxScheduleRetries-2] = []*core.RegionInfo{stale}
+		sampler.setSamples(samples...)
+		denials := promtestutil.ToFloat64(denySchedulersByLabelerCounter)
+		tick(0, maxScheduleRetries)
+		interval = MinScheduleInterval
+		backoff()
+		re.Equal(float64(1), promtestutil.ToFloat64(denySchedulersByLabelerCounter)-denials)
+		re.Nil(oc.GetOperator(denied.GetID()))
+
+		for _, region := range []*core.RegionInfo{
+			movable,
+			movable.Clone(core.WithPendingPeers([]*metapb.Peer{movable.GetStorePeer(2)})),
+		} {
+			sampler.setSamples([]*core.RegionInfo{blocked}, []*core.RegionInfo{denied, region}, []*core.RegionInfo{blocked})
+			tick(0, 3)
+			interval = MinScheduleInterval
+			op = oc.GetOperator(movable.GetID())
+			re.NotNil(op, "the controller should promote the eviction operator")
+			re.Equal(movable.GetID(), op.RegionID())
+			re.Equal(scheduler.GetName(), op.Desc())
+			re.Equal(constant.Urgent, op.GetPriorityLevel())
+			if region == movable {
+				re.True(oc.RemoveOperator(op))
+				sampler.setSamples([]*core.RegionInfo{blocked})
+				tick(0, maxScheduleRetries)
+				backoff()
+				re.Zero(oc.OperatorCount(operator.OpLeader))
+			}
+		}
+		re.Equal(uint64(limit), oc.OperatorCount(operator.OpLeader))
+		for range 2 {
+			tick(1, 0)
+			backoff()
+		}
+	}
+
+	setSlow(1, false, pdpb.SlowTrend{CauseValue: 5})
+	before := sampler.sampleCount()
+	synctest.Sleep(time.Second + MaxScheduleInterval)
+	re.False(isEvicted(cluster.GetStore(1)), "recovery must finish while the leader quota is full")
+	re.Equal(uint64(limit), cluster.GetSchedulerConfig().GetLeaderScheduleLimit())
+	re.Equal(uint64(limit), oc.OperatorCount(operator.OpLeader))
+	re.Same(op, oc.GetOperator(movable.GetID()))
+	re.Equal(before, sampler.sampleCount())
+	re.Empty(oc.GetWaitingOperators())
+}
 
 type shutdownTestScheduler struct {
 	Scheduler
