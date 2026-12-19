@@ -16,6 +16,7 @@ package pd
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"runtime/trace"
 	"strings"
@@ -808,7 +809,16 @@ func (c *client) requestRegion(ctx context.Context, method string, key []byte, r
 		default:
 			region, err = routerClient.GetRegionWithOp(ctx, key, option)
 		}
-		if !errs.IsUnimplemented(err) {
+		if goerrors.Is(err, errs.ErrClientRouterClosed) {
+			if reqErr := ctx.Err(); reqErr != nil {
+				failedDuration.Observe(time.Since(start).Seconds())
+				return nil, errors.WithStack(reqErr)
+			}
+			if parentErr := c.inner.ctx.Err(); parentErr != nil {
+				failedDuration.Observe(time.Since(start).Seconds())
+				return nil, errors.WithStack(parentErr)
+			}
+		} else if !errs.IsUnimplemented(err) {
 			if err != nil {
 				failedDuration.Observe(time.Since(start).Seconds())
 			}

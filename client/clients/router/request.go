@@ -69,6 +69,12 @@ func (req *Request) wait() (*Region, error) {
 		defer trace.StartRegion(req.requestCtx, "pdclient.regionReqDone").End()
 		now := time.Now()
 		if err != nil {
+			if req.clientCtx.Err() != nil {
+				if reqErr := req.requestCtx.Err(); reqErr != nil {
+					return nil, errors.WithStack(reqErr)
+				}
+				return nil, errs.ErrClientRouterClosed
+			}
 			if errs.IsUnimplemented(err) {
 				return nil, err
 			}
@@ -82,7 +88,10 @@ func (req *Request) wait() (*Region, error) {
 	case <-req.requestCtx.Done():
 		return nil, errors.WithStack(req.requestCtx.Err())
 	case <-req.clientCtx.Done():
-		return nil, errors.WithStack(req.clientCtx.Err())
+		if reqErr := req.requestCtx.Err(); reqErr != nil {
+			return nil, errors.WithStack(reqErr)
+		}
+		return nil, errs.ErrClientRouterClosed
 	}
 }
 
@@ -90,8 +99,8 @@ func (c *Cli) checkEnqueueCtx(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := c.ctx.Err(); err != nil {
-		return errors.WithStack(err)
+	if c.ctx.Err() != nil {
+		return errs.ErrClientRouterClosed
 	}
 	return nil
 }
@@ -105,7 +114,10 @@ func (c *Cli) enqueueAndWait(ctx context.Context, req *Request) (*Region, error)
 		return nil, errors.WithStack(ctx.Err())
 	case <-c.ctx.Done():
 		c.reqPool.Put(req)
-		return nil, errors.WithStack(c.ctx.Err())
+		if err := ctx.Err(); err != nil {
+			return nil, errors.WithStack(err)
+		}
+		return nil, errs.ErrClientRouterClosed
 	}
 }
 

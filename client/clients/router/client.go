@@ -896,6 +896,9 @@ batchLoop:
 		// Step 3: Dispatch the router requests to the stream connection.
 		retryRequests, err := processQueryFunc()
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			if !c.handleProcessRequestError(ctx, streamURL, isMsStream, err) {
 				return
 			}
