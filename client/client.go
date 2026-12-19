@@ -16,6 +16,7 @@ package pd
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"runtime/trace"
 	"strings"
@@ -712,6 +713,10 @@ func (c *client) getRouterClient() *router.Cli {
 	return c.inner.routerClient
 }
 
+func (c *client) shouldFallbackToUnary(err error) bool {
+	return errs.IsUnimplemented(err) || (goerrors.Is(err, errs.ErrClientRouterClosed) && c.inner.ctx.Err() == nil)
+}
+
 // GetRegionFromMember implements the RPCClient interface.
 func (c *client) GetRegionFromMember(ctx context.Context, key []byte, memberURLs []string, _ ...opt.GetRegionOption) (*router.Region, error) {
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
@@ -801,7 +806,10 @@ func (c *client) requestRegion(ctx context.Context, method string, key []byte, r
 		default:
 			region, err = routerClient.GetRegionWithOp(ctx, key, option)
 		}
-		if !errs.IsUnimplemented(err) {
+		if !c.shouldFallbackToUnary(err) {
+			if goerrors.Is(err, errs.ErrClientRouterClosed) && c.inner.ctx.Err() != nil {
+				err = errors.WithStack(c.inner.ctx.Err())
+			}
 			if err != nil {
 				failedDuration.Observe(time.Since(start).Seconds())
 			}
