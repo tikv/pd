@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -454,6 +455,7 @@ func testRawTxn(re *require.Assertions, kv interface {
 	RawTxnCapable
 }) {
 	// Test NotExists condition, putting in transaction.
+	successes := promtestutil.ToFloat64(txnSuccessCounter)
 	res, err := kv.CreateRawTxn().If(
 		RawTxnCondition{
 			Key:     "txn-k1",
@@ -480,6 +482,7 @@ func testRawTxn(re *require.Assertions, kv interface {
 
 	re.NoError(err)
 	re.True(res.Succeeded)
+	re.Equal(successes+1, promtestutil.ToFloat64(txnSuccessCounter))
 	re.Len(res.Responses, 2)
 	re.Empty(res.Responses[0].KeyValuePairs)
 	re.Empty(res.Responses[1].KeyValuePairs)
