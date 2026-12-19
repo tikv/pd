@@ -57,6 +57,11 @@ const (
 	// follower recovery takes at most the remaining cooldown plus the next daemon
 	// tick (approaching 90s before transport and scheduling time).
 	defaultRouterUnsupportedCooldown = sd.MemberUpdateInterval / 2
+	// connectionChooseRetryBaseDelay and connectionChooseRetryMaxDelay bound the
+	// backoff between retries in dispatcher's connection-selection loop so an
+	// unavailable PD does not spin CPU or flood logs.
+	connectionChooseRetryBaseDelay = 10 * time.Millisecond
+	connectionChooseRetryMaxDelay  = 100 * time.Millisecond
 )
 
 var errQueryRegionUnimplemented = status.Error(codes.Unimplemented, "query region is unimplemented")
@@ -741,6 +746,7 @@ func (c *Cli) dispatcher() {
 		leaderRetryCh     chan *Request
 		streamURL         string
 		timeoutTimer      *time.Timer
+		retryTimer        *time.Timer
 		resetTimeoutTimer = func() {
 			if timeoutTimer == nil {
 				timeoutTimer = time.NewTimer(c.option.Timeout)
@@ -757,6 +763,9 @@ func (c *Cli) dispatcher() {
 		cancel()
 		if timeoutTimer != nil {
 			timeoutTimer.Stop()
+		}
+		if retryTimer != nil {
+			retryTimer.Stop()
 		}
 		cancelErr := ctx.Err()
 		for len(leaderRetryCh) > 0 {
@@ -792,10 +801,12 @@ batchLoop:
 
 		// Step 2: Choose a stream connection to send the router request.
 		resetTimeoutTimer()
+		selectionDeadline := time.Now().Add(c.option.Timeout)
 		var (
 			processQueryFunc processFn
 			retry            bool
 			isMsStream       bool
+			retryDelay       = connectionChooseRetryBaseDelay
 		)
 	connectionCtxChoosingLoop:
 		for {
@@ -810,6 +821,9 @@ batchLoop:
 				continue batchLoop
 			default:
 			}
+			// Capture Updated before checking or updating connections so a concurrent
+			// store (or a synchronous reconnect inside sendToPD) cannot be missed.
+			updatedCh := c.conCtxMgr.Updated()
 			if isLeaderRetryBatch {
 				isMsStream = false
 				processQueryFunc, streamURL, retry = c.sendToPD(ctx, true)
@@ -824,6 +838,30 @@ batchLoop:
 				}
 			}
 			if retry {
+				// If a connection was published during this attempt, loop immediately
+				// so the top select rechecks ctx.Done() and timeoutTimer.C before use.
+				select {
+				case <-updatedCh:
+					continue connectionCtxChoosingLoop
+				default:
+				}
+				waitDelay := retryDelay
+				if remaining := time.Until(selectionDeadline); remaining < waitDelay {
+					waitDelay = max(remaining, time.Millisecond)
+				}
+				if retryTimer == nil {
+					retryTimer = time.NewTimer(waitDelay)
+				} else {
+					retryTimer.Reset(waitDelay)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-updatedCh:
+					retryTimer.Stop()
+				case <-retryTimer.C:
+					retryDelay = min(retryDelay*2, connectionChooseRetryMaxDelay)
+				}
 				continue connectionCtxChoosingLoop
 			}
 			break connectionCtxChoosingLoop
