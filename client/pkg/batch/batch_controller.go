@@ -68,7 +68,7 @@ func (bc *Controller[T]) FilterCollectedRequests() {
 func NewController[T any](maxBatchSize int, finisher FinisherFunc[T], bestBatchObserver prometheus.Histogram) *Controller[T] {
 	return &Controller[T]{
 		maxBatchSize:          maxBatchSize,
-		bestBatchSize:         defaultBestBatchSize,
+		bestBatchSize:         min(defaultBestBatchSize, maxBatchSize),
 		collectedRequests:     make([]T, maxBatchSize+1),
 		collectedRequestCount: 0,
 		finisher:              finisher,
