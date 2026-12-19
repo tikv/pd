@@ -355,9 +355,7 @@ func (c *Cli) updateConnectionCtxs(ctx context.Context) bool {
 func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 	var (
 		networkErrNum uint64
-		err           error
 		lastErr       error
-		stream        *tsoStream
 		url           string
 		attempts      int
 	)
@@ -375,6 +373,10 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		leaderSwitched := c.leaderSwitched()
 		cc, leaderURL, dialErr := c.getTSOLeaderClientConn()
 		url = leaderURL
+		if dialErr != nil {
+			log.Warn("[tso] failed to get tso leader client connection",
+				zap.String("serving-url", url), errs.ZapError(dialErr))
+		}
 		if c.conCtxMgr.Exist(url) {
 			// Just trigger the clean up of the stale connection contexts.
 			c.conCtxMgr.GC(func(curURL string) bool { return curURL != url })
@@ -382,7 +384,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		}
 		if cc != nil {
 			cctx, cancel := context.WithCancel(ctx)
-			stream, err = c.tsoStreamBuilderFactory.makeBuilder(cc).build(cctx, cancel, c.option.Timeout)
+			stream, err := c.tsoStreamBuilderFactory.makeBuilder(cc).build(cctx, cancel, c.option.Timeout)
 			failpoint.Inject("unreachableNetwork", func() {
 				stream = nil
 				err = status.New(codes.Unavailable, "unavailable").Err()
@@ -415,7 +417,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			return err
+			return ctx.Err()
 		case <-timer.C:
 		case <-leaderSwitched:
 			// Retry with the new leader without waiting for the interval.
@@ -437,7 +439,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			attempts++
 			cctx, cancel := context.WithCancel(ctx)
 			cctx = grpcutil.BuildForwardContext(cctx, forwardedHost)
-			stream, err = c.tsoStreamBuilderFactory.makeBuilder(backupClientConn).build(cctx, cancel, c.option.Timeout)
+			stream, err := c.tsoStreamBuilderFactory.makeBuilder(backupClientConn).build(cctx, cancel, c.option.Timeout)
 			if err == nil {
 				forwardedHostTrim := tlsutil.TrimHTTPPrefix(forwardedHost)
 				addr := tlsutil.TrimHTTPPrefix(backupURL)
@@ -468,7 +470,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		zap.Int("attempts", attempts),
 		zap.Duration("elapsed", time.Since(start)),
 		zap.Error(lastErr))
-	return err
+	return lastErr
 }
 
 func (c *Cli) checkLeader(
