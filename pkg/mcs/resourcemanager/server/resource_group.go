@@ -223,49 +223,44 @@ func (rg *ResourceGroup) ApplySettings(metaGroup *rmpb.ResourceGroup) error {
 	return rg.patchSettingsLocked(metaGroup, false)
 }
 
-// patchedSettings applies a validated patch to the transaction's private
-// settings, taking the balance and usage from the live bucket.
-func (rg *ResourceGroup) patchedSettings(keyspaceID uint32, stored, patch *rmpb.ResourceGroup) *rmpb.ResourceGroup {
-	limits := stored.GetRUSettings().GetRU().GetSettings()
-	if stored == nil { // Only the unscoped reserved default may be cache-only.
-		limits = newDefaultResourceGroup().RUSettings.RU.Settings
+// patchedSettings applies the normal RU patch to a private snapshot so a
+// failed transaction cannot change the serving bucket.
+func (rg *ResourceGroup) patchedSettings(keyspaceID uint32, stored, patch *rmpb.ResourceGroup) (*rmpb.ResourceGroup, error) {
+	var snapshot *ResourceGroup
+	if stored != nil {
+		snapshot = FromProtoResourceGroup(stored)
+	} else {
+		snapshot = newDefaultResourceGroup()
 	}
 	rg.RLock()
-	var bucket GroupTokenBucket
-	bucket.Settings = rg.effectiveLimitsLocked(limits)
-	bucket.Tokens = rg.RUSettings.RU.Tokens
-	stats := mergeConsumption(stored.GetRUStats(), rg.RUConsumption)
-	rg.RUnlock()
-
-	bucket.patch(patch.RUSettings.RU)
-	updated := *patch
-	updated.KeyspaceId = keyspaceIDValue(keyspaceID)
-	updated.RawResourceSettings = nil
-	updated.RUSettings = &rmpb.GroupRequestUnitSettings{RU: bucket.GetTokenBucket()}
-	updated.RUStats = stats
-	return &updated
-}
-
-// A stored zero becomes the default rate on first use. An initialized bucket
-// won't run init again when a partial edit or watch republishes that zero.
-func (rg *ResourceGroup) effectiveLimitsLocked(limits *rmpb.TokenLimitSettings) *rmpb.TokenLimitSettings {
-	bucket := rg.RUSettings.RU
-	if limits != nil && limits.FillRate == 0 && bucket.Initialized && bucket.Settings.GetFillRate() == defaultRefillRate {
-		limits = proto.Clone(limits).(*rmpb.TokenLimitSettings)
-		limits.FillRate = defaultRefillRate
+	live, bucket := rg.RUSettings.RU, snapshot.RUSettings.RU
+	if live.fillRateDefaulted && bucket.Settings != nil && bucket.Settings.FillRate == 0 {
+		bucket.Settings.FillRate = defaultRefillRate
 	}
-	return limits
+	bucket.Tokens = live.Tokens
+	snapshot.RUConsumption = mergeConsumption(snapshot.RUConsumption, rg.RUConsumption)
+	rg.RUnlock()
+	if err := snapshot.PatchSettings(patch); err != nil {
+		return nil, err
+	}
+	return snapshot.IntoProtoResourceGroup(keyspaceID), nil
 }
 
-// applyCommittedSettingsLocked updates configuration without replaying the
-// persisted token balance or replacing the live per-client slots.
+// applyCommittedSettingsLocked publishes a complete settings snapshot without
+// replaying the persisted balance or replacing the live per-client slots.
 func (rg *ResourceGroup) applyCommittedSettingsLocked(updated *rmpb.ResourceGroup) {
 	rg.settingsOnly = true
 	rg.Priority = updated.Priority
 	rg.Runaway = updated.RunawaySettings
 	rg.Background = updated.BackgroundSettings
 	bucket := rg.RUSettings.RU
-	limits := rg.effectiveLimitsLocked(updated.GetRUSettings().GetRU().GetSettings())
+	limits := updated.GetRUSettings().GetRU().GetSettings()
+	// A metadata-only writer can republish zero after RM's first-use init.
+	bucket.fillRateDefaulted = bucket.fillRateDefaulted && limits != nil && limits.FillRate == 0
+	if bucket.fillRateDefaulted {
+		limits = proto.Clone(limits).(*rmpb.TokenLimitSettings)
+		limits.FillRate = defaultRefillRate
+	}
 	if !proto.Equal(bucket.Settings, limits) {
 		bucket.Settings = limits
 		bucket.settingChanged = true
@@ -283,7 +278,7 @@ func (rg *ResourceGroup) finishAdd(added *ResourceGroup) {
 	rg.Lock()
 	defer rg.Unlock()
 	if rg.settingsOnly {
-		rg.RUSettings = added.RUSettings
+		rg.RUSettings.RU.Tokens = added.RUSettings.RU.Tokens
 	}
 	rg.markBalanceInUseLocked()
 	rg.RUConsumption = mergeConsumption(rg.RUConsumption, added.RUConsumption)
@@ -360,13 +355,16 @@ func (rg *ResourceGroup) RequestRU(
 		rg.RUSettings.RU.grt = grt
 	}
 	// First, try to get tokens from the resource group.
-	rg.markBalanceInUseLocked()
+	rg.balanceInUse = true
 	tb, trickleTimeMs := rg.RUSettings.RU.request(now, requiredToken, targetPeriodMs, clientUniqueID)
 	if tb == nil {
 		return nil
 	}
 	// Then, try to apply the service limit.
 	grantedTokens := tb.GetTokens()
+	if grantedTokens > 0 {
+		rg.settingsOnly = false
+	}
 	limitedTokens, minTrickleTimeMs := sl.applyServiceLimit(now, grantedTokens)
 	if limitedTokens < grantedTokens {
 		tb.Tokens = limitedTokens

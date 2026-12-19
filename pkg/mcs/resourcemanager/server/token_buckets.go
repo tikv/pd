@@ -77,6 +77,8 @@ type GroupTokenBucket struct {
 	// MaxTokens limits the number of tokens that can be accumulated
 	Settings              *rmpb.TokenLimitSettings `json:"settings,omitempty"`
 	GroupTokenBucketState `json:"state"`
+	// First use can replace a configured zero with defaultRefillRate in memory.
+	fillRateDefaulted bool
 }
 
 func (gtb *GroupTokenBucket) getFillRate() float64 {
@@ -126,6 +128,7 @@ func (gtb *GroupTokenBucket) clone() *GroupTokenBucket {
 	return &GroupTokenBucket{
 		Settings:              settings,
 		GroupTokenBucketState: stateClone,
+		fillRateDefaulted:     gtb.fillRateDefaulted,
 	}
 }
 
@@ -466,6 +469,7 @@ func (gtb *GroupTokenBucket) applySettings(tb *rmpb.TokenBucket) {
 	if settings := tb.GetSettings(); settings != nil {
 		setting := proto.Clone(settings).(*rmpb.TokenLimitSettings)
 		gtb.Settings = setting
+		gtb.fillRateDefaulted = false
 		gtb.settingChanged = true
 	}
 }
@@ -473,6 +477,7 @@ func (gtb *GroupTokenBucket) applySettings(tb *rmpb.TokenBucket) {
 // init initializes the group token bucket.
 func (gtb *GroupTokenBucket) init(now time.Time) {
 	if gtb.getFillRate() == 0 {
+		gtb.fillRateDefaulted = gtb.Settings.GetFillRate() == 0
 		gtb.setFillRateSetting(defaultRefillRate)
 	}
 	if gtb.Tokens < defaultInitialTokens && gtb.getBurstLimit() > 0 {

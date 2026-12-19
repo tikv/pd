@@ -49,7 +49,7 @@ const (
 	UnlimitedBurstLimit = -1
 	// DefaultResourceGroupName is the reserved default resource group name within each keyspace.
 	DefaultResourceGroupName = "default"
-	maxModifyRetryDelay      = 50 * time.Millisecond
+	maxGroupRetryDelay       = 50 * time.Millisecond
 	// defaultRUTrackerTimeConstant is the default time-aware EMA time constant for the RU tracker.
 	// The following values are reasonable for the RU tracker:
 	//   - ~5s, which captures the RU/s spike quickly but may be too sensitive to the short-term fluctuations.
@@ -322,23 +322,22 @@ func (krgm *keyspaceResourceGroupManager) storeGroupLocked(group *ResourceGroup,
 	}
 }
 
-// publishSettingsLocked orders lookup, watch and Modify results by the physical
-// key's revision. Only a committed Modify supplies a delta, even when its watch
-// event or a later configuration has already reached the live group.
-func (krgm *keyspaceResourceGroupManager) publishSettingsLocked(settings groupSettings, delta float64) *ResourceGroup {
+// publishSettingsLocked orders configuration by the physical settings key.
+// Only the committing Modify supplies a patch. A default checkpoint has
+// its own revision, independent of configuration.
+func (krgm *keyspaceResourceGroupManager) publishSettingsLocked(settings groupSettings, patch *rmpb.TokenBucket) *ResourceGroup {
 	name := settings.group.Name
 	group := krgm.groups[name]
 	revision, seen := krgm.settingsRevisions[name]
 	newer := !seen || settings.revision > revision
-	// An equal settings revision may have come from a settings-only watch.
-	restore := settings.state != nil && (newer || (settings.revision == revision && krgm.defaultSettingsLoaded))
-	if !newer && (group == nil || (!restore && delta == 0)) {
+	restore := settings.state != nil && (newer || krgm.defaultSettingsLoaded)
+	if !newer && (group == nil || (!restore && patch == nil)) {
 		return group
 	}
 	created := group == nil
 	if created {
 		group = FromProtoResourceGroup(settings.group)
-		delta = 0 // The new bucket already includes the committed balance.
+		patch = nil // The new bucket already includes the committed balance.
 	}
 	group.Lock()
 	defer group.Unlock()
@@ -353,7 +352,12 @@ func (krgm *keyspaceResourceGroupManager) publishSettingsLocked(settings groupSe
 	if restore {
 		group.setStatesLocked(settings.state)
 	}
-	if delta != 0 {
+	// A watch may have published this revision before Modify returned. Only
+	// the patch distinguishes an explicit zero from a repeated stored zero.
+	if settings.revision >= revision && patch.GetSettings() != nil && group.RUSettings.RU.fillRateDefaulted {
+		group.RUSettings.RU.applySettings(patch)
+	}
+	if delta := patch.GetTokens(); delta != 0 {
 		group.RUSettings.RU.Tokens += delta
 		group.markBalanceInUseLocked()
 	}
@@ -361,6 +365,18 @@ func (krgm *keyspaceResourceGroupManager) publishSettingsLocked(settings groupSe
 		krgm.storeGroupLocked(group, settings.revision, settings.revision > 0)
 	}
 	return group
+}
+
+// waitGroupRetry returns the next delay. Both retry loops check ctx before
+// starting another storage operation.
+func waitGroupRetry(ctx context.Context, delay time.Duration) time.Duration {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	return min(delay*2, maxGroupRetryDelay)
 }
 
 func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.ResourceGroup) error {
@@ -399,8 +415,6 @@ func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.Resour
 	for ctx.Err() == nil {
 		var updated *rmpb.ResourceGroup
 		revision, err := krgm.storage.RunInTxnWithRevision(ctx, func(txn kv.Txn) error {
-			// A partial patch must inherit the quota at the revision being
-			// compared, even if the local watcher has not yet applied it.
 			latest, err := loadResourceGroupSettings(txn, krgm.keyspaceID, group.Name)
 			if err != nil {
 				return err
@@ -408,34 +422,26 @@ func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.Resour
 			if (latest.group == nil && !allowMissing) || krgm.getMutableResourceGroup(group.Name) != curGroup {
 				return errs.ErrResourceGroupNotExists.FastGenByArgs(group.Name)
 			}
-			if group.RUSettings == nil {
-				return errors.New("invalid resource group settings, RU mode should set RU settings")
+			updated, err = curGroup.patchedSettings(krgm.keyspaceID, latest.group, group)
+			if err != nil {
+				return err
 			}
-			updated = curGroup.patchedSettings(krgm.keyspaceID, latest.group, group)
 			return saveResourceGroupSettings(txn, krgm.keyspaceID, updated)
 		})
 		if stderrors.Is(err, errs.ErrEtcdTxnConflict) {
-			timer := time.NewTimer(retryDelay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-			retryDelay = min(retryDelay*2, maxModifyRetryDelay)
+			retryDelay = waitGroupRetry(ctx, retryDelay)
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		delta := group.GetRUSettings().GetRU().GetTokens()
 		krgm.Lock()
 		// Don't credit a deleted group's delta to its replacement.
 		if krgm.groups[group.Name] != curGroup && revision <= krgm.settingsRevisions[group.Name] {
 			krgm.Unlock()
 			return nil
 		}
-		published := krgm.publishSettingsLocked(groupSettings{group: updated, revision: revision}, delta)
+		published := krgm.publishSettingsLocked(groupSettings{group: updated, revision: revision}, group.RUSettings.RU)
 		krgm.Unlock()
 		krgm.syncBurstabilityWithServiceLimit(published)
 		return nil

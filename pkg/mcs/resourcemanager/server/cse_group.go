@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -59,14 +60,16 @@ func (m *Manager) resolveCSEGroup(ctx context.Context, keyspaceID uint32, name s
 	})
 }
 
-// Retry a storage conflict or a lookup invalidated before publication
-// (nil group, nil error) within the same deadline.
+// Retry both storage conflicts and lookups invalidated before publication
+// (nil group, nil error) within the original deadline.
 func retryGroupLookup(ctx context.Context, lookup func(context.Context) (*ResourceGroup, error)) (*ResourceGroup, error) {
 	ctx, cancel := context.WithTimeout(ctx, etcdutil.DefaultRequestTimeout)
 	defer cancel()
+	delay := time.Millisecond
 	for ctx.Err() == nil {
 		group, err := lookup(ctx)
 		if errors.Is(err, errs.ErrEtcdTxnConflict) || (group == nil && err == nil) {
+			delay = waitGroupRetry(ctx, delay)
 			continue
 		}
 		return group, err
@@ -211,7 +214,7 @@ func (krgm *keyspaceResourceGroupManager) cacheResolvedGroup(name string, resolv
 		krgm.Unlock()
 		return exact
 	}
-	group := krgm.publishSettingsLocked(resolved, 0)
+	group := krgm.publishSettingsLocked(resolved, nil)
 	// A newer delete can leave a synthetic default. Resolve again instead
 	// of returning the placeholder for a persisted lookup.
 	if resolved.group.Name == DefaultResourceGroupName && resolved.revision > 0 && !krgm.defaultSettingsLoaded {
