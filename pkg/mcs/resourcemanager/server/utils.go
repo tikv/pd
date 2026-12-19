@@ -30,6 +30,10 @@ func ExtractKeyspaceID(keyspaceIDValue *rmpb.KeyspaceIDValue) uint32 {
 	return keyspaceIDValue.GetValue()
 }
 
+func keyspaceIDValue(id uint32) *rmpb.KeyspaceIDValue {
+	return &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: id}}
+}
+
 // isCSEGroupName reports whether a request uses the numeric keyspace ID as its group name.
 func isCSEGroupName(keyspace *rmpb.KeyspaceIDValue, name string) bool {
 	if _, ok := keyspace.GetKeyspace().(*rmpb.KeyspaceIDValue_KeyspaceIdentity); ok {

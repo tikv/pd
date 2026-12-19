@@ -195,7 +195,7 @@ func (m *Manager) handleMetadataWatchPut(key, rawValue string, revision int64) e
 	case resourceGroupWatchEntrySettings:
 		return m.applyResourceGroupSettingFromRaw(target.keyspaceID, target.groupName, rawValue, revision)
 	case resourceGroupWatchEntryStates:
-		return m.applyResourceGroupStatesFromRaw(target.keyspaceID, target.groupName, rawValue)
+		return m.applyResourceGroupStatesFromRaw(target.keyspaceID, target.groupName, rawValue, revision)
 	case resourceGroupWatchEntryServiceLimit:
 		return m.applyServiceLimitFromRaw(target.keyspaceID, rawValue)
 	default:

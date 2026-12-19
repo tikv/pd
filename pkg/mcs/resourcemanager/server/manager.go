@@ -396,14 +396,7 @@ func (m *Manager) loadKeyspaceResourceGroups() error {
 	}
 	// Load keyspace resource group states from the storage.
 	if err := m.storage.LoadResourceGroupStates(func(keyspaceID uint32, name string, rawValue string) {
-		krgm := m.getKeyspaceResourceGroupManager(keyspaceID)
-		if krgm == nil {
-			log.Warn("failed to get the corresponding keyspace resource group manager",
-				zap.Uint32("keyspace-id", keyspaceID), zap.String("group-name", name))
-			return
-		}
-		err := krgm.setRawStatesIntoResourceGroup(name, rawValue)
-		if err != nil {
+		if err := m.applyResourceGroupStatesFromRaw(keyspaceID, name, rawValue, 0); err != nil {
 			log.Error("failed to set resource group state",
 				zap.Uint32("keyspace-id", keyspaceID), zap.String("group-name", name), zap.Error(err))
 		}
@@ -448,15 +441,7 @@ func (m *Manager) applyControllerConfigFromRaw(rawValue string) error {
 func (m *Manager) applyResourceGroupSettingFromRaw(keyspaceID uint32, name, rawValue string, revision int64) error {
 	krgm := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, false)
 	krgm.ensureReservedDefaultGroupInCache()
-	if err := krgm.upsertResourceGroupFromRaw(name, rawValue, revision); err != nil {
-		log.Error("failed to apply resource group settings from watcher",
-			zap.Uint32("keyspace-id", keyspaceID),
-			zap.String("group-name", name),
-			zap.String("raw-value", rawValue),
-			zap.Error(err))
-		return err
-	}
-	return nil
+	return krgm.upsertResourceGroupFromRaw(name, rawValue, revision)
 }
 
 func (m *Manager) applyServiceLimitFromRaw(keyspaceID uint32, rawValue string) error {
@@ -474,7 +459,7 @@ func (m *Manager) applyServiceLimitFromRaw(keyspaceID uint32, rawValue string) e
 	return nil
 }
 
-func (m *Manager) applyResourceGroupStatesFromRaw(keyspaceID uint32, name, rawValue string) error {
+func (m *Manager) applyResourceGroupStatesFromRaw(keyspaceID uint32, name, rawValue string, revision int64) error {
 	krgm := m.getKeyspaceResourceGroupManager(keyspaceID)
 	if krgm == nil {
 		// LoopWatcher bootstrap loads keys in lexicographic order, so settings are loaded
@@ -484,15 +469,7 @@ func (m *Manager) applyResourceGroupStatesFromRaw(keyspaceID uint32, name, rawVa
 			zap.Uint32("keyspace-id", keyspaceID), zap.String("group-name", name))
 		return nil
 	}
-	if err := krgm.setRawStatesIntoResourceGroup(name, rawValue); err != nil {
-		log.Error("failed to apply resource group states from watcher",
-			zap.Uint32("keyspace-id", keyspaceID),
-			zap.String("group-name", name),
-			zap.String("raw-value", rawValue),
-			zap.Error(err))
-		return err
-	}
-	return nil
+	return krgm.applyGroupStates(name, rawValue, revision)
 }
 
 func (m *Manager) initReserved() {
@@ -825,9 +802,12 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 			consumptionInfo.keyspaceName = keyspaceName
 			m.ruCollector.Collect(consumptionInfo)
 			m.metrics.recordConsumption(consumptionInfo, m.GetControllerConfig(), time.Now())
-			// TODO: maybe we need to distinguish background ru.
-			if rg, _ := m.GetMutableResourceGroup(keyspaceID, consumptionInfo.resourceGroupName); rg != nil {
-				rg.UpdateRUConsumption(consumptionInfo.Consumption)
+			// The token path already resolved the physical group. Retrying default
+			// initialization here would stall accounting for every keyspace.
+			if krgm := m.getKeyspaceResourceGroupManager(keyspaceID); krgm != nil {
+				if rg := krgm.getMutableResourceGroup(consumptionInfo.resourceGroupName); rg != nil {
+					rg.UpdateRUConsumption(consumptionInfo.Consumption)
+				}
 			}
 		case <-cleanUpTicker.C:
 			// Clean up the metrics that have not been updated for a long time.

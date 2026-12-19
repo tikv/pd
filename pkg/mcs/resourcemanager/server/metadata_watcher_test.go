@@ -52,20 +52,9 @@ func newMetadataWatcherTestManager(store storage.Storage) *Manager {
 }
 
 func newMetadataWatcherResourceGroup(name string, priority uint32, fillRate uint64, burstLimit int64) *rmpb.ResourceGroup {
-	return &rmpb.ResourceGroup{
-		Name:     name,
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: priority,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   fillRate,
-					BurstLimit: burstLimit,
-				},
-			},
-		},
-		KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 10}},
-	}
+	group := newTestResourceGroup(name, priority, fillRate, burstLimit)
+	group.KeyspaceId = keyspaceIDValue(10)
+	return group
 }
 
 func TestParseResourceGroupWatchPath(t *testing.T) {

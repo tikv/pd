@@ -221,15 +221,16 @@ func (txn *memTxn) commit() (int64, error) {
 			return 0, errs.ErrEtcdTxnConflict.FastGenByArgs()
 		}
 	}
-	if len(txn.ops) != 0 {
-		txn.kv.revision++
-	}
+	nextRevision := txn.kv.revision + 1
 	for _, op := range txn.ops {
 		switch op.t {
 		case tPut:
-			txn.kv.tree.ReplaceOrInsert(memoryKVItem{op.key, op.val, txn.kv.revision})
+			txn.kv.revision = nextRevision
+			txn.kv.tree.ReplaceOrInsert(memoryKVItem{op.key, op.val, nextRevision})
 		case tDelete:
-			txn.kv.tree.Delete(memoryKVItem{key: op.key})
+			if _, ok := txn.kv.tree.Delete(memoryKVItem{key: op.key}); ok {
+				txn.kv.revision = nextRevision
+			}
 		}
 	}
 	return txn.kv.revision, nil

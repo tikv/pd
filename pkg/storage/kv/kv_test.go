@@ -252,6 +252,11 @@ func testCommitRevision(re *require.Assertions, runner RevisionTxnRunner) {
 	})
 	re.NoError(err)
 	re.Greater(deleted, rewritten)
+	missing, err := runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
+		return txn.Remove(key)
+	})
+	re.NoError(err)
+	re.Equal(deleted, missing, "deleting a missing key must not advance the revision")
 }
 
 func testReadWrite(re *require.Assertions, kv Base) {
