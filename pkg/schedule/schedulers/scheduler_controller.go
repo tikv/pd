@@ -288,12 +288,18 @@ func (c *Controller) RemoveSchedulerHandler(name string) error {
 
 // AddScheduler adds a scheduler.
 func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
+	_, err := c.AddSchedulerWithController(scheduler, args...)
+	return err
+}
+
+// AddSchedulerWithController adds a scheduler and returns its registered controller.
+func (c *Controller) AddSchedulerWithController(scheduler Scheduler, args ...string) (*ScheduleController, error) {
 	c.Lock()
 	defer c.Unlock()
 
 	name := scheduler.GetName()
 	if _, ok := c.schedulers[name]; ok {
-		return errs.ErrSchedulerExisted.FastGenByArgs()
+		return nil, errs.ErrSchedulerExisted.FastGenByArgs()
 	}
 
 	s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
@@ -305,7 +311,7 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 		// scheduler pauses every requested store regardless of which one it
 		// failed on) before returning this error, so undo it here too.
 		scheduler.CleanConfig(c.cluster)
-		return err
+		return nil, err
 	}
 	if err := scheduler.SetDisable(false); err != nil {
 		log.Error("can not update scheduler status", zap.String("scheduler-name", name),
@@ -318,18 +324,28 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 		// stores), so undo it before returning: this call must not leave
 		// the scheduler half set up.
 		scheduler.CleanConfig(c.cluster)
-		return err
+		return nil, err
 	}
 	c.wg.Add(1)
 	go c.runScheduler(s)
 	c.schedulers[s.GetName()] = s
 	c.cluster.GetSchedulerConfig().AddSchedulerCfg(s.GetType(), args)
-	return nil
+	return s, nil
 }
 
 // RemoveScheduler removes a scheduler by name.
 func (c *Controller) RemoveScheduler(name string) error {
 	done, err := c.beginSchedulerRemoval(name, nil, nil)
+	if err != nil {
+		return err
+	}
+	<-done
+	return nil
+}
+
+// RemoveSchedulerInstance removes the given scheduler instance and waits for it to exit.
+func (c *Controller) RemoveSchedulerInstance(scheduler *ScheduleController) error {
+	done, err := c.beginSchedulerRemoval(scheduler.GetName(), scheduler, nil)
 	if err != nil {
 		return err
 	}
