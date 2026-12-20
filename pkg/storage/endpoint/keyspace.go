@@ -147,7 +147,14 @@ func (se *StorageEndpoint) LoadRangeKeyspaceWithContext(ctx context.Context, sta
 			return reader.LoadRangeWithContext(ctx, key, endKey, limit)
 		})
 	}
-	return loadRangeKeyspace(startID, limit, se.LoadRange)
+	keyspaces, err := loadRangeKeyspace(startID, limit, se.LoadRange)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return keyspaces, nil
 }
 
 func loadRangeKeyspace(startID uint32, limit int, loadRange func(string, string, int) ([]string, []string, error)) ([]*keyspacepb.KeyspaceMeta, error) {
