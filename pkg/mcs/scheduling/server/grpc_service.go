@@ -400,8 +400,9 @@ func (s *Service) AskBatchSplit(ctx context.Context, request *schedulingpb.AskBa
 			Header: wrapErrorToHeader(schedulingpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
 	}
-	splitRegion := c.GetRegion(reqRegion.GetId())
-	if splitRegion == nil || reqRegion.GetRegionEpoch().GetVersion() > splitRegion.GetRegionEpoch().GetVersion() {
+	region := c.GetRegion(reqRegion.GetId())
+	splitRegion := region
+	if reqRegion != nil && (splitRegion == nil || reqRegion.GetRegionEpoch().GetVersion() > splitRegion.GetRegionEpoch().GetVersion()) {
 		// A child may request a split before its first heartbeat, even if it keeps the parent's ID.
 		splitRegion = core.NewRegionInfo(reqRegion, nil)
 	}
