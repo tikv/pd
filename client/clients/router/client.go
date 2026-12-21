@@ -462,6 +462,21 @@ func (c *Cli) updateConnection(ctx context.Context) {
 	// TODO: support the forwarding mechanism for the router client.
 }
 
+// keepActiveRegionRequest filters out requests whose caller context already
+// expired. clientCtx is the parent of dispatcher's ctx and is handled there.
+func keepActiveRegionRequest(req *Request) bool {
+	if reqErr := req.requestCtx.Err(); reqErr != nil {
+		finishRegionRequest(req, nil, reqErr)
+		return false
+	}
+	return true
+}
+
+func (c *Cli) filterCanceledRequests() bool {
+	c.batchController.FilterCollectedRequests(keepActiveRegionRequest)
+	return c.batchController.GetCollectedRequestCount() > 0
+}
+
 func (c *Cli) dispatcher() {
 	defer c.wg.Done()
 
@@ -487,6 +502,14 @@ func (c *Cli) dispatcher() {
 		if timeoutTimer != nil {
 			timeoutTimer.Stop()
 		}
+<<<<<<< HEAD
+=======
+		cancelErr := ctx.Err()
+		c.cancelCollectedRequests(cancelErr)
+		for len(leaderRetryCh) > 0 {
+			finishRegionRequest(<-leaderRetryCh, nil, cancelErr)
+		}
+>>>>>>> c683a64ec7 (client/batch, client/router: skip canceled requests before dispatch (#11869))
 		log.Info("[router] dispatcher exited")
 	}()
 batchLoop:
@@ -506,6 +529,12 @@ batchLoop:
 				log.Error("[router] failed to fetch the pending router requests", errs.ZapError(err))
 			}
 			return
+		}
+
+		// Drop requests whose caller context already expired while queued
+		// (or drained from leaderRetryCh) so they are never dispatched.
+		if !c.filterCanceledRequests() {
+			continue batchLoop
 		}
 
 		// Step 2: Choose a stream connection to send the router request.
@@ -536,6 +565,7 @@ batchLoop:
 					return true
 				})
 			}
+<<<<<<< HEAD
 			// Check if the follower handle is enabled again before choosing the stream connection.
 			allowFollowerHandle = allowFollowerHandle && c.option.GetEnableFollowerHandle()
 			// Choose a stream connection to send the router request later.
@@ -548,6 +578,14 @@ batchLoop:
 			if connectionCtx == nil {
 				log.Info("[router] router stream connection is not ready")
 				c.updateConnection(ctx)
+=======
+			// Drop requests that expired during connection selection before
+			// retrying or dispatching the batch over the stream.
+			if !c.filterCanceledRequests() {
+				continue batchLoop
+			}
+			if retry {
+>>>>>>> c683a64ec7 (client/batch, client/router: skip canceled requests before dispatch (#11869))
 				continue connectionCtxChoosingLoop
 			}
 			streamCtx, streamURL, stream = connectionCtx.Ctx, connectionCtx.StreamURL, connectionCtx.Stream
