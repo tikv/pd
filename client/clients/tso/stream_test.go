@@ -113,7 +113,7 @@ func TestTSOStreamBuild(t *testing.T) {
 						return
 					}
 					require.NotNil(t, stream)
-					if tc.name == "forwarded" {
+					if _, isPD := factory.(*PDStreamBuilderFactory); isPD && tc.name == "forwarded" {
 						require.False(t, stream.hasNewLeader("https://leader"))
 						require.True(t, stream.hasNewLeader("http://new-leader"))
 					} else {
@@ -369,7 +369,7 @@ type testTSOStreamSuite struct {
 func (s *testTSOStreamSuite) SetupTest() {
 	s.re = require.New(s.T())
 	s.inner = newMockTSOStreamImpl(context.Background(), resultModeManual)
-	s.stream = newTSOStream(context.Background(), mockStreamURL, s.inner)
+	s.stream = newTSOStream(context.Background(), mockStreamURL, mockStreamURL, s.inner)
 }
 
 func (s *testTSOStreamSuite) TearDownTest() {
@@ -416,7 +416,7 @@ func TestTSOStreamMetricLabelsRemovedOnClose(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			inner := newMockTSOStreamImpl(ctx, resultModeManual)
-			stream := newTSOStream(ctx, mockStreamURL, inner)
+			stream := newTSOStream(ctx, mockStreamURL, mockStreamURL, inner)
 			t.Cleanup(func() {
 				cancel()
 				stream.WaitForClosed()
@@ -833,7 +833,7 @@ func BenchmarkTSOStreamSendRecv(b *testing.B) {
 	log.SetLevel(zapcore.FatalLevel)
 
 	streamInner := newMockTSOStreamImpl(context.Background(), resultModeGenerated)
-	stream := newTSOStream(context.Background(), mockStreamURL, streamInner)
+	stream := newTSOStream(context.Background(), mockStreamURL, mockStreamURL, streamInner)
 	defer func() {
 		streamInner.stop()
 		stream.WaitForClosed()

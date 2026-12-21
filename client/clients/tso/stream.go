@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,6 +42,7 @@ import (
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/pkg/utils/grpcutil"
+	"github.com/tikv/pd/client/pkg/utils/tlsutil"
 )
 
 // TSO Stream Builder Factory
@@ -77,7 +79,11 @@ type pdStreamBuilder struct {
 func (b *pdStreamBuilder) build(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) (*tsoStream, error) {
 	stream, err := buildStreamWithTimeout(ctx, cancel, timeout, b.client.Tso)
 	if err == nil {
-		return newTSOStream(ctx, b.serverURL, pdTSOStreamAdapter{stream}), nil
+		leaderURL := grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext)
+		if leaderURL == "" {
+			leaderURL = b.serverURL
+		}
+		return newTSOStream(ctx, b.serverURL, leaderURL, pdTSOStreamAdapter{stream}), nil
 	}
 	return nil, err
 }
@@ -92,7 +98,8 @@ func (b *msStreamBuilder) build(
 ) (*tsoStream, error) {
 	stream, err := buildStreamWithTimeout(ctx, cancel, timeout, b.client.Tso)
 	if err == nil {
-		return newTSOStream(ctx, b.serverURL, tsoTSOStreamAdapter{
+		// The TSO microservice handles requests locally, regardless of forwarding metadata.
+		return newTSOStream(ctx, b.serverURL, b.serverURL, tsoTSOStreamAdapter{
 			stream:   stream,
 			calleeID: grpcutil.GetCalleeID(b.serverURL),
 		}), nil
@@ -207,7 +214,7 @@ type batchedRequests struct {
 // type.
 type tsoStream struct {
 	serverURL string
-	// leaderURL is the logical target, which differs from serverURL when forwarding.
+	// leaderURL is the logical target, which differs from serverURL for PD forwarding.
 	leaderURL string
 	// The internal gRPC stream.
 	//   - `pdpb.PD_TsoClient` for a leader/follower in the PD cluster.
@@ -247,12 +254,8 @@ const (
 	maxPendingRequestsInTSOStream = 64
 )
 
-func newTSOStream(ctx context.Context, serverURL string, stream grpcTSOStreamAdapter) *tsoStream {
+func newTSOStream(ctx context.Context, serverURL, leaderURL string, stream grpcTSOStreamAdapter) *tsoStream {
 	streamID := fmt.Sprintf("%s-%d", serverURL, streamIDAlloc.Add(1))
-	leaderURL := grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext)
-	if leaderURL == "" {
-		leaderURL = serverURL
-	}
 	// To make error handling in `tsoDispatcher` work, the internal `cancel` and external `cancel` is better to be
 	// distinguished.
 	ctx, cancel := context.WithCancel(ctx)
@@ -279,7 +282,13 @@ func (s *tsoStream) getServerURL() string {
 
 func (s *tsoStream) hasNewLeader(leaderURL string) bool {
 	// Discovery and forwarding use URLs, while direct gRPC targets use host:port.
-	return leaderURL != "" && grpcutil.GetCalleeID(leaderURL) != grpcutil.GetCalleeID(s.leaderURL)
+	current, next := grpcutil.GetCalleeID(s.leaderURL), grpcutil.GetCalleeID(leaderURL)
+	if current == "" || next == "" {
+		// GetCalleeID does not recognize scheme-less hosts without a port.
+		current = strings.TrimRight(tlsutil.TrimHTTPPrefix(s.leaderURL), "/")
+		next = strings.TrimRight(tlsutil.TrimHTTPPrefix(leaderURL), "/")
+	}
+	return leaderURL != "" && !strings.EqualFold(current, next)
 }
 
 // processRequests starts an RPC to get a batch of timestamps without waiting for the result. When the result is ready,

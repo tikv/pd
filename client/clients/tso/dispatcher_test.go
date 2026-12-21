@@ -27,6 +27,7 @@ import (
 	"go.uber.org/goleak"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
@@ -35,6 +36,7 @@ import (
 	"github.com/tikv/pd/client/opt"
 	cctx "github.com/tikv/pd/client/pkg/connectionctx"
 	"github.com/tikv/pd/client/pkg/retry"
+	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 	sd "github.com/tikv/pd/client/servicediscovery"
 )
 
@@ -79,7 +81,7 @@ func (m *mockTSOServiceProvider) updateConnectionCtxs(ctx context.Context) bool 
 	cctx, cancel := context.WithCancel(ctx)
 	var stream *tsoStream
 	if m.createStream == nil {
-		stream = newTSOStream(cctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+		stream = newTSOStream(cctx, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
 	} else {
 		stream = m.createStream(ctx)
 	}
@@ -111,7 +113,7 @@ func (s *testTSODispatcherSuite) SetupTest() {
 	var streamCreatedOnce sync.Once
 	createStream := func(ctx context.Context) *tsoStream {
 		s.streamInner = newMockTSOStreamImpl(ctx, resultModeGenerateOnSignal)
-		s.stream = newTSOStream(ctx, mockStreamURL, s.streamInner)
+		s.stream = newTSOStream(ctx, mockStreamURL, mockStreamURL, s.streamInner)
 		created.Store(true)
 		streamCreatedOnce.Do(func() { close(streamCreated) })
 		return s.stream
@@ -193,7 +195,7 @@ func (s *testTSODispatcherSuite) TestEvictStreamWithBatchOnIt() {
 	defer oldCancel()
 	oldInner := newMockTSOStreamImpl(oldCtx, resultModeGenerateOnSignal)
 	defer oldInner.stop()
-	s.re.True(conCtxMgr.Store(oldCtx, oldCancel, mockStreamURL, newTSOStream(oldCtx, mockStreamURL, oldInner), true))
+	s.re.True(conCtxMgr.Store(oldCtx, oldCancel, mockStreamURL, newTSOStream(oldCtx, mockStreamURL, mockStreamURL, oldInner), true))
 	req := s.sendReq(context.Background())
 	s.reqMustNotReady(req)
 
@@ -204,7 +206,7 @@ func (s *testTSODispatcherSuite) TestEvictStreamWithBatchOnIt() {
 	// Keep the timestamps above those already returned by the stream created in SetupTest.
 	newInner.resGenPhysical += 10000
 	defer newInner.stop()
-	s.re.True(conCtxMgr.CleanAllAndStore(newCtx, newCancel, "new-url", newTSOStream(newCtx, "new-url", newInner)))
+	s.re.True(conCtxMgr.CleanAllAndStore(newCtx, newCancel, "new-url", newTSOStream(newCtx, "new-url", "new-url", newInner)))
 	s.re.Error(oldCtx.Err())
 	_, _, err := req.waitTimeout(time.Second)
 	s.re.True(errs.ErrClientTSOStreamClosed.Equal(err), "%v", err)
@@ -401,6 +403,10 @@ func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorDiscovery() {
 		{"https-leader", errs.NotLeaderErr, "old:2379", "old:2379", "https://old:2379", 0, 1, 0},
 		{"http-leader-trailing-slash", errs.NotLeaderErr, "old:2379", "old:2379", "http://old:2379/", 0, 1, 0},
 		{"https-primary-trailing-slash", errs.NotPrimaryErr, "old:2379", "old:2379", "https://old:2379/", 0, 1, 0},
+		{"case-only-primary", errs.NotPrimaryErr, "OLD:2379", "OLD:2379", "https://old:2379/", 0, 1, 0},
+		{"forwarded-case-only-leader", errs.NotLeaderErr, "follower:2379", "http://OLD:2379/", "https://old:2379", 0, 1, 0},
+		{"portless-leader", errs.NotLeaderErr, "old", "old", "https://old/", 0, 1, 0},
+		{"portless-new-leader", errs.NotLeaderErr, "old", "old", "new", 0, 0, 0},
 		{"new-leader", errs.NotLeaderErr, "old:2379", "old:2379", "http://new:2379", 0, 0, 0},
 		{"new-primary", errs.NotPrimaryErr, "old:2379", "old:2379", "http://new:2379", 0, 0, 0},
 		{"new-leader-trailing-slash", errs.NotLeaderErr, "old:2379", "old:2379", "http://new:2379/", 0, 0, 0},
@@ -424,6 +430,59 @@ func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorDiscovery() {
 	}
 }
 
+func TestTSOStreamLeaderDiscovery(t *testing.T) {
+	for _, factory := range []tsoStreamBuilderFactory{&PDStreamBuilderFactory{}, &MSStreamBuilderFactory{}} {
+		for _, tc := range []struct {
+			name, target, forwarded, serving string
+			pdChecked, msChecked             int32
+		}{
+			{"receiver-is-primary", "b:3379", "http://a:3379", "http://b:3379", 0, 1},
+			{"forwarded-primary", "b:3379", "http://a:3379", "http://a:3379", 1, 0},
+			{"replacement-primary", "b:3379", "http://a:3379", "http://c:3379", 0, 0},
+			{"direct-case-only", "TSO-1.Example:3379", "", "http://tso-1.example:3379", 1, 1},
+			{"forwarded-case-only", "b:3379", "http://TSO-1.Example:3379", "http://tso-1.example:3379", 1, 0},
+			{"direct-portless", "TSO-1.Example", "", "https://tso-1.example/", 1, 1},
+		} {
+			t.Run(fmt.Sprintf("%T/%s", factory, tc.name), func(t *testing.T) {
+				re := require.New(t)
+				conn, err := grpc.NewClient(tc.target, grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithStreamInterceptor(func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+						return &buildingTestStream{ctx: ctx}, nil
+					}))
+				re.NoError(err)
+				defer func() { re.NoError(conn.Close()) }()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.forwarded != "" {
+					ctx = grpcutil.BuildForwardContext(ctx, tc.forwarded)
+				}
+				stream, err := factory.makeBuilder(conn).build(ctx, cancel, time.Second)
+				re.NoError(err)
+				defer func() {
+					cancel()
+					stream.WaitForClosed()
+				}()
+				conCtxMgr := cctx.NewManager[*tsoStream]()
+				re.True(conCtxMgr.Store(ctx, cancel, tc.target, stream))
+				discovery := &countingServiceDiscovery{}
+				discovery.serving.Store(tc.serving)
+				td := newTSODispatcher(t.Context(), &mockTSOServiceProvider{
+					option: opt.NewOption(), conCtxMgr: conCtxMgr, svcDiscovery: discovery,
+				})
+				defer td.close()
+				bo := retry.InitialBackoffer(time.Millisecond, time.Millisecond, time.Millisecond)
+				re.True(td.handleProcessRequestError(t.Context(), bo, conCtxMgr, tc.target, stream, fmt.Errorf("%s", errs.NotLeaderErr)))
+				checked := tc.msChecked
+				if _, isPD := factory.(*PDStreamBuilderFactory); isPD {
+					checked = tc.pdChecked
+				}
+				re.Equal(checked, discovery.checkCount.Load(), "refresh must follow the endpoint that handles the request")
+				re.Zero(discovery.scheduleCount.Load())
+			})
+		}
+	}
+}
+
 func TestCanceledStreamDiscovery(t *testing.T) {
 	for _, tc := range []struct {
 		name, serving string
@@ -431,6 +490,7 @@ func TestCanceledStreamDiscovery(t *testing.T) {
 	}{
 		{"same-leader", "https://old", 1},
 		{"same-leader-trailing-slash", "https://old/", 1},
+		{"same-leader-case-only", "https://OLD/", 1},
 		{"new-leader", "http://new", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
