@@ -350,6 +350,9 @@ func (m *Manager) Init(ctx context.Context) error {
 }
 
 func (m *Manager) initControllerConfig(ctx context.Context) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	v, err := m.storage.LoadControllerConfig()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr

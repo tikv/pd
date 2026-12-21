@@ -183,6 +183,16 @@ func TestManagerMetadataWatcherLifecycle(t *testing.T) {
 		re.True(m.enableMetadataWatcher)
 	})
 
+	t.Run("skips_controller_config_load_when_context_is_canceled", func(t *testing.T) {
+		re := require.New(t)
+		m := prepareMetadataWatcherManager()
+		// Leave the embedded storage nil so any unexpected load fails the test.
+		m.storage = failingControllerConfigStorage{}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		re.ErrorIs(m.Init(ctx), context.Canceled)
+	})
+
 	t.Run("skips_controller_config_writeback_when_read_is_canceled", func(t *testing.T) {
 		re := require.New(t)
 		m := prepareMetadataWatcherManager()
