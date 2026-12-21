@@ -163,10 +163,44 @@ func TestFetchPendingRequestsFillsBatchBeforeToken(t *testing.T) {
 				tokenCh <- struct{}{}
 			}()
 
-			require.NoError(t, bc.FetchPendingRequests(t.Context(), requestCh, tokenCh, 0))
+			require.NoError(t, bc.FetchPendingRequests(t.Context(), requestCh, tokenCh, time.Hour))
 			require.Equal(t, testMaxBatchSize, bc.GetCollectedRequestCount())
 			require.Equal(t, tokenReadyAt, bc.GetExtraBatchingStartTime())
+			require.Equal(t, tokenReadyAt, time.Now(), "a full batch does not wait for the batching timer")
 			bc.FinishCollectedRequests(nil, nil)
+		}
+	})
+}
+
+func TestFetchPendingRequestsCancelsFullBatchBeforeToken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		requests := []*testRequest{{}, {}}
+		bc := NewController(len(requests), func(idx int, req *testRequest, err error) {
+			req.idx, req.err = idx, err
+		}, nil)
+		requestCh := make(chan *testRequest, len(requests))
+		for _, req := range requests {
+			requestCh <- req
+		}
+		tokenCh := make(chan struct{}, 1)
+		result := make(chan error, 1)
+		go func() {
+			result <- bc.FetchPendingRequests(ctx, requestCh, tokenCh, 0)
+		}()
+
+		synctest.Wait()
+		require.Equal(t, len(requests), bc.GetCollectedRequestCount())
+		require.Empty(t, result)
+
+		cancel()
+		require.ErrorIs(t, <-result, ctx.Err())
+		require.Zero(t, bc.GetCollectedRequestCount())
+		require.Empty(t, tokenCh)
+		for i, req := range requests {
+			require.Equal(t, i, req.idx)
+			require.ErrorIs(t, req.err, ctx.Err())
 		}
 	})
 }

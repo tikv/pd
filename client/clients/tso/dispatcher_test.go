@@ -20,8 +20,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/goleak"
@@ -33,6 +35,7 @@ import (
 
 	"github.com/tikv/pd/client/constants"
 	"github.com/tikv/pd/client/errs"
+	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/batch"
 	cctx "github.com/tikv/pd/client/pkg/connectionctx"
@@ -224,6 +227,64 @@ func (s *testTSODispatcherSuite) TestEvictStreamWithBatchOnIt() {
 
 func TestTSODispatcherTestSuite(t *testing.T) {
 	suite.Run(t, new(testTSODispatcherSuite))
+}
+
+func TestTSOBatchSendLatencyExcludesTokenWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		inner := newMockTSOStreamImpl(ctx, resultModeGenerateOnSignal)
+		stream := newTSOStream(ctx, mockStreamURL, inner)
+		defer func() {
+			cancel()
+			stream.WaitForClosed()
+		}()
+		td := &tsoDispatcher{
+			provider:        newMockTSOServiceProvider(opt.NewOption(), nil),
+			batchBufferPool: new(sync.Pool),
+			tokenCh:         make(chan struct{}, 1),
+		}
+		td.tokenCh <- struct{}{}
+		const batchSize = 2
+		collectBatch := func(size int) *batch.Controller[*Request] {
+			requestCh := make(chan *Request, size)
+			for range size {
+				requestCh <- &Request{requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1)}
+			}
+			bc := batch.NewController(batchSize, tsoRequestFinisher(0, 0, invalidStreamID), nil)
+			require.NoError(t, bc.FetchPendingRequests(ctx, requestCh, td.tokenCh, 0))
+			require.Equal(t, size, bc.GetCollectedRequestCount())
+			return bc
+		}
+		readHistogram := func() *dto.Histogram {
+			var metric dto.Metric
+			require.NoError(t, metrics.TSOBatchSendLatency.Write(&metric))
+			return metric.GetHistogram()
+		}
+
+		first := collectBatch(1)
+		require.NoError(t, td.processRequests(stream, first, make(chan struct{})))
+		require.Empty(t, td.tokenCh)
+		before := readHistogram()
+
+		// The first RPC holds the only token while the next batch fills.
+		const tokenWait = 50 * time.Millisecond
+		waitStartedAt := time.Now()
+		go func() {
+			time.Sleep(tokenWait)
+			inner.generateNext()
+		}()
+		full := collectBatch(batchSize)
+		require.Equal(t, tokenWait, time.Since(waitStartedAt))
+		done := make(chan struct{})
+		require.NoError(t, td.processRequests(stream, full, done))
+		after := readHistogram()
+		require.Equal(t, before.GetSampleCount()+1, after.GetSampleCount())
+		require.Equal(t, before.GetSampleSum(), after.GetSampleSum(),
+			"fake time does not advance between acquiring the token and sending")
+
+		inner.generateNext()
+		<-done
+	})
 }
 
 func TestTSOBatchSkipsCanceledRequests(t *testing.T) {

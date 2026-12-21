@@ -479,11 +479,14 @@ func (s *testTSOStreamSuite) testTSOStreamResponseCountMismatch() {
 	batchSizesBefore := sampleCount(metrics.TSOBatchSize)
 
 	result := s.mustProcessRequestWithResultCh(1)
+	time.Sleep(time.Millisecond) // Ensure a recorded RTT would produce a nonzero estimate.
 	s.inner.returnResult(10, 2, 2)
+	s.stream.WaitForClosed()
 	s.re.ErrorIs(s.getResult(result).err, errs.ErrTSOLength)
 	s.re.Equal(successesBefore, sampleCount(metrics.RequestDurationTSO))
 	s.re.Equal(failuresBefore+1, sampleCount(metrics.RequestFailedDurationTSO))
 	s.re.Equal(batchSizesBefore, sampleCount(metrics.TSOBatchSize))
+	s.re.Zero(s.stream.estimatedLatencyMicros.Load())
 }
 
 func (s *testTSOStreamSuite) testTSOStreamBrokenImpl(err error, pendingRequests int) {
