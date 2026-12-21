@@ -56,6 +56,7 @@ type publicationServiceDiscovery struct {
 	connections map[string]*grpc.ClientConn
 	leader      func() string
 	onGetConn   func(string)
+	backupURLs  []string
 }
 
 func (s *publicationServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
@@ -67,7 +68,12 @@ func (s *publicationServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.Cli
 
 func (s *publicationServiceDiscovery) GetServiceURLs() []string { return []string{s.leader()} }
 func (s *publicationServiceDiscovery) GetServingURL() string    { return s.leader() }
-func (*publicationServiceDiscovery) GetBackupURLs() []string    { return []string{"backup"} }
+func (s *publicationServiceDiscovery) GetBackupURLs() []string {
+	if s.backupURLs != nil {
+		return s.backupURLs
+	}
+	return []string{"backup"}
+}
 
 type publicationContext struct {
 	context.Context
@@ -94,7 +100,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 		case "stale-direct-success", "stale-reuse":
 			transitions = []string{"new-leader-without-stream"}
 		case "backup-selection":
-			transitions = []string{"during-backup-lookup", "before-backup-lookup"}
+			transitions = []string{"during-backup-lookup", "before-backup-lookup", "healthy-backup-after-promotion"}
 		}
 		for _, transition := range transitions {
 			t.Run(path+"/"+transition, func(t *testing.T) {
@@ -141,6 +147,10 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				release := sync.OnceFunc(func() { close(releaseBuild) })
 				var buildBlocked, failDirect atomic.Bool
 				backupSelection := path == "backup-selection"
+				healthyBackup := backupSelection && transition == "healthy-backup-after-promotion"
+				if healthyBackup {
+					discovery.backupURLs = []string{"new", "backup"}
+				}
 				forwarding := backupSelection || path == "forwarding" || path == "late-direct-failure" || path == "mixed-generation-failure" || path == "stale-direct-success" || path == "stale-reuse"
 				failDirect.Store(forwarding && path != "stale-direct-success")
 				withoutStream := transition == "same-url-without-stream" || transition == "new-leader-with-old-stream" || transition == "new-leader-without-stream" ||
@@ -156,8 +166,10 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 					return publicationStreamBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
 						if failDirect.Load() && (url == "old" || withoutStream && path != "mixed-generation-failure" && url == "new") {
 							directAttempts++
-							if backupSelection && transition == "before-backup-lookup" && directAttempts == constants.MaxRetryTimes {
-								re.NoError(cli.updateTSOLeaderURL("backup"))
+							if backupSelection && transition != "during-backup-lookup" && directAttempts == constants.MaxRetryTimes {
+								buildBlocked.Store(true)
+								blocked <- builtStream{ctx: ctx}
+								<-releaseBuild
 							}
 							if path == "mixed-generation-failure" && directAttempts == constants.MaxRetryTimes-1 {
 								re.NoError(cli.updateTSOLeaderURL("new"))
@@ -196,7 +208,14 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				cli.dispatcher.Store(&tsoDispatcher{})
 				discovery.leader = cli.getLeaderURL
 				re.NoError(cli.updateTSOLeaderURL("old"))
-				if path == "stale-reuse" || backupSelection {
+				promotedLeaderLookups := 0
+				if backupSelection && transition == "before-backup-lookup" {
+					discovery.onGetConn = func(url string) {
+						if url == "backup" {
+							promotedLeaderLookups++
+						}
+					}
+				} else if path == "stale-reuse" || backupSelection && !healthyBackup {
 					discovery.onGetConn = func(url string) {
 						if (path == "stale-reuse" && url == "old" || backupSelection && url == "backup") && buildBlocked.CompareAndSwap(false, true) {
 							blocked <- builtStream{ctx: ctx}
@@ -274,7 +293,11 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				}
 				failDirect.Store(withoutStream)
 				if backupSelection {
-					re.NoError(cli.updateTSOLeaderURL("backup"))
+					leaderURL := "backup"
+					if healthyBackup {
+						leaderURL = "new"
+					}
+					re.NoError(cli.updateTSOLeaderURL(leaderURL))
 				} else if transition != "unchanged-leader" {
 					re.NoError(cli.updateTSOLeaderURL("new"))
 				}
@@ -345,10 +368,17 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				if path != "stale-reuse" && !backupSelection {
 					re.ErrorIs(old.ctx.Err(), context.Canceled, "obsolete builds must release their streams")
 				}
-				if backupSelection {
+				if healthyBackup {
+					fallback := cli.conCtxMgr.GetConnectionCtx("backup")
+					re.NotNil(fallback, "a promoted leader in the backup list must not prevent using another follower")
+					re.NoError(fallback.Ctx.Err())
+					re.Equal("new", grpcutil.GetForwardedHost(fallback.Ctx, metadata.FromOutgoingContext))
+					re.Equal([]string{"new", "backup"}, discovery.backupURLs, "selection must not modify the discovery list")
+				} else if backupSelection {
 					cli.wg.Wait()
 					re.Zero(cli.conCtxMgr.Size(), "backup lookup crossing a leader change must not publish a stream")
 					if transition == "before-backup-lookup" {
+						re.Zero(promotedLeaderLookups, "exclude the promoted leader before dialing a backup")
 						re.Empty(streams, "a backup that is already leader must not build a forwarding stream")
 					} else {
 						re.Len(streams, 1)

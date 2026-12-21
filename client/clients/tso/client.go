@@ -269,8 +269,15 @@ func (c *Cli) updateStreamsForLeader(leaderSwitched <-chan struct{}, update func
 // backupClientConn gets a grpc client connection of the current reachable and healthy
 // backup service endpoints randomly. Backup service endpoints are followers in a
 // quorum-based cluster or secondaries in a primary/secondary configured cluster.
-func (c *Cli) backupClientConn() (*grpc.ClientConn, string) {
-	urls := c.svcDiscovery.GetBackupURLs()
+// Exclude the captured leader while discovery is still updating its backup list.
+func (c *Cli) backupClientConn(leaderURL string) (*grpc.ClientConn, string) {
+	backupURLs := c.svcDiscovery.GetBackupURLs()
+	urls := make([]string, 0, len(backupURLs))
+	for _, url := range backupURLs {
+		if url != leaderURL {
+			urls = append(urls, url)
+		}
+	}
 	if len(urls) < 1 {
 		return nil, ""
 	}
@@ -457,8 +464,8 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		if len(forwardedHost) == 0 {
 			return errors.Errorf("cannot find the tso leader")
 		}
-		backupClientConn, backupURL := c.backupClientConn()
-		if backupClientConn != nil && backupURL != forwardedHost {
+		backupClientConn, backupURL := c.backupClientConn(forwardedHost)
+		if backupClientConn != nil {
 			log.Info("[tso] fall back to use follower to forward tso stream", zap.String("follower-url", backupURL))
 
 			// create the follower stream
