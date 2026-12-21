@@ -211,6 +211,8 @@ type batchedRequests struct {
 // type.
 type tsoStream struct {
 	serverURL string
+	// leaderGeneration is set before publication and read under Cli.leaderSwitchedMu.
+	leaderGeneration <-chan struct{}
 	// The internal gRPC stream.
 	//   - `pdpb.PD_TsoClient` for a leader/follower in the PD cluster.
 	//   - `tsopb.TSO_TsoClient` for a primary/secondary in the TSO cluster.

@@ -372,15 +372,14 @@ func (c *Cli) updateConnectionCtxs(ctx context.Context) bool {
 // connection comes back to normal.
 func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 	var (
-		networkErrNum  uint64
-		err            error
-		stream         *tsoStream
-		url            string
-		cc             *grpc.ClientConn
-		leaderSwitched <-chan struct{}
+		retryableErrNum uint64
+		err             error
+		stream          *tsoStream
+		url             string
+		cc              *grpc.ClientConn
+		leaderSwitched  <-chan struct{}
 	)
 
-	previousConnection := c.conCtxMgr.RandomlyPick()
 	timer := time.NewTimer(constants.RetryInterval)
 	defer timer.Stop()
 	// Retry several times before falling back to the follower when the network problem happens
@@ -399,6 +398,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 				reused = true
 			}
 		}) {
+			retryableErrNum++
 			continue
 		}
 		if reused {
@@ -414,6 +414,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			if stream != nil && err == nil {
 				failpoint.InjectCall("pauseBeforeBackgroundStoreTSOLeaderStream")
 				stored := false
+				stream.leaderGeneration = leaderSwitched
 				current := c.updateStreamsForLeader(leaderSwitched, func() {
 					stored = c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream)
 				})
@@ -422,6 +423,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 					cancel()
 				}
 				if !current {
+					retryableErrNum++
 					continue
 				}
 				return nil
@@ -434,12 +436,12 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 				// But it conflicts with the retry mechanism since we use the error code to decide if it is caused by network error.
 				// And actually the `Canceled` error can be regarded as a kind of network error in some way.
 				if rpcErr, ok := status.FromError(err); ok && (errs.IsNetworkError(rpcErr.Code()) || rpcErr.Code() == codes.Canceled) {
-					networkErrNum++
+					retryableErrNum++
 				}
 			}
 			cancel()
 		} else {
-			networkErrNum++
+			retryableErrNum++
 		}
 		select {
 		case <-ctx.Done():
@@ -450,7 +452,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		}
 	}
 
-	if networkErrNum == constants.MaxRetryTimes {
+	if c.option.EnableForwarding && retryableErrNum == constants.MaxRetryTimes {
 		backupClientConn, backupURL := c.backupClientConn()
 		if backupClientConn != nil {
 			log.Info("[tso] fall back to use follower to forward tso stream", zap.String("follower-url", backupURL))
@@ -470,13 +472,17 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 				forwardedHostTrim := tlsutil.TrimHTTPPrefix(forwardedHost)
 				addr := tlsutil.TrimHTTPPrefix(backupURL)
 				stored := false
+				stream.leaderGeneration = leaderSwitched
 				c.updateStreamsForLeader(leaderSwitched, func() {
-					// Preserve routes published since this refresh began. A preexisting
-					// route to a previous leader may still need replacement.
+					// Preserve only a usable route published for the current generation.
 					currentConnection := c.conCtxMgr.RandomlyPick()
-					if currentConnection == nil || (currentConnection == previousConnection && c.conCtxMgr.Size() == 1) {
-						stored = c.conCtxMgr.CleanAllAndStore(cctx, cancel, backupURL, stream)
+					if currentConnection != nil && currentConnection.Stream.leaderGeneration == leaderSwitched &&
+						currentConnection.Ctx.Err() == nil && currentConnection.Stream.GetRecvError() == nil {
+						return
 					}
+					// An obsolete forwarded route can occupy the same backup URL.
+					c.conCtxMgr.GC(func(curURL string) bool { return curURL == backupURL })
+					stored = c.conCtxMgr.CleanAllAndStore(cctx, cancel, backupURL, stream)
 				})
 				if !stored {
 					cancel()
@@ -547,6 +553,7 @@ func (c *Cli) checkLeader(
 				if err == nil && stream != nil {
 					log.Info("[tso] recover the original tso stream since the network has become normal", zap.String("url", url))
 					stored := false
+					stream.leaderGeneration = leaderSwitched
 					c.updateStreamsForLeader(leaderSwitched, func() {
 						stored = c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream)
 					})
@@ -611,6 +618,7 @@ func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
 		stream, err := tsoStreamBuilder.build(cctx, cancel, c.option.Timeout)
 		if err == nil {
 			stored := false
+			stream.leaderGeneration = leaderSwitched
 			current := c.updateStreamsForLeader(leaderSwitched, func() {
 				stored = c.conCtxMgr.Store(cctx, cancel, addr, stream)
 			})

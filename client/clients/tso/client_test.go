@@ -57,9 +57,13 @@ type publicationServiceDiscovery struct {
 	sd.ServiceDiscovery
 	connections map[string]*grpc.ClientConn
 	leader      func() string
+	onGetConn   func(string)
 }
 
 func (s *publicationServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
+	if s.onGetConn != nil {
+		s.onGetConn(url)
+	}
 	return s.connections[url], nil
 }
 
@@ -68,7 +72,7 @@ func (s *publicationServiceDiscovery) GetServingURL() string    { return s.leade
 func (*publicationServiceDiscovery) GetBackupURLs() []string    { return []string{"backup"} }
 
 func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
-	for _, path := range []string{"direct", "forwarding", "late-direct-failure", "mixed-generation-failure", "recovery", "proxy"} {
+	for _, path := range []string{"direct", "forwarding", "late-direct-failure", "mixed-generation-failure", "stale-direct-success", "stale-reuse", "recovery", "proxy"} {
 		transitions := []string{"new-leader", "same-url-new-generation"}
 		switch path {
 		case "direct":
@@ -76,9 +80,11 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 		case "recovery":
 			transitions = append(transitions, "before-new-stream")
 		case "late-direct-failure":
-			transitions = append(transitions, "same-url-without-stream", "new-leader-with-old-stream", "unchanged-leader")
+			transitions = append(transitions, "same-url-without-stream", "new-leader-with-old-stream", "concurrent-old-direct", "concurrent-old-forward", "unchanged-leader")
 		case "mixed-generation-failure":
 			transitions = []string{"new-leader", "new-leader-without-stream"}
+		case "stale-direct-success", "stale-reuse":
+			transitions = []string{"new-leader-without-stream"}
 		}
 		for _, transition := range transitions {
 			t.Run(path+"/"+transition, func(t *testing.T) {
@@ -124,8 +130,10 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				releaseBuild := make(chan struct{})
 				release := sync.OnceFunc(func() { close(releaseBuild) })
 				var buildBlocked, failDirect atomic.Bool
-				forwarding := path == "forwarding" || path == "late-direct-failure" || path == "mixed-generation-failure"
-				failDirect.Store(forwarding)
+				forwarding := path == "forwarding" || path == "late-direct-failure" || path == "mixed-generation-failure" || path == "stale-direct-success" || path == "stale-reuse"
+				failDirect.Store(forwarding && path != "stale-direct-success")
+				withoutStream := transition == "same-url-without-stream" || transition == "new-leader-with-old-stream" || transition == "new-leader-without-stream" ||
+					transition == "concurrent-old-direct" || transition == "concurrent-old-forward"
 				directAttempts := 0
 				blockedURL := "old"
 				if path == "forwarding" {
@@ -135,7 +143,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				factory := publicationStreamBuilderFactory(func(cc *grpc.ClientConn) tsoStreamBuilder {
 					url := endpoints[cc]
 					return publicationStreamBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
-						if failDirect.Load() && (url == "old" || transition == "new-leader-with-old-stream" && url == "new") {
+						if failDirect.Load() && (url == "old" || withoutStream && path != "mixed-generation-failure" && url == "new") {
 							directAttempts++
 							if path == "mixed-generation-failure" && directAttempts == constants.MaxRetryTimes-1 {
 								re.NoError(cli.updateTSOLeaderURL("new"))
@@ -174,6 +182,14 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				cli.dispatcher.Store(&tsoDispatcher{})
 				discovery.leader = cli.getLeaderURL
 				re.NoError(cli.updateTSOLeaderURL("old"))
+				if path == "stale-reuse" {
+					discovery.onGetConn = func(url string) {
+						if url == "old" && buildBlocked.CompareAndSwap(false, true) {
+							blocked <- builtStream{ctx: ctx}
+							<-releaseBuild
+						}
+					}
+				}
 				if transition == "new-leader-with-old-stream" {
 					staleCtx, staleCancel := context.WithCancel(ctx)
 					stale := newTSOStream(staleCtx, "previous", newMockTSOStreamImpl(staleCtx, resultModeGenerated))
@@ -225,7 +241,23 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("old stream build did not reach the publication barrier")
 				}
-				withoutStream := transition == "same-url-without-stream" || transition == "new-leader-with-old-stream" || transition == "new-leader-without-stream"
+				var concurrentOldCtx context.Context
+				if transition == "concurrent-old-direct" || transition == "concurrent-old-forward" {
+					oldCtx, oldCancel := context.WithCancel(ctx)
+					oldURL := "old"
+					if transition == "concurrent-old-forward" {
+						oldURL = "backup"
+						oldCtx = grpcutil.BuildForwardContext(oldCtx, "old")
+					}
+					concurrentOld := newTSOStream(oldCtx, oldURL, newMockTSOStreamImpl(oldCtx, resultModeGenerated))
+					concurrentOldCtx = oldCtx
+					re.True(cli.updateStreamsForLeader(leaderSwitched, func() {
+						re.True(cli.conCtxMgr.CleanAllAndStore(oldCtx, oldCancel, oldURL, concurrentOld))
+					}))
+					streamsMu.Lock()
+					streams = append(streams, builtStream{ctx: oldCtx, stream: concurrentOld})
+					streamsMu.Unlock()
+				}
 				failDirect.Store(withoutStream)
 				if transition != "unchanged-leader" {
 					re.NoError(cli.updateTSOLeaderURL("new"))
@@ -239,8 +271,12 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 					re.NotNil(fresh)
 					re.NoError(fresh.Ctx.Err())
 				}
+				staleFresh := path == "late-direct-failure" && transition == "same-url-new-generation"
 				if transition == "same-url-new-generation" || transition == "same-url-without-stream" {
 					re.NoError(cli.updateTSOLeaderURL("old"))
+				}
+				if staleFresh {
+					failDirect.Store(true)
 				}
 				release()
 				select {
@@ -264,12 +300,20 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 						t.Fatal("forwarded request did not finish after recovery")
 					}
 				}
-				re.ErrorIs(old.ctx.Err(), context.Canceled, "obsolete builds must release their streams")
-				if withoutStream {
+				if path != "stale-reuse" {
+					re.ErrorIs(old.ctx.Err(), context.Canceled, "obsolete builds must release their streams")
+				}
+				if withoutStream || staleFresh {
+					if staleFresh {
+						re.ErrorIs(fresh.Ctx.Err(), context.Canceled, "the intermediate leader route cannot serve the current leader")
+					}
 					fallback := cli.conCtxMgr.GetConnectionCtx("backup")
 					re.NotNil(fallback, "a leader transition without a replacement must retain forwarding availability")
 					re.NoError(fallback.Ctx.Err())
 					re.Equal(cli.getLeaderURL(), grpcutil.GetForwardedHost(fallback.Ctx, metadata.FromOutgoingContext))
+					if concurrentOldCtx != nil {
+						re.ErrorIs(concurrentOldCtx.Err(), context.Canceled)
+					}
 				} else if transition == "new-leader" || transition == "unchanged-leader" || path == "late-direct-failure" {
 					re.Same(fresh, cli.conCtxMgr.GetConnectionCtx(freshURL))
 					re.NoError(fresh.Ctx.Err(), "old recovery must preserve the usable route")
