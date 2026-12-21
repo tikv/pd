@@ -143,11 +143,50 @@ func (suite *dashboardTestSuite) TestDashboardLogSearchDisabled() {
 		return err == nil && !info.EnableLogSearch
 	})
 
-	// Every Log Search API is blocked with 403, including the
-	// unauthenticated download endpoint.
-	suite.checkRespCode(re, fmt.Sprintf("%s/dashboard/api/logs/download", dashboardAddr), http.StatusForbidden)
-	suite.checkRespCode(re, fmt.Sprintf("%s/dashboard/api/logs/download/acquire_token", dashboardAddr), http.StatusForbidden)
-	suite.checkRespCode(re, fmt.Sprintf("%s/dashboard/api/logs/taskgroups", dashboardAddr), http.StatusForbidden)
+	// Every Log Search API is blocked with 403 and api.log_search_disabled,
+	// including the unauthenticated download endpoint.
+	suite.checkLogSearchDisabled(re, http.MethodGet, fmt.Sprintf("%s/dashboard/api/logs/download", dashboardAddr), "")
+	suite.checkLogSearchDisabled(re, http.MethodGet, fmt.Sprintf("%s/dashboard/api/logs/download/acquire_token", dashboardAddr), "")
+	suite.checkLogSearchDisabled(re, http.MethodGet, fmt.Sprintf("%s/dashboard/api/logs/taskgroups", dashboardAddr), "")
+	suite.checkLogSearchDisabled(re, http.MethodPut, fmt.Sprintf("%s/dashboard/api/logs/taskgroup", dashboardAddr), "{}")
+}
+
+func (suite *dashboardTestSuite) checkLogSearchDisabled(re *require.Assertions, method, url, body string) {
+	var respCode int
+	var errCode string
+	testutil.Eventually(re, func() bool {
+		var reqBody io.Reader
+		if body != "" {
+			reqBody = bytes.NewBufferString(body)
+		}
+		req, err := http.NewRequestWithContext(suite.ctx, method, url, reqBody)
+		if err != nil {
+			return false
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := suite.httpClient.Do(req)
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return false
+		}
+		respCode = resp.StatusCode
+		var errResp struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(raw, &errResp) != nil {
+			return false
+		}
+		errCode = errResp.Code
+		return respCode == http.StatusForbidden && errCode == "api.log_search_disabled"
+	}, testutil.WithTickInterval(50*time.Millisecond))
+	re.Equal(http.StatusForbidden, respCode)
+	re.Equal("api.log_search_disabled", errCode)
 }
 
 func (suite *dashboardTestSuite) checkRespCode(re *require.Assertions, url string, code int) {
