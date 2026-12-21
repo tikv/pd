@@ -163,12 +163,26 @@ type tsoServiceDiscovery struct {
 
 	// Client option.
 	option *opt.Option
+	// initRetryTimes can differ from ongoing membership retries when the caller
+	// already owns a recovery loop.
+	initRetryTimes int
 }
 
 // NewTSOServiceDiscovery returns a new client-side service discovery for the independent TSO service.
 func NewTSOServiceDiscovery(
 	ctx context.Context, metacli metastorage.Client, serviceDiscovery ServiceDiscovery,
 	keyspaceID uint32, keyspaceMeta *keyspacepb.KeyspaceMeta, tlsCfg *tls.Config, option *opt.Option,
+) ServiceDiscovery {
+	return NewTSOServiceDiscoveryWithInitRetry(ctx, metacli, serviceDiscovery,
+		keyspaceID, keyspaceMeta, tlsCfg, option, option.MaxRetryTimes)
+}
+
+// NewTSOServiceDiscoveryWithInitRetry creates TSO discovery with a separate
+// initialization retry budget. One attempt returns immediately on failure.
+func NewTSOServiceDiscoveryWithInitRetry(
+	ctx context.Context, metacli metastorage.Client, serviceDiscovery ServiceDiscovery,
+	keyspaceID uint32, keyspaceMeta *keyspacepb.KeyspaceMeta, tlsCfg *tls.Config, option *opt.Option,
+	initRetryTimes int,
 ) ServiceDiscovery {
 	ctx, cancel := context.WithCancel(ctx)
 	c := &tsoServiceDiscovery{
@@ -180,6 +194,7 @@ func NewTSOServiceDiscovery(
 		keyspaceMeta:      keyspaceMeta,
 		tlsCfg:            tlsCfg,
 		option:            option,
+		initRetryTimes:    initRetryTimes,
 		checkMembershipCh: make(chan struct{}, 1),
 	}
 	c.keyspaceID.Store(keyspaceID)
@@ -206,9 +221,15 @@ func NewTSOServiceDiscovery(
 // Init initialize the concrete client underlying
 func (c *tsoServiceDiscovery) Init() error {
 	log.Info("initializing tso service discovery",
-		zap.Int("max-retry-times", c.option.MaxRetryTimes),
+		zap.Int("max-retry-times", c.initRetryTimes),
 		zap.Duration("retry-interval", initRetryInterval))
-	if err := retry.Retry(c.ctx, c.option.MaxRetryTimes, initRetryInterval, c.updateMember); err != nil {
+	var err error
+	if c.initRetryTimes == 1 {
+		err = c.updateMember()
+	} else {
+		err = retry.Retry(c.ctx, c.initRetryTimes, initRetryInterval, c.updateMember)
+	}
+	if err != nil {
 		log.Error("failed to update member. initialization failed.", zap.Error(err))
 		c.cancel()
 		return err
