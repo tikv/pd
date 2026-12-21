@@ -28,8 +28,12 @@ import (
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/kvproto/pkg/tsopb"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/client/constants"
@@ -754,10 +758,11 @@ func TestTSOStreamLeaderDiscovery(t *testing.T) {
 			pdChecked, msChecked             int32
 		}{
 			{"receiver-is-primary", "b:3379", "http://a:3379", "http://b:3379", 0, 1},
-			{"forwarded-primary", "b:3379", "http://a:3379", "http://a:3379", 1, 0},
+			{"forwarded-primary", "b:3379", "http://a:3379", "http://a:3379", 1, 1},
 			{"replacement-primary", "b:3379", "http://a:3379", "http://c:3379", 0, 0},
 			{"direct-case-only", "TSO-1.Example:3379", "", "http://tso-1.example:3379", 1, 1},
-			{"forwarded-case-only", "b:3379", "http://TSO-1.Example:3379", "http://tso-1.example:3379", 1, 0},
+			{"forwarded-case-only", "b:3379", "http://TSO-1.Example:3379", "http://tso-1.example:3379", 1, 1},
+			{"forwarded-trailing-slash", "b:3379", "http://a:3379/", "https://a:3379", 1, 1},
 			{"direct-portless", "TSO-1.Example", "", "https://tso-1.example/", 1, 1},
 		} {
 			t.Run(fmt.Sprintf("%T/%s", factory, tc.name), func(t *testing.T) {
@@ -793,31 +798,173 @@ func TestTSOStreamLeaderDiscovery(t *testing.T) {
 				if _, isPD := factory.(*PDStreamBuilderFactory); isPD {
 					checked = tc.pdChecked
 				}
-				re.Equal(checked, discovery.checkCount.Load(), "refresh must follow the endpoint that handles the request")
+				re.Equal(checked, discovery.checkCount.Load(), "refresh must cover both the receiving endpoint and the cached primary")
 				re.Zero(discovery.scheduleCount.Load())
 			})
 		}
 	}
 }
 
+type proxyServiceDiscovery struct {
+	*countingServiceDiscovery
+	connections map[string]*grpc.ClientConn
+}
+
+func (d *proxyServiceDiscovery) GetServiceURLs() []string {
+	if d.GetServingURL() == "http://c:3379" {
+		return []string{"http://c:3379"}
+	}
+	return []string{"http://a:3379", "http://b:3379"}
+}
+
+func (d *proxyServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
+	if conn := d.connections[url]; conn != nil {
+		return conn, nil
+	}
+	return nil, errors.New("old primary is unavailable")
+}
+
+func (d *proxyServiceDiscovery) CheckMemberChanged() error {
+	d.checkCount.Add(1)
+	d.serving.Store("http://c:3379")
+	return nil
+}
+
+type proxyTestStream struct {
+	*buildingTestStream
+	sent     chan struct{}
+	primary  bool
+	requests *atomic.Int32
+}
+
+func (s *proxyTestStream) SendMsg(any) error {
+	s.requests.Add(1)
+	select {
+	case s.sent <- struct{}{}:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+}
+
+func (s *proxyTestStream) RecvMsg(msg any) error {
+	select {
+	case <-s.sent:
+		if !s.primary {
+			return errors.New(errs.NotLeaderErr)
+		}
+		*msg.(*tsopb.TsoResponse) = tsopb.TsoResponse{
+			Timestamp: &pdpb.Timestamp{Physical: 1, Logical: 1},
+			Count:     1,
+		}
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+}
+
+func TestProxyStreamMembershipRefresh(t *testing.T) {
+	re := require.New(t)
+	discovery := &proxyServiceDiscovery{
+		countingServiceDiscovery: &countingServiceDiscovery{},
+		connections:              make(map[string]*grpc.ClientConn),
+	}
+	discovery.serving.Store("http://a:3379")
+	var secondaryRequests, primaryRequests atomic.Int32
+	for _, endpoint := range []struct {
+		target   string
+		primary  bool
+		requests *atomic.Int32
+	}{
+		{"b:3379", false, &secondaryRequests},
+		{"c:3379", true, &primaryRequests},
+	} {
+		conn, err := grpc.NewClient(endpoint.target,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(func(_ context.Context, _ string, _ any, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+				reply.(*healthpb.HealthCheckResponse).Status = healthpb.HealthCheckResponse_SERVING
+				return nil
+			}),
+			grpc.WithStreamInterceptor(func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+				return &proxyTestStream{
+					buildingTestStream: &buildingTestStream{ctx: ctx},
+					sent:               make(chan struct{}, 1),
+					primary:            endpoint.primary,
+					requests:           endpoint.requests,
+				}, nil
+			}))
+		re.NoError(err)
+		t.Cleanup(func() { re.NoError(conn.Close()) })
+		discovery.connections["http://"+endpoint.target] = conn
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	option := opt.NewOption()
+	option.Timeout = time.Second
+	option.SetEnableTSOFollowerProxy(true)
+	cli := NewClient(ctx, option, discovery, &MSStreamBuilderFactory{})
+	defer cli.cancel()
+	cli.leaderURL.Store(discovery.GetServingURL())
+	// Only B can be connected from the old member list. C is discovered by the error handler.
+	re.True(cli.updateConnectionCtxs(ctx))
+	connection := cli.conCtxMgr.GetConnectionCtx("http://b:3379")
+	re.NotNil(connection)
+	defer cli.conCtxMgr.ReleaseAll()
+	td := newTSODispatcher(ctx, cli)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go td.handleDispatcher(&wg)
+	defer func() {
+		td.close()
+		wg.Wait()
+	}()
+	request := func() error {
+		req := &Request{requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1)}
+		td.push(req)
+		select {
+		case err := <-req.done:
+			return err
+		case <-time.After(2 * time.Second):
+			t.Fatal("request did not complete")
+			return nil
+		}
+	}
+	re.True(errs.IsLeaderChange(request()), "the secondary must reject the first request")
+	connection.Stream.WaitForClosed()
+	re.NoError(request(), "the next request must discover and use the replacement primary")
+	re.Equal(int32(1), discovery.checkCount.Load(), "an unchanged cached primary requires a membership refresh")
+	re.Zero(discovery.scheduleCount.Load())
+	re.Equal(int32(1), secondaryRequests.Load())
+	re.Equal(int32(1), primaryRequests.Load())
+}
+
 func TestCanceledStreamDiscovery(t *testing.T) {
 	for _, tc := range []struct {
-		name, serving string
-		scheduled     int32
+		name, streamLeader, forwarded, serving string
+		scheduled                              int32
 	}{
-		{"same-leader", "https://old", 1},
-		{"same-leader-trailing-slash", "https://old/", 1},
-		{"same-leader-case-only", "https://OLD/", 1},
-		{"new-leader", "http://new", 0},
+		{"same-leader", "http://old", "", "https://old", 1},
+		{"same-leader-trailing-slash", "http://old", "", "https://old/", 1},
+		{"same-leader-case-only", "http://old", "", "https://OLD/", 1},
+		{"new-leader", "http://old", "", "http://new", 0},
+		{"secondary-same-primary", "http://secondary", "http://old", "http://old", 1},
+		{"secondary-case-only-primary", "http://secondary", "http://old", "https://OLD/", 1},
+		{"secondary-is-primary", "http://secondary", "http://old", "http://secondary", 1},
+		{"secondary-new-primary", "http://secondary", "http://old", "http://new", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			streamCtx, cancelStream := context.WithCancel(ctx)
+			if tc.forwarded != "" {
+				streamCtx = grpcutil.BuildForwardContext(streamCtx, tc.forwarded)
+			}
 			cancelStream()
+			stream := newTSOStream(streamCtx, "http://follower", tc.streamLeader, newMockTSOStreamImpl(streamCtx, resultModeGenerated))
+			defer stream.WaitForClosed()
 			conCtxMgr := cctx.NewManager[*tsoStream]()
-			re.True(conCtxMgr.Store(streamCtx, cancelStream, "http://follower", &tsoStream{leaderURL: "http://old"}))
+			re.True(conCtxMgr.Store(streamCtx, cancelStream, "http://follower", stream))
 			discovery := &countingServiceDiscovery{}
 			discovery.serving.Store(tc.serving)
 			// Mock reconnection does not schedule discovery, so only the canceled-stream branch can refresh it.

@@ -216,6 +216,9 @@ type tsoStream struct {
 	serverURL string
 	// leaderURL is the logical target, which differs from serverURL for PD forwarding.
 	leaderURL string
+	// forwardedHost records the primary known when a proxy stream was built.
+	// A microservice stream handles requests locally, so its receiver can differ.
+	forwardedHost string
 	// The internal gRPC stream.
 	//   - `pdpb.PD_TsoClient` for a leader/follower in the PD cluster.
 	//   - `tsopb.TSO_TsoClient` for a primary/secondary in the TSO cluster.
@@ -259,10 +262,11 @@ func newTSOStream(ctx context.Context, serverURL, leaderURL string, stream grpcT
 	// distinguished.
 	ctx, cancel := context.WithCancel(ctx)
 	s := &tsoStream{
-		serverURL: serverURL,
-		leaderURL: leaderURL,
-		stream:    stream,
-		streamID:  streamID,
+		serverURL:     serverURL,
+		leaderURL:     leaderURL,
+		forwardedHost: grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext),
+		stream:        stream,
+		streamID:      streamID,
 
 		pendingRequests: make(chan batchedRequests, maxPendingRequestsInTSOStream),
 
@@ -280,14 +284,20 @@ func (s *tsoStream) getServerURL() string {
 }
 
 func (s *tsoStream) hasNewLeader(leaderURL string) bool {
+	// A secondary's receiver can differ from the cached primary without a discovery update.
+	return leaderURL != "" && !sameTSOEndpoint(s.leaderURL, leaderURL) &&
+		(s.forwardedHost == "" || !sameTSOEndpoint(s.forwardedHost, leaderURL))
+}
+
+func sameTSOEndpoint(left, right string) bool {
 	// Discovery and forwarding use URLs, while direct gRPC targets use host:port.
-	current, next := grpcutil.GetCalleeID(s.leaderURL), grpcutil.GetCalleeID(leaderURL)
+	current, next := grpcutil.GetCalleeID(left), grpcutil.GetCalleeID(right)
 	if current == "" || next == "" {
 		// GetCalleeID does not recognize scheme-less hosts without a port.
-		current = strings.TrimRight(tlsutil.TrimHTTPPrefix(s.leaderURL), "/")
-		next = strings.TrimRight(tlsutil.TrimHTTPPrefix(leaderURL), "/")
+		current = strings.TrimRight(tlsutil.TrimHTTPPrefix(left), "/")
+		next = strings.TrimRight(tlsutil.TrimHTTPPrefix(right), "/")
 	}
-	return leaderURL != "" && !strings.EqualFold(current, next)
+	return strings.EqualFold(current, next)
 }
 
 // processRequests starts an RPC to get a batch of timestamps without waiting for the result. When the result is ready,
