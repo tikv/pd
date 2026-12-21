@@ -176,6 +176,20 @@ func (conf *evictLeaderSchedulerConfig) pauseLeaderTransfer(cluster sche.Schedul
 	return res
 }
 
+// pruneRemovedStores runs on a fresh config before registering a restored scheduler.
+func (conf *evictLeaderSchedulerConfig) pruneRemovedStores(removed func(uint64) (bool, error)) error {
+	for id := range conf.StoreIDWithRanges {
+		gone, err := removed(id)
+		if err != nil {
+			return err
+		}
+		if gone {
+			delete(conf.StoreIDWithRanges, id)
+		}
+	}
+	return nil
+}
+
 func (conf *evictLeaderSchedulerConfig) resumeLeaderTransfer(cluster sche.SchedulerCluster) {
 	conf.RLock()
 	defer conf.RUnlock()

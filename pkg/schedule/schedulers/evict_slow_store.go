@@ -643,40 +643,74 @@ func (s *evictSlowStoreScheduler) ReloadConfig() error {
 // surviving set is persisted before anything is marked. Otherwise one stale id would fail
 // SlowStoreEvicted, abort Controller.AddScheduler, and keep the scheduler from ever reaching
 // reconcileDiskSlowStoreGroup, which is what drops such ids at runtime.
-//
-// It is best effort and does not roll back: every mark is attempted and the errors are
-// returned together. When PrepareConfig fails, Controller.AddScheduler and
-// AddSchedulerHandler call CleanConfig, which undoes every mark for the configured set.
-// A mark only fails when the store is not found, and undoing a missing store is a no-op,
-// so that one CleanConfig keeps the slow-evicted and pause counters balanced. Rolling back
-// here as well would undo the successful marks twice.
 func (s *evictSlowStoreScheduler) PrepareConfig(cluster sche.SchedulerCluster) error {
-	var errs []error
 	var gone []uint64
 	for _, storeID := range s.conf.evictedStores() {
 		if store := cluster.GetStore(storeID); store == nil || store.IsRemoved() {
 			gone = append(gone, storeID)
 		}
 	}
-	if len(gone) > 0 {
-		// If this persist fails, the ids stay in the set; marking them below is then a no-op
-		// failure for a missing store, or a mark CleanConfig undoes for a removed one.
-		removed, err := s.conf.removeEvictedAndPersist(gone)
+	removed, err := s.conf.removeEvictedAndPersist(gone)
+	for _, id := range removed {
+		deletePrunedSlowStoreMetric(id)
+	}
+	for _, id := range s.conf.getPausedNetworkSlowStores() {
+		s.conf.networkSlowStoreRecoverStartAts[id] = nil
+	}
+	return errors.Join(err, s.prepareStoreMarks(cluster, s.conf.evictedStores()))
+}
+
+// prepareForAdd stages pruning in memory so the controller's final config save
+// commits it together with the rest of the scheduler config.
+func (s *evictSlowStoreScheduler) prepareForAdd(p *schedulerPreparation, removed func(uint64) (bool, error)) error {
+	disk := s.conf.evictedStores()
+	kept := make([]uint64, 0, len(disk))
+	var gone []uint64
+	for _, id := range disk {
+		drop, err := removed(id)
 		if err != nil {
-			errs = append(errs, err)
+			return err
 		}
-		for _, storeID := range removed {
-			log.Info("evicted slow store is no longer in the cluster, dropping it", zap.Uint64("store-id", storeID))
-			evictedSlowStoreStatusGauge.DeleteLabelValues(strconv.FormatUint(storeID, 10), string(diskSlowStore))
+		if drop {
+			gone = append(gone, id)
+		} else {
+			kept = append(kept, id)
 		}
 	}
-	for _, storeID := range s.conf.evictedStores() {
+	if err := s.prepareStoreMarks(p, kept); err != nil {
+		return err
+	}
+	if len(gone) > 0 {
+		oldPrimary, oldGroup := s.conf.EvictedStores, s.conf.EvictedGroupStores
+		s.conf.setEvictedStoresLocked(kept)
+		p.undo = append(p.undo, func() {
+			s.conf.EvictedStores, s.conf.EvictedGroupStores = oldPrimary, oldGroup
+		})
+	}
+	p.commit = func() {
+		for _, id := range gone {
+			deletePrunedSlowStoreMetric(id)
+		}
+		for _, id := range s.conf.getPausedNetworkSlowStores() {
+			s.conf.networkSlowStoreRecoverStartAts[id] = nil
+		}
+	}
+	return nil
+}
+
+func deletePrunedSlowStoreMetric(id uint64) {
+	log.Info("evicted slow store is no longer in the cluster, dropping it", zap.Uint64("store-id", id))
+	evictedSlowStoreStatusGauge.DeleteLabelValues(strconv.FormatUint(id, 10), string(diskSlowStore))
+}
+
+func (s *evictSlowStoreScheduler) prepareStoreMarks(cluster sche.SchedulerCluster, disk []uint64) error {
+	var errs []error
+	for _, storeID := range disk {
 		if err := cluster.SlowStoreEvicted(storeID); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	for _, storeID := range s.conf.getPausedNetworkSlowStores() {
-		s.conf.networkSlowStoreRecoverStartAts[storeID] = nil
 		if err := cluster.PauseLeaderTransfer(storeID, constant.In); err != nil {
 			errs = append(errs, err)
 		}

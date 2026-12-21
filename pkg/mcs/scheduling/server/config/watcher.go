@@ -20,7 +20,6 @@ import (
 	"errors"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/coreos/go-semver/semver"
@@ -68,9 +67,10 @@ type Watcher struct {
 	// to make sure the coordinator could access them correctly.
 	// It is a memory storage.
 	storage storage.Storage
-	// schedulersController is used to trigger the scheduler's config reloading.
-	// Store as `*schedulers.Controller`.
-	schedulersController atomic.Value
+	// Protects the handoff from writing initial config directly to storage
+	// to applying watch updates through the scheduler controller.
+	schedulerConfigMu    sync.Mutex
+	schedulersController *schedulers.Controller
 }
 
 type persistedConfig struct {
@@ -141,15 +141,21 @@ func NewWatcher(
 
 // SetSchedulersController sets the schedulers controller.
 func (cw *Watcher) SetSchedulersController(sc *schedulers.Controller) {
-	cw.schedulersController.Store(sc)
+	cw.schedulerConfigMu.Lock()
+	defer cw.schedulerConfigMu.Unlock()
+	cw.schedulersController = sc
 }
 
-func (cw *Watcher) getSchedulersController() *schedulers.Controller {
-	sc := cw.schedulersController.Load()
-	if sc == nil {
-		return nil
+func (cw *Watcher) setSchedulerConfig(name string, data []byte) (*schedulers.Controller, error) {
+	cw.schedulerConfigMu.Lock()
+	defer cw.schedulerConfigMu.Unlock()
+	if c := cw.schedulersController; c != nil {
+		return c, c.SetWatchedSchedulerConfig(name, data)
 	}
-	return sc.(*schedulers.Controller)
+	if data == nil {
+		return nil, cw.storage.RemoveSchedulerConfig(name)
+	}
+	return nil, cw.storage.SaveSchedulerConfig(name, data)
 }
 
 func (cw *Watcher) initializeConfigWatcher() error {
@@ -246,7 +252,11 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 		name := strings.TrimPrefix(key, cw.schedulerConfigPathPrefix)
 		log.Info("update scheduler config", zap.String("name", name),
 			zap.String("value", string(kv.Value)))
-		err := cw.storage.SaveSchedulerConfig(name, kv.Value)
+		data := kv.Value
+		if data == nil {
+			data = []byte{} // A PUT with an empty value is still a PUT.
+		}
+		controller, err := cw.setSchedulerConfig(name, data)
 		if err != nil {
 			log.Warn("failed to save scheduler config",
 				zap.String("event-kv-key", key),
@@ -255,8 +265,8 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 			return err
 		}
 		// Ensure the scheduler config could be updated as soon as possible.
-		if sc := cw.getSchedulersController(); sc != nil {
-			err1 := sc.ReloadSchedulerConfig(name)
+		if controller != nil {
+			err1 := controller.ReloadSchedulerConfig(name)
 			if errors.Is(err1, errs.ErrSchedulerNotFound) {
 				// Mostly it is caused by the coordinator doesn't start running.
 				// But to prevent the scheduler is truly not found, we still add a debug log here.
@@ -272,9 +282,9 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 	deleteFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
 		log.Info("remove scheduler config", zap.String("key", key))
-		return cw.storage.RemoveSchedulerConfig(
-			strings.TrimPrefix(key, cw.schedulerConfigPathPrefix),
-		)
+		name := strings.TrimPrefix(key, cw.schedulerConfigPathPrefix)
+		_, err := cw.setSchedulerConfig(name, nil)
+		return err
 	}
 	cw.schedulerConfigWatcher = etcdutil.NewLoopWatcher(
 		cw.ctx, &cw.wg,

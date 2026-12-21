@@ -16,14 +16,12 @@ package schedule
 
 import (
 	"context"
-	"slices"
 	"strconv"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 
@@ -273,11 +271,10 @@ func (c *Coordinator) runAffinityBalancer() {
 func (c *Coordinator) InitSchedulers(needRun bool) {
 	var (
 		scheduleNames []string
-		configs       []string
 		err           error
 	)
 	for i := range maxLoadConfigRetries {
-		scheduleNames, configs, err = c.cluster.GetStorage().LoadAllSchedulerConfigs()
+		scheduleNames, _, err = c.cluster.GetStorage().LoadAllSchedulerConfigs()
 		select {
 		case <-c.ctx.Done():
 			log.Info("init schedulers has been stopped")
@@ -292,119 +289,50 @@ func (c *Coordinator) InitSchedulers(needRun bool) {
 	if err != nil {
 		log.Fatal("cannot load schedulers' config", errs.ZapError(err))
 	}
-	// Schedulers that are not run are only registered as handlers, so they
-	// must remove themselves the same way.
-	removeSchedulerCb := c.schedulers.RemoveScheduler
-	if !needRun {
-		removeSchedulerCb = c.schedulers.RemoveSchedulerHandler
+	configNames := make(map[string]struct{}, len(scheduleNames))
+	for _, name := range scheduleNames {
+		configNames[name] = struct{}{}
 	}
 	scheduleCfg := c.cluster.GetSchedulerConfig().GetScheduleConfig().Clone()
-	// The new way to create scheduler with the independent configuration.
-	for i, name := range scheduleNames {
-		select {
-		case <-c.ctx.Done():
-			log.Info("InitSchedulers context cancelled",
-				zap.String("stage", "creating schedulers with independent configuration"),
-				zap.Int("index", i), zap.Int("total", len(scheduleNames)))
-			return
-		default:
-		}
-		data := configs[i]
-		typ := schedulers.FindSchedulerTypeByName(name)
-		var cfg sc.SchedulerConfig
-		for _, c := range scheduleCfg.Schedulers {
-			if c.Type == types.SchedulerTypeCompatibleMap[typ] {
-				cfg = c
-				break
-			}
-		}
-		if len(cfg.Type) == 0 {
-			log.Error("the scheduler type not found", zap.String("scheduler-name", name), errs.ZapError(errs.ErrSchedulerNotFound))
-			continue
-		}
-		if cfg.Disable {
-			log.Info("skip create scheduler with independent configuration", zap.String("scheduler-name", name), zap.String("scheduler-type", cfg.Type), zap.Strings("scheduler-args", cfg.Args))
-			continue
-		}
-		s, err := schedulers.CreateScheduler(types.ConvertOldStrToType[cfg.Type], c.opController,
-			c.cluster.GetStorage(), schedulers.ConfigJSONDecoderForRestore([]byte(data)), removeSchedulerCb)
-		if err != nil {
-			log.Error("can not create scheduler with independent configuration", zap.String("scheduler-name", name), zap.Strings("scheduler-args", cfg.Args), errs.ZapError(err))
-			continue
-		}
-		if needRun {
-			log.Info("create scheduler with independent configuration", zap.String("scheduler-name", s.GetName()))
-			if err = c.schedulers.AddScheduler(s); err != nil {
-				log.Error("can not add scheduler with independent configuration",
-					zap.String("scheduler-name", s.GetName()), zap.Strings("scheduler-args", cfg.Args), errs.ZapError(err))
-			}
-		} else {
-			log.Info("create scheduler handler with independent configuration", zap.String("scheduler-name", s.GetName()))
-			if err = c.schedulers.AddSchedulerHandler(s); err != nil {
-				log.Error("can not add scheduler handler with independent configuration",
-					zap.String("scheduler-name", s.GetName()), zap.Strings("scheduler-args", cfg.Args), errs.ZapError(err))
-			}
-		}
-	}
-
-	// The old way to create the scheduler.
-	k := 0
+	validSchedulers := make(sc.SchedulerConfigs, 0, len(scheduleCfg.Schedulers))
 	for _, schedulerCfg := range scheduleCfg.Schedulers {
-		select {
-		case <-c.ctx.Done():
-			log.Info("InitSchedulers context cancelled",
-				zap.String("stage", "creating schedulers with old configuration"),
-				zap.Int("index", k), zap.Int("total", len(scheduleCfg.Schedulers)))
+		if c.ctx.Err() != nil {
 			return
-		default:
 		}
 		if schedulerCfg.Disable {
-			scheduleCfg.Schedulers[k] = schedulerCfg
-			k++
-			log.Info("skip create scheduler", zap.String("scheduler-type", schedulerCfg.Type), zap.Strings("scheduler-args", schedulerCfg.Args))
+			validSchedulers = append(validSchedulers, schedulerCfg)
 			continue
 		}
-
 		tp := types.ConvertOldStrToType[schedulerCfg.Type]
-		s, err := schedulers.CreateScheduler(tp, c.opController,
-			c.cluster.GetStorage(), schedulers.ConfigSliceDecoder(tp, schedulerCfg.Args), removeSchedulerCb)
-		if err != nil {
-			log.Error("can not create scheduler", zap.String("scheduler-type", schedulerCfg.Type),
+		name := schedulers.SchedulerNameFromDeclaration(tp, schedulerCfg.Args)
+		_, hasIndependent := configNames[name]
+		if !hasIndependent && tp == types.ScatterRangeScheduler {
+			// Older releases omitted "-scheduler" from the config key.
+			legacyName := "scatter-range" + name[len(tp):]
+			if _, ok := configNames[legacyName]; ok {
+				name, hasIndependent = legacyName, true
+			}
+		}
+		keepOnFailure, err := c.schedulers.RestoreScheduler(name, tp, needRun, hasIndependent, schedulerCfg.Args)
+		if err != nil && !errs.ErrSchedulerExisted.Equal(err) {
+			log.Error("cannot initialize scheduler", zap.String("scheduler-name", name),
 				zap.Strings("scheduler-args", schedulerCfg.Args), errs.ZapError(err))
-			continue
-		}
-
-		if needRun {
-			log.Info("create scheduler", zap.String("scheduler-name", s.GetName()),
-				zap.Strings("scheduler-args", schedulerCfg.Args))
-			if err = c.schedulers.AddScheduler(s, schedulerCfg.Args...); err != nil &&
-				!errors.ErrorEqual(err, errs.ErrSchedulerExisted.FastGenByArgs()) {
-				log.Error("can not add scheduler", zap.String("scheduler-name",
-					s.GetName()), zap.Strings("scheduler-args", schedulerCfg.Args), errs.ZapError(err))
-			} else {
-				// Only records the valid scheduler config.
-				scheduleCfg.Schedulers[k] = schedulerCfg
-				k++
-			}
-		} else {
-			log.Info("create scheduler handler", zap.String("scheduler-name", s.GetName()), zap.Strings("scheduler-args", schedulerCfg.Args))
-			if err = c.schedulers.AddSchedulerHandler(s, schedulerCfg.Args...); err != nil && !errors.ErrorEqual(err, errs.ErrSchedulerExisted.FastGenByArgs()) {
-				log.Error("can not add scheduler handler", zap.String("scheduler-name", s.GetName()), zap.Strings("scheduler-args", schedulerCfg.Args), errs.ZapError(err))
-			} else {
-				scheduleCfg.Schedulers[k] = schedulerCfg
-				k++
+			if !keepOnFailure {
+				continue
 			}
 		}
+		validSchedulers = append(validSchedulers, schedulerCfg)
 	}
 
-	// Removes the invalid scheduler config and persist.
-	scheduleCfg.Schedulers = scheduleCfg.Schedulers[:k]
-	validSchedulers := slices.Clone(scheduleCfg.Schedulers)
-	c.cluster.GetSchedulerConfig().SetSchedulers(validSchedulers)
-	if err := c.cluster.GetSchedulerConfig().Persist(c.cluster.GetStorage()); err != nil {
-		log.Error("cannot persist schedule config", errs.ZapError(err))
+	// A watch may already have replaced the scheduling service's snapshot.
+	if !c.schedulers.HasWatchedSchedulerConfig() {
+		if len(validSchedulers) != len(scheduleCfg.Schedulers) {
+			c.cluster.GetSchedulerConfig().SetSchedulers(validSchedulers)
+		}
+		if err := c.cluster.GetSchedulerConfig().Persist(c.cluster.GetStorage()); err != nil {
+			log.Error("cannot persist schedule config", errs.ZapError(err))
+		}
 	}
-	log.Info("scheduler config is updated", zap.Reflect("scheduler-config", scheduleCfg.Schedulers))
 
 	c.markSchedulersInitialized()
 }

@@ -138,6 +138,12 @@ func (s *BaseScheduler) SetDisable(disable bool) error {
 	return nil
 }
 
+func (s *BaseScheduler) enableForAdd() {
+	if conf, ok := s.conf.(defaultSchedulerConfig); ok {
+		conf.enableForAdd()
+	}
+}
+
 // IsDefault returns if the scheduler is a default scheduler.
 func (s *BaseScheduler) IsDefault() bool {
 	// Check if the scheduler is in the current DefaultSchedulers list

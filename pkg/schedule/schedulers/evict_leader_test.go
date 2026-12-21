@@ -34,6 +34,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -711,43 +712,44 @@ func TestControllerAddSchedulerRollbackOnSaveFailure(t *testing.T) {
 }
 
 // TestControllerAddSchedulerHandlerRollbackOnPrepareFailure covers the
-// microservice creation path: Controller.AddSchedulerHandler must remove the
-// scheduler config it just saved, and undo PrepareConfig's already-applied
-// leader-transfer pause, when PrepareConfig itself fails on a genuinely new
-// scheduler (no config existed for it before this call).
+// handler path when a missing store arrives after PrepareConfig fails.
 func TestControllerAddSchedulerHandlerRollbackOnPrepareFailure(t *testing.T) {
-	re := require.New(t)
+	for _, test := range []struct {
+		tp    types.CheckerSchedulerType
+		allow func(*core.StoreInfo) bool
+	}{
+		{types.EvictLeaderScheduler, (*core.StoreInfo).AllowLeaderTransferIn},
+		{types.GrantLeaderScheduler, (*core.StoreInfo).AllowLeaderTransferOut},
+	} {
+		t.Run(test.tp.String(), func(t *testing.T) {
+			re := require.New(t)
+			cancel, _, tc, oc := prepareSchedulersTest()
+			defer cancel()
+			tc.AddLeaderStore(1, 0)
 
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	// Store 999 is intentionally never registered, so PrepareConfig
-	// (pauseLeaderTransfer) fails on it after store 1 has already been
-	// paused.
-	tc.AddLeaderStore(1, 0)
+			testStorage := storage.NewStorageWithMemoryBackend()
+			sl, err := CreateScheduler(test.tp, oc, testStorage,
+				ConfigJSONDecoder([]byte(`{"store-id-ranges":{"1":[],"999":[]}}`)), func(string) error { return nil })
+			re.NoError(err)
+			c := NewController(t.Context(), tc, testStorage, oc)
 
-	sl, err := CreateScheduler(types.EvictLeaderScheduler, oc, storage.NewStorageWithMemoryBackend(),
-		ConfigSliceDecoder(types.EvictLeaderScheduler, []string{"1,999"}), func(string) error { return nil })
-	re.NoError(err)
-
-	testStorage := storage.NewStorageWithMemoryBackend()
-	c := NewController(context.Background(), tc, testStorage, oc)
-
-	re.Error(c.AddSchedulerHandler(sl, "1,999"))
-
-	exist, _ := c.IsSchedulerExisted(sl.GetName())
-	re.False(exist, "a scheduler must not be registered when PrepareConfig fails")
-	re.True(tc.GetStore(1).AllowLeaderTransferIn(), "the leader-transfer pause applied by PrepareConfig must be undone")
-	cfg, err := testStorage.LoadSchedulerConfig(sl.GetName())
-	re.NoError(err)
-	re.Empty(cfg, "the config saved by this call before the failed PrepareConfig must be removed, since nothing existed before it")
+			const beforeRollback = "github.com/tikv/pd/pkg/schedule/schedulers/beforeRollbackSchedulerPreparation"
+			re.NoError(failpoint.EnableCall(beforeRollback, func() {
+				tc.AddLeaderStore(999, 0)
+			}))
+			defer func() { re.NoError(failpoint.Disable(beforeRollback)) }()
+			re.ErrorIs(c.AddSchedulerHandler(sl), errs.ErrStoreNotFound)
+			re.NotContains(c.GetSchedulerHandlers(), sl.GetName())
+			re.True(test.allow(tc.GetStore(1)), "rollback must undo a successful pause")
+			re.True(test.allow(tc.GetStore(999)), "rollback must leave a failed pause alone")
+			cfg, err := testStorage.LoadSchedulerConfig(sl.GetName())
+			re.NoError(err)
+			re.Empty(cfg, "failed preparation must not create config")
+		})
+	}
 }
 
-// TestControllerAddSchedulerHandlerPreservesExistingConfigOnPrepareFailure
-// covers the restore path (InitSchedulers): when AddSchedulerHandler is
-// called for a scheduler whose config was already persisted before this
-// call (e.g. accumulated across earlier config updates), a PrepareConfig
-// failure must not delete that pre-existing config — only a config this
-// call itself created is an orphan safe to remove.
+// A failed strict create must leave any existing config intact.
 func TestControllerAddSchedulerHandlerPreservesExistingConfigOnPrepareFailure(t *testing.T) {
 	re := require.New(t)
 
