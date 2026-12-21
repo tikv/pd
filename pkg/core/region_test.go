@@ -1693,6 +1693,64 @@ func TestLoadRegionOverlapAndConcurrentPublication(t *testing.T) {
 	re.Equal(int64(999), regions.LoadRegion(3).GetApproximateSize())
 }
 
+func TestLoadRegionPublication(t *testing.T) {
+	for _, hook := range []string{"beforeRegionFramePublication", "afterRegionFramePublication"} {
+		t.Run(hook, func(t *testing.T) {
+			re := require.New(t)
+			regions := NewRegionsInfo()
+			before := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), SetApproximateSize(10))
+			after := before.Clone(SetApproximateSize(20))
+			regions.SetRegion(before)
+			expected := before
+			if hook == "afterRegionFramePublication" {
+				expected = after
+			}
+
+			reached, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			path := "github.com/tikv/pd/pkg/core/" + hook
+			re.NoError(failpoint.EnableCall(path, func() {
+				close(reached)
+				<-resume
+			}))
+			var wg sync.WaitGroup
+			t.Cleanup(func() {
+				release()
+				wg.Wait()
+				re.NoError(failpoint.Disable(path))
+			})
+			wg.Go(func() { regions.SetRegion(after) })
+			select {
+			case <-reached:
+			case <-time.After(5 * time.Second):
+				t.Fatal("writer did not reach the publication boundary")
+			}
+			if regions.t.TryRLock() {
+				regions.t.RUnlock()
+				t.Fatal("writer must hold the root lock at the publication boundary")
+			}
+
+			// Both reads must finish while the writer is paused with the root lock held.
+			result := make(chan []*RegionInfo, 1)
+			wg.Go(func() {
+				single := regions.LoadRegion(1)
+				batch := regions.LoadRegionsByIDsInto([]uint64{1, 99, 1}, nil)
+				result <- append([]*RegionInfo{single}, batch...)
+			})
+			select {
+			case got := <-result:
+				re.Same(expected, got[0])
+				re.Same(expected, got[1])
+				re.Nil(got[2])
+				re.Same(expected, got[3])
+				re.Equal(int64(10), before.GetApproximateSize(), "retained frames must stay unchanged")
+			case <-time.After(5 * time.Second):
+				t.Fatal("independent reads blocked on the paused root writer")
+			}
+		})
+	}
+}
+
 func TestRegionIndex(t *testing.T) {
 	index := newRegionIndex()
 	expected := make(map[uint64]*regionEntry)
