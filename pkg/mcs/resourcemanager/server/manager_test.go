@@ -496,7 +496,7 @@ func TestConsumptionWorkerSkipsDefaultInit(t *testing.T) {
 			store.beforeCommit = func() error { return context.DeadlineExceeded }
 			return context.DeadlineExceeded
 		}
-		re.Nil(requestDefaultTokens(t, svc))
+		re.Nil(requestTestTokens(t, svc, DefaultResourceGroupName, 10))
 		re.Equal(2, store.attempts)
 		re.NoError(m.dispatchConsumption(1, other.Name, &rmpb.TokenBucketRequest{
 			KeyspaceId: keyspaceIDValue(101), ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 7},
@@ -746,8 +746,8 @@ func TestDefaultInitFailure(t *testing.T) {
 				patch.RUSettings.RU = &rmpb.TokenBucket{Tokens: 11}
 				switch method {
 				case "token":
-					re.Nil(krgm.getTokenResourceGroup(patch.KeyspaceId, "100"))
-					grant := requestDefaultTokens(t, svc)
+					re.Nil(krgm.getServingGroup(patch.KeyspaceId, "100"))
+					grant := requestTestTokens(t, svc, DefaultResourceGroupName, 10)
 					re.Equal(2, store.attempts, "one retry for the literal default")
 					re.Equal(int64(600), grant.GetSettings().GetBurstLimit())
 					re.Equal(300.0, live.getFillRate())
@@ -797,17 +797,17 @@ func TestModifyDefaultMissingSettings(t *testing.T) {
 	re.Equal(300.0, krgm.getMutableResourceGroup(patch.Name).getFillRate())
 }
 
-func requestDefaultTokens(t *testing.T, svc *Service) *rmpb.TokenBucket {
+func requestTestTokens(t *testing.T, svc *Service, name string, amount float64) *rmpb.TokenBucket {
 	t.Helper()
 	re := require.New(t)
 	stream := &singleTokenStream{ctx: t.Context(), request: &rmpb.TokenBucketsRequest{
 		ClientUniqueId: 1, TargetRequestPeriodMs: 1000,
 		Requests: []*rmpb.TokenBucketRequest{{
 			KeyspaceId:                  keyspaceIDValue(100),
-			ResourceGroupName:           DefaultResourceGroupName,
+			ResourceGroupName:           name,
 			ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 5},
 			Request: &rmpb.TokenBucketRequest_RuItems{RuItems: &rmpb.TokenBucketRequest_RequestRU{
-				RequestRU: []*rmpb.RequestUnitItem{{Type: rmpb.RequestUnitType_RU, Value: 10}},
+				RequestRU: []*rmpb.RequestUnitItem{{Type: rmpb.RequestUnitType_RU, Value: amount}},
 			}},
 		}},
 	}}
@@ -818,6 +818,7 @@ func requestDefaultTokens(t *testing.T, svc *Service) *rmpb.TokenBucket {
 		return nil
 	}
 	re.Len(results, 1)
+	re.Equal(name, results[0].ResourceGroupName)
 	re.Len(results[0].GrantedRUTokens, 1)
 	return results[0].GrantedRUTokens[0].GetGrantedTokens()
 }
@@ -831,7 +832,7 @@ func TestCSEDefaultWithUnconfiguredLegacyGroup(t *testing.T) {
 		re.NoError(store.SaveResourceGroupStates(100, want.Name, &GroupStates{RUConsumption: &rmpb.Consumption{RRU: 17}}))
 		if tokenFirst {
 			store.afterCommit = func(int64) error { return context.DeadlineExceeded }
-			re.Equal(int64(UnlimitedBurstLimit), requestDefaultTokens(t, svc).GetSettings().GetBurstLimit())
+			re.Equal(int64(UnlimitedBurstLimit), requestTestTokens(t, svc, DefaultResourceGroupName, 10).GetSettings().GetBurstLimit())
 		}
 		got := getCSETestGroup(t, svc, want.Name)
 		re.Equal(want.RUSettings, got.RUSettings)
@@ -863,11 +864,15 @@ func TestRetryGroupLookupBackoff(t *testing.T) {
 
 func TestDefaultStateAfterSettingsWatch(t *testing.T) {
 	const name = DefaultResourceGroupName
-	for _, order := range []string{"cold_alias", "older_settings", "same_settings", "newer_settings"} {
+	for order, request := range map[string]string{
+		"cold_alias": "100", "zero_grant": "100",
+		"older_settings": name, "same_settings": name, "newer_settings": name,
+	} {
 		t.Run(order, func(t *testing.T) {
 			re := require.New(t)
 			svc, store := newCSETestService(t)
 			m := svc.manager
+			key := keypath.KeyspaceResourceGroupSettingPath(100, name)
 			stateKey := keypath.KeyspaceResourceGroupStatePath(100, name)
 			settings := newTestResourceGroup(name, 5, 300, 600)
 			now := time.Now()
@@ -877,18 +882,15 @@ func TestDefaultStateAfterSettingsWatch(t *testing.T) {
 			}
 			re.NoError(store.SaveResourceGroupSetting(100, name, settings))
 			re.NoError(store.SaveResourceGroupStates(100, name, state))
-			request := "100"
 			if order != "cold_alias" {
-				request = name
 				// Capture the old settings and publish them before the lookup returns.
-				watched, err := resolveResourceGroupSettings(t.Context(), store, 100, name, m.writeRole)
-				re.NoError(err)
+				watched := mustReadGroupSettings(t, store, name)
 				if order == "older_settings" {
 					settings.Priority = 7
 					re.NoError(store.SaveResourceGroupSetting(100, name, settings))
 				}
 				store.afterCommit = func(rev int64) error {
-					krgm := m.getKeyspaceResourceGroupManager(100)
+					krgm := m.getOrCreateKeyspaceResourceGroupManager(100, false)
 					re.True(krgm.TryLock(), "initialization held the keyspace lock during I/O")
 					krgm.Unlock()
 					if order == "newer_settings" {
@@ -896,21 +898,27 @@ func TestDefaultStateAfterSettingsWatch(t *testing.T) {
 						re.NoError(store.SaveResourceGroupSetting(100, name, settings))
 						watched.group, watched.revision = settings, rev+1
 					}
-					key := keypath.KeyspaceResourceGroupSettingPath(100, name)
-					return m.handleMetadataWatchPut(key, mustMarshalResourceGroup(t, watched.group), watched.revision)
+					re.NoError(m.handleMetadataWatchPut(key, mustMarshalResourceGroup(t, watched.group), watched.revision))
+					if order == "zero_grant" {
+						grant := requestTestTokens(t, svc, request, 0)
+						re.NotNil(grant)
+						re.Zero(grant.Tokens)
+					}
+					return nil
 				}
 			}
 			got := getCSETestGroup(t, svc, request)
 			re.Equal(settings.Priority, got.Priority)
 			re.Equal(77.0, got.RUSettings.RU.Tokens)
 			re.Equal(17.0, got.RUStats.RRU)
-			live := m.getKeyspaceResourceGroupManager(100).getTokenResourceGroup(keyspaceIDValue(100), "100")
+			live := m.getKeyspaceResourceGroupManager(100).getServingGroup(keyspaceIDValue(100), "100")
 			re.Equal(7.0, live.RequestRU(now, 7, 1000, 1, nil, nil).GetGrantedTokens().GetTokens())
 			live.UpdateRUConsumption(&rmpb.Consumption{RRU: 5})
 			// Neither a later settings revision nor a state replay can undo the grant.
 			settings.Priority = 9
-			re.NoError(store.SaveResourceGroupSetting(100, name, settings))
+			re.NoError(m.handleMetadataWatchPut(key, mustMarshalResourceGroup(t, settings), 9))
 			re.NoError(m.handleMetadataWatchPut(stateKey, mustLoadGroupKey(t, store, stateKey), 10))
+			re.NoError(store.Save(stateKey, "unreadable")) // A warm alias must not reload the checkpoint.
 			got = getCSETestGroup(t, svc, "100")
 			re.Equal(uint32(9), got.Priority)
 			re.Equal(70.0, got.GetRUSettings().GetRU().GetTokens())
@@ -963,7 +971,7 @@ func TestResolveCSEGroup(t *testing.T) {
 	krgm := m.getKeyspaceResourceGroupManager(100)
 	synthetic := krgm.getMutableResourceGroup(DefaultResourceGroupName)
 	synthetic.UpdateRUConsumption(&rmpb.Consumption{RRU: 5})
-	re.Nil(krgm.getTokenResourceGroup(keyspaceID, "100"))
+	re.Nil(krgm.getServingGroup(keyspaceID, "100"))
 
 	legacyKey := keypath.KeyspaceResourceGroupSettingPath(constant.NullKeyspaceID, "100")
 	defaultKey := keypath.KeyspaceResourceGroupSettingPath(100, DefaultResourceGroupName)
@@ -976,13 +984,13 @@ func TestResolveCSEGroup(t *testing.T) {
 		re.ErrorIs(err, errs.ErrInvalidGroup)
 		re.Equal(mustMarshalResourceGroup(t, invalid), mustLoadGroupKey(t, store, legacyKey))
 		re.Empty(mustLoadGroupKey(t, store, defaultKey))
-		re.Nil(krgm.getTokenResourceGroup(keyspaceID, "100"))
+		re.Nil(krgm.getServingGroup(keyspaceID, "100"))
 	}
 
 	legacyGroup := newTestResourceGroup("100", 5, 100, 600)
 	re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, legacyGroup.Name, legacyGroup))
 	getCSETestGroup(t, svc, DefaultResourceGroupName)
-	group := krgm.getTokenResourceGroup(keyspaceID, "100")
+	group := krgm.getServingGroup(keyspaceID, "100")
 	re.Same(synthetic, group)
 	re.Equal(float64(100), group.getFillRate())
 	re.Equal(int64(600), group.getBurstLimit())
@@ -994,14 +1002,13 @@ func TestResolveCSEGroup(t *testing.T) {
 	nativeGroup := newTestResourceGroup("100", 10, 700, 600)
 	re.NoError(store.SaveResourceGroupSetting(100, nativeGroup.Name, nativeGroup))
 	re.Equal(uint32(10), getCSETestGroup(t, svc, "100").Priority)
-	re.Equal("100", krgm.getTokenResourceGroup(keyspaceID, "100").Name)
+	re.Equal("100", krgm.getServingGroup(keyspaceID, "100").Name)
 
 	// A lookup that began before a cache deletion must not publish the old group.
-	beforeDelete, err := resolveResourceGroupSettings(t.Context(), store, 100, "100", krgm.writeRole)
-	re.NoError(err)
+	beforeDelete := mustReadGroupSettings(t, store, "100")
 	re.NoError(m.DeleteResourceGroup(100, nativeGroup.Name))
 	re.Nil(krgm.cacheResolvedGroup("100", beforeDelete))
-	re.Same(synthetic, krgm.getTokenResourceGroup(keyspaceID, "100"))
+	re.Same(synthetic, krgm.getServingGroup(keyspaceID, "100"))
 
 	rebuilds := logs.FilterMessage("rebuilt keyspace default resource group from legacy settings").All()
 	re.Len(rebuilds, 1)

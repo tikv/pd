@@ -47,11 +47,10 @@ type ResourceGroup struct {
 	Background *rmpb.BackgroundSettings `json:"background_settings,omitempty"`
 	// total ru consumption
 	RUConsumption *rmpb.Consumption `json:"ru_consumption,omitempty"`
-	// Before the first local adjustment or request, a newer default checkpoint
+	// Before the first local adjustment or grant, a newer default checkpoint
 	// can still overtake an older one. Initialized itself can come from storage.
 	balanceInUse  bool
 	stateRevision int64
-	settingsOnly  bool // this revision updated an older bucket without installing its initial balance
 	modify        chan struct{}
 }
 
@@ -223,65 +222,16 @@ func (rg *ResourceGroup) ApplySettings(metaGroup *rmpb.ResourceGroup) error {
 	return rg.patchSettingsLocked(metaGroup, false)
 }
 
-// patchedSettings applies the normal RU patch to a private snapshot so a
-// failed transaction cannot change the serving bucket.
-func (rg *ResourceGroup) patchedSettings(keyspaceID uint32, stored, patch *rmpb.ResourceGroup) (*rmpb.ResourceGroup, error) {
-	var snapshot *ResourceGroup
-	if stored != nil {
-		snapshot = FromProtoResourceGroup(stored)
-	} else {
-		snapshot = newDefaultResourceGroup()
-	}
-	rg.RLock()
-	live, bucket := rg.RUSettings.RU, snapshot.RUSettings.RU
-	if live.fillRateDefaulted && bucket.Settings != nil && bucket.Settings.FillRate == 0 {
-		bucket.Settings.FillRate = defaultRefillRate
-	}
-	bucket.Tokens = live.Tokens
-	snapshot.RUConsumption = mergeConsumption(snapshot.RUConsumption, rg.RUConsumption)
-	rg.RUnlock()
-	if err := snapshot.PatchSettings(patch); err != nil {
-		return nil, err
-	}
-	return snapshot.IntoProtoResourceGroup(keyspaceID), nil
-}
-
-// applyCommittedSettingsLocked publishes a complete settings snapshot without
+// applyCommittedSettingsLocked publishes committed settings without
 // replaying the persisted balance or replacing the live per-client slots.
 func (rg *ResourceGroup) applyCommittedSettingsLocked(updated *rmpb.ResourceGroup) {
-	rg.settingsOnly = true
 	rg.Priority = updated.Priority
 	rg.Runaway = updated.RunawaySettings
 	rg.Background = updated.BackgroundSettings
 	bucket := rg.RUSettings.RU
-	limits := updated.GetRUSettings().GetRU().GetSettings()
-	// A metadata-only writer can republish zero after RM's first-use init.
-	bucket.fillRateDefaulted = bucket.fillRateDefaulted && limits != nil && limits.FillRate == 0
-	if bucket.fillRateDefaulted {
-		limits = proto.Clone(limits).(*rmpb.TokenLimitSettings)
-		limits.FillRate = defaultRefillRate
+	if ru := updated.GetRUSettings().GetRU(); !proto.Equal(bucket.Settings, ru.GetSettings()) {
+		bucket.applySettings(ru)
 	}
-	if !proto.Equal(bucket.Settings, limits) {
-		bucket.Settings = limits
-		bucket.settingChanged = true
-	}
-}
-
-func (rg *ResourceGroup) markBalanceInUseLocked() {
-	rg.balanceInUse = true
-	rg.settingsOnly = false
-}
-
-// finishAdd completes an Add whose settings were already published by a
-// lookup or watch. Keep any grants and accounting since that publication.
-func (rg *ResourceGroup) finishAdd(added *ResourceGroup) {
-	rg.Lock()
-	defer rg.Unlock()
-	if rg.settingsOnly {
-		rg.RUSettings.RU.Tokens = added.RUSettings.RU.Tokens
-	}
-	rg.markBalanceInUseLocked()
-	rg.RUConsumption = mergeConsumption(rg.RUConsumption, added.RUConsumption)
 }
 
 func (rg *ResourceGroup) patchSettingsLocked(metaGroup *rmpb.ResourceGroup, patchTokens bool) error {
@@ -355,7 +305,6 @@ func (rg *ResourceGroup) RequestRU(
 		rg.RUSettings.RU.grt = grt
 	}
 	// First, try to get tokens from the resource group.
-	rg.balanceInUse = true
 	tb, trickleTimeMs := rg.RUSettings.RU.request(now, requiredToken, targetPeriodMs, clientUniqueID)
 	if tb == nil {
 		return nil
@@ -363,7 +312,7 @@ func (rg *ResourceGroup) RequestRU(
 	// Then, try to apply the service limit.
 	grantedTokens := tb.GetTokens()
 	if grantedTokens > 0 {
-		rg.settingsOnly = false
+		rg.balanceInUse = true
 	}
 	limitedTokens, minTrickleTimeMs := sl.applyServiceLimit(now, grantedTokens)
 	if limitedTokens < grantedTokens {

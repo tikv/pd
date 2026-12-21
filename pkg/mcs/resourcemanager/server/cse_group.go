@@ -36,16 +36,15 @@ import (
 // resolveCSEGroup copies the legacy configuration into the persisted default
 // group only when neither scoped group exists.
 func (m *Manager) resolveCSEGroup(ctx context.Context, keyspaceID uint32, name string, withStats bool) (*ResourceGroup, error) {
-	return retryGroupLookup(ctx, func(ctx context.Context) (*ResourceGroup, error) {
+	keyspace := keyspaceIDValue(keyspaceID)
+	group, err := retryGroupLookup(ctx, func(ctx context.Context) (*ResourceGroup, error) {
 		krgm := m.getKeyspaceResourceGroupManager(keyspaceID)
-		if krgm != nil {
-			if group := krgm.getResourceGroup(name, withStats); group != nil {
-				return group, nil
-			}
+		cached := krgm.getServingGroup(keyspace, name)
+		if cached != nil && cached.Name == name {
+			return cached, nil
 		}
-		// A cached default cannot rule out an exact numeric group committed
-		// before its watch event arrives. Metadata lookups give that group priority.
-		resolved, err := resolveResourceGroupSettings(ctx, m.storage, keyspaceID, name, m.writeRole)
+		// An exact match can precede its watch. Never refresh a serving default here.
+		resolved, err := resolveResourceGroupSettings(ctx, m.storage, keyspaceID, name, m.writeRole, cached != nil)
 		if err != nil {
 			return nil, err
 		}
@@ -53,11 +52,16 @@ func (m *Manager) resolveCSEGroup(ctx context.Context, keyspaceID uint32, name s
 		if krgm != nil && current != krgm {
 			return nil, nil
 		}
-		if group := current.cacheResolvedGroup(name, resolved); group != nil {
-			return group.Clone(withStats), nil
+		if resolved.group == nil {
+			// The exact key missed. Recheck both names after storage I/O.
+			return current.getServingGroup(keyspace, name), nil
 		}
-		return nil, nil
+		return current.cacheResolvedGroup(name, resolved), nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return group.Clone(withStats), nil
 }
 
 // Retry both storage conflicts and lookups invalidated before publication
@@ -96,17 +100,22 @@ type groupSettings struct {
 // normal initialization and CSE lookups. Both check persisted settings rather
 // than the synthetic default in memory.
 func resolveResourceGroupSettings(
-	ctx context.Context, storage endpoint.ResourceGroupStorage, keyspaceID uint32, name string, role ResourceGroupWriteRole,
+	ctx context.Context, storage endpoint.ResourceGroupStorage, keyspaceID uint32, name string,
+	role ResourceGroupWriteRole, exactOnly bool,
 ) (groupSettings, error) {
 	settings := groupSettings{source: newDefaultSettings}
 	commitRevision, err := storage.RunInTxnWithRevision(ctx, func(txn kv.Txn) error {
 		var err error
-		if role.AllowsMetadataWrite() {
+		switch {
+		case exactOnly:
+			settings, err = loadResourceGroupSettings(txn, keyspaceID, name)
+			return err
+		case role.AllowsMetadataWrite():
 			settings, err = loadOrCreateGroupSettings(txn, keyspaceID, name)
 			if err != nil || settings.group == nil {
 				return err
 			}
-		} else {
+		default:
 			settings.group = newDefaultResourceGroup().IntoProtoResourceGroup(keyspaceID)
 		}
 		// A numeric alias can resolve to a persisted default. Restore its
@@ -119,7 +128,7 @@ func resolveResourceGroupSettings(
 	if err != nil {
 		return groupSettings{}, err
 	}
-	if settings.group == nil {
+	if settings.group == nil && !exactOnly {
 		return groupSettings{}, errs.ErrResourceGroupNotExists.FastGenByArgs(name)
 	}
 	// Existing settings keep their own ModRevision, even on a later read.
@@ -214,7 +223,7 @@ func (krgm *keyspaceResourceGroupManager) cacheResolvedGroup(name string, resolv
 		krgm.Unlock()
 		return exact
 	}
-	group := krgm.publishSettingsLocked(resolved, nil)
+	group := krgm.publishSettingsLocked(resolved, 0)
 	// A newer delete can leave a synthetic default. Resolve again instead
 	// of returning the placeholder for a persisted lookup.
 	if resolved.group.Name == DefaultResourceGroupName && resolved.revision > 0 && !krgm.defaultSettingsLoaded {

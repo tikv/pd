@@ -586,14 +586,14 @@ func (m *Manager) GetResourceGroup(keyspaceID uint32, name string, withStats boo
 	if err != nil {
 		return nil, err
 	}
-	if name == DefaultResourceGroupName {
-		group := krgm.getInitializedDefaultGroup()
-		if group == nil {
-			return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(name)
-		}
-		return group.Clone(withStats), nil
+	if name != DefaultResourceGroupName {
+		return krgm.getResourceGroup(name, withStats), nil
 	}
-	return krgm.getResourceGroup(name, withStats), nil
+	group := krgm.getServingGroup(nil, name)
+	if group == nil {
+		return nil, errs.ErrResourceGroupNotExists.FastGenByArgs(name)
+	}
+	return group.Clone(withStats), nil
 }
 
 // GetMutableResourceGroup returns a mutable resource group.
