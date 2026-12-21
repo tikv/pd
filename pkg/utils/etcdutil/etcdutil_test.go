@@ -43,11 +43,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 
-<<<<<<< HEAD
-=======
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/utils/logutil"
->>>>>>> 56b3111a68 (etcdutil: resume batched watches after the last event (#11683))
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
