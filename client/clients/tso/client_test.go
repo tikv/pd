@@ -17,8 +17,6 @@ package tso
 import (
 	"context"
 	"net"
-	"os"
-	"os/exec"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -72,7 +70,7 @@ func (s *publicationServiceDiscovery) GetServingURL() string    { return s.leade
 func (*publicationServiceDiscovery) GetBackupURLs() []string    { return []string{"backup"} }
 
 func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
-	for _, path := range []string{"direct", "forwarding", "late-direct-failure", "mixed-generation-failure", "stale-direct-success", "stale-reuse", "recovery", "proxy"} {
+	for _, path := range []string{"direct", "forwarding", "late-direct-failure", "mixed-generation-failure", "stale-direct-success", "stale-reuse", "backup-selection", "recovery", "proxy"} {
 		transitions := []string{"new-leader", "same-url-new-generation"}
 		switch path {
 		case "direct":
@@ -85,6 +83,8 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 			transitions = []string{"new-leader", "new-leader-without-stream"}
 		case "stale-direct-success", "stale-reuse":
 			transitions = []string{"new-leader-without-stream"}
+		case "backup-selection":
+			transitions = []string{"during-backup-lookup", "before-backup-lookup"}
 		}
 		for _, transition := range transitions {
 			t.Run(path+"/"+transition, func(t *testing.T) {
@@ -130,10 +130,11 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				releaseBuild := make(chan struct{})
 				release := sync.OnceFunc(func() { close(releaseBuild) })
 				var buildBlocked, failDirect atomic.Bool
-				forwarding := path == "forwarding" || path == "late-direct-failure" || path == "mixed-generation-failure" || path == "stale-direct-success" || path == "stale-reuse"
+				backupSelection := path == "backup-selection"
+				forwarding := backupSelection || path == "forwarding" || path == "late-direct-failure" || path == "mixed-generation-failure" || path == "stale-direct-success" || path == "stale-reuse"
 				failDirect.Store(forwarding && path != "stale-direct-success")
 				withoutStream := transition == "same-url-without-stream" || transition == "new-leader-with-old-stream" || transition == "new-leader-without-stream" ||
-					transition == "concurrent-old-direct" || transition == "concurrent-old-forward"
+					transition == "concurrent-old-direct" || transition == "concurrent-old-forward" || backupSelection
 				directAttempts := 0
 				blockedURL := "old"
 				if path == "forwarding" {
@@ -145,6 +146,9 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 					return publicationStreamBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
 						if failDirect.Load() && (url == "old" || withoutStream && path != "mixed-generation-failure" && url == "new") {
 							directAttempts++
+							if backupSelection && transition == "before-backup-lookup" && directAttempts == constants.MaxRetryTimes {
+								re.NoError(cli.updateTSOLeaderURL("backup"))
+							}
 							if path == "mixed-generation-failure" && directAttempts == constants.MaxRetryTimes-1 {
 								re.NoError(cli.updateTSOLeaderURL("new"))
 							}
@@ -182,9 +186,9 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				cli.dispatcher.Store(&tsoDispatcher{})
 				discovery.leader = cli.getLeaderURL
 				re.NoError(cli.updateTSOLeaderURL("old"))
-				if path == "stale-reuse" {
+				if path == "stale-reuse" || backupSelection {
 					discovery.onGetConn = func(url string) {
-						if url == "old" && buildBlocked.CompareAndSwap(false, true) {
+						if (path == "stale-reuse" && url == "old" || backupSelection && url == "backup") && buildBlocked.CompareAndSwap(false, true) {
 							blocked <- builtStream{ctx: ctx}
 							<-releaseBuild
 						}
@@ -259,7 +263,9 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 					streamsMu.Unlock()
 				}
 				failDirect.Store(withoutStream)
-				if transition != "unchanged-leader" {
+				if backupSelection {
+					re.NoError(cli.updateTSOLeaderURL("backup"))
+				} else if transition != "unchanged-leader" {
 					re.NoError(cli.updateTSOLeaderURL("new"))
 				}
 				if transition != "before-new-stream" && !withoutStream {
@@ -284,7 +290,11 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("obsolete recovery attempt did not finish")
 				}
-				re.NoError(connectErr)
+				if backupSelection && transition == "before-backup-lookup" {
+					re.Equal(codes.Unavailable, status.Code(connectErr), "a backup that is already leader must not be used for forwarding")
+				} else {
+					re.NoError(connectErr)
+				}
 				if path == "mixed-generation-failure" && !withoutStream {
 					for _, built := range streams {
 						if built.stream.serverURL == "backup" {
@@ -300,10 +310,20 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 						t.Fatal("forwarded request did not finish after recovery")
 					}
 				}
-				if path != "stale-reuse" {
+				if path != "stale-reuse" && !backupSelection {
 					re.ErrorIs(old.ctx.Err(), context.Canceled, "obsolete builds must release their streams")
 				}
-				if withoutStream || staleFresh {
+				if backupSelection {
+					cli.wg.Wait()
+					re.Zero(cli.conCtxMgr.Size(), "backup lookup crossing a leader change must not publish a stream")
+					if transition == "before-backup-lookup" {
+						re.Empty(streams, "a backup that is already leader must not build a forwarding stream")
+					} else {
+						re.Len(streams, 1)
+						re.Equal("old", grpcutil.GetForwardedHost(streams[0].ctx, metadata.FromOutgoingContext))
+						re.ErrorIs(streams[0].ctx.Err(), context.Canceled)
+					}
+				} else if withoutStream || staleFresh {
 					if staleFresh {
 						re.ErrorIs(fresh.Ctx.Err(), context.Canceled, "the intermediate leader route cannot serve the current leader")
 					}
@@ -326,6 +346,9 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				re.NotNil(active)
 				re.NotSame(old.stream, active.Stream)
 				re.Equal(1, cli.conCtxMgr.Size())
+				if backupSelection {
+					re.Empty(grpcutil.GetForwardedHost(active.Ctx, metadata.FromOutgoingContext), "the promoted backup must serve requests directly")
+				}
 				result := make(chan tsoRequestResult, 1)
 				errors := make(chan error, 1)
 				re.NoError(active.Stream.processRequests(0, 0, 0, 1, time.Now(), func(ts tsoRequestResult, _ uint32, err error) {
@@ -480,80 +503,14 @@ func TestTSODispatcherDeadlineAfterLeaderChange(t *testing.T) {
 	})
 }
 
-func TestTSOProxyEmptyRefreshReselectsStream(t *testing.T) {
-	// Successful dispatch uses a global timer pool. Keep fake-time timers in a
-	// separate process so later tests cannot reuse them outside the synctest bubble.
-	if os.Getenv("PD_TEST_PROXY_REFRESH_CHILD") != "1" {
-		binary, err := os.Executable()
-		require.NoError(t, err)
-		cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestTSOProxyEmptyRefreshReselectsStream$", "-test.v", "-test.timeout=30s")
-		cmd.Env = append(os.Environ(), "PD_TEST_PROXY_REFRESH_CHILD=1")
-		output, err := cmd.CombinedOutput()
-		t.Log(string(output))
-		require.NoError(t, err)
-		return
-	}
-	synctest.Test(t, func(t *testing.T) {
-		re := require.New(t)
-		option := opt.NewOption()
-		option.SetEnableTSOFollowerProxy(true)
-		discovery := sd.NewMockServiceDiscovery(nil, nil)
-		cli := NewClient(t.Context(), option, discovery, nil)
-		cli.dispatcher.Store(&tsoDispatcher{})
-		re.NoError(cli.updateTSOLeaderURL("old"))
-		generation := cli.leaderSwitched()
-
-		provider := newMockTSOServiceProvider(option, nil)
-		provider.svcDiscovery = discovery
-		provider.conCtxMgr = cli.conCtxMgr
-		refreshes := 0
-		provider.refresh = func(ctx context.Context) bool {
-			refreshes++
-			// An empty proxy discovery is a successful refresh. Leave a window
-			// for background publication between the result and re-selection.
-			updated := cli.updateConnectionCtxs(ctx)
-			time.Sleep(100 * time.Millisecond)
-			return updated
-		}
-		dispatcher := newTSODispatcher(cli.ctx, provider)
-		cli.dispatcher.Store(dispatcher)
-		cli.wg.Add(1)
-		go dispatcher.handleDispatcher(&cli.wg)
-
-		var stream *tsoStream
-		published := make(chan struct{})
-		defer func() {
-			cli.Close()
-			<-published
-			if stream != nil {
-				stream.WaitForClosed()
-			}
-		}()
-		go func() {
-			defer close(published)
-			select {
-			case <-cli.ctx.Done():
-				return
-			case <-time.After(2750 * time.Millisecond):
-			}
-			ctx, cancel := context.WithCancel(cli.ctx)
-			stream = newTSOStream(ctx, "old", newMockTSOStreamImpl(ctx, resultModeGenerated))
-			if !cli.conCtxMgr.Store(ctx, cancel, "old", stream) {
-				cancel()
-			}
-		}()
-
-		request := cli.GetTSORequest(t.Context())
-		start := time.Now()
-		_, err := cli.DispatchRequest(request)
-		re.NoError(err)
-		physical, _, err := request.Wait()
-		elapsed := time.Since(start)
-		t.Logf("proxy request returned after %s with %d empty refreshes", elapsed, refreshes)
-		re.NoError(err)
-		re.Positive(physical)
-		re.Less(elapsed, option.Timeout)
-		re.Equal(28, refreshes)
-		re.Equal(generation, cli.leaderSwitched(), "this recovery must not depend on a leader change")
-	})
+func TestUpdateConnectionCtxsEmptyProxy(t *testing.T) {
+	re := require.New(t)
+	option := opt.NewOption()
+	option.SetEnableTSOFollowerProxy(true)
+	discovery := sd.NewMockServiceDiscovery(nil, nil)
+	cli := NewClient(t.Context(), option, discovery, nil)
+	cli.dispatcher.Store(&tsoDispatcher{})
+	defer cli.cancel()
+	re.NoError(cli.updateTSOLeaderURL("old"))
+	re.False(cli.updateConnectionCtxs(t.Context()), "an empty proxy refresh must wait for publication or the retry interval")
 }

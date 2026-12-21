@@ -353,17 +353,14 @@ func (c *Cli) connectionCtxsUpdater() {
 func (c *Cli) updateConnectionCtxs(ctx context.Context) bool {
 	// Normal connection creating, it will be affected by the `enableForwarding`.
 	createTSOConnection := c.tryConnectToTSO
-	enableTSOFollowerProxy := c.option.GetEnableTSOFollowerProxy()
-	if enableTSOFollowerProxy {
+	if c.option.GetEnableTSOFollowerProxy() {
 		createTSOConnection = c.tryConnectToTSOWithProxy
 	}
 	if err := createTSOConnection(ctx); err != nil {
 		log.Warn("[tso] update connection contexts failed", errs.ZapError(err))
 		return false
 	}
-	// Proxy refreshes retain immediate re-selection after an empty discovery.
-	// An obsolete direct build must reach the deadline wait before another retry round.
-	return enableTSOFollowerProxy || c.conCtxMgr.Size() > 0
+	return c.conCtxMgr.Size() > 0
 }
 
 // tryConnectToTSO will try to connect to the TSO leader. If the connection becomes unreachable
@@ -453,16 +450,16 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 	}
 
 	if c.option.EnableForwarding && retryableErrNum == constants.MaxRetryTimes {
+		// Capture the generation before backup lookup and health checks so a
+		// leader change during either operation invalidates the fallback.
+		leaderSwitched = c.leaderSwitched()
+		forwardedHost := c.getLeaderURL()
+		if len(forwardedHost) == 0 {
+			return errors.Errorf("cannot find the tso leader")
+		}
 		backupClientConn, backupURL := c.backupClientConn()
-		if backupClientConn != nil {
+		if backupClientConn != nil && backupURL != forwardedHost {
 			log.Info("[tso] fall back to use follower to forward tso stream", zap.String("follower-url", backupURL))
-			// Start fallback in the current generation, including when the last dial
-			// crossed an A-to-B-to-A change without publishing a replacement.
-			leaderSwitched = c.leaderSwitched()
-			forwardedHost := c.getLeaderURL()
-			if len(forwardedHost) == 0 {
-				return errors.Errorf("cannot find the tso leader")
-			}
 
 			// create the follower stream
 			cctx, cancel := context.WithCancel(ctx)
