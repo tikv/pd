@@ -289,6 +289,14 @@ var (
 	CmdDurationSetGCBarrier             prometheus.Observer
 	CmdDurationDeleteGCBarrier          prometheus.Observer
 	CmdDurationGetGCState               prometheus.Observer
+<<<<<<< HEAD
+=======
+	CmdDurationSetGlobalGCBarrier       prometheus.Observer
+	CmdDurationDeleteGlobalGCBarrier    prometheus.Observer
+	CmdDurationGetAllKeyspacesGCStates  prometheus.Observer
+	CmdDurationGetExternalTimestamp     prometheus.Observer
+	CmdDurationSetExternalTimestamp     prometheus.Observer
+>>>>>>> 3481c01950 (client: schedule member discovery on external timestamp RPC errors (#11957))
 
 	CmdFailedDurationGetRegion                prometheus.Observer
 	CmdFailedDurationTSOWait                  prometheus.Observer
@@ -316,6 +324,14 @@ var (
 	CmdFailedDurationSetGCBarrier             prometheus.Observer
 	CmdFailedDurationDeleteGCBarrier          prometheus.Observer
 	CmdFailedDurationGetGCState               prometheus.Observer
+<<<<<<< HEAD
+=======
+	CmdFailedDurationSetGlobalGCBarrier       prometheus.Observer
+	CmdFailedDurationDeleteGlobalGCBarrier    prometheus.Observer
+	CmdFailedDurationGetAllKeyspacesGCStates  prometheus.Observer
+	CmdFailedDurationGetExternalTimestamp     prometheus.Observer
+	CmdFailedDurationSetExternalTimestamp     prometheus.Observer
+>>>>>>> 3481c01950 (client: schedule member discovery on external timestamp RPC errors (#11957))
 
 	InternalCmdDurationGetClusterInfo prometheus.Observer
 	InternalCmdDurationGetMembers     prometheus.Observer
@@ -373,6 +389,14 @@ func initLabelValues() {
 	CmdDurationSetGCBarrier = cmdDuration.WithLabelValues("set_gc_barrier")
 	CmdDurationDeleteGCBarrier = cmdDuration.WithLabelValues("delete_gc_barrier")
 	CmdDurationGetGCState = cmdDuration.WithLabelValues("get_gc_state")
+<<<<<<< HEAD
+=======
+	CmdDurationSetGlobalGCBarrier = cmdDuration.WithLabelValues("set_global_gc_barrier")
+	CmdDurationDeleteGlobalGCBarrier = cmdDuration.WithLabelValues("delete_global_gc_barrier")
+	CmdDurationGetAllKeyspacesGCStates = cmdDuration.WithLabelValues("get_all_keyspaces_gc_states")
+	CmdDurationGetExternalTimestamp = cmdDuration.WithLabelValues("get_external_timestamp")
+	CmdDurationSetExternalTimestamp = cmdDuration.WithLabelValues("set_external_timestamp")
+>>>>>>> 3481c01950 (client: schedule member discovery on external timestamp RPC errors (#11957))
 
 	CmdFailedDurationGetRegion = cmdFailedDuration.WithLabelValues("get_region")
 	CmdFailedDurationTSOWait = cmdFailedDuration.WithLabelValues("wait")
@@ -400,6 +424,14 @@ func initLabelValues() {
 	CmdFailedDurationSetGCBarrier = cmdFailedDuration.WithLabelValues("set_gc_barrier")
 	CmdFailedDurationDeleteGCBarrier = cmdFailedDuration.WithLabelValues("delete_gc_barrier")
 	CmdFailedDurationGetGCState = cmdFailedDuration.WithLabelValues("get_gc_state")
+<<<<<<< HEAD
+=======
+	CmdFailedDurationSetGlobalGCBarrier = cmdFailedDuration.WithLabelValues("set_global_gc_barrier")
+	CmdFailedDurationDeleteGlobalGCBarrier = cmdFailedDuration.WithLabelValues("delete_global_gc_barrier")
+	CmdFailedDurationGetAllKeyspacesGCStates = cmdFailedDuration.WithLabelValues("get_all_keyspaces_gc_states")
+	CmdFailedDurationGetExternalTimestamp = cmdFailedDuration.WithLabelValues("get_external_timestamp")
+	CmdFailedDurationSetExternalTimestamp = cmdFailedDuration.WithLabelValues("set_external_timestamp")
+>>>>>>> 3481c01950 (client: schedule member discovery on external timestamp RPC errors (#11957))
 
 	InternalCmdDurationGetClusterInfo = internalCmdDuration.WithLabelValues("get_cluster_info")
 	InternalCmdDurationGetMembers = internalCmdDuration.WithLabelValues("get_members")
