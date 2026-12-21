@@ -709,6 +709,70 @@ func TestCleanUpMetrics(t *testing.T) {
 	re.NotContains(m.metrics.counterMetricsMap, metricsKey{keyspaceID, sharedGroup, backgroundTypeLabel})
 	re.NotContains(m.metrics.gaugeMetricsMap, metricsKey{keyspaceID, sharedGroup, ""})
 	re.False(crossAZTrafficCost.DeleteLabelValues(sharedGroup, "read", keyspaceName), "expired shared series must be removed before its cached labels are discarded")
+
+	const (
+		reusedGroup = "cleanup-reused-labels"
+		counterName = "cleanup-old-counter"
+		nextName    = "cleanup-next-counter"
+		gaugeName   = "cleanup-old-gauge"
+		trackerName = "cleanup-old-tracker"
+	)
+	for _, name := range []string{counterName, nextName, gaugeName, trackerName} {
+		t.Cleanup(func() {
+			for _, ruType := range []string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel} {
+				deleteLabelValues(name, reusedGroup, ruType)
+			}
+		})
+	}
+	m.metrics.getGaugeMetrics(keyspaceID, gaugeName, reusedGroup).availableRUCounter.Set(3)
+	m.metrics.getMaxPerSecTracker(keyspaceID, trackerName, reusedGroup).rruMaxMetrics.Set(4)
+	for _, ruType := range []string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel} {
+		name, updated := counterName, time.Now()
+		if ruType == defaultTypeLabel {
+			updated = updated.Add(-metricsCleanupTimeout * 2)
+		} else if ruType == tiflashTypeLabel {
+			name = nextName
+		}
+		m.metrics.recordConsumption(&consumptionItem{
+			keyspaceID: keyspaceID, keyspaceName: name, resourceGroupName: reusedGroup,
+			isBackground: ruType == backgroundTypeLabel,
+			isTiFlash:    ruType == tiflashTypeLabel,
+			Consumption:  &rmpb.Consumption{RRU: 1, ReadCrossAzTrafficBytes: 2},
+		}, &ControllerConfig{}, updated)
+	}
+	hasSeries := func(name string) bool {
+		families, err := prometheus.DefaultGatherer.Gather()
+		re.NoError(err)
+		for _, family := range families {
+			for _, metric := range family.GetMetric() {
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == keyspaceNameLabel && label.GetValue() == name {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	m.cleanUpMetrics(ctx)
+	re.False(readRequestUnitCost.DeleteLabelValues(reusedGroup, reusedGroup, defaultTypeLabel, counterName))
+	re.Equal(4.0, promtestutil.ToFloat64(crossAZTrafficCost.WithLabelValues(reusedGroup, "read", counterName)))
+	re.True(hasSeries(nextName))
+	re.True(hasSeries(gaugeName))
+	re.True(hasSeries(trackerName))
+
+	m.metrics.consumptionRecordMap[consumptionRecordKey{keyspaceID, reusedGroup, backgroundTypeLabel}] = time.Now().Add(-metricsCleanupTimeout * 2)
+	m.cleanUpMetrics(ctx)
+	re.False(hasSeries(counterName), "discarding the last cache for a label must also remove its shared series")
+	re.True(hasSeries(nextName))
+	re.True(hasSeries(gaugeName))
+	re.True(hasSeries(trackerName))
+
+	m.metrics.consumptionRecordMap[consumptionRecordKey{keyspaceID, reusedGroup, tiflashTypeLabel}] = time.Now().Add(-metricsCleanupTimeout * 2)
+	m.cleanUpMetrics(ctx)
+	for _, name := range []string{counterName, nextName, gaugeName, trackerName} {
+		re.False(hasSeries(name), "stale series under %s must be removed before its cached labels are discarded", name)
+	}
 }
 
 func TestKeyspaceServiceLimit(t *testing.T) {

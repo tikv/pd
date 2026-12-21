@@ -257,6 +257,11 @@ type trackerKey struct {
 	groupName  string
 }
 
+type groupMetricsKey struct {
+	keyspaceName string
+	groupName    string
+}
+
 func init() {
 	prometheus.MustRegister(readRequestUnitCost)
 	prometheus.MustRegister(writeRequestUnitCost)
@@ -362,14 +367,44 @@ func (m *metrics) recordConsumption(
 	m.insertConsumptionRecord(keyspaceID, groupName, ruLabelType, now)
 }
 
-func (m *metrics) cleanupStaleRecord(r consumptionRecordKey, keyspaceName string, clearGroupMetrics bool) {
+func (m *metrics) groupMetricsReferences() map[groupMetricsKey]int {
+	refs := make(map[groupMetricsKey]int)
+	for key, metric := range m.counterMetricsMap {
+		refs[groupMetricsKey{metric.keyspaceName, key.groupName}]++
+	}
+	for key, metric := range m.gaugeMetricsMap {
+		refs[groupMetricsKey{metric.keyspaceName, key.groupName}]++
+	}
+	for key, tracker := range m.maxPerSecTrackerMap {
+		refs[groupMetricsKey{tracker.keyspaceName, key.groupName}]++
+	}
+	return refs
+}
+
+func (m *metrics) cleanupStaleRecord(r consumptionRecordKey, clearGroupMetrics bool, groupRefs map[groupMetricsKey]int) {
+	removeGroupReference := func(keyspaceName string) {
+		key := groupMetricsKey{keyspaceName, r.groupName}
+		groupRefs[key]--
+		if groupRefs[key] == 0 {
+			deleteGroupLabelValues(keyspaceName, r.groupName)
+		}
+	}
 	m.deleteConsumptionRecord(r)
-	delete(m.counterMetricsMap, metricsKey(r))
-	deleteRUTypeLabelValues(keyspaceName, r.groupName, r.ruType)
+	if metric := m.counterMetricsMap[metricsKey(r)]; metric != nil {
+		deleteRUTypeLabelValues(metric.keyspaceName, r.groupName, r.ruType)
+		delete(m.counterMetricsMap, metricsKey(r))
+		removeGroupReference(metric.keyspaceName)
+	}
 	if clearGroupMetrics {
-		delete(m.gaugeMetricsMap, metricsKey{r.keyspaceID, r.groupName, ""})
-		m.deleteMaxPerSecTracker(r.keyspaceID, r.groupName)
-		deleteGroupLabelValues(keyspaceName, r.groupName)
+		key := metricsKey{r.keyspaceID, r.groupName, ""}
+		if metric := m.gaugeMetricsMap[key]; metric != nil {
+			delete(m.gaugeMetricsMap, key)
+			removeGroupReference(metric.keyspaceName)
+		}
+		if tracker := m.maxPerSecTrackerMap[trackerKey{r.keyspaceID, r.groupName}]; tracker != nil {
+			m.deleteMaxPerSecTracker(r.keyspaceID, r.groupName)
+			removeGroupReference(tracker.keyspaceName)
+		}
 	}
 }
 

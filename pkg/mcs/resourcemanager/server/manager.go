@@ -897,6 +897,7 @@ func (m *Manager) cleanUpMetrics(ctx context.Context) {
 	for r := range m.metrics.consumptionRecordMap {
 		groupRecordCount[trackerKey{r.keyspaceID, r.groupName}]++
 	}
+	var groupRefs map[groupMetricsKey]int
 	for r, lastTime := range m.metrics.consumptionRecordMap {
 		if time.Since(lastTime) <= metricsCleanupTimeout {
 			continue
@@ -905,9 +906,13 @@ func (m *Manager) cleanUpMetrics(ctx context.Context) {
 		if err != nil {
 			continue
 		}
+		if groupRefs == nil {
+			// Count registered labels before discarding any cache entries.
+			groupRefs = m.metrics.groupMetricsReferences()
+		}
 		groupKey := trackerKey{r.keyspaceID, r.groupName}
 		groupRecordCount[groupKey]--
-		m.metrics.cleanupStaleRecord(r, keyspaceName, groupRecordCount[groupKey] == 0)
+		m.metrics.cleanupStaleRecord(r, groupRecordCount[groupKey] == 0, groupRefs)
 		m.ruCollector.remove(keyspaceName)
 	}
 	// Clean up the stale RU trackers.
