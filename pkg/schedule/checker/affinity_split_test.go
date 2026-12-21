@@ -255,7 +255,7 @@ func TestAffinitySplitAttemptCases(t *testing.T) {
 			"aligned Region", "known small Region",
 		}},
 		{"release for leader transfer", checkAffinitySplitLeaderTransfer, nil},
-		{"single slot", checkAffinitySplitSlot, []string{"timeout", "release", "new owner"}},
+		{"single slot", checkAffinitySplitSlot, []string{"timeout", "release"}},
 		{"controller expiry", checkAffinitySplitControllerExpiry, nil},
 		{"zero threshold", checkAffinitySplitZeroThreshold, []string{"512KiB", "0B"}},
 		{"readmission", checkAffinitySplitReadmission, []string{"rejected", "version", "target voters"}},
@@ -284,23 +284,10 @@ func checkAffinitySplitSlot(t *testing.T, f *affinitySplitFixture, change string
 	group := &affinity.Group{ID: "other", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
 	re.NoError(createAffinityGroupForTest(f.manager, group, affinityTestRange("z", "zz")))
 
-	start := func() *operator.Operator {
-		f.controller.tryAddOperators(f.region)
-		return requireAffinitySplit(t, []*operator.Operator{f.ops.GetOperator(1)})
-	}
-	split := start()
+	f.controller.tryAddOperators(f.region)
+	split := requireAffinitySplit(t, []*operator.Operator{f.ops.GetOperator(1)})
 	advanceAffinitySplitTime(f.cluster, 29*time.Second)
 	re.Empty(f.controller.CheckRegion(other))
-	if change == "new owner" {
-		old := f.ops
-		f.controller, f.ops = newAffinityControllers(t, f.cluster)
-		split = start()
-		// The old controller observes its timeout after the new SCAN starts.
-		advanceAffinitySplitTime(f.cluster, time.Second)
-		old.Dispatch(f.region, operator.DispatchFromHeartBeat, func(uint64) {})
-		re.Nil(old.GetOperator(1))
-		advanceAffinitySplitTime(f.cluster, 28*time.Second)
-	}
 	f.dispatch(f.region)
 	re.Same(split, f.ops.GetOperator(1))
 	re.Empty(f.controller.CheckRegion(other))
@@ -760,6 +747,33 @@ func (c *splitCleanupCluster) GetRegion(id uint64) *core.RegionInfo {
 
 func TestAffinitySplitConcurrentCleanup(t *testing.T) {
 	requireClassicAffinitySplit(t)
+	t.Run("replacement attempt", checkAffinitySplitReplacementAttempt)
+	t.Run("region changed before locked reread", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAffinitySplitTest(t)
+			split := requireAffinitySplit(t, f.checker.Check(f.region))
+			aligned := f.region.Clone(core.WithIncConfVer(), core.WithReplacePeerStore(4, 3))
+			misaligned := aligned.Clone(core.WithIncConfVer(), core.WithReplacePeerStore(3, 4))
+			f.cluster.PutRegion(aligned)
+
+			f.checker.cluster = &hookedSplitCluster{
+				Cluster: f.cluster,
+				onRead: func(n int32) {
+					if n == 2 {
+						// The first read observed alignment. Publish the change just before the locked reread.
+						f.cluster.PutRegion(misaligned)
+					}
+				},
+			}
+			f.checker.clearCompletedSplitAttempt(aligned, aligned)
+			require.Same(t, split, f.checker.splitAttempts[aligned.GetID()].split)
+			require.Same(t, misaligned, f.cluster.GetRegion(aligned.GetID()))
+		})
+	})
+}
+
+func checkAffinitySplitReplacementAttempt(t *testing.T) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		f := newAffinitySplitTest(t)
 		old := requireAffinitySplit(t, f.checker.Check(f.region))
