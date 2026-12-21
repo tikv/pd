@@ -323,6 +323,16 @@ tsoBatchLoop:
 			}
 		}
 
+<<<<<<< HEAD
+=======
+		// Requests can be canceled while waiting for a token, a stream, or more requests.
+		tsoBatchController.FilterCollectedRequests(filterCanceledTSORequest)
+		if tsoBatchController.GetCollectedRequestCount() == 0 {
+			td.tokenCh <- struct{}{}
+			continue tsoBatchLoop
+		}
+
+>>>>>>> c683a64ec7 (client/batch, client/router: skip canceled requests before dispatch (#11869))
 		done := td.deadlineWatcher.Start(ctx, option.Timeout, cancel)
 		if done == nil {
 			// Finish the collected requests if the context is canceled.
