@@ -53,17 +53,23 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
-type mockConfigProvider struct{ bs.Server }
+type mockConfigProvider struct {
+	bs.Server
+	meteringWriter *metering.Writer
+	startCallbacks []func()
+}
 
 func (*mockConfigProvider) GetControllerConfig() *ControllerConfig { return &ControllerConfig{} }
 
-func (*mockConfigProvider) GetMeteringWriter() *metering.Writer { return nil }
+func (m *mockConfigProvider) GetMeteringWriter() *metering.Writer { return m.meteringWriter }
 
 func (*mockConfigProvider) GetResourceGroupWriteRole() ResourceGroupWriteRole {
 	return ResourceGroupWriteRoleLegacyAll
 }
 
-func (*mockConfigProvider) AddStartCallback(...func()) {}
+func (m *mockConfigProvider) AddStartCallback(callbacks ...func()) {
+	m.startCallbacks = append(m.startCallbacks, callbacks...)
+}
 
 func (*mockConfigProvider) AddServiceReadyCallback(...func(context.Context) error) {}
 
@@ -728,9 +734,10 @@ func TestCleanUpMetrics(t *testing.T) {
 	m.metrics.getMaxPerSecTracker(keyspaceID, trackerName, reusedGroup).rruMaxMetrics.Set(4)
 	for _, ruType := range []string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel} {
 		name, updated := counterName, time.Now()
-		if ruType == defaultTypeLabel {
+		switch ruType {
+		case defaultTypeLabel:
 			updated = updated.Add(-metricsCleanupTimeout * 2)
-		} else if ruType == tiflashTypeLabel {
+		case tiflashTypeLabel:
 			name = nextName
 		}
 		m.metrics.recordConsumption(&consumptionItem{
@@ -1053,6 +1060,42 @@ func TestResourceGroupConsumptionPersistsAcrossReload(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestManagerMeteringRequiresWriter(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			re := require.New(t)
+			provider := &mockConfigProvider{Server: &testBasicServer{}}
+			if enabled {
+				provider.meteringWriter = &metering.Writer{}
+			}
+			m := NewManager[*mockConfigProvider](provider)
+			for _, callback := range provider.startCallbacks {
+				callback()
+			}
+			m.storage = storage.NewStorageWithMemoryBackend()
+			t.Cleanup(m.close)
+			re.NoError(m.Init(t.Context()))
+			re.NoError(m.dispatchConsumption(1, &rmpb.TokenBucketRequest{
+				ResourceGroupName:           DefaultResourceGroupName,
+				ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 10},
+			}))
+			testutil.Eventually(re, func() bool {
+				return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(DefaultResourceGroupName, DefaultResourceGroupName, defaultTypeLabel, "")) == 10
+			})
+			m.close()
+			re.NoError(m.Init(t.Context()))
+			m.close()
+			re.Empty(m.metrics.consumptionRecordMap)
+			if enabled {
+				re.NotNil(m.ruCollector)
+				re.Len(m.ruCollector.Aggregate(), 1, "leadership reset must preserve data awaiting the writer")
+			} else if m.ruCollector != nil {
+				re.Empty(m.ruCollector.Aggregate(), "reports must not accumulate without a writer after the expiry records are reset")
+			}
+		})
 	}
 }
 

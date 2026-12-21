@@ -174,7 +174,11 @@ func NewManager[T factoryProvider](srv bs.Server) *Manager {
 		m.srv = srv
 		// Register the RU collector to the metering writer after the server is started.
 		// This ensure the metering writer is started before the RU collector is registered.
-		fp.GetMeteringWriter().RegisterCollector(m.ruCollector)
+		if writer := fp.GetMeteringWriter(); writer != nil {
+			writer.RegisterCollector(m.ruCollector)
+		} else {
+			m.ruCollector = nil
+		}
 	})
 	// The second initialization after becoming serving.
 	srv.AddServiceReadyCallback(m.Init)
@@ -819,7 +823,9 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 				continue
 			}
 			consumptionInfo.keyspaceName = keyspaceName
-			m.ruCollector.Collect(consumptionInfo)
+			if m.ruCollector != nil {
+				m.ruCollector.Collect(consumptionInfo)
+			}
 			m.metrics.recordConsumption(consumptionInfo, m.GetControllerConfig(), time.Now())
 			// TODO: maybe we need to distinguish background ru.
 			if rg, _ := m.GetMutableResourceGroup(keyspaceID, consumptionInfo.resourceGroupName); rg != nil {
@@ -913,7 +919,9 @@ func (m *Manager) cleanUpMetrics(ctx context.Context) {
 		groupKey := trackerKey{r.keyspaceID, r.groupName}
 		groupRecordCount[groupKey]--
 		m.metrics.cleanupStaleRecord(r, groupRecordCount[groupKey] == 0, groupRefs)
-		m.ruCollector.remove(keyspaceName)
+		if m.ruCollector != nil {
+			m.ruCollector.remove(keyspaceName)
+		}
 	}
 	// Clean up the stale RU trackers.
 	for _, krgm := range m.getKeyspaceResourceGroupManagers() {
