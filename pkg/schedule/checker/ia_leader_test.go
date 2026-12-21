@@ -403,7 +403,7 @@ func TestIAReturnEligibility(t *testing.T) {
 					m := tc.GetAffinityManager()
 					group := &affinity.Group{ID: "ia", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
 					require.NoError(t, createAffinityGroupForTest(m, group, affinityTestRange("a", "b")))
-					resume = func() { require.NoError(t, deleteAffinityGroupForTest(m, group.ID, true)) }
+					resume = func() { require.NoError(t, m.DeleteAffinityGroups([]string{group.ID}, true)) }
 				case "balance-range":
 					km := tc.GetKeyRangeManager()
 					job := []keyutil.KeyRange{{StartKey: r.GetStartKey(), EndKey: r.GetEndKey()}}
