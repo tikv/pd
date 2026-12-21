@@ -204,6 +204,8 @@ type OpObject struct {
 }
 
 // ToJSONObject serializes Operator as JSON object.
+// Timeout reports the overall execution budget. An active MergeRegion step has
+// a separate one-minute deadline that starts when the operator reaches that step.
 func (o *Operator) ToJSONObject() *OpObject {
 	var status OpStatus
 	if o.CheckSuccess() {

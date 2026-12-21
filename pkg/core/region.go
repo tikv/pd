@@ -384,6 +384,7 @@ func (r *RegionInfo) Inherit(origin *RegionInfo, bucketEnable bool) {
 		if origin != nil {
 			r.approximateSize = origin.approximateSize
 			r.approximateKeys = origin.approximateKeys
+			r.approximateIAKvSize = origin.approximateIAKvSize
 		} else {
 			r.approximateSize = EmptyRegionApproximateSize
 		}

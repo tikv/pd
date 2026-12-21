@@ -1434,20 +1434,29 @@ func (suite *createOperatorTestSuite) TestCreateMergeRegionIAData() {
 					re := suite.Require()
 					source := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
 						Region: &metapb.Region{Id: 1, StartKey: keys.start, EndKey: keys.middle, Peers: []*metapb.Peer{peer}}, Leader: peer,
+						ApproximateSize:     10 * 1024 * 1024,
 						ApproximateIaKvSize: tc.sourceIA,
 					}, 1)
 					target := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
 						Region: &metapb.Region{Id: 2, StartKey: keys.middle, EndKey: keys.end, Peers: []*metapb.Peer{peer}}, Leader: peer,
+						ApproximateSize:     10 * 1024 * 1024,
 						ApproximateIaKvSize: tc.targetIA,
 					}, 1)
-					for _, kind := range []OpKind{OpMerge, OpAffinity, OpAdmin} {
-						ops, err := CreateMergeRegionOperator("merge-region", suite.cluster, source, target, kind)
-						if tc.allowed && (tc.sourceIA == 0 || keys.allowIA) {
-							re.NoError(err)
-							re.Len(ops, 2)
-						} else {
-							re.Error(err)
-							re.Empty(ops)
+					// A new leader may report uninitialized statistics in its first heartbeat.
+					inheritedSource := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: source.GetMeta(), Leader: peer}, 1)
+					inheritedTarget := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: target.GetMeta(), Leader: peer}, 1)
+					inheritedSource.Inherit(source, false)
+					inheritedTarget.Inherit(target, false)
+					for _, regions := range [][2]*core.RegionInfo{{source, target}, {inheritedSource, target}, {source, inheritedTarget}, {inheritedSource, inheritedTarget}} {
+						for _, kind := range []OpKind{OpMerge, OpAffinity, OpAdmin} {
+							ops, err := CreateMergeRegionOperator("merge-region", suite.cluster, regions[0], regions[1], kind)
+							if tc.allowed && (tc.sourceIA == 0 || keys.allowIA) {
+								re.NoError(err)
+								re.Len(ops, 2)
+							} else {
+								re.Error(err)
+								re.Empty(ops)
+							}
 						}
 					}
 				})
