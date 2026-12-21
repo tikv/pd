@@ -56,7 +56,7 @@ func newIAReturnTest(t *testing.T) (*mockcluster.Cluster, *Controller, *pdpb.Reg
 	}
 	keys := affinityTestRange("a", "b")
 	hb := &pdpb.RegionHeartbeatRequest{
-		Region: &metapb.Region{Id: 10, StartKey: keys.StartKey, EndKey: keys.EndKey,
+		Region: &metapb.Region{Id: 2, StartKey: keys.StartKey, EndKey: keys.EndKey,
 			RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1}, Peers: peers},
 		Term: 8, Leader: peers[0], ApproximateIaKvSize: 1,
 	}
@@ -117,7 +117,7 @@ func TestIAReturnSendsOnceAndYieldsToRepair(t *testing.T) {
 	})
 }
 
-func TestIAReturnRespectsPlacementAndScheduleDeny(t *testing.T) {
+func TestIAReturnRespectsPlacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, stream := newIAReturnTest(t)
 		r := tc.GetRegion(hb.Region.Id)
@@ -142,19 +142,7 @@ func TestIAReturnRespectsPlacementAndScheduleDeny(t *testing.T) {
 		require.Equal(t, "fix-leader-role", repair[0].Desc())
 		require.Equal(t, uint64(1), repair[0].Step(0).(operator.TransferLeader).ToStore)
 
-		// Both voters can now lead. The schedule label still vetoes a return.
 		tc.AddLabelsStore(2, 10, map[string]string{"role": "primary"})
-		labels := tc.GetRegionLabeler()
-		require.NoError(t, labels.SetLabelRule(&labeler.LabelRule{
-			ID: "deny", Labels: []labeler.RegionLabel{{Key: "schedule", Value: "deny"}},
-			RuleType: labeler.KeyRange, Data: []any{map[string]any{"start_key": "", "end_key": ""}},
-		}))
-		policyBefore := iaEventCount("policy")
-		checkIA(c, r)
-		require.Equal(t, policyBefore+1, iaEventCount("policy"))
-		require.Zero(t, stream.MsgLength())
-		require.Empty(t, c.opController.GetOperators())
-		require.NoError(t, labels.DeleteLabelRule("deny"))
 		checkIA(c, r)
 		require.Equal(t, 1, stream.MsgLength())
 	})
@@ -252,19 +240,15 @@ func TestIAStableLeaderChecksCurrentEligibility(t *testing.T) {
 	})
 }
 
-func TestIAReturnRespectsActiveAffinityGroup(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		tc, c, hb, stream := newIAReturnTest(t)
-		r := tc.GetRegion(hb.Region.Id)
-		observeIA(c, r)
-		group := &affinity.Group{ID: "ia", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
-		require.NoError(t, createAffinityGroupForTest(tc.GetAffinityManager(), group, affinityTestRange("a", "b")))
-		state, aligned := tc.GetAffinityManager().GetAndCacheRegionAffinityGroupState(r)
-		require.True(t, aligned)
-		require.False(t, state.RegularSchedulingAllowed)
-		checkIA(c, r)
-		require.Zero(t, stream.MsgLength())
-	})
+func blockIAHotCache(t *testing.T, tc *mockcluster.Cluster) func() {
+	release := make(chan struct{})
+	require.True(t, tc.CheckReadAsync(func(*statistics.HotPeerCache) {
+		select {
+		case <-release:
+		case <-t.Context().Done():
+		}
+	}))
+	return func() { close(release) }
 }
 
 func TestIAHotCacheWaitIsBounded(t *testing.T) {
@@ -277,13 +261,7 @@ func TestIAHotCacheWaitIsBounded(t *testing.T) {
 				tc, c, hb, stream := newIAReturnTest(t)
 				r := tc.GetRegion(hb.Region.Id)
 				observeIA(c, r)
-				release := make(chan struct{})
-				require.True(t, tc.CheckReadAsync(func(*statistics.HotPeerCache) {
-					select {
-					case <-release:
-					case <-t.Context().Done():
-					}
-				}))
+				release := blockIAHotCache(t, tc)
 				before := iaEventCount(test.event)
 				// Even a stalled hot cache must not block the patrol worker.
 				checkIA(c, r)
@@ -305,7 +283,7 @@ func TestIAHotCacheWaitIsBounded(t *testing.T) {
 					hb.Term++
 					tc.PutRegion(core.RegionFromHeartbeat(hb, 0))
 				}
-				close(release)
+				release()
 				synctest.Wait()
 				require.Equal(t, before+1, iaEventCount(test.event))
 				require.Zero(t, stream.MsgLength())
@@ -374,12 +352,10 @@ func TestIAReturnAfterRestart(t *testing.T) {
 func TestIAHintBypassesOccupiedLeaderAndStoreBudgets(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, stream := newIAReturnTest(t)
-		cfg := tc.GetScheduleConfig().Clone()
-		cfg.LeaderScheduleLimit = 1
-		tc.SetScheduleConfig(cfg)
+		tc.SetLeaderScheduleLimit(1)
 		tc.SetStoreLimit(2, storelimit.TransferLeaderIn, 0.00006)
 		r := tc.GetRegion(hb.Region.Id)
-		other := r.Clone(core.WithNewRegionID(11), core.WithStartKey(r.GetEndKey()), core.WithEndKey(nil))
+		other := r.Clone(core.WithNewRegionID(4), core.WithStartKey(r.GetEndKey()), core.WithEndKey(nil))
 		tc.PutRegion(other)
 		oc := c.opController
 		op, err := operator.CreateTransferLeaderOperator("test", tc, other, 2, nil, operator.OpLeader)
@@ -400,64 +376,70 @@ func TestIAHintBypassesOccupiedLeaderAndStoreBudgets(t *testing.T) {
 	})
 }
 
-func TestIAHintRespectsExplicitStop(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		tc, c, hb, stream := newIAReturnTest(t)
-		r := tc.GetRegion(hb.Region.Id)
-		observeIA(c, r)
-		cfg := tc.GetScheduleConfig().Clone()
-		cfg.LeaderScheduleLimit = 0
-		tc.SetScheduleConfig(cfg)
-		checkIA(c, r)
-		require.Zero(t, stream.MsgLength())
-	})
-}
-
-func TestIAReturnRespectsStoreReservations(t *testing.T) {
+func TestIAReturnEligibility(t *testing.T) {
 	for _, test := range []struct {
-		store  uint64
 		reason string
+		store  uint64
 	}{
-		{1, filter.SpecialUseReserved}, {1, filter.SpecialUseHotRegion},
-		{2, filter.SpecialUseReserved}, {2, filter.SpecialUseHotRegion},
-		{2, "stopping"},
+		{"schedule-deny", 0}, {"affinity", 0}, {"balance-range", 0}, {"leader-limit", 0},
+		{filter.SpecialUseReserved, 1}, {filter.SpecialUseHotRegion, 1},
+		{filter.SpecialUseReserved, 2}, {filter.SpecialUseHotRegion, 2}, {"stopping", 2},
 	} {
-		synctest.Test(t, func(t *testing.T) {
-			tc, c, hb, stream := newIAReturnTest(t)
-			r := tc.GetRegion(hb.Region.Id)
-			observeIA(c, r)
-			store := tc.GetStore(test.store)
-			if test.reason == "stopping" {
-				tc.PutStore(store.Clone(core.SetNewStoreStats(&pdpb.StoreStats{IsStopping: true})))
-				require.False(t, tc.GetStore(test.store).EvictedAsStoppingStore())
-			} else {
-				tc.AddLabelsStore(test.store, 10, map[string]string{filter.SpecialUseKey: test.reason})
-			}
-			checkIA(c, r)
-			require.Zero(t, stream.MsgLength(), "store %d: %s", test.store, test.reason)
-			tc.PutStore(store)
-			checkIA(c, r)
-			require.Equal(t, 1, stream.MsgLength())
+		t.Run(test.reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tc, c, hb, stream := newIAReturnTest(t)
+				r := tc.GetRegion(hb.Region.Id)
+				observeIA(c, r)
+				var resume func()
+				switch test.reason {
+				case "schedule-deny":
+					labels := tc.GetRegionLabeler()
+					require.NoError(t, labels.SetLabelRule(&labeler.LabelRule{
+						ID: "deny", Labels: []labeler.RegionLabel{{Key: "schedule", Value: "deny"}},
+						RuleType: labeler.KeyRange, Data: []any{map[string]any{"start_key": "", "end_key": ""}},
+					}))
+					resume = func() { require.NoError(t, labels.DeleteLabelRule("deny")) }
+				case "affinity":
+					m := tc.GetAffinityManager()
+					group := &affinity.Group{ID: "ia", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
+					require.NoError(t, createAffinityGroupForTest(m, group, affinityTestRange("a", "b")))
+					resume = func() { require.NoError(t, deleteAffinityGroupForTest(m, group.ID, true)) }
+				case "balance-range":
+					km := tc.GetKeyRangeManager()
+					job := []keyutil.KeyRange{{StartKey: r.GetStartKey(), EndKey: r.GetEndKey()}}
+					km.Append(job)
+					km.Append([]keyutil.KeyRange{{StartKey: r.GetEndKey()}})
+					resume = func() { km.Delete(job) }
+				case "leader-limit":
+					tc.SetLeaderScheduleLimit(0)
+					resume = func() { tc.SetLeaderScheduleLimit(1) }
+				default:
+					store := tc.GetStore(test.store)
+					if test.reason == "stopping" {
+						tc.PutStore(store.Clone(core.SetNewStoreStats(&pdpb.StoreStats{IsStopping: true})))
+						require.False(t, tc.GetStore(test.store).EvictedAsStoppingStore())
+					} else {
+						tc.AddLabelsStore(test.store, 10, map[string]string{filter.SpecialUseKey: test.reason})
+					}
+					resume = func() { tc.PutStore(store) }
+				}
+				// A blocked Region must be rejected before waiting for hot statistics.
+				release := blockIAHotCache(t, tc)
+				before := iaEventCount("policy")
+				checkIA(c, r)
+				require.Empty(t, c.iaLeader.checking)
+				require.Zero(t, stream.MsgLength())
+				require.Empty(t, c.opController.GetOperators())
+				if test.store == 0 && test.reason != "leader-limit" {
+					require.Equal(t, before+1, iaEventCount("policy"))
+				}
+				release()
+				resume()
+				checkIA(c, r)
+				require.Equal(t, 1, stream.MsgLength())
+			})
 		})
 	}
-}
-
-func TestIAReturnYieldsToBalanceRange(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		tc, c, hb, stream := newIAReturnTest(t)
-		r := tc.GetRegion(hb.Region.Id)
-		observeIA(c, r)
-		km := tc.GetKeyRangeManager()
-		job := []keyutil.KeyRange{{StartKey: r.GetStartKey(), EndKey: r.GetEndKey()}}
-		km.Append(job)
-		checkIA(c, r)
-		require.Zero(t, stream.MsgLength())
-		km.Delete(job)
-		// The adjacent job can keep running after this Region is released.
-		km.Append([]keyutil.KeyRange{{StartKey: r.GetEndKey()}})
-		checkIA(c, r)
-		require.Equal(t, 1, stream.MsgLength())
-	})
 }
 
 type iaBlockedPlacement struct {
@@ -512,7 +494,7 @@ func TestIAHintYieldsToOrdinaryTransfer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, _ := newIAReturnTest(t)
 		r := tc.GetRegion(hb.Region.Id)
-		other := r.Clone(core.WithNewRegionID(11), core.WithStartKey(r.GetEndKey()), core.WithEndKey(nil))
+		other := r.Clone(core.WithNewRegionID(4), core.WithStartKey(r.GetEndKey()), core.WithEndKey(nil))
 		tc.PutRegion(other)
 		stream := hbstream.NewTestHeartbeatStreams(t.Context(), tc, true)
 		defer stream.Close()
@@ -558,7 +540,7 @@ func TestIAHintConcurrentPatrol(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, stream := newIAReturnTest(t)
 		seed := tc.GetRegion(hb.Region.Id)
-		ids := []uint64{20, 21, 23, 24, 26, 33, 36, 39}
+		ids := []uint64{6, 7, 8, 12, 16, 17, 18, 20}
 		for i, id := range ids {
 			r := seed.Clone(core.WithNewRegionID(id), core.WithStartKey([]byte{byte(i)}), core.WithEndKey([]byte{byte(i + 1)}))
 			require.Equal(t, uint64(2), r.PreferredIALeaderStore())

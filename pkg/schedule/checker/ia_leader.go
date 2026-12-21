@@ -101,8 +101,7 @@ func (e iaElection) sendHint(c *Controller, r *core.RegionInfo) bool {
 		iaLeaderRegionStateCounter.Inc()
 		return false
 	}
-	if !e.storesReady(c, r) {
-		iaLeaderStoreStateCounter.Inc()
+	if !e.canTransfer(c.ctx, c, r) {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, iaHotQueryTimeout)
@@ -127,8 +126,20 @@ func (e iaElection) sendHint(c *Controller, r *core.RegionInfo) bool {
 		iaLeaderPlacementCounter.Inc()
 		return false
 	}
-	// Recheck policy and the patrol snapshot after the asynchronous lookup.
-	// Yield if another scheduler has already started work on this Region.
+	if !e.canTransfer(ctx, c, r) {
+		return false
+	}
+	if !c.opController.GetHBStreams().TrySendHint(r, cmd) {
+		iaLeaderWriterBusyCounter.Inc()
+		return false
+	}
+	iaLeaderDispatchedCounter.Inc()
+	return true
+}
+
+// Skip the hot lookup and placement fit for blocked Regions. Check again
+// before handoff because policy, stores and operators can change while we wait.
+func (e iaElection) canTransfer(ctx context.Context, c *Controller, r *core.RegionInfo) bool {
 	if !c.conf.IsIAStickyLeaderEnabled() || c.conf.GetLeaderScheduleLimit() == 0 || c.cluster.IsSchedulingHalted() ||
 		c.cluster.GetKeyRangeManager().Intersects(r.GetStartKey(), r.GetEndKey()) ||
 		c.cluster.GetRegionLabeler().ScheduleDisabled(r) || !filter.NewAffinityFilter(c.cluster).Select(r).IsOK() {
@@ -143,11 +154,6 @@ func (e iaElection) sendHint(c *Controller, r *core.RegionInfo) bool {
 		iaLeaderStaleCounter.Inc()
 		return false
 	}
-	if !c.opController.GetHBStreams().TrySendHint(r, cmd) {
-		iaLeaderWriterBusyCounter.Inc()
-		return false
-	}
-	iaLeaderDispatchedCounter.Inc()
 	return true
 }
 

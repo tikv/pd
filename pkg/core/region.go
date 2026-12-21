@@ -29,7 +29,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/dgryski/go-farm"
+	"github.com/cespare/xxhash/v2"
 	"github.com/docker/go-units"
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
@@ -828,7 +828,7 @@ func (r *RegionInfo) PreferredIALeaderStore() uint64 {
 		}
 		id := p.GetStoreId()
 		binary.LittleEndian.PutUint64(key[8:], id)
-		score := farm.Fingerprint64(key[:])
+		score := xxhash.Sum64(key[:])
 		if best == 0 || score > bestScore || (score == bestScore && id > best) {
 			best, bestScore = id, score
 		}

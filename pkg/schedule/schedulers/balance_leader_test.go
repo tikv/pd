@@ -827,7 +827,7 @@ func TestBalanceLeaderRechecksIAAfterElection(t *testing.T) {
 			tc.AddLeaderStore(3, 1)
 			peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}
 			hb := &pdpb.RegionHeartbeatRequest{
-				Region: &metapb.Region{Id: 10, RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1}, Peers: peers},
+				Region: &metapb.Region{Id: 2, RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1}, Peers: peers},
 				Term:   8, Leader: peers[0], ApproximateIaKvSize: 1, ApproximateSize: 10 * units.MiB,
 			}
 			r := core.RegionFromHeartbeat(hb, 0)
@@ -895,7 +895,7 @@ func (suite *balanceLeaderSchedulerTestSuite) TestSkipStickyIAWithinLeaderSample
 			tc.AddLeaderStore(source, 100)
 			tc.AddLeaderStore(target, 1)
 			tc.AddLeaderStore(3, 1)
-			sticky := tc.AddLeaderRegion(10, source, target, 3).Clone(core.SetApproximateIAKvSize(1))
+			sticky := tc.AddLeaderRegion(2, source, target, 3).Clone(core.SetApproximateIAKvSize(1))
 			suite.Require().Equal(uint64(2), sticky.PreferredIALeaderStore())
 			movable := tc.AddLeaderRegion(11, source, target, 3).Clone(core.SetApproximateIAKvSize(0))
 			tc.PutRegion(sticky)
