@@ -226,12 +226,12 @@ func TestSchedulerRetriesWhenStoreMetadataArrives(t *testing.T) {
 			name = "independent-config-first"
 		}
 		t.Run(name, func(t *testing.T) {
-			testSchedulerRetriesWhenStoreMetadataArrives(t, configFirst)
+			checkSchedulerRetryWithLateStore(t, configFirst)
 		})
 	}
 }
 
-func testSchedulerRetriesWhenStoreMetadataArrives(t *testing.T, configFirst bool) {
+func checkSchedulerRetryWithLateStore(t *testing.T, configFirst bool) {
 	t.Helper()
 	re := require.New(t)
 	schedulers.Register()
@@ -291,7 +291,7 @@ func testSchedulerRetriesWhenStoreMetadataArrives(t *testing.T, configFirst bool
 	saved, err := local.LoadSchedulerConfig(name)
 	re.NoError(err)
 	if configFirst {
-		re.Equal(payload, saved)
+		re.JSONEq(payload, saved)
 	} else {
 		re.Empty(saved, "failed preparation must not populate the watched config cache")
 		// Deliver the independent config while store 2 is still missing.
@@ -315,7 +315,7 @@ func testSchedulerRetriesWhenStoreMetadataArrives(t *testing.T, configFirst bool
 	shared, err := client.Get(t.Context(), configKey)
 	re.NoError(err)
 	re.Len(shared.Kvs, 1)
-	re.Equal(payload, string(shared.Kvs[0].Value))
+	re.JSONEq(payload, string(shared.Kvs[0].Value))
 	re.Equal(put.Header.Revision, shared.Kvs[0].ModRevision, "restore and local removal must not write to PD's config")
 
 	// A genuine Args-only record still starts once PD confirms the key is absent.

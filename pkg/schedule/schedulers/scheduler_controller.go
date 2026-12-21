@@ -251,7 +251,7 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 func (c *Controller) createScheduler(scheduler Scheduler, run bool, args []string) error {
 	c.Lock()
 	defer c.Unlock()
-	if err := c.addScheduler(scheduler, run, false); err != nil {
+	if err := c.prepareAndRegister(scheduler, run, false); err != nil {
 		return err
 	}
 	c.cluster.GetSchedulerConfig().AddSchedulerCfg(scheduler.GetType(), args)
@@ -330,7 +330,7 @@ func (c *Controller) RestoreScheduler(name string, tp types.CheckerSchedulerType
 	if err != nil {
 		return restore, err
 	}
-	return restore, c.addScheduler(scheduler, run, restore)
+	return restore, c.prepareAndRegister(scheduler, run, restore)
 }
 
 func canFallbackFromMalformedConfig(tp types.CheckerSchedulerType, err error) bool {
@@ -362,7 +362,7 @@ func (c *Controller) storeRemoved(id uint64) (bool, error) {
 	return !found || meta.GetNodeState() == metapb.NodeState_Removed, err
 }
 
-func (c *Controller) addScheduler(scheduler Scheduler, run, restore bool) error {
+func (c *Controller) prepareAndRegister(scheduler Scheduler, run, restore bool) error {
 	name := scheduler.GetName()
 	if c.schedulerExists(name, run) {
 		return errs.ErrSchedulerExisted.FastGenByArgs()
@@ -422,6 +422,7 @@ func (p *schedulerPreparation) rollback() {
 	}
 }
 
+// PauseLeaderTransfer records a successful pause for rollback.
 func (p *schedulerPreparation) PauseLeaderTransfer(id uint64, direction constant.Direction) error {
 	if err := p.SchedulerCluster.PauseLeaderTransfer(id, direction); err != nil {
 		return err
@@ -430,6 +431,7 @@ func (p *schedulerPreparation) PauseLeaderTransfer(id uint64, direction constant
 	return nil
 }
 
+// SlowStoreEvicted records a successful slow-store mark for rollback.
 func (p *schedulerPreparation) SlowStoreEvicted(id uint64) error {
 	if err := p.SchedulerCluster.SlowStoreEvicted(id); err != nil {
 		return err
@@ -438,6 +440,7 @@ func (p *schedulerPreparation) SlowStoreEvicted(id uint64) error {
 	return nil
 }
 
+// SlowTrendEvicted records a successful slow-trend mark for rollback.
 func (p *schedulerPreparation) SlowTrendEvicted(id uint64) error {
 	if err := p.SchedulerCluster.SlowTrendEvicted(id); err != nil {
 		return err
@@ -446,6 +449,7 @@ func (p *schedulerPreparation) SlowTrendEvicted(id uint64) error {
 	return nil
 }
 
+// StoppingStoreEvicted records a successful stopping-store mark for rollback.
 func (p *schedulerPreparation) StoppingStoreEvicted(id uint64) error {
 	if err := p.SchedulerCluster.StoppingStoreEvicted(id); err != nil {
 		return err
