@@ -291,18 +291,23 @@ func (c *RuleChecker) addRulePeerWithOptions(region *core.RegionInfo, fit *place
 // fixOrphanPeers would remove once rf is satisfied, and it returns nil, so the
 // caller adds the peer as before, when joint consensus is unavailable, rf has
 // no location labels, the region is short of peers or voters, another rule is
-// unsatisfied, a peer is down, a voter is pending, a fitted peer's store is
+// unsatisfied, a voter is down or pending, a fitted peer's store is
 // disconnected, or no joint swap can be built.
 func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, newPeer *metapb.Peer) *operator.Operator {
 	cfg := c.cluster.GetSharedConfig()
 	labels := rf.Rule.LocationLabels
 	if len(fit.OrphanPeers) == 0 || len(labels) == 0 || !core.IsVoter(newPeer) || core.IsWitness(newPeer) ||
 		!cfg.IsUseJointConsensus() || !versioninfo.IsFeatureSupported(cfg.GetClusterVersion(), versioninfo.ConfChangeV2) ||
-		fit.ExtraCount() < 0 || len(region.GetDownPeers()) > 0 {
+		fit.ExtraCount() < 0 {
 		return nil
 	}
-	// A pending learner, for example a TiFlash learner catching up, is not
-	// in the quorum, so only a pending voter blocks the swap.
+	// A down or pending learner, for example a TiFlash learner catching up,
+	// is not in the quorum, so only a down or pending voter blocks the swap.
+	for _, p := range region.GetDownPeers() {
+		if !core.IsLearner(region.GetPeer(p.GetPeer().GetId())) {
+			return nil
+		}
+	}
 	for _, p := range region.GetPendingPeers() {
 		if !core.IsLearner(region.GetPeer(p.GetId())) {
 			return nil
@@ -719,11 +724,13 @@ func (c *RuleChecker) fixOrphanPeers(region *core.RegionInfo, fit *placement.Reg
 			if hasHealthPeer && extra > 0 {
 				// there already exists a healthy orphan peer, so we can remove other orphan Peers.
 				ruleCheckerRemoveOrphanPeerCounter.Inc()
-				// if there exists a disconnected orphan peer, we will pick it to remove firstly.
+				// if there exists a disconnected orphan peer, we will pick it to remove firstly,
+				// but a healthy learner orphan goes before any voter.
+				target := orphanPeer
 				if disconnectedPeer != nil {
-					return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, disconnectedPeer.StoreId)
+					target = disconnectedPeer
 				}
-				return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, preferLearnerOrphan(fit.OrphanPeers, orphanPeer, isUnhealthyPeer).StoreId)
+				return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, preferLearnerOrphan(fit.OrphanPeers, target, isUnhealthyPeer).StoreId)
 			}
 			hasHealthPeer = true
 		}

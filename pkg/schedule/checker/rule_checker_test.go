@@ -2896,6 +2896,8 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 		descs    []string // the operators until the region is stable
 		voters   []uint64 // the voters at the end
 		learners int      // the learners at the end
+		// minVoters, if set, is the fewest voters allowed after any operator
+		minVoters int
 	}{
 		{name: "same zone orphans", storeIDs: []uint64{4, 2, 3},
 			descs: []string{swap, swap}, voters: []uint64{4, 5, 6}},
@@ -2950,7 +2952,30 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 			return r.Clone(core.WithRemoveStorePeer(2),
 				core.WithAddPeer(&metapb.Peer{Id: hot.GetId(), StoreId: 2, Role: metapb.PeerRole_Learner}),
 				core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 5, Role: metapb.PeerRole_Voter}))
-		}, descs: []string{"remove-orphan-peer", swap}, voters: []uint64{4, 5, 6}},
+		}, descs: []string{"remove-orphan-peer", swap}, voters: []uint64{4, 5, 6}, minVoters: 3},
+		// The same, but store 3 is disconnected, so fixOrphanPeers picks the
+		// orphan voter on it by default. The learner is still removed first. The
+		// orphan on a disconnected store is never swapped, so the voter on
+		// store 6 is added before it is removed, as before.
+		{name: "interrupted after leave, voter disconnected", storeIDs: []uint64{4, 2, 3}, setup: func() {
+			suite.cluster.SetStoreDisconnect(3)
+		}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			hot := r.GetStorePeer(2)
+			return r.Clone(core.WithRemoveStorePeer(2),
+				core.WithAddPeer(&metapb.Peer{Id: hot.GetId(), StoreId: 2, Role: metapb.PeerRole_Learner}),
+				core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 5, Role: metapb.PeerRole_Voter}))
+		}, descs: []string{"remove-orphan-peer", add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}, minVoters: 3},
+		// A down learner of another rule is not in the quorum either.
+		{name: "down learner", storeIDs: []uint64{4, 2, 3}, setup: func() {
+			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
+			suite.Require().NoError(suite.ruleManager.SetRule(&placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "cold-learner", Index: 101, Role: placement.Learner, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"cold"}}},
+			}))
+		}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			r = withPeer(7, metapb.PeerRole_Learner)(r)
+			return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(7), DownSeconds: 600}}))
+		}, descs: []string{swap, swap}, voters: []uint64{4, 5, 6}, learners: 1},
 		// A pending learner of another rule is not in the quorum, so it does
 		// not block the swap, but a pending voter does.
 		{name: "pending learner", storeIDs: []uint64{4, 2, 3}, setup: func() {
@@ -3024,6 +3049,7 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 					region = operator.ApplyOperatorStep(region, op)
 				}
 				re.Equal(operator.SUCCESS, op.Status(), "%v", op)
+				re.GreaterOrEqual(len(region.GetVoters()), tc.minVoters, "after %s: %v", op.Desc(), region.GetPeers())
 				var down []*pdpb.PeerStats
 				for _, d := range region.GetDownPeers() {
 					if region.GetPeer(d.GetPeer().GetId()) != nil {
