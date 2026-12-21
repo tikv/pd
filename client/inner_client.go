@@ -157,7 +157,13 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 		log.Warn("[pd] intend to switch to unknown service mode, just return")
 		return
 	}
-	if err := c.resetTSOClient(newMode); err != nil {
+	maxRetryTimes := c.option.MaxRetryTimes
+	if newMode == c.serviceMode {
+		// The mode polling loop owns recovery retries. Return after one attempt
+		// so it can observe a newer mode before trying the same provider again.
+		maxRetryTimes = 1
+	}
+	if err := c.resetTSOClient(newMode, maxRetryTimes); err != nil {
 		log.Error("[pd] failed to switch tso provider", zap.String("new-mode", newMode.String()), zap.Error(err))
 	}
 	if c.ctx.Err() != nil {
@@ -179,11 +185,11 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 
 // resetTSOClient requires serviceModeMu. Discovery, setup and teardown run
 // outside the foreground lock; only publication holds the write lock.
-func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode) error {
+func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) error {
 	if err := c.ctx.Err(); err != nil {
 		return err
 	}
-	newTSOCli, newTSOSvcDiscovery, err := c.prepareTSOClient(mode)
+	newTSOCli, newTSOSvcDiscovery, err := c.prepareTSOClient(mode, maxRetryTimes)
 	if err != nil {
 		return err
 	}
@@ -207,7 +213,7 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode) error {
 	return nil
 }
 
-func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceDiscovery, error) {
+func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) (*tso.Cli, sd.ServiceDiscovery, error) {
 	if mode != pdpb.ServiceMode_PD_SVC_MODE && mode != pdpb.ServiceMode_API_SVC_MODE {
 		return nil, nil, errs.ErrClientGetTSO.FastGenByArgs("unknown service mode")
 	}
@@ -227,9 +233,9 @@ func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.Serv
 			c.serviceDiscovery, &tso.PDStreamBuilderFactory{})
 		log.Info("[pd] tso provider changed to pd")
 	case pdpb.ServiceMode_API_SVC_MODE:
-		newTSOSvcDiscovery = sd.NewTSOServiceDiscovery(
+		newTSOSvcDiscovery = sd.NewTSOServiceDiscoveryWithInitRetry(
 			c.ctx, c, c.serviceDiscovery,
-			c.keyspaceID, c.keyspaceMeta, c.tlsCfg, c.option)
+			c.keyspaceID, c.keyspaceMeta, c.tlsCfg, c.option, maxRetryTimes)
 		// At this point, the keyspace group isn't known yet. Starts from the default keyspace group,
 		// and will be updated later.
 		newTSOCli = tso.NewClient(c.ctx, c.option,

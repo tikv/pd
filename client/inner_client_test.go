@@ -164,6 +164,65 @@ func TestServiceModeSwitchRetriesFailedInitialization(t *testing.T) {
 	require.NoError(t, err)
 }
 
+type serviceModeRecoveryTestPD struct {
+	*serviceModeTestPD
+	mode atomic.Int32
+}
+
+func (s *serviceModeRecoveryTestPD) GetClusterInfo(context.Context, *pdpb.GetClusterInfoRequest) (*pdpb.GetClusterInfoResponse, error) {
+	mode := pdpb.ServiceMode(s.mode.Load())
+	response := &pdpb.GetClusterInfoResponse{
+		Header: &pdpb.ResponseHeader{ClusterId: 1}, ServiceModes: []pdpb.ServiceMode{mode},
+	}
+	if mode == pdpb.ServiceMode_API_SVC_MODE {
+		response.TsoUrls = []string{s.url}
+	}
+	return response, nil
+}
+
+func TestServiceModeRecoveryObservesPDMode(t *testing.T) {
+	const fastModeUpdate = "github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode"
+	require.NoError(t, failpoint.Enable(fastModeUpdate, "return(true)"))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(fastModeUpdate)) })
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	t.Cleanup(server.Stop)
+	url := "http://" + listener.Addr().String()
+	pdServer := &serviceModeRecoveryTestPD{
+		serviceModeTestPD: &serviceModeTestPD{tsoRetryTestServer: &tsoRetryTestServer{}, url: url},
+	}
+	pdServer.mode.Store(int32(pdpb.ServiceMode_API_SVC_MODE))
+	tsoServer := &serviceModeTestTSO{url: url, pd: pdServer.serviceModeTestPD}
+	tsoServer.failFind.Store(true)
+	pdpb.RegisterPDServer(server, pdServer)
+	meta_storagepb.RegisterMetaStorageServer(server, pdServer)
+	tsopb.RegisterTSOServer(server, tsoServer)
+	go func() { _ = server.Serve(listener) }()
+
+	cli, err := NewClientWithContext(t.Context(), "test", []string{url}, SecurityOption{},
+		opt.WithMaxErrorRetry(3), opt.WithEnableRouterClient(false))
+	require.NoError(t, err)
+	t.Cleanup(cli.Close)
+	c := cli.(*client)
+	require.Nil(t, c.inner.getTSOClient(), "cold API-mode initialization must have failed")
+	finds := tsoServer.finds.Load()
+	require.GreaterOrEqual(t, finds, int32(3), "startup must retain its initialization retry budget")
+	require.Eventually(t, func() bool {
+		return tsoServer.finds.Load() > finds
+	}, 2*time.Second, 10*time.Millisecond, "a same-mode recovery attempt must occur")
+
+	pdServer.mode.Store(int32(pdpb.ServiceMode_PD_SVC_MODE))
+	// Separate the 10 ms mode poll from the obsolete three-second retry budget.
+	require.Eventually(t, func() bool {
+		return c.inner.getTSOClient() != nil
+	}, 700*time.Millisecond, 10*time.Millisecond,
+		"obsolete API-mode discovery must not delay PD-mode recovery")
+	physical, _, err := c.GetTS(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, int64(100), physical)
+}
+
 func TestServiceModeSwitchCompatibility(t *testing.T) {
 	t.Run("older server", func(t *testing.T) {
 		c, server := newServiceModeTestClient(t, true)
