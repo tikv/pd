@@ -230,7 +230,7 @@ func (c *MergeChecker) checkTarget(region, adjacent *core.RegionInfo) bool {
 
 // AllowMerge reports whether regular scheduling can merge two regions.
 func AllowMerge(cluster sche.SharedCluster, region, adjacent *core.RegionInfo) bool {
-	if region.HasIAData() != adjacent.HasIAData() {
+	if !operator.IsIAMergeCompatible(region, adjacent) {
 		return false
 	}
 

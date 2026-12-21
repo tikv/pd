@@ -475,7 +475,7 @@ func (c *AffinityChecker) checkAffinityMergeTarget(region, adjacent *core.Region
 
 // allowAffinityMerge enforces hard split boundaries without applying merge_option=deny.
 func (c *AffinityChecker) allowAffinityMerge(region, adjacent *core.RegionInfo) bool {
-	if region.HasIAData() != adjacent.HasIAData() {
+	if !operator.IsIAMergeCompatible(region, adjacent) {
 		return false
 	}
 

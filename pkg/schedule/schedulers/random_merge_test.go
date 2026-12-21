@@ -19,6 +19,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -71,16 +72,34 @@ func TestRandomMergeIAData(t *testing.T) {
 	tc.SetEnablePlacementRules(false)
 	tc.SetMaxReplicasWithLabel(false, 1)
 	tc.SetEnableOneWayMerge(true)
+	tc.SetEnableCrossTableMerge(true)
 	tc.AddRegionStore(1, 2)
-	tc.AddLeaderRegionWithRange(1, "a", "b", 1)
-	tc.AddLeaderRegionWithRange(2, "b", "c", 1)
+	start := codec.EncodeBytes(codec.GenerateRowKey(100, 1))
+	middle := codec.EncodeBytes(codec.GenerateRowKey(100, 2))
+	end := codec.EncodeBytes(codec.GenerateRowKey(100, 3))
+	tc.AddLeaderRegionWithRange(1, string(start), string(middle), 1)
+	tc.AddLeaderRegionWithRange(2, string(middle), string(end), 1)
 	scheduler, err := CreateScheduler(types.RandomMergeScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.RandomMergeScheduler, []string{"", ""}))
 	re.NoError(err)
-	scheduler.(*randomMergeScheduler).conf.Ranges = []keyutil.KeyRange{{StartKey: []byte("a"), EndKey: []byte("b")}}
+	scheduler.(*randomMergeScheduler).conf.Ranges = []keyutil.KeyRange{{StartKey: start, EndKey: middle}}
 	tc.PutRegion(tc.GetRegion(1).Clone(core.SetApproximateIAKvSize(1)))
 	ops, _ := scheduler.Schedule(tc, false)
 	re.Empty(ops)
 	tc.PutRegion(tc.GetRegion(2).Clone(core.SetApproximateIAKvSize(1)))
+	ops, _ = scheduler.Schedule(tc, false)
+	re.Len(ops, 2)
+
+	middle = codec.EncodeBytes(codec.GenerateTableKey(101))
+	end = codec.EncodeBytes(codec.GenerateRowKey(101, 1))
+	source := tc.GetRegion(1).Clone(core.WithEndKey(middle))
+	target := tc.GetRegion(2).Clone(core.WithStartKey(middle), core.WithEndKey(end))
+	tc.PutRegion(source)
+	tc.PutRegion(target)
+	scheduler.(*randomMergeScheduler).conf.Ranges = []keyutil.KeyRange{{StartKey: start, EndKey: middle}}
+	ops, _ = scheduler.Schedule(tc, false)
+	re.Empty(ops)
+	tc.PutRegion(source.Clone(core.SetApproximateIAKvSize(0)))
+	tc.PutRegion(target.Clone(core.SetApproximateIAKvSize(0)))
 	ops, _ = scheduler.Schedule(tc, false)
 	re.Len(ops, 2)
 }
