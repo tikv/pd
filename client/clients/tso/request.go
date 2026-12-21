@@ -16,13 +16,9 @@ package tso
 
 import (
 	"context"
-	goerrors "errors"
 	"runtime/trace"
 	"sync"
 	"time"
-
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 
@@ -90,7 +86,7 @@ func (req *Request) waitCtx(ctx context.Context) (physical int64, logical int64,
 		defer trace.StartRegion(req.requestCtx, "pdclient.tsoReqDone").End()
 		// A dispatcher or transport may report cancellation before Wait observes
 		// the provider's context. Preserve the replacement's retryable cause.
-		if goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
+		if isCanceledErr(err) {
 			if ctx.Err() != nil {
 				err = ctx.Err()
 			} else if cause := context.Cause(req.clientCtx); errs.ErrClientTSOStreamClosed.Equal(cause) {
