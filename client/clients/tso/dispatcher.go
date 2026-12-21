@@ -382,7 +382,7 @@ tsoBatchLoop:
 		}
 
 		// Requests can be canceled while waiting for a token, a stream, or more requests.
-		tsoBatchController.FilterCollectedRequests()
+		tsoBatchController.FilterCollectedRequests(filterCanceledTSORequest)
 		if tsoBatchController.GetCollectedRequestCount() == 0 {
 			td.tokenCh <- struct{}{}
 			continue tsoBatchLoop
