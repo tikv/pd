@@ -49,7 +49,10 @@ type etcdKVBase struct {
 	client *clientv3.Client
 }
 
-var _ ConditionalTxnRunner = (*etcdKVBase)(nil)
+var (
+	_ ConditionalTxnRunner   = (*etcdKVBase)(nil)
+	_ ReadWithContextCapable = (*etcdKVBase)(nil)
+)
 
 // NewEtcdKVBase creates a new etcd kv.
 func NewEtcdKVBase(client *clientv3.Client) *etcdKVBase {
@@ -58,7 +61,12 @@ func NewEtcdKVBase(client *clientv3.Client) *etcdKVBase {
 
 // Load loads the value of the key from etcd.
 func (kv *etcdKVBase) Load(key string) (string, error) {
-	resp, err := etcdutil.EtcdKVGet(kv.client, key)
+	return kv.LoadWithContext(kv.client.Ctx(), key)
+}
+
+// LoadWithContext loads a key from etcd using the caller's context.
+func (kv *etcdKVBase) LoadWithContext(ctx context.Context, key string) (string, error) {
+	resp, err := etcdutil.EtcdKVGetWithContext(ctx, kv.client, key)
 	if err != nil {
 		return "", err
 	}
@@ -72,6 +80,11 @@ func (kv *etcdKVBase) Load(key string) (string, error) {
 
 // LoadRange loads a range of keys [key, endKey) from etcd.
 func (kv *etcdKVBase) LoadRange(key, endKey string, limit int) (keys, values []string, err error) {
+	return kv.LoadRangeWithContext(kv.client.Ctx(), key, endKey, limit)
+}
+
+// LoadRangeWithContext loads a range of keys from etcd using the caller's context.
+func (kv *etcdKVBase) LoadRangeWithContext(ctx context.Context, key, endKey string, limit int) (keys, values []string, err error) {
 	var OpOption []clientv3.OpOption
 	// If endKey is "\x00", it means to scan with prefix.
 	// If the key is empty and endKey is "\x00", it means to scan all keys.
@@ -82,7 +95,7 @@ func (kv *etcdKVBase) LoadRange(key, endKey string, limit int) (keys, values []s
 	}
 
 	OpOption = append(OpOption, clientv3.WithLimit(int64(limit)))
-	resp, err := etcdutil.EtcdKVGet(kv.client, key, OpOption...)
+	resp, err := etcdutil.EtcdKVGetWithContext(ctx, kv.client, key, OpOption...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -363,7 +376,7 @@ func (txn *etcdTxn) recordRead(key string, values []*mvccpb.KeyValue, compareRev
 // LoadRange loads the target range from etcd,
 // Then for each value loaded, it puts a comparator into conditions.
 func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, values []string, err error) {
-	keys, values, err = txn.kv.LoadRange(key, endKey, limit)
+	keys, values, err = txn.kv.LoadRangeWithContext(txn.ctx, key, endKey, limit)
 	// If LoadRange failed, preserve the failure behavior of base LoadRange.
 	if err != nil {
 		return keys, values, err

@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/eraftpb"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
@@ -51,6 +52,8 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/id"
+	"github.com/tikv/pd/pkg/keyspace"
+	keyspaceconstant "github.com/tikv/pd/pkg/keyspace/constant"
 	mcsconstant "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/mock/mockhbstream"
@@ -58,6 +61,7 @@ import (
 	"github.com/tikv/pd/pkg/progress"
 	"github.com/tikv/pd/pkg/ratelimit"
 	"github.com/tikv/pd/pkg/schedule"
+	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/schedule/checker"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	sche "github.com/tikv/pd/pkg/schedule/core"
@@ -71,6 +75,8 @@ import (
 	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
@@ -86,6 +92,36 @@ func TestMain(m *testing.M) {
 	// Pooled timers cannot cross synctest bubble boundaries.
 	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
+func TestRunKeyspaceAssignmentPatrol(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		store := storage.NewStorageWithMemoryBackend()
+		groups := keyspace.NewKeyspaceGroupManager(ctx, store, nil)
+		re.NoError(groups.Bootstrap(ctx))
+		manager := keyspace.NewKeyspaceManager(ctx, store, nil, nil, nil, groups, nil)
+		const source, orphan = uint32(1), uint32(111)
+		re.NoError(groups.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: source}}))
+		re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error {
+			return store.SaveKeyspaceMeta(txn, &keyspacepb.KeyspaceMeta{
+				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: orphan}, Name: "orphan", State: keyspacepb.KeyspaceState_ENABLED,
+			})
+		}))
+		const target = keyspaceconstant.DefaultKeyspaceGroupID
+		re.NoError(groups.MergeKeyspaceGroups(target, []uint32{source}))
+		c := &RaftCluster{ctx: ctx}
+		c.wg.Add(1)
+		go c.runKeyspaceAssignmentPatrol(manager)
+		synctest.Wait()
+		re.NoError(groups.FinishMergeKeyspaceByID(target))
+		c.wg.Wait()
+		groupID, err := groups.GetGroupByKeyspaceID(orphan)
+		re.NoError(err)
+		re.Equal(target, groupID)
+	})
 }
 
 func TestStoreHeartbeat(t *testing.T) {
@@ -6429,6 +6465,79 @@ func waitNoResponse(re *require.Assertions, stream mockhbstream.HeartbeatStream)
 	})
 }
 
+// affinityLimitBlocker blocks the first read of the affinity schedule limit.
+// Without Regions, only the affinity balancer reads it.
+type affinityLimitBlocker struct {
+	sc.CheckerConfigProvider
+	once             sync.Once
+	entered, release chan struct{}
+}
+
+func (c *affinityLimitBlocker) GetAffinityScheduleLimit() uint64 {
+	c.once.Do(func() {
+		close(c.entered)
+		<-c.release
+	})
+	return c.CheckerConfigProvider.GetAffinityScheduleLimit()
+}
+
+type affinityLimitCluster struct {
+	*RaftCluster
+	limit *affinityLimitBlocker
+}
+
+func (c *affinityLimitCluster) GetCheckerConfig() sc.CheckerConfigProvider { return c.limit }
+
+// TestSchedulingCoordinatorAndAffinityBalancerLifecycle checks that taking
+// scheduling jobs back cancels the inactive coordinator and that stopping
+// scheduling jobs waits for the affinity balancer before re-election.
+func TestSchedulingCoordinatorAndAffinityBalancerLifecycle(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.regionLabeler, err = labeler.NewRegionLabeler(ctx, cluster.storage, 5*time.Second)
+	re.NoError(err)
+	cluster.affinityManager, err = affinity.NewManager(ctx, cluster.storage, cluster, cluster.GetOpts(), cluster.regionLabeler)
+	re.NoError(err)
+	hbStreams := hbstream.NewTestHeartbeatStreams(ctx, cluster.BasicCluster, false)
+	t.Cleanup(hbStreams.Close)
+
+	cluster.initCoordinator(cluster.ctx, cluster, hbStreams)
+	inactive := cluster.GetCoordinator()
+
+	limit := &affinityLimitBlocker{
+		CheckerConfigProvider: cluster.GetCheckerConfig(),
+		entered:               make(chan struct{}),
+		release:               make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(limit.release) })
+	defer release()
+	cluster.startSchedulingJobs(&affinityLimitCluster{RaftCluster: cluster, limit: limit}, hbStreams)
+	re.NotSame(inactive, cluster.GetCoordinator())
+	re.ErrorIs(inactive.GetOperatorController().Ctx().Err(), context.Canceled)
+
+	select {
+	case <-limit.entered:
+	case <-time.After(10 * time.Second):
+		re.FailNow("the affinity balancer did not run")
+	}
+
+	stopped := make(chan bool, 1)
+	go func() {
+		stopped <- cluster.stopSchedulingJobs()
+	}()
+	select {
+	case <-stopped:
+		re.FailNow("the scheduling jobs stopped while the affinity balancer was running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	re.True(<-stopped)
+	re.NoError(cluster.InitCluster(cluster.id, cluster.opt, nil, nil))
+}
+
 func TestStopDoesNotHoldClusterLockWhileWaitingSchedulingJobs(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
@@ -6472,6 +6581,45 @@ func TestStopDoesNotHoldClusterLockWhileWaitingSchedulingJobs(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("raft cluster stop blocked on scheduling jobs while holding cluster lock")
 	}
+}
+
+func TestBoundaryLookupDuringSchedulingControllerReinit(t *testing.T) {
+	re := require.New(t)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	allocator := mockid.NewIDAllocator()
+	cluster := newTestRaftCluster(t.Context(), allocator, opt, storage.NewStorageWithMemoryBackend())
+
+	// The old session has no watcher. Keep lookups running while the next
+	// session replaces the controller to catch unsynchronized controller reads.
+	started := make(chan struct{})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		const id = keyspaceconstant.StartKeyspaceID
+		ids := &keyspace.IDRange{Start: id, End: id}
+		lookup := func() {
+			_, _, ready := cluster.GetKeyspaceBoundaryIDs(nil, ids, 1, true)
+			assert.False(t, ready)
+		}
+		lookup()
+		close(started)
+		for {
+			lookup()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	})
+	<-started
+	cluster.Lock()
+	err = cluster.InitCluster(allocator, opt, nil, nil)
+	cluster.Unlock()
+	close(stop)
+	wg.Wait()
+	re.NoError(err)
 }
 
 func BenchmarkHandleStatsAsync(b *testing.B) {

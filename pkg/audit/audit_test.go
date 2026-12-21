@@ -34,6 +34,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	"go.uber.org/zap"
@@ -220,12 +221,13 @@ func TestHTTPAuditLogLevelChanges(t *testing.T) {
 			serve := func() {
 				ProcessHTTPRequest(recorder, request, &BackendLabels{Labels: []string{LocalLogLabel}},
 					[]Backend{NewLocalLogBackend(!tc.after)}, func(w http.ResponseWriter, r *http.Request) {
+						as := assert.New(t)
 						if tc.initial == zap.ErrorLevel && !tc.after {
-							re.Equal(originalBody, r.Body, "suppressed logs must not buffer the body")
+							as.Equal(originalBody, r.Body, "suppressed logs must not buffer the body")
 						}
 						data, err := io.ReadAll(r.Body)
-						re.NoError(err)
-						re.Equal("request-body", string(data))
+						as.NoError(err)
+						as.Equal("request-body", string(data))
 						log.SetLevel(tc.updated)
 						if tc.panic {
 							panic("handler failed")

@@ -26,6 +26,7 @@ import (
 	"github.com/opentracing/opentracing-go"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -107,6 +108,9 @@ type RPCClient interface {
 	// StoreGlobalConfig set the config from etcd
 	StoreGlobalConfig(ctx context.Context, configPath string, items []GlobalConfigItem) error
 	// WatchGlobalConfig returns a stream with all global config and updates
+	// The channel closes if its buffer fills. Reload with LoadGlobalConfig and
+	// reconcile missed updates and deletions. If the snapshot revision is R,
+	// restart the watch at R+1 to include changes made after the snapshot.
 	WatchGlobalConfig(ctx context.Context, configPath string, revision int64) (chan []GlobalConfigItem, error)
 
 	// GetExternalTimestamp returns external timestamp
@@ -171,6 +175,17 @@ type serviceModeKeeper struct {
 }
 
 func (k *serviceModeKeeper) close() {
+	k.Lock()
+	routerClient := k.routerClient
+	k.routerClient = nil
+	k.Unlock()
+	// Close routerClient outside the keeper lock (matching disableRouterClient)
+	// so waiting on dispatcher exit cannot deadlock with setServiceMode, while
+	// still stopping router streams before closing discovery connections.
+	if routerClient != nil {
+		routerClient.Close()
+	}
+
 	k.Lock()
 	defer k.Unlock()
 	// Stop TSO connection updates before closing the discovery's connections.
@@ -738,155 +753,95 @@ func (c *client) GetRegionFromMember(ctx context.Context, key []byte, memberURLs
 
 // GetRegion implements the RPCClient interface.
 func (c *client) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*router.Region, error) {
-	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
-		span = span.Tracer().StartSpan("pdclient.GetRegion", opentracing.ChildOf(span.Context()))
-		defer span.Finish()
-	}
-	start := time.Now()
-	defer func() { metrics.CmdDurationGetRegion.Observe(time.Since(start).Seconds()) }()
-	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
-	defer cancel()
-
-	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetRegion(ctx, key, opts...)
-	}
-	option := &opt.GetRegionOp{}
-	for _, opt := range opts {
-		opt(option)
-	}
-	req := &pdpb.GetRegionRequest{
-		Header:      c.requestHeader(),
-		RegionKey:   key,
-		NeedBuckets: option.NeedBuckets,
-	}
-	var (
-		resp *pdpb.GetRegionResponse
-		err  error
-	)
-	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, option)
-	if serviceClient == nil {
-		return nil, errs.ErrClientGetProtoClient
-	}
-
-	if isRouterServiceClient {
-		resp, err = routerpb.NewRouterClient(serviceClient.GetClientConn()).GetRegion(cctx, req)
-	} else {
-		resp, err = pdpb.NewPDClient(serviceClient.GetClientConn()).GetRegion(cctx, req)
-	}
-
-	if serviceClient.NeedRetry(resp.GetHeader().GetError(), err) {
-		protoClient, cctx := c.getClientAndContext(ctx)
-		if protoClient == nil {
-			return nil, errs.ErrClientGetProtoClient
-		}
-		resp, err = protoClient.GetRegion(cctx, req)
-	}
-
-	if err = c.respForErr(metrics.CmdFailedDurationGetRegion, start, err, resp.GetHeader()); err != nil {
-		return nil, err
-	}
-	return router.ConvertToRegion(resp), nil
+	return c.requestRegion(ctx, "GetRegion", key, 0, opts...)
 }
 
 // GetPrevRegion implements the RPCClient interface.
 func (c *client) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*router.Region, error) {
-	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
-		span = span.Tracer().StartSpan("pdclient.GetPrevRegion", opentracing.ChildOf(span.Context()))
-		defer span.Finish()
-	}
-	start := time.Now()
-	defer func() { metrics.CmdDurationGetPrevRegion.Observe(time.Since(start).Seconds()) }()
-	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
-	defer cancel()
-
-	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetPrevRegion(ctx, key, opts...)
-	}
-
-	option := &opt.GetRegionOp{}
-	for _, opt := range opts {
-		opt(option)
-	}
-	req := &pdpb.GetRegionRequest{
-		Header:      c.requestHeader(),
-		RegionKey:   key,
-		NeedBuckets: option.NeedBuckets,
-	}
-	var (
-		resp *pdpb.GetRegionResponse
-		err  error
-	)
-	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, option)
-	if serviceClient == nil {
-		return nil, errs.ErrClientGetProtoClient
-	}
-	if isRouterServiceClient {
-		resp, err = routerpb.NewRouterClient(serviceClient.GetClientConn()).GetPrevRegion(cctx, req)
-	} else {
-		resp, err = pdpb.NewPDClient(serviceClient.GetClientConn()).GetPrevRegion(cctx, req)
-	}
-	if serviceClient.NeedRetry(resp.GetHeader().GetError(), err) {
-		protoClient, cctx := c.getClientAndContext(ctx)
-		if protoClient == nil {
-			return nil, errs.ErrClientGetProtoClient
-		}
-		resp, err = protoClient.GetPrevRegion(cctx, req)
-	}
-
-	if err = c.respForErr(metrics.CmdFailedDurationGetPrevRegion, start, err, resp.GetHeader()); err != nil {
-		return nil, err
-	}
-	return router.ConvertToRegion(resp), nil
+	return c.requestRegion(ctx, "GetPrevRegion", key, 0, opts...)
 }
 
 // GetRegionByID implements the RPCClient interface.
 func (c *client) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt.GetRegionOption) (*router.Region, error) {
+	return c.requestRegion(ctx, "GetRegionByID", nil, regionID, opts...)
+}
+
+type regionRPCClient interface {
+	GetRegion(context.Context, *pdpb.GetRegionRequest, ...grpc.CallOption) (*pdpb.GetRegionResponse, error)
+	GetPrevRegion(context.Context, *pdpb.GetRegionRequest, ...grpc.CallOption) (*pdpb.GetRegionResponse, error)
+	GetRegionByID(context.Context, *pdpb.GetRegionByIDRequest, ...grpc.CallOption) (*pdpb.GetRegionResponse, error)
+}
+
+func (c *client) requestRegion(ctx context.Context, method string, key []byte, regionID uint64, opts ...opt.GetRegionOption) (*router.Region, error) {
+	duration, failedDuration := metrics.CmdDurationGetRegion, metrics.CmdFailedDurationGetRegion
+	switch method {
+	case "GetPrevRegion":
+		duration, failedDuration = metrics.CmdDurationGetPrevRegion, metrics.CmdFailedDurationGetPrevRegion
+	case "GetRegionByID":
+		duration, failedDuration = metrics.CmdDurationGetRegionByID, metrics.CmdFailedDurationGetRegionByID
+	}
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
-		span = span.Tracer().StartSpan("pdclient.GetRegionByID", opentracing.ChildOf(span.Context()))
+		span = span.Tracer().StartSpan("pdclient."+method, opentracing.ChildOf(span.Context()))
 		defer span.Finish()
 	}
 	start := time.Now()
-	defer func() { metrics.CmdDurationGetRegionByID.Observe(time.Since(start).Seconds()) }()
+	defer func() { duration.Observe(time.Since(start).Seconds()) }()
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
-
+	var option opt.GetRegionOp
+	option.Apply(opts...)
 	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetRegionByID(ctx, regionID, opts...)
+		var region *router.Region
+		var err error
+		switch method {
+		case "GetPrevRegion":
+			region, err = routerClient.GetPrevRegionWithOp(ctx, key, option)
+		case "GetRegionByID":
+			region, err = routerClient.GetRegionByIDWithOp(ctx, regionID, option)
+		default:
+			region, err = routerClient.GetRegionWithOp(ctx, key, option)
+		}
+		if !errs.IsUnimplemented(err) {
+			if err != nil {
+				failedDuration.Observe(time.Since(start).Seconds())
+			}
+			return region, err
+		}
 	}
-
-	option := &opt.GetRegionOp{}
-	for _, opt := range opts {
-		opt(option)
+	var request func(context.Context, regionRPCClient) (*pdpb.GetRegionResponse, error)
+	if method == "GetRegionByID" {
+		req := &pdpb.GetRegionByIDRequest{Header: c.requestHeader(), RegionId: regionID, NeedBuckets: option.NeedBuckets}
+		request = func(ctx context.Context, client regionRPCClient) (*pdpb.GetRegionResponse, error) {
+			return client.GetRegionByID(ctx, req)
+		}
+	} else {
+		req := &pdpb.GetRegionRequest{Header: c.requestHeader(), RegionKey: key, NeedBuckets: option.NeedBuckets}
+		request = func(ctx context.Context, client regionRPCClient) (*pdpb.GetRegionResponse, error) {
+			if method == "GetPrevRegion" {
+				return client.GetPrevRegion(ctx, req)
+			}
+			return client.GetRegion(ctx, req)
+		}
 	}
-	req := &pdpb.GetRegionByIDRequest{
-		Header:      c.requestHeader(),
-		RegionId:    regionID,
-		NeedBuckets: option.NeedBuckets,
-	}
-	var (
-		resp *pdpb.GetRegionResponse
-		err  error
-	)
-	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, option)
+	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, &option)
 	if serviceClient == nil {
 		return nil, errs.ErrClientGetProtoClient
 	}
-
+	var client regionRPCClient
 	if isRouterServiceClient {
-		resp, err = routerpb.NewRouterClient(serviceClient.GetClientConn()).GetRegionByID(cctx, req)
+		client = routerpb.NewRouterClient(serviceClient.GetClientConn())
 	} else {
-		resp, err = pdpb.NewPDClient(serviceClient.GetClientConn()).GetRegionByID(cctx, req)
+		client = pdpb.NewPDClient(serviceClient.GetClientConn())
 	}
-
+	resp, err := request(cctx, client)
 	if serviceClient.NeedRetry(resp.GetHeader().GetError(), err) {
 		protoClient, cctx := c.getClientAndContext(ctx)
 		if protoClient == nil {
 			return nil, errs.ErrClientGetProtoClient
 		}
-		resp, err = protoClient.GetRegionByID(cctx, req)
+		resp, err = request(cctx, protoClient)
 	}
-
-	if err = c.respForErr(metrics.CmdFailedDurationGetRegionByID, start, err, resp.GetHeader()); err != nil {
+	if err = c.respForErr(failedDuration, start, err, resp.GetHeader()); err != nil {
 		return nil, err
 	}
 	return router.ConvertToRegion(resp), nil
@@ -1449,10 +1404,10 @@ func (c *client) WatchGlobalConfig(ctx context.Context, configPath string, revis
 	// TODO: Add retry mechanism
 	// register watch components there
 	globalConfigWatcherCh := make(chan []GlobalConfigItem, 16)
-	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
-	defer cancel()
+	ctx, cancel := context.WithCancel(ctx)
 	protoClient, ctx := c.getClientAndContext(ctx)
 	if protoClient == nil {
+		cancel()
 		return nil, errs.ErrClientGetProtoClient
 	}
 	res, err := protoClient.WatchGlobalConfig(ctx, &pdpb.WatchGlobalConfigRequest{
@@ -1460,11 +1415,13 @@ func (c *client) WatchGlobalConfig(ctx context.Context, configPath string, revis
 		Revision:   revision,
 	})
 	if err != nil {
+		cancel()
 		close(globalConfigWatcherCh)
 		return nil, err
 	}
 	go func() {
 		defer func() {
+			cancel()
 			close(globalConfigWatcherCh)
 			if r := recover(); r != nil {
 				log.Error("[pd] panic in client `WatchGlobalConfig`", zap.Any("error", r))
@@ -1490,6 +1447,9 @@ func (c *client) WatchGlobalConfig(ctx context.Context, configPath string, revis
 			case <-ctx.Done():
 				return
 			case globalConfigWatcherCh <- arr:
+			default:
+				log.Warn("global config watch consumer is too slow, closing stream")
+				return
 			}
 		}
 	}()
