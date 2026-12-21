@@ -28,7 +28,9 @@ import (
 	"github.com/pingcap/failpoint"
 
 	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
@@ -36,6 +38,43 @@ type staleUpdateElection struct {
 	mockElection
 	serving  atomic.Bool
 	resigned chan struct{}
+}
+
+type termChangingElection struct {
+	staleUpdateElection
+	leadership *election.Leadership
+}
+
+func (m *termChangingElection) GetLeadership() *election.Leadership { return m.leadership }
+
+func TestGenerateTSORejectsChangedLease(t *testing.T) {
+	re := require.New(t)
+	m := &termChangingElection{leadership: election.NewLeadership(nil, "/test/primary", "test TSO", "primary")}
+	m.serving.Store(true)
+	m.leadership.SetLease(new(election.Lease))
+	a := NewAllocator(t.Context(), 0, m, &staleUpdateStorage{}, &TestServiceConfig{
+		TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: time.Hour,
+	})
+	t.Cleanup(a.Close)
+	re.NoError(a.Initialize())
+	previous, err := a.GenerateTSO(t.Context(), 1)
+	re.NoError(err)
+
+	const hook = "github.com/tikv/pd/pkg/tso/afterGenerateTSOServingCheck"
+	var replaced bool
+	re.NoError(failpoint.EnableCall(hook, func() {
+		m.leadership.SetLease(new(election.Lease))
+		replaced = true
+	}))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(hook)) })
+	ts, err := a.GenerateTSO(t.Context(), 1)
+	re.True(replaced, "the request must cross a lease replacement while the member remains serving")
+	re.True(errs.IsLeaderChanged(err))
+	re.Empty(ts)
+	re.NoError(failpoint.Disable(hook))
+	current, err := a.GenerateTSO(t.Context(), 1)
+	re.NoError(err)
+	re.Positive(tsoutil.CompareTimestamp(&current, &previous))
 }
 
 func (m *staleUpdateElection) IsServing() bool { return m.serving.Load() }
