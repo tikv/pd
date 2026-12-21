@@ -284,6 +284,25 @@ func (p GCStateProvider) LoadGCSafePoint(keyspaceID uint32) (uint64, error) {
 	return p.loadGCSafePointForKeyspaceLevelGC(keyspaceID)
 }
 
+// LoadGCSafePointWithContext reads only the GC safe point for the legacy read APIs.
+func (p GCStateProvider) LoadGCSafePointWithContext(ctx context.Context, keyspaceID uint32) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	reader, ok := p.storage.Base.(kv.ReadWithContextCapable)
+	if !ok {
+		return p.LoadGCSafePoint(keyspaceID)
+	}
+	value, err := reader.LoadWithContext(ctx, keypath.GCSafePointPath(keyspaceID))
+	if err != nil {
+		return 0, err
+	}
+	if keyspaceID == constant.NullKeyspaceID {
+		return decodeUnifiedGCSafePoint(value)
+	}
+	return decodeKeyspaceGCSafePoint(value)
+}
+
 // loadGCSafePointForUnifiedGC loads the GC safe point of the unified GC.
 func (p GCStateProvider) loadGCSafePointForUnifiedGC() (uint64, error) {
 	value, err := p.storage.Load(keypath.GCSafePointPath(constant.NullKeyspaceID))
@@ -410,6 +429,37 @@ func (p GCStateProvider) LoadAllGlobalGCBarriers() ([]*GlobalGCBarrier, error) {
 	return p.loadAllGlobalGCBarriersImpl(prefix)
 }
 
+// LoadAllGlobalGCBarriersWithContext reads all global GC barriers in one prefix range.
+func (p GCStateProvider) LoadAllGlobalGCBarriersWithContext(ctx context.Context) ([]*GlobalGCBarrier, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	prefix := keypath.GlobalGCBarrierPrefix()
+	end := clientv3.GetPrefixRangeEnd(prefix)
+	var values []string
+	var err error
+	if reader, ok := p.storage.Base.(kv.ReadWithContextCapable); ok {
+		_, values, err = reader.LoadRangeWithContext(ctx, prefix, end, 0)
+	} else {
+		_, values, err = p.storage.LoadRange(prefix, end, 0)
+	}
+	if err != nil || len(values) == 0 {
+		return nil, err
+	}
+	barriers := make([]*GlobalGCBarrier, 0, len(values))
+	for _, value := range values {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		barrier, err := decodeGCBarrierValue[*GlobalGCBarrier](value)
+		if err != nil {
+			return nil, err
+		}
+		barriers = append(barriers, barrier)
+	}
+	return barriers, nil
+}
+
 // MigrateNativeBRBarrier moves Starter's legacy backup protection before the new leader serves GC requests.
 func (p GCStateProvider) MigrateNativeBRBarrier(ctx context.Context, client *clientv3.Client) error {
 	const id = keypath.NativeBRServiceSafePointID
@@ -507,8 +557,31 @@ func (p GCStateProvider) CompatibleLoadTiDBMinStartTS(keyspaceID uint32) (string
 // In the transaction, reads can be performed on the GCStateProvider as usual, while writes should only be performed
 // through the GCStateWriteBatch.
 func (p GCStateProvider) RunInGCStateTransaction(f func(wb *GCStateWriteBatch) error) error {
+	return runInGCStateTransaction(p.storage.Load, p.storage.createRawTxn, f)
+}
+
+// RunInGCStateTransactionWithContext binds the revision read and commit to ctx.
+// Callers must also pass ctx to any storage reads performed by f.
+func (p GCStateProvider) RunInGCStateTransactionWithContext(ctx context.Context, f func(wb *GCStateWriteBatch) error) error {
+	loadRevision := func(key string) (string, error) {
+		value, _, err := p.storage.loadValueWithRevision(ctx, key)
+		return value, err
+	}
+	createTxn := func() (kv.RawTxn, error) { return p.storage.createRawTxnWithContext(ctx) }
+	err := runInGCStateTransaction(loadRevision, createTxn, f)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
+}
+
+func runInGCStateTransaction(
+	loadRevision func(string) (string, error),
+	createTxn func() (kv.RawTxn, error),
+	f func(*GCStateWriteBatch) error,
+) error {
 	revisionKey := keypath.GCStateRevisionPath()
-	currentRevision, err := p.storage.Load(revisionKey)
+	currentRevision, err := loadRevision(revisionKey)
 	if err != nil {
 		return errors.AddStack(err)
 	}
@@ -556,7 +629,7 @@ func (p GCStateProvider) RunInGCStateTransaction(f func(wb *GCStateWriteBatch) e
 		})
 	}
 
-	txn, err := p.storage.createRawTxn()
+	txn, err := createTxn()
 	if err != nil {
 		return errors.AddStack(err)
 	}

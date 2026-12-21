@@ -172,12 +172,16 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 		svcDiscovery       = provider.getServiceDiscovery()
 		conCtxMgr          = provider.getConnectionCtxMgr()
 		tsoBatchController *batch.Controller[*Request]
+		retryTimer         *time.Timer
 	)
 
 	log.Info("[tso] tso dispatcher created")
 	// Clean up the connectionCtxs when the dispatcher exits.
 	defer func() {
 		log.Info("[tso] exit tso dispatcher")
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
 		// Cancel all connections.
 		conCtxMgr.ReleaseAll()
 		if tsoBatchController != nil && tsoBatchController.GetCollectedRequestCount() != 0 {
@@ -244,6 +248,7 @@ tsoBatchLoop:
 		if maxBatchWaitInterval >= 0 {
 			tsoBatchController.AdjustBestBatchSize()
 		}
+		retryPending := false
 		streamLoopTimer.Reset(option.Timeout)
 		// Choose a stream to send the TSO gRPC request.
 	streamChoosingLoop:
@@ -254,16 +259,33 @@ tsoBatchLoop:
 			}
 			// Check stream and retry if necessary.
 			if stream == nil {
-				log.Info("[tso] tso stream is not ready")
-				if provider.updateConnectionCtxs(ctx) {
+				if conCtxMgr.Size() > 0 {
 					continue streamChoosingLoop
 				}
-				timer := time.NewTimer(constants.RetryInterval)
+				if !retryPending {
+					log.Info("[tso] tso stream is not ready")
+					if provider.updateConnectionCtxs(ctx) {
+						continue streamChoosingLoop
+					}
+					if retryTimer == nil {
+						retryTimer = time.NewTimer(constants.RetryInterval)
+					} else {
+						retryTimer.Reset(constants.RetryInterval)
+					}
+					retryPending = true
+				}
+				// Subscribe before checking availability so a concurrent publication
+				// cannot be missed while waiting to retry.
+				updated := conCtxMgr.Updated()
+				if conCtxMgr.Size() > 0 {
+					continue streamChoosingLoop
+				}
+				failpoint.InjectCall("beforeTSOStreamRetryWait")
 				select {
 				case <-ctx.Done():
 					// Finish the collected requests if the context is canceled.
 					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(ctx.Err()))
-					timer.Stop()
+					retryTimer.Stop()
 					return
 				case <-streamLoopTimer.C:
 					err = errs.ErrClientCreateTSOStream.FastGenByArgs(errs.RetryTimeoutErr)
@@ -271,10 +293,14 @@ tsoBatchLoop:
 					svcDiscovery.ScheduleCheckMemberChanged()
 					// Finish the collected requests if the stream is failed to be created.
 					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(err))
-					timer.Stop()
+					retryTimer.Stop()
 					continue tsoBatchLoop
-				case <-timer.C:
-					timer.Stop()
+				case <-updated:
+					// A publication only prompts another stream check. Keep the
+					// pending retry if the stream has already become unusable.
+					continue streamChoosingLoop
+				case <-retryTimer.C:
+					retryPending = false
 					continue streamChoosingLoop
 				}
 			}
@@ -299,6 +325,9 @@ tsoBatchLoop:
 				continue
 			}
 
+			if retryPending {
+				retryTimer.Stop()
+			}
 			break streamChoosingLoop
 		}
 
@@ -353,7 +382,7 @@ tsoBatchLoop:
 		}
 
 		// Requests can be canceled while waiting for a token, a stream, or more requests.
-		tsoBatchController.FilterCollectedRequests()
+		tsoBatchController.FilterCollectedRequests(filterCanceledTSORequest)
 		if tsoBatchController.GetCollectedRequestCount() == 0 {
 			td.tokenCh <- struct{}{}
 			continue tsoBatchLoop

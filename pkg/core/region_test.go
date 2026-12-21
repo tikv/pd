@@ -807,6 +807,67 @@ func TestSetRegion(t *testing.T) {
 	re.Equal(float64(2), keysRate)
 }
 
+func TestCheckAndPutRegionInvalidBounds(t *testing.T) {
+	for _, bounds := range [][2]string{{"a", "a"}, {"a", "0"}, {"b", "a"}} {
+		t.Run(fmt.Sprintf("%s-%s", bounds[0], bounds[1]), func(t *testing.T) {
+			re := require.New(t)
+			regions := NewRegionsInfo()
+			old := NewTestRegionInfo(1, 1, []byte(bounds[0]), []byte(bounds[1]),
+				SetRegionVersion(5), SetApproximateSize(10), SetSource(Heartbeat),
+				SetWrittenBytes(50), SetWrittenKeys(25), SetReportInterval(0, 5))
+			re.Empty(regions.CheckAndPutRegion(old))
+			re.Equal(int32(2), old.GetRef())
+
+			region := NewTestRegionInfo(2, 2, []byte("a"), []byte("c"),
+				SetRegionVersion(4), SetApproximateSize(20), SetSource(Heartbeat),
+				SetWrittenBytes(100), SetWrittenKeys(50), SetReportInterval(0, 5))
+			t.Run("stale", func(t *testing.T) {
+				re := require.New(t)
+				_, _, err := regions.PreCheckPutRegion(region)
+				re.Error(err)
+				_, err = regions.CheckAndPutRootTree(ContextTODO(), region)
+				re.Error(err)
+				re.Equal([]*RegionInfo{region}, regions.CheckAndPutRegion(region))
+				re.Same(old, regions.GetRegion(1))
+				re.Nil(regions.GetRegion(2))
+				re.Equal(1, regions.TreeLen())
+				re.Equal(int64(10), regions.tree.TotalSize())
+				re.Equal(int32(2), old.GetRef())
+				re.Zero(region.GetRef())
+			})
+
+			t.Run("replacement", func(t *testing.T) {
+				re := require.New(t)
+				region := region.Clone(SetRegionVersion(6), SetSource(Heartbeat))
+				_, overlaps, err := regions.PreCheckPutRegion(region)
+				re.NoError(err)
+				re.Equal([]*RegionInfo{old}, overlaps)
+				overlaps, err = regions.CheckAndPutRootTree(ContextTODO(), region)
+				re.NoError(err)
+				re.Equal([]*RegionInfo{old}, overlaps)
+				regions.CheckAndPutSubTree(region)
+				re.Nil(regions.GetRegion(1))
+				re.Same(region, regions.GetRegion(2))
+				re.Len(regions.regions, 1)
+				re.Len(regions.subRegions, 1)
+				re.Equal(1, regions.TreeLen())
+				re.Zero(old.GetRef())
+				re.Equal(int32(2), region.GetRef())
+				for _, tree := range []*regionTree{regions.tree, regions.overlapTree, regions.leaders[2]} {
+					re.Equal(int64(20), tree.TotalSize())
+					bytesRate, keysRate := tree.TotalWriteRate()
+					re.Equal(float64(20), bytesRate)
+					re.Equal(float64(10), keysRate)
+					re.Equal(1, tree.notFromStorageRegionsCount())
+				}
+				re.Zero(regions.GetStoreRegionCount(1))
+				re.Equal(1, regions.GetStoreRegionCount(2))
+				checkRegions(re, regions)
+			})
+		})
+	}
+}
+
 func TestShouldRemoveFromSubTree(t *testing.T) {
 	re := require.New(t)
 	peer1 := &metapb.Peer{StoreId: uint64(1), Id: uint64(1)}
