@@ -347,14 +347,20 @@ func TestMaxPerSecCostTracker(t *testing.T) {
 
 func TestMetricsResetAll(t *testing.T) {
 	const groupName = "reset-group"
-	for _, kind := range []string{"consumption", "gauge-only", "tracker-only", "service-limit-only"} {
+	for _, kind := range []string{"consumption", "keyspace-id-reused", "gauge-only", "tracker-only", "service-limit-only"} {
 		t.Run(kind, func(t *testing.T) {
 			re := require.New(t)
 			keyspaceName := "reset-" + kind
+			oldKeyspaceName := keyspaceName + "-old"
 			m := newMetrics()
 			t.Cleanup(m.resetAll)
+			if kind == "keyspace-id-reused" {
+				// A gauge can retain the previous name while consumption uses the new name.
+				m.getGaugeMetrics(505, oldKeyspaceName, groupName).availableRUCounter.Set(1)
+				t.Cleanup(func() { deleteGroupLabelValues(oldKeyspaceName, groupName) })
+			}
 			switch kind {
-			case "consumption":
+			case "consumption", "keyspace-id-reused":
 				for _, ruType := range []string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel} {
 					m.recordConsumption(&consumptionItem{
 						keyspaceID: 505, keyspaceName: keyspaceName, resourceGroupName: groupName,
@@ -391,7 +397,7 @@ func TestMetricsResetAll(t *testing.T) {
 				for _, family := range families {
 					for _, metric := range family.GetMetric() {
 						for _, label := range metric.GetLabel() {
-							if label.GetName() == keyspaceNameLabel && label.GetValue() == keyspaceName {
+							if label.GetName() == keyspaceNameLabel && (label.GetValue() == keyspaceName || label.GetValue() == oldKeyspaceName) {
 								return true
 							}
 						}

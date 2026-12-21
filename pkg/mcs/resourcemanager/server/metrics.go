@@ -337,12 +337,6 @@ func (m *metrics) getGaugeMetrics(keyspaceID uint32, keyspaceName, groupName str
 	return m.gaugeMetricsMap[key]
 }
 
-func (m *metrics) deleteMetrics(keyspaceID uint32, keyspaceName, groupName, ruType string) {
-	delete(m.counterMetricsMap, metricsKey{keyspaceID, groupName, ruType})
-	delete(m.gaugeMetricsMap, metricsKey{keyspaceID, groupName, ""})
-	deleteLabelValues(keyspaceName, groupName, ruType)
-}
-
 func (m *metrics) recordConsumption(
 	consumptionInfo *consumptionItem,
 	controllerConfig *ControllerConfig,
@@ -383,10 +377,10 @@ func (m *metrics) cleanupStaleRecord(r consumptionRecordKey, keyspaceName string
 func (m *metrics) resetAll() {
 	m.ruTimeline.reset()
 	for key, metric := range m.counterMetricsMap {
-		m.deleteMetrics(key.keyspaceID, metric.keyspaceName, key.groupName, key.ruType)
+		deleteLabelValues(metric.keyspaceName, key.groupName, key.ruType)
 	}
 	for key, metric := range m.gaugeMetricsMap {
-		m.deleteMetrics(key.keyspaceID, metric.keyspaceName, key.groupName, key.ruType)
+		deleteGroupLabelValues(metric.keyspaceName, key.groupName)
 	}
 	for key, tracker := range m.maxPerSecTrackerMap {
 		readRequestUnitMaxPerSecCost.DeleteLabelValues(key.groupName, tracker.keyspaceName)
