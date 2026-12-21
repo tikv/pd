@@ -353,7 +353,7 @@ func (s *tsoStream) processRequests(
 func (s *tsoStream) recvLoop(ctx context.Context, createdAt time.Time) {
 	var finishWithErr error
 	var closeReason string
-	grpcCode := zap.Skip()
+	var grpcCode string
 	var currentReq batchedRequests
 	var hasReq bool
 	var receivedResponse bool
@@ -404,16 +404,19 @@ func (s *tsoStream) recvLoop(ctx context.Context, createdAt time.Time) {
 			req.callback(tsoRequestResult{}, req.reqKeyspaceGroupID, errors.WithStack(finishWithErr))
 		}
 
-		log.Info("tsoStream.recvLoop ended",
+		fields := []zap.Field{
 			zap.String("stream", s.streamID),
 			zap.Time("closed-at", closedAt),
-			zap.Bool("evicted", s.evicted.Load()),
 			zap.Bool("received-response", receivedResponse),
 			zap.String("close-reason", closeReason),
-			grpcCode,
 			zap.Int("failed-batches", failedBatches),
 			zap.Int64("failed-requests", failedRequests),
-			zap.Error(finishWithErr))
+			zap.Error(finishWithErr),
+		}
+		if grpcCode != "" {
+			fields = append(fields, zap.String("grpc-code", grpcCode))
+		}
+		log.Info("tsoStream.recvLoop ended", fields...)
 
 		s.ongoingRequestCountGauge.Set(0)
 		metrics.OngoingRequestCountGauge.DeleteLabelValues(s.streamID)
@@ -485,7 +488,7 @@ recvLoop:
 			rpcStatus, ok := status.FromError(err)
 			code := rpcStatus.Code()
 			if ok {
-				grpcCode = zap.String("grpc-code", code.String())
+				grpcCode = code.String()
 			}
 			closeReason = s.recvCloseReason(err, code, ctxErr)
 			break recvLoop

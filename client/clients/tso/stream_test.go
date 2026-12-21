@@ -442,7 +442,7 @@ func TestTSOStreamResponseLogs(t *testing.T) {
 				require.Equal(t, stream.streamID, fields["stream"])
 				require.Equal(t, closedAt, fields["closed-at"])
 				require.Equal(t, tc.validBatches > 0, fields["received-response"])
-				require.Equal(t, false, fields["evicted"])
+				require.NotContains(t, fields, "evicted")
 				require.Equal(t, "response_count_mismatch", fields["close-reason"])
 				require.NotContains(t, fields, "grpc-code")
 				require.Equal(t, int64(2), fields["failed-batches"])
@@ -463,6 +463,7 @@ func TestTSOStreamCloseReasons(t *testing.T) {
 		{reason: "context_canceled"},
 		{reason: "eof", recvErr: io.EOF},
 		{reason: "callee_mismatch", recvErr: status.Error(codes.FailedPrecondition, errs.MismatchCalleeIDErr), grpcCode: "FailedPrecondition"},
+		{reason: "leader_changed", recvErr: status.Error(codes.Unknown, errs.NotLeaderErr), grpcCode: "Unknown"},
 		{reason: "recv_error", recvErr: status.Error(codes.Unavailable, "transport is closing"), grpcCode: "Unavailable"},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
@@ -502,6 +503,8 @@ func TestTSOStreamCloseReasons(t *testing.T) {
 			require.Equal(t, tc.reason, fields["close-reason"])
 			if tc.grpcCode == "" {
 				require.NotContains(t, fields, "grpc-code")
+				// The text encoder renders a skipped field as an empty pair of brackets.
+				require.NotContains(t, ended[0].Context, zap.Skip())
 			} else {
 				require.Equal(t, tc.grpcCode, fields["grpc-code"])
 			}
