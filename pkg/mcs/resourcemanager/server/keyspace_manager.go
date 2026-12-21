@@ -153,7 +153,12 @@ func (krgm *keyspaceResourceGroupManager) upsertResourceGroupFromRaw(name string
 	if err := validateResourceGroupProto(group); err != nil {
 		return err
 	}
-	return krgm.upsertResourceGroup(group, createRevision, nil)
+	if err := krgm.upsertResourceGroup(group, createRevision, nil); err != nil {
+		log.Error("failed to apply the keyspace resource group settings from raw value",
+			zap.Uint32("keyspace-id", krgm.keyspaceID), zap.String("name", name), zap.String("raw-value", rawValue), zap.Error(err))
+		return err
+	}
+	return nil
 }
 
 func (krgm *keyspaceResourceGroupManager) upsertResourceGroup(group *rmpb.ResourceGroup, createRevision int64, states *GroupStates) error {
@@ -167,8 +172,6 @@ func (krgm *keyspaceResourceGroupManager) upsertResourceGroup(group *rmpb.Resour
 	if existing != nil && (createRevision == 0 || existing.settingsCreateRevision == 0 || existing.settingsCreateRevision == createRevision) {
 		krgm.Unlock()
 		if err := existing.ApplySettings(group); err != nil {
-			log.Error("failed to apply the keyspace resource group settings from raw value",
-				zap.Uint32("keyspace-id", krgm.keyspaceID), zap.String("name", group.Name), zap.Error(err))
 			return err
 		}
 		if states != nil {

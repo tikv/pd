@@ -103,6 +103,8 @@ func (m *Manager) applyMetadataSnapshot(snapshot *metadataSnapshot) error {
 		for name := range names {
 			group := loaded.krgms[keyspaceID].groups[name]
 			if err := krgm.upsertResourceGroup(group.IntoProtoResourceGroup(keyspaceID), group.settingsCreateRevision, group.GetGroupStates()); err != nil {
+				log.Error("failed to apply resource group settings from snapshot",
+					zap.Uint32("keyspace-id", keyspaceID), zap.String("name", name), zap.Error(err))
 				return err
 			}
 		}
