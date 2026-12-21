@@ -63,6 +63,19 @@ func (c *Manager[T]) Exist(url string) bool {
 	return ok
 }
 
+// ExistIf reports whether any registered connection satisfies predicate.
+// The predicate runs under the read lock and must not modify the manager.
+func (c *Manager[T]) ExistIf(predicate func(*ConnectionCtx[T]) bool) bool {
+	c.RLock()
+	defer c.RUnlock()
+	for _, cc := range c.connectionCtxs {
+		if predicate(cc) {
+			return true
+		}
+	}
+	return false
+}
+
 // Store is used to store the connection context, `overwrite` is used to force the store operation
 // no matter whether the connection context exists before, which is false by default.
 // Overwriting evicts the existing connection context of the url.

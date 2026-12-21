@@ -462,9 +462,9 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			log.Info("[tso] fall back to use follower to forward tso stream", zap.String("follower-url", backupURL))
 
 			// create the follower stream
-			cctx, cancel := context.WithCancel(ctx)
-			cctx = grpcutil.BuildForwardContext(cctx, forwardedHost)
-			stream, err = c.tsoStreamBuilderFactory.makeBuilder(backupClientConn).build(cctx, cancel, c.option.Timeout)
+			streamCtx, cancel := context.WithCancel(ctx)
+			streamCtx = grpcutil.BuildForwardContext(streamCtx, forwardedHost)
+			stream, err = c.tsoStreamBuilderFactory.makeBuilder(backupClientConn).build(streamCtx, cancel, c.option.Timeout)
 			if err == nil {
 				forwardedHostTrim := tlsutil.TrimHTTPPrefix(forwardedHost)
 				addr := tlsutil.TrimHTTPPrefix(backupURL)
@@ -472,14 +472,15 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 				stream.leaderGeneration = leaderSwitched
 				c.updateStreamsForLeader(leaderSwitched, func() {
 					// Preserve only a usable route published for the current generation.
-					currentConnection := c.conCtxMgr.RandomlyPick()
-					if currentConnection != nil && currentConnection.Stream.leaderGeneration == leaderSwitched &&
-						currentConnection.Ctx.Err() == nil && currentConnection.Stream.GetRecvError() == nil {
+					if c.conCtxMgr.ExistIf(func(current *cctx.ConnectionCtx[*tsoStream]) bool {
+						return current.Stream.leaderGeneration == leaderSwitched &&
+							current.Ctx.Err() == nil && current.Stream.GetRecvError() == nil
+					}) {
 						return
 					}
 					// An obsolete forwarded route can occupy the same backup URL.
 					c.conCtxMgr.GC(func(curURL string) bool { return curURL == backupURL })
-					stored = c.conCtxMgr.CleanAllAndStore(cctx, cancel, backupURL, stream)
+					stored = c.conCtxMgr.CleanAllAndStore(streamCtx, cancel, backupURL, stream)
 				})
 				if !stored {
 					cancel()

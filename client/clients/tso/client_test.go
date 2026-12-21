@@ -69,6 +69,16 @@ func (s *publicationServiceDiscovery) GetServiceURLs() []string { return []strin
 func (s *publicationServiceDiscovery) GetServingURL() string    { return s.leader() }
 func (*publicationServiceDiscovery) GetBackupURLs() []string    { return []string{"backup"} }
 
+type publicationContext struct {
+	context.Context
+	beforeErr func()
+}
+
+func (c *publicationContext) Err() error {
+	c.beforeErr()
+	return c.Context.Err()
+}
+
 func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 	for _, path := range []string{"direct", "forwarding", "late-direct-failure", "mixed-generation-failure", "stale-direct-success", "stale-reuse", "backup-selection", "recovery", "proxy"} {
 		transitions := []string{"new-leader", "same-url-new-generation"}
@@ -78,7 +88,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 		case "recovery":
 			transitions = append(transitions, "before-new-stream")
 		case "late-direct-failure":
-			transitions = append(transitions, "same-url-without-stream", "new-leader-with-old-stream", "concurrent-old-direct", "concurrent-old-forward", "unchanged-leader")
+			transitions = append(transitions, "same-url-without-stream", "new-leader-with-old-stream", "concurrent-old-direct", "concurrent-old-forward", "multiple-current-routes", "unchanged-leader")
 		case "mixed-generation-failure":
 			transitions = []string{"new-leader", "new-leader-without-stream"}
 		case "stale-direct-success", "stale-reuse":
@@ -134,7 +144,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				forwarding := backupSelection || path == "forwarding" || path == "late-direct-failure" || path == "mixed-generation-failure" || path == "stale-direct-success" || path == "stale-reuse"
 				failDirect.Store(forwarding && path != "stale-direct-success")
 				withoutStream := transition == "same-url-without-stream" || transition == "new-leader-with-old-stream" || transition == "new-leader-without-stream" ||
-					transition == "concurrent-old-direct" || transition == "concurrent-old-forward" || backupSelection
+					transition == "concurrent-old-direct" || transition == "concurrent-old-forward" || transition == "multiple-current-routes" || backupSelection
 				directAttempts := 0
 				blockedURL := "old"
 				if path == "forwarding" {
@@ -284,6 +294,28 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				if staleFresh {
 					failDirect.Store(true)
 				}
+				var proxyRoutes []builtStream
+				if transition == "multiple-current-routes" {
+					cli.option.SetEnableTSOFollowerProxy(true)
+					generation := cli.leaderSwitched()
+					var firstProbe sync.Once
+					re.True(cli.updateStreamsForLeader(generation, func() {
+						for _, url := range []string{"proxy-1", "proxy-2"} {
+							routeCtx, routeCancel := context.WithCancel(ctx)
+							routeCtx = grpcutil.BuildForwardContext(routeCtx, cli.getLeaderURL())
+							route := newTSOStream(routeCtx, url, newMockTSOStreamImpl(routeCtx, resultModeGenerated))
+							route.leaderGeneration = generation
+							// Cancel whichever route is checked first, leaving another
+							// usable route regardless of map iteration or random selection.
+							registeredCtx := &publicationContext{Context: routeCtx, beforeErr: func() { firstProbe.Do(routeCancel) }}
+							re.True(cli.conCtxMgr.Store(registeredCtx, routeCancel, url, route))
+							built := builtStream{ctx: routeCtx, stream: route}
+							proxyRoutes = append(proxyRoutes, built)
+							streams = append(streams, built)
+						}
+					}))
+					cli.option.SetEnableTSOFollowerProxy(false)
+				}
 				release()
 				select {
 				case <-done:
@@ -323,6 +355,18 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 						re.Equal("old", grpcutil.GetForwardedHost(streams[0].ctx, metadata.FromOutgoingContext))
 						re.ErrorIs(streams[0].ctx.Err(), context.Canceled)
 					}
+				} else if transition == "multiple-current-routes" {
+					usableRoutes := 0
+					for _, route := range proxyRoutes {
+						if route.ctx.Err() != nil {
+							continue
+						}
+						registered := cli.conCtxMgr.GetConnectionCtx(route.stream.serverURL)
+						re.NotNil(registered)
+						re.Same(route.stream, registered.Stream)
+						usableRoutes++
+					}
+					re.Equal(1, usableRoutes, "fallback must preserve the other usable proxy route")
 				} else if withoutStream || staleFresh {
 					if staleFresh {
 						re.ErrorIs(fresh.Ctx.Err(), context.Canceled, "the intermediate leader route cannot serve the current leader")
