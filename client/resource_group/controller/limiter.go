@@ -328,11 +328,10 @@ func (lim *Limiter) RemoveTokens(now time.Time, amount float64) {
 
 // RefundTokens adds tokens back to the limiter.
 //
-// Token overshoot above burst is intentional here: getTokens clamps the
-// value on the next call, so RefundTokens never permanently leaks past
-// the burst cap. maybeNotify is intentionally not called either —
-// refunding can only raise the token count, never push the limiter into
-// the low-token state.
+// Token overshoot above burst is intentional here: the refund returns tokens
+// that were taken from the balance before. The next Reconfigure cuts the
+// overshoot. maybeNotify is intentionally not called either — refunding can
+// only raise the token count, never push the limiter into the low-token state.
 func (lim *Limiter) RefundTokens(now time.Time, amount float64) {
 	lim.mu.Lock()
 	defer lim.mu.Unlock()
@@ -378,6 +377,10 @@ func (lim *Limiter) Reconfigure(now time.Time,
 	} else {
 		_, tokens := lim.getTokens(now)
 		lim.updateLast(now)
+		// Cut only the old balance to the new burst limit, not the new grant.
+		if args.newBurst > 0 {
+			tokens = math.Min(tokens, float64(args.newBurst))
+		}
 		lim.tokens = tokens + args.newTokens
 	}
 	lim.fillRate = fillRate(args.newFillRate)
@@ -515,9 +518,9 @@ func (lim *Limiter) getTokens(now time.Time) (newLast time.Time, newTokens float
 	delta := lim.fillRate.tokensFromDuration(elapsed)
 	tokens := lim.tokens + delta
 	if lim.burst > 0 {
-		if burst := float64(lim.burst); tokens > burst {
-			tokens = burst
-		}
+		// Refill only up to the burst limit, but keep the tokens that are already
+		// above it, because PD has charged them.
+		tokens = math.Max(lim.tokens, math.Min(tokens, float64(lim.burst)))
 	}
 	return last, tokens
 }
