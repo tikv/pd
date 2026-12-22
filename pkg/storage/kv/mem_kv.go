@@ -42,8 +42,9 @@ func NewMemoryKV() Base {
 }
 
 type memoryKVItem struct {
-	key, value string
-	revision   int64
+	key, value     string
+	revision       int64
+	createRevision int64
 }
 
 // Less compares two memoryKVItem.
@@ -90,8 +91,17 @@ func (kv *memoryKV) Save(key, value string) error {
 	kv.Lock()
 	defer kv.Unlock()
 	kv.revision++
-	kv.tree.ReplaceOrInsert(memoryKVItem{key, value, kv.revision})
+	kv.storeLocked(key, value, kv.revision)
 	return nil
+}
+
+func (kv *memoryKV) storeLocked(key, value string, revision int64) {
+	item, exists := kv.tree.Get(memoryKVItem{key: key})
+	createRevision := item.createRevision
+	if !exists {
+		createRevision = revision
+	}
+	kv.tree.ReplaceOrInsert(memoryKVItem{key: key, value: value, revision: revision, createRevision: createRevision})
 }
 
 // Remove removes the key.
@@ -165,6 +175,14 @@ func (txn *memRevisionTxn) LoadWithRevision(key string) (string, int64, error) {
 	return item.value, item.revision, nil
 }
 
+// LoadWithRevisions returns both revisions from the same pinned transaction read.
+func (txn *memRevisionTxn) LoadWithRevisions(key string) (value string, modRevision, createRevision int64, err error) {
+	value, modRevision, err = txn.LoadWithRevision(key)
+	txn.mu.Lock()
+	defer txn.mu.Unlock()
+	return value, modRevision, txn.reads[key].createRevision, err
+}
+
 // Save appends a save operation to ops.
 func (txn *memTxn) Save(key, value string) error {
 	txn.mu.Lock()
@@ -226,7 +244,7 @@ func (txn *memTxn) commit() (int64, error) {
 		switch op.t {
 		case tPut:
 			txn.kv.revision = nextRevision
-			txn.kv.tree.ReplaceOrInsert(memoryKVItem{op.key, op.val, nextRevision})
+			txn.kv.storeLocked(op.key, op.val, nextRevision)
 		case tDelete:
 			if _, ok := txn.kv.tree.Delete(memoryKVItem{key: op.key}); ok {
 				txn.kv.revision = nextRevision

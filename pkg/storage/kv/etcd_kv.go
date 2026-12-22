@@ -85,6 +85,25 @@ func (kv *etcdKVBase) LoadRange(key, endKey string, limit int) (keys, values []s
 
 // LoadRangeWithContext loads a range of keys from etcd using the caller's context.
 func (kv *etcdKVBase) LoadRangeWithContext(ctx context.Context, key, endKey string, limit int) (keys, values []string, err error) {
+	items, err := kv.loadRangeWithMetadata(ctx, key, endKey, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	keys = make([]string, 0, len(items))
+	values = make([]string, 0, len(items))
+	for _, item := range items {
+		keys = append(keys, string(item.Key))
+		values = append(values, string(item.Value))
+	}
+	return keys, values, nil
+}
+
+// LoadRangeWithRevision loads a range together with the keys' etcd revisions.
+func (kv *etcdKVBase) LoadRangeWithRevision(key, endKey string, limit int) ([]*mvccpb.KeyValue, error) {
+	return kv.loadRangeWithMetadata(kv.client.Ctx(), key, endKey, limit)
+}
+
+func (kv *etcdKVBase) loadRangeWithMetadata(ctx context.Context, key, endKey string, limit int) ([]*mvccpb.KeyValue, error) {
 	var OpOption []clientv3.OpOption
 	// If endKey is "\x00", it means to scan with prefix.
 	// If the key is empty and endKey is "\x00", it means to scan all keys.
@@ -97,15 +116,9 @@ func (kv *etcdKVBase) LoadRangeWithContext(ctx context.Context, key, endKey stri
 	OpOption = append(OpOption, clientv3.WithLimit(int64(limit)))
 	resp, err := etcdutil.EtcdKVGetWithContext(ctx, kv.client, key, OpOption...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	keys = make([]string, 0, len(resp.Kvs))
-	values = make([]string, 0, len(resp.Kvs))
-	for _, item := range resp.Kvs {
-		keys = append(keys, string(item.Key))
-		values = append(values, string(item.Value))
-	}
-	return keys, values, nil
+	return resp.Kvs, nil
 }
 
 // Save puts a key-value pair to etcd.
@@ -235,9 +248,10 @@ type etcdTxn struct {
 }
 
 type txnRead struct {
-	value       string
-	modRevision int64
-	condition   int
+	value          string
+	modRevision    int64
+	createRevision int64
+	condition      int
 }
 
 // RunInTxn runs user provided function f in a transaction.
@@ -337,6 +351,12 @@ func (txn *etcdTxn) LoadWithRevision(key string) (string, int64, error) {
 	return txn.loadValue(key, true)
 }
 
+// LoadWithRevisions also returns the creation revision from the guarded read.
+func (txn *etcdTxn) LoadWithRevisions(key string) (value string, modRevision, createRevision int64, err error) {
+	value, modRevision, err = txn.loadValue(key, true)
+	return value, modRevision, txn.loaded[key].createRevision, err
+}
+
 func (txn *etcdTxn) loadValue(key string, compareRevision bool) (string, int64, error) {
 	if read, ok := txn.loaded[key]; ok {
 		if compareRevision && read.modRevision != 0 {
@@ -378,7 +398,11 @@ func (txn *etcdTxn) recordRead(key string, values []*mvccpb.KeyValue, compareRev
 	if txn.loaded == nil {
 		txn.loaded = make(map[string]txnRead)
 	}
-	txn.loaded[key] = txnRead{value: value, modRevision: revision, condition: len(txn.conditions)}
+	var createRevision int64
+	if len(values) == 1 {
+		createRevision = values[0].CreateRevision
+	}
+	txn.loaded[key] = txnRead{value: value, modRevision: revision, createRevision: createRevision, condition: len(txn.conditions)}
 	txn.conditions = append(txn.conditions, condition)
 	return value, revision, nil
 }

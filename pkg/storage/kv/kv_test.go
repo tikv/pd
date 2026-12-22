@@ -286,9 +286,10 @@ func testCommitRevision(re *require.Assertions, runner RevisionTxnRunner) {
 	re.Positive(created)
 	var rewritten int64
 	failed, err := runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
-		_, revision, err := LoadWithRevision(txn, key)
+		_, revision, generation, err := LoadWithRevisions(txn, key)
 		re.NoError(err)
 		re.Equal(created, revision)
+		re.Equal(created, generation)
 		// A same-value write must still invalidate the previous read.
 		rewritten, err = runner.RunInTxnWithRevision(ctx, write)
 		re.NoError(err)
@@ -298,9 +299,10 @@ func testCommitRevision(re *require.Assertions, runner RevisionTxnRunner) {
 	re.ErrorIs(err, errs.ErrEtcdTxnConflict)
 	re.Zero(failed)
 	deleted, err := runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
-		_, revision, err := LoadWithRevision(txn, key)
+		_, revision, generation, err := LoadWithRevisions(txn, key)
 		re.NoError(err)
 		re.Equal(rewritten, revision)
+		re.Equal(created, generation)
 		return txn.Remove(key)
 	})
 	re.NoError(err)
@@ -310,6 +312,18 @@ func testCommitRevision(re *require.Assertions, runner RevisionTxnRunner) {
 	})
 	re.NoError(err)
 	re.Equal(deleted, missing, "deleting a missing key must not advance the revision")
+	recreated, err := runner.RunInTxnWithRevision(ctx, write)
+	re.NoError(err)
+	re.Greater(recreated, deleted)
+	_, err = runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
+		value, revision, generation, err := LoadWithRevisions(txn, key)
+		re.NoError(err)
+		re.Equal("value", value)
+		re.Equal(recreated, revision)
+		re.Equal(recreated, generation)
+		return nil
+	})
+	re.NoError(err)
 }
 
 func testReadWrite(re *require.Assertions, kv Base) {

@@ -93,7 +93,7 @@ func (*mockRoleConfigProvider) AddStartCallback(...func()) {}
 
 func (*mockRoleConfigProvider) AddServiceReadyCallback(...func(context.Context) error) {}
 
-type testBasicServer struct{}
+type testBasicServer struct{ client *clientv3.Client }
 
 func (*testBasicServer) Name() string { return "test-rm" }
 
@@ -107,7 +107,7 @@ func (*testBasicServer) Close() {}
 
 func (*testBasicServer) GetServingUrls() []string { return nil }
 
-func (*testBasicServer) GetClient() *clientv3.Client { return nil }
+func (s *testBasicServer) GetClient() *clientv3.Client { return s.client }
 
 func (*testBasicServer) GetHTTPClient() *http.Client { return nil }
 
@@ -120,6 +120,12 @@ func (*testBasicServer) AddServiceReadyCallback(...func(context.Context) error) 
 type fakeMetadataLoopWatcher struct {
 	startWatchLoopFn func()
 	waitLoadFn       func() error
+	beforeLoadFn     func()
+	afterLoadFn      func(bool)
+}
+
+func (w *fakeMetadataLoopWatcher) SetSnapshotCallbacks(before func(), after func(bool)) {
+	w.beforeLoadFn, w.afterLoadFn = before, after
 }
 
 func (w *fakeMetadataLoopWatcher) StartWatchLoop() {
@@ -549,7 +555,7 @@ func TestConsumptionWorkerSkipsDefaultInit(t *testing.T) {
 		m.updateKeyspaceNameLookup(101, "b")
 		re.NoError(m.applyServiceLimitFromRaw(100, "0"))
 		other := newTestResourceGroup("g", 5, 300, 600)
-		re.NoError(m.applyResourceGroupSettingFromRaw(101, other.Name, mustMarshalResourceGroup(t, other), 1))
+		re.NoError(m.applyResourceGroupSettingFromRaw(101, other.Name, mustMarshalResourceGroup(t, other), 1, 0))
 		// Both token attempts fail. The placeholder must still receive consumption.
 		store.beforeCommit = func() error {
 			store.beforeCommit = func() error { return context.DeadlineExceeded }
@@ -846,7 +852,7 @@ func TestModifyDefaultMissingSettings(t *testing.T) {
 	// The watcher can reserve an unscoped default without persisting it.
 	legacy := newTestResourceGroup("100", 5, 300, 0)
 	re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, legacy.Name, legacy))
-	re.NoError(m.handleMetadataWatchPut("resource_group/settings/100", mustMarshalResourceGroup(t, legacy), 1))
+	re.NoError(m.handleMetadataWatchPut(&mvccpb.KeyValue{Key: []byte("resource_group/settings/100"), Value: []byte(mustMarshalResourceGroup(t, legacy)), ModRevision: 1}))
 	patch := newTestResourceGroup(DefaultResourceGroupName, 5, 700, 0)
 	re.NoError(m.ModifyResourceGroup(patch))
 	re.NotEmpty(mustLoadGroupKey(t, store, keypath.KeyspaceResourceGroupSettingPath(constant.NullKeyspaceID, patch.Name)))
@@ -962,7 +968,7 @@ func TestDefaultStateAfterSettingsWatch(t *testing.T) {
 						re.NoError(store.SaveResourceGroupSetting(100, name, settings))
 						watched.group, watched.revision = settings, rev+1
 					}
-					re.NoError(m.handleMetadataWatchPut(key, mustMarshalResourceGroup(t, watched.group), watched.revision))
+					re.NoError(m.handleMetadataWatchPut(&mvccpb.KeyValue{Key: []byte(key), Value: []byte(mustMarshalResourceGroup(t, watched.group)), ModRevision: watched.revision}))
 					if order == "zero_grant" {
 						grant := requestTestTokens(t, svc, request, 0)
 						re.NotNil(grant)
@@ -980,8 +986,8 @@ func TestDefaultStateAfterSettingsWatch(t *testing.T) {
 			live.UpdateRUConsumption(&rmpb.Consumption{RRU: 5})
 			// Neither a later settings revision nor a state replay can undo the grant.
 			settings.Priority = 9
-			re.NoError(m.handleMetadataWatchPut(key, mustMarshalResourceGroup(t, settings), 9))
-			re.NoError(m.handleMetadataWatchPut(stateKey, mustLoadGroupKey(t, store, stateKey), 10))
+			re.NoError(m.handleMetadataWatchPut(&mvccpb.KeyValue{Key: []byte(key), Value: []byte(mustMarshalResourceGroup(t, settings)), ModRevision: 9}))
+			re.NoError(m.handleMetadataWatchPut(&mvccpb.KeyValue{Key: []byte(stateKey), Value: []byte(mustLoadGroupKey(t, store, stateKey)), ModRevision: 10}))
 			re.NoError(store.Save(stateKey, "unreadable")) // A warm alias must not reload the checkpoint.
 			got = getCSETestGroup(t, svc, "100")
 			re.Equal(uint32(9), got.Priority)

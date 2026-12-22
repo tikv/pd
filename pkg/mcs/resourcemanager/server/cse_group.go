@@ -43,6 +43,10 @@ func (m *Manager) resolveCSEGroup(ctx context.Context, keyspaceID uint32, name s
 		if cached != nil && cached.Name == name {
 			return cached, nil
 		}
+		// A cache miss can create persisted settings. Finish that mutation before
+		// a snapshot is read, or resolve against the cache after publication.
+		m.metadataSnapshotMu.RLock()
+		defer m.metadataSnapshotMu.RUnlock()
 		// An exact match can precede its watch. Never refresh a serving default here.
 		resolved, err := resolveResourceGroupSettings(ctx, m.storage, keyspaceID, name, m.writeRole, cached != nil)
 		if err != nil {
@@ -90,10 +94,11 @@ const (
 )
 
 type groupSettings struct {
-	group    *rmpb.ResourceGroup
-	revision int64
-	source   groupSettingsSource
-	state    *GroupStates
+	group          *rmpb.ResourceGroup
+	createRevision int64
+	revision       int64
+	source         groupSettingsSource
+	state          *GroupStates
 }
 
 // resolveResourceGroupSettings shares conditional default creation between
@@ -134,6 +139,7 @@ func resolveResourceGroupSettings(
 	// Existing settings keep their own ModRevision, even on a later read.
 	if role.AllowsMetadataWrite() && settings.source != persistedSettings {
 		settings.revision = commitRevision
+		settings.createRevision = commitRevision
 	}
 	if settings.source == legacySettings {
 		legacyName := cseGroupName(keyspaceID)
@@ -207,12 +213,12 @@ func loadOrInitDefaultGroupState(txn kv.Txn, keyspaceID uint32, created bool) (*
 
 func loadResourceGroupSettings(txn kv.Txn, keyspaceID uint32, name string) (groupSettings, error) {
 	key := keypath.KeyspaceResourceGroupSettingPath(keyspaceID, name)
-	raw, revision, err := kv.LoadWithRevision(txn, key)
+	raw, revision, createRevision, err := kv.LoadWithRevisions(txn, key)
 	if err != nil || (raw == "" && revision == 0) {
 		return groupSettings{}, err
 	}
 	group, err := parseResourceGroupFromRaw(keyspaceID, name, raw)
-	return groupSettings{group: group, revision: revision}, err
+	return groupSettings{group: group, revision: revision, createRevision: createRevision}, err
 }
 
 // cacheResolvedGroup checks the requested name again because the exact group

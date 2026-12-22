@@ -47,6 +47,8 @@ type ResourceGroup struct {
 	Background *rmpb.BackgroundSettings `json:"background_settings,omitempty"`
 	// total ru consumption
 	RUConsumption *rmpb.Consumption `json:"ru_consumption,omitempty"`
+	// settingsCreateRevision identifies the persisted settings generation.
+	settingsCreateRevision int64
 	// Before the first local adjustment or grant, a newer default checkpoint
 	// can still overtake an older one. Initialized itself can come from storage.
 	balanceInUse  bool
@@ -360,7 +362,10 @@ func (rg *ResourceGroup) IntoProtoResourceGroup(keyspaceID uint32) *rmpb.Resourc
 
 // GroupStates is the tokens set of a resource group.
 type GroupStates struct {
-	revision int64 // ModRevision of the state key; never persisted in the snapshot.
+	// SettingsCreateRevision identifies the settings generation that wrote this state.
+	// Zero preserves compatibility with states persisted before generation tracking.
+	SettingsCreateRevision int64 `json:"settings_create_revision,omitempty"`
+	revision               int64 // ModRevision of the state key; never persisted in the snapshot.
 	// RU tokens
 	RU *GroupTokenBucketState `json:"r_u,omitempty"`
 	// RU consumption
@@ -380,8 +385,10 @@ func (rg *ResourceGroup) GetGroupStates() *GroupStates {
 	case rmpb.GroupMode_RUMode: // RU mode
 		consumption := *rg.RUConsumption
 		tokens := &GroupStates{
-			RU:            rg.RUSettings.RU.GroupTokenBucketState.clone(),
-			RUConsumption: &consumption,
+			SettingsCreateRevision: rg.settingsCreateRevision,
+			revision:               rg.stateRevision,
+			RU:                     rg.RUSettings.RU.GroupTokenBucketState.clone(),
+			RUConsumption:          &consumption,
 		}
 		return tokens
 	case rmpb.GroupMode_RawMode: // Raw mode
@@ -392,19 +399,26 @@ func (rg *ResourceGroup) GetGroupStates() *GroupStates {
 
 // SetStatesIntoResourceGroup restores token state and merges cumulative consumption snapshots.
 func (rg *ResourceGroup) SetStatesIntoResourceGroup(states *GroupStates) {
-	rg.Lock()
-	defer rg.Unlock()
-	rg.setStatesLocked(states)
+	rg.applyStates(states, false)
 }
 
-func (rg *ResourceGroup) setStatesLocked(states *GroupStates) {
+func (rg *ResourceGroup) applyStates(states *GroupStates, preserveLiveTokens bool) {
+	rg.Lock()
+	defer rg.Unlock()
+	rg.setStatesLocked(states, preserveLiveTokens)
+}
+
+func (rg *ResourceGroup) setStatesLocked(states *GroupStates, preserveLiveTokens bool) {
+	if states.SettingsCreateRevision != 0 && rg.settingsCreateRevision != 0 && states.SettingsCreateRevision != rg.settingsCreateRevision {
+		return
+	}
 	switch rg.Mode {
 	case rmpb.GroupMode_RUMode:
 		// A settings watch says nothing about the checkpoint. Merge counters
 		// independently, even when the default balance is already in use.
 		restore := rg.Name != DefaultResourceGroupName ||
 			(!rg.balanceInUse && (rg.stateRevision == 0 || states.revision > rg.stateRevision))
-		if state := states.RU; state != nil && restore {
+		if state := states.RU; state != nil && restore && (!preserveLiveTokens || !rg.RUSettings.RU.Initialized || !rg.balanceInUse) {
 			rg.RUSettings.RU.setState(state)
 			rg.stateRevision = states.revision
 			rg.balanceInUse = states.revision == 0
