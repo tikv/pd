@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	mrand "math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/keyutil"
@@ -235,6 +237,86 @@ func TestSortedEqual(t *testing.T) {
 		re.Equal(testCase.isEqual, SortedPeersStatsEqual(regionA.GetDownPeers(), regionB.GetDownPeers()))
 		re.Equal(testCase.isEqual, SortedPeersEqual(regionA.GetPendingPeers(), regionB.GetPendingPeers()))
 	}
+}
+
+func TestRegionPeerClassification(t *testing.T) {
+	peers := []*metapb.Peer{
+		{Id: 1, StoreId: 10},
+		{Id: 2, StoreId: 20},
+		{Id: 3, StoreId: 30, Role: metapb.PeerRole_Learner},
+		{Id: 4, StoreId: 40, IsWitness: true},
+		{Id: 5, StoreId: 50, Role: metapb.PeerRole_IncomingVoter},
+		{Id: 6, StoreId: 60, Role: metapb.PeerRole_DemotingVoter},
+		{Id: 7, StoreId: 70, Role: metapb.PeerRole_Learner, IsWitness: true},
+	}
+	tests := []struct {
+		name      string
+		order     []int
+		voters    []uint64
+		learners  []uint64
+		witnesses []uint64
+	}{
+		{name: "empty"},
+		{name: "single voter", order: []int{0}, voters: []uint64{1}},
+		{name: "sorted voters", order: []int{0, 1, 4, 5}, voters: []uint64{1, 2, 5, 6}},
+		{name: "unsorted voters", order: []int{5, 1, 4, 0}, voters: []uint64{1, 2, 5, 6}},
+		{name: "voter witness", order: []int{0, 1, 3}, voters: []uint64{1, 2, 4}, witnesses: []uint64{4}},
+		{name: "learners", order: []int{6, 2}, learners: []uint64{3, 7}, witnesses: []uint64{7}},
+		{name: "mixed roles", order: []int{6, 5, 4, 3, 2, 1, 0}, voters: []uint64{1, 2, 4, 5, 6}, learners: []uint64{3, 7}, witnesses: []uint64{4, 7}},
+	}
+	constructors := []struct {
+		name string
+		new  func(*metapb.Region) *RegionInfo
+	}{
+		{name: "new", new: func(meta *metapb.Region) *RegionInfo { return NewRegionInfo(meta, nil) }},
+		{name: "heartbeat", new: func(meta *metapb.Region) *RegionInfo {
+			return RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: meta}, 1)
+		}},
+		{name: "clone", new: func(meta *metapb.Region) *RegionInfo { return NewRegionInfo(meta, nil).Clone() }},
+	}
+	peerIDs := func(peers []*metapb.Peer) []uint64 {
+		var ids []uint64
+		for _, peer := range peers {
+			ids = append(ids, peer.GetId())
+		}
+		return ids
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, constructor := range constructors {
+				t.Run(constructor.name, func(t *testing.T) {
+					re := require.New(t)
+					meta := &metapb.Region{Id: 1}
+					for _, index := range tt.order {
+						meta.Peers = append(meta.Peers, peers[index])
+					}
+					originalOrder := peerIDs(meta.Peers)
+					region := constructor.new(meta)
+					re.Equal(tt.voters, peerIDs(region.GetVoters()))
+					re.Equal(tt.learners, peerIDs(region.GetLearners()))
+					re.Equal(tt.witnesses, peerIDs(region.GetWitnesses()))
+					re.Equal(originalOrder, peerIDs(meta.Peers))
+					re.Equal(originalOrder, peerIDs(region.GetPeers()))
+					re.NotNil(region.GetVoters())
+					re.NotNil(region.GetLearners())
+					re.NotNil(region.GetWitnesses())
+				})
+			}
+		})
+	}
+	t.Run("clone role changes", func(t *testing.T) {
+		re := require.New(t)
+		region := NewRegionInfo(&metapb.Region{Id: 1, Peers: []*metapb.Peer{peers[0], peers[1]}}, peers[0])
+		clone := region.Clone(WithRole(2, metapb.PeerRole_Learner), WithWitness(1))
+		re.Equal([]uint64{1}, peerIDs(clone.GetVoters()))
+		re.Equal([]uint64{2}, peerIDs(clone.GetLearners()))
+		re.Equal([]uint64{1}, peerIDs(clone.GetWitnesses()))
+		re.Equal([]uint64{1, 2}, peerIDs(region.GetVoters()))
+		re.Equal(metapb.PeerRole_Voter, region.GetPeer(2).GetRole())
+		re.False(region.GetPeer(1).GetIsWitness())
+		re.Empty(region.GetLearners())
+		re.Empty(region.GetWitnesses())
+	})
 }
 
 func TestInherit(t *testing.T) {
@@ -725,6 +807,67 @@ func TestSetRegion(t *testing.T) {
 	re.Equal(float64(2), keysRate)
 }
 
+func TestCheckAndPutRegionInvalidBounds(t *testing.T) {
+	for _, bounds := range [][2]string{{"a", "a"}, {"a", "0"}, {"b", "a"}} {
+		t.Run(fmt.Sprintf("%s-%s", bounds[0], bounds[1]), func(t *testing.T) {
+			re := require.New(t)
+			regions := NewRegionsInfo()
+			old := NewTestRegionInfo(1, 1, []byte(bounds[0]), []byte(bounds[1]),
+				SetRegionVersion(5), SetApproximateSize(10), SetSource(Heartbeat),
+				SetWrittenBytes(50), SetWrittenKeys(25), SetReportInterval(0, 5))
+			re.Empty(regions.CheckAndPutRegion(old))
+			re.Equal(int32(2), old.GetRef())
+
+			region := NewTestRegionInfo(2, 2, []byte("a"), []byte("c"),
+				SetRegionVersion(4), SetApproximateSize(20), SetSource(Heartbeat),
+				SetWrittenBytes(100), SetWrittenKeys(50), SetReportInterval(0, 5))
+			t.Run("stale", func(t *testing.T) {
+				re := require.New(t)
+				_, _, err := regions.PreCheckPutRegion(region)
+				re.Error(err)
+				_, err = regions.CheckAndPutRootTree(ContextTODO(), region)
+				re.Error(err)
+				re.Equal([]*RegionInfo{region}, regions.CheckAndPutRegion(region))
+				re.Same(old, regions.GetRegion(1))
+				re.Nil(regions.GetRegion(2))
+				re.Equal(1, regions.TreeLen())
+				re.Equal(int64(10), regions.tree.TotalSize())
+				re.Equal(int32(2), old.GetRef())
+				re.Zero(region.GetRef())
+			})
+
+			t.Run("replacement", func(t *testing.T) {
+				re := require.New(t)
+				region := region.Clone(SetRegionVersion(6), SetSource(Heartbeat))
+				_, overlaps, err := regions.PreCheckPutRegion(region)
+				re.NoError(err)
+				re.Equal([]*RegionInfo{old}, overlaps)
+				overlaps, err = regions.CheckAndPutRootTree(ContextTODO(), region)
+				re.NoError(err)
+				re.Equal([]*RegionInfo{old}, overlaps)
+				regions.CheckAndPutSubTree(region)
+				re.Nil(regions.GetRegion(1))
+				re.Same(region, regions.GetRegion(2))
+				re.Len(regions.regions, 1)
+				re.Len(regions.subRegions, 1)
+				re.Equal(1, regions.TreeLen())
+				re.Zero(old.GetRef())
+				re.Equal(int32(2), region.GetRef())
+				for _, tree := range []*regionTree{regions.tree, regions.overlapTree, regions.leaders[2]} {
+					re.Equal(int64(20), tree.TotalSize())
+					bytesRate, keysRate := tree.TotalWriteRate()
+					re.Equal(float64(20), bytesRate)
+					re.Equal(float64(10), keysRate)
+					re.Equal(1, tree.notFromStorageRegionsCount())
+				}
+				re.Zero(regions.GetStoreRegionCount(1))
+				re.Equal(1, regions.GetStoreRegionCount(2))
+				checkRegions(re, regions)
+			})
+		})
+	}
+}
+
 func TestShouldRemoveFromSubTree(t *testing.T) {
 	re := require.New(t)
 	peer1 := &metapb.Peer{StoreId: uint64(1), Id: uint64(1)}
@@ -1100,34 +1243,50 @@ func generateRegionItems(size int) []*RegionInfo {
 }
 
 func BenchmarkRegionFromHeartbeat(b *testing.B) {
-	peers := make([]*metapb.Peer, 0, 3)
-	for i := uint64(1); i <= 3; i++ {
-		peers = append(peers, &metapb.Peer{
-			Id:      i,
-			StoreId: i,
+	for _, tt := range []struct {
+		name    string
+		order   []uint64
+		learner bool
+		witness bool
+	}{
+		{name: "sorted-voters", order: []uint64{1, 2, 3}},
+		{name: "unsorted-voters", order: []uint64{3, 1, 2}},
+		{name: "learner", order: []uint64{1, 2, 3}, learner: true},
+		{name: "witness", order: []uint64{1, 2, 3}, witness: true},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			peers := make([]*metapb.Peer, 0, len(tt.order))
+			for _, id := range tt.order {
+				peer := &metapb.Peer{Id: id, StoreId: id}
+				if tt.learner && id == 3 {
+					peer.Role = metapb.PeerRole_Learner
+				}
+				peer.IsWitness = tt.witness && id == 2
+				peers = append(peers, peer)
+			}
+			regionReq := &pdpb.RegionHeartbeatRequest{
+				Region: &metapb.Region{
+					Id:       1,
+					Peers:    peers,
+					StartKey: []byte{byte(2)},
+					EndKey:   []byte{byte(3)},
+					RegionEpoch: &metapb.RegionEpoch{
+						ConfVer: 2,
+						Version: 1,
+					},
+				},
+				Leader:          peers[0],
+				Term:            5,
+				ApproximateSize: 10,
+				PendingPeers:    []*metapb.Peer{peers[1]},
+				DownPeers:       []*pdpb.PeerStats{{Peer: peers[2], DownSeconds: 100}},
+			}
+			flowRoundDivisor := uint64(3)
+			b.ReportAllocs()
+			for b.Loop() {
+				RegionFromHeartbeat(regionReq, flowRoundDivisor)
+			}
 		})
-	}
-	regionReq := &pdpb.RegionHeartbeatRequest{
-		Region: &metapb.Region{
-			Id:       1,
-			Peers:    peers,
-			StartKey: []byte{byte(2)},
-			EndKey:   []byte{byte(3)},
-			RegionEpoch: &metapb.RegionEpoch{
-				ConfVer: 2,
-				Version: 1,
-			},
-		},
-		Leader:          peers[0],
-		Term:            5,
-		ApproximateSize: 10,
-		PendingPeers:    []*metapb.Peer{peers[1]},
-		DownPeers:       []*pdpb.PeerStats{{Peer: peers[2], DownSeconds: 100}},
-	}
-	flowRoundDivisor := uint64(3)
-
-	for b.Loop() {
-		RegionFromHeartbeat(regionReq, flowRoundDivisor)
 	}
 }
 
@@ -1304,6 +1463,37 @@ func TestCheckAndPutSubTree(t *testing.T) {
 	regions.CheckAndPutSubTree(region)
 	// should failed to put because the root tree is missing
 	re.Equal(0, regions.tree.length())
+}
+
+func TestRegionPreparationWithSharedRegionInfo(t *testing.T) {
+	re := require.New(t)
+	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"))
+	left, right := NewRegionsInfo(), NewRegionsInfo()
+	left.PutRegion(region)
+	right.SetRegion(region)
+	re.True(left.IsRegionLeaderPrepared())
+	re.False(right.IsRegionLeaderPrepared())
+	right.CheckAndPutSubTree(region)
+	re.True(right.IsRegionLeaderPrepared())
+}
+
+func TestRegionPreparationWithPendingBatch(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+	batch := make([]*RegionInfo, 1024)
+	for i := range batch {
+		peer := &metapb.Peer{Id: uint64(i + 1), StoreId: 1}
+		batch[i] = NewRegionInfo(&metapb.Region{
+			Id: uint64(i + 1), StartKey: fmt.Appendf(nil, "%04d", i),
+			EndKey: fmt.Appendf(nil, "%04d", i+1), Peers: []*metapb.Peer{peer},
+		}, peer, SetSource(Heartbeat))
+		regions.SetRegion(batch[i])
+	}
+	re.False(regions.IsRegionLeaderPrepared())
+	for i, region := range slices.Backward(batch) {
+		regions.CheckAndPutSubTree(region)
+		re.Equal(i == 0, regions.IsRegionLeaderPrepared())
+	}
 }
 
 func TestCntRefAfterResetRegionCache(t *testing.T) {
@@ -1621,6 +1811,123 @@ func TestResetRegionCache(t *testing.T) {
 	re.NotNil(regions.GetRegion(4))
 }
 
+func TestResetRegionCacheWithHeartbeat(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), SetSource(Heartbeat))
+	rootReset, resumeReset, resetDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumeReset) })
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/pkg/core/afterResetRegionRoot", func() {
+		close(rootReset)
+		<-resumeReset
+	}))
+	t.Cleanup(func() {
+		resume()
+		<-resetDone
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/core/afterResetRegionRoot"))
+	})
+	go func() {
+		regions.ResetRegionCache()
+		close(resetDone)
+	}()
+	<-rootReset
+
+	heartbeatDone := make(chan error, 1)
+	heartbeat := func() {
+		_, err := regions.CheckAndPutRootTree(ContextTODO(), region)
+		if err == nil {
+			regions.CheckAndPutSubTree(region)
+		}
+		heartbeatDone <- err
+	}
+	// If the root is writable between clears, finish the heartbeat before the
+	// subtree reset. Otherwise, let the heartbeat resume after the reset.
+	if regions.t.TryRLock() {
+		regions.t.RUnlock()
+		heartbeat()
+	} else {
+		go heartbeat()
+	}
+	resume()
+	<-resetDone
+	re.NoError(<-heartbeatDone)
+	re.Same(region, regions.GetRegion(1))
+	re.Equal(1, regions.GetStoreLeaderCount(1))
+	re.Equal(1, regions.GetStoreRegionCount(1))
+	re.Equal(int32(2), region.GetRef())
+	re.True(regions.IsRegionLeaderPrepared())
+}
+
+func TestResetRegionCacheWithPendingSubTree(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), SetSource(Heartbeat))
+	_, err := regions.CheckAndPutRootTree(ContextTODO(), region)
+	re.NoError(err)
+	regions.ResetRegionCache()
+	regions.CheckAndPutSubTree(region)
+	re.Zero(regions.GetTotalRegionCount())
+	re.Zero(regions.GetStoreRegionCount(1))
+
+	region = NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), SetSource(Heartbeat))
+	_, err = regions.CheckAndPutRootTree(ContextTODO(), region)
+	re.NoError(err)
+	regions.CheckAndPutSubTree(region)
+	re.Equal(1, regions.GetStoreLeaderCount(1))
+	re.Equal(int32(2), region.GetRef())
+	re.True(regions.IsRegionLeaderPrepared())
+}
+
+func TestResetRegionCacheConcurrentAccess(t *testing.T) {
+	regions := NewRegionsInfo()
+	const count = 64
+	start := make(chan struct{})
+	errors := make(chan error, count)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range count {
+			regions.ResetRegionCache()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := range count {
+			region := NewTestRegionInfo(uint64(i+1), 1, []byte{byte(i)}, []byte{byte(i + 1)}, SetSource(Heartbeat))
+			if _, err := regions.CheckAndPutRootTree(ContextTODO(), region); err != nil {
+				errors <- err
+				continue
+			}
+			regions.CheckAndPutSubTree(region)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range count {
+			regions.IsRegionLeaderPrepared()
+			regions.GetStoreStats(1)
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errors)
+	for err := range errors {
+		require.NoError(t, err)
+	}
+
+	regions.ResetRegionCache()
+	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), SetSource(Heartbeat))
+	_, err := regions.CheckAndPutRootTree(ContextTODO(), region)
+	require.NoError(t, err)
+	regions.CheckAndPutSubTree(region)
+	require.Equal(t, 1, regions.GetStoreLeaderCount(1))
+	require.True(t, regions.IsRegionLeaderPrepared())
+}
+
 func TestGetBucketMeta(t *testing.T) {
 	re := require.New(t)
 	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("d"))
@@ -1727,5 +2034,88 @@ func BenchmarkQueryRegions(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func TestValidateBatchSplitRequest(t *testing.T) {
+	region := &metapb.Region{Id: 1, RegionEpoch: &metapb.RegionEpoch{ConfVer: 1}, Peers: []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}, {Id: 3, StoreId: 3}}}
+	require.NoError(t, ValidateBatchSplitRequest(MaxBatchSplitCount, region))
+	require.NoError(t, ValidateBatchSplitRequest(0, region))
+	for _, test := range []struct {
+		peers int
+		count uint32
+		valid bool
+	}{
+		{0, MaxBatchSplitCount, true},
+		{1, MaxBatchSplitCount, true},
+		{3, MaxBatchSplitCount, true},
+		{3, MaxBatchSplitCount + 1, false},
+		{5, 100000, true},
+		{5, MaxBatchSplitCount, false},
+		{9, 50000, true},
+		{9, 100000, false},
+		{100, 8000, true},
+		{32766, 0, true},
+		{32766, 25, true},
+		{32766, 26, false},
+	} {
+		t.Run(fmt.Sprintf("peers-%d-splits-%d", test.peers, test.count), func(t *testing.T) {
+			peers := make([]*metapb.Peer, test.peers)
+			ids := make([]uint64, test.peers)
+			for i := range peers {
+				peers[i] = &metapb.Peer{Id: uint64(i + 1)}
+				ids[i] = math.MaxUint64
+			}
+			request := &metapb.Region{Peers: peers}
+			err := ValidateBatchSplitRequest(test.count, request)
+			if !test.valid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			split := &pdpb.SplitID{NewRegionId: math.MaxUint64, NewPeerIds: ids}
+			response := &pdpb.AskBatchSplitResponse{Header: &pdpb.ResponseHeader{ClusterId: math.MaxUint64}, Ids: make([]*pdpb.SplitID, test.count)}
+			for i := range response.Ids {
+				response.Ids[i] = split
+			}
+			require.LessOrEqual(t, response.Size(), MaxBatchSplitResponseSize)
+		})
+	}
+	// Exercise packed-peer and enclosing-message length prefix transitions as
+	// well as regions where the split count cap is stricter than the byte budget.
+	for _, peerCount := range []int{0, 1, 3, 5, 6, 7, 11, 12, 13, 1636, 1637, 1638, 1639, 32766} {
+		t.Run(fmt.Sprintf("wire-size-boundary-peers-%d", peerCount), func(t *testing.T) {
+			ids := make([]uint64, peerCount)
+			for i := range ids {
+				ids[i] = math.MaxUint64
+			}
+			region := &metapb.Region{Peers: make([]*metapb.Peer, peerCount)}
+			split := &pdpb.SplitID{NewRegionId: math.MaxUint64, NewPeerIds: ids}
+			response := &pdpb.AskBatchSplitResponse{Header: &pdpb.ResponseHeader{ClusterId: math.MaxUint64}}
+			headerSize := response.Size()
+			response.Ids = []*pdpb.SplitID{split}
+			splitSize := response.Size() - headerSize
+			limit := min(MaxBatchSplitCount, (MaxBatchSplitResponseSize-headerSize)/splitSize)
+			response.Ids = make([]*pdpb.SplitID, limit)
+			for i := range response.Ids {
+				response.Ids[i] = split
+			}
+			require.NoError(t, ValidateBatchSplitRequest(uint32(limit), region))
+			encoded, err := response.Marshal()
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(encoded), MaxBatchSplitResponseSize)
+			schedulingResponse := &schedulingpb.AskBatchSplitResponse{
+				Header: &schedulingpb.ResponseHeader{ClusterId: math.MaxUint64},
+				Ids:    response.Ids,
+			}
+			encodedScheduling, err := schedulingResponse.Marshal()
+			require.NoError(t, err)
+			require.Len(t, encodedScheduling, len(encoded))
+			require.Error(t, ValidateBatchSplitRequest(uint32(limit+1), region))
+			if limit < MaxBatchSplitCount {
+				response.Ids = append(response.Ids, split)
+				require.Greater(t, response.Size(), MaxBatchSplitResponseSize)
+			}
+		})
 	}
 }

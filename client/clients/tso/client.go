@@ -53,7 +53,9 @@ const (
 type Client interface {
 	// GetTS gets a timestamp from PD or TSO microservice.
 	GetTS(ctx context.Context) (int64, int64, error)
-	// GetTSAsync gets a timestamp from PD or TSO microservice, without block the caller.
+	// GetTSAsync starts a timestamp request without waiting for the result.
+	// Wait on the returned future can retry leader changes and closed TSO streams
+	// while the request context is active, up to the retry limit.
 	GetTSAsync(ctx context.Context) TSFuture
 	// GetMinTS gets a timestamp from PD or the minimal timestamp across all keyspace groups from
 	// the TSO microservice.
@@ -166,6 +168,11 @@ func (c *Cli) Close() {
 	log.Info("[tso] close tso client")
 	c.getDispatcher().close()
 	log.Info("[tso] tso client is closed")
+}
+
+// IsClosed reports whether the TSO client has been canceled.
+func (c *Cli) IsClosed() bool {
+	return c.ctx.Err() != nil
 }
 
 // scheduleUpdateTSOConnectionCtxs schedules the update of the TSO connection contexts.
@@ -603,6 +610,8 @@ func (c *Cli) tryCreateTSODispatcher() {
 }
 
 // DispatchRequest will send the TSO request to the corresponding TSO dispatcher.
+// A non-nil error means the caller must complete the request. A nil error means
+// push or the dispatcher owns completion, including cancellation and shutdown.
 func (c *Cli) DispatchRequest(request *Request) (bool, error) {
 	if c.getDispatcher() == nil {
 		err := errs.ErrClientGetTSO.FastGenByArgs("tso dispatcher is not ready")
@@ -629,17 +638,6 @@ func (c *Cli) DispatchRequest(request *Request) (bool, error) {
 			time.Sleep(time.Second)
 		})
 		c.getDispatcher().push(request)
-	}
-	// Check the contexts again to make sure the request is not been sent to a closed dispatcher.
-	// Never retry on these conditions to prevent unexpected data race.
-	select {
-	case <-request.requestCtx.Done():
-		return false, request.requestCtx.Err()
-	case <-request.clientCtx.Done():
-		return false, request.clientCtx.Err()
-	case <-c.ctx.Done():
-		return false, c.ctx.Err()
-	default:
 	}
 	return false, nil
 }

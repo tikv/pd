@@ -562,6 +562,8 @@ func (suite *resourceManagerClientTestSuite) TearDownTest() {
 func (suite *resourceManagerClientTestSuite) TestKeyspaceResourceGroupControllerWatchCount() {
 	re := suite.Require()
 	ctx, cancel := context.WithCancel(suite.ctx)
+	etcdClient := suite.cluster.GetLeaderServer().GetEtcdClient()
+	configKey := keypath.ControllerConfigPath()
 
 	// This test overwrites the shared controller config key, so save the
 	// original value and restore it afterwards to avoid polluting other tests.
@@ -569,24 +571,24 @@ func (suite *resourceManagerClientTestSuite) TestKeyspaceResourceGroupController
 	re.NoError(err)
 	defer func() {
 		if len(originalConfig.GetKvs()) == 0 {
-			_, err := suite.client.Put(suite.ctx, pd.ControllerConfigPathPrefixBytes, []byte("{}"))
+			_, err := etcdClient.Put(suite.ctx, configKey, "{}")
 			re.NoError(err)
 			return
 		}
 		// Use suite.ctx because the test-scoped ctx is canceled by earlier defers.
-		_, err := suite.client.Put(suite.ctx, pd.ControllerConfigPathPrefixBytes, originalConfig.GetKvs()[0].GetValue())
+		_, err := etcdClient.Put(suite.ctx, configKey, string(originalConfig.GetKvs()[0].GetValue()))
 		re.NoError(err)
 	}()
 
 	minRevision := int64(0)
 	maxRevision := int64(0)
 	for i := range 3 {
-		res, err := suite.client.Put(ctx, fmt.Appendf(nil, "%s/%d", pd.ControllerConfigPathPrefixBytes, i), []byte("{}"))
+		res, err := etcdClient.Put(ctx, fmt.Sprintf("%s/%d", configKey, i), "{}")
 		re.NoError(err)
 		if i == 0 {
-			minRevision = res.GetHeader().GetRevision()
+			minRevision = res.Header.Revision
 		}
-		maxRevision = res.GetHeader().GetRevision()
+		maxRevision = res.Header.Revision
 	}
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/mcs/metastorage/server/watchChannelError", fmt.Sprintf("return(%d)", maxRevision)))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/resource_group/controller/watchStreamError", "return(true)"))
@@ -618,7 +620,7 @@ func (suite *resourceManagerClientTestSuite) TestKeyspaceResourceGroupController
 	configBytes, err := json.Marshal(config)
 	re.NoError(err)
 	// trigger resource group controller to watch config changes.
-	_, err = suite.client.Put(ctx, pd.ControllerConfigPathPrefixBytes, configBytes)
+	_, err = etcdClient.Put(ctx, configKey, string(configBytes))
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
 		return rgController.GetRUVersion() == controller.RUVersionV2
@@ -1186,6 +1188,10 @@ func (suite *resourceManagerClientTestSuite) TestResourcePenalty() {
 		resp, err := cli.AddResourceGroup(suite.ctx, group)
 		re.NoError(err)
 		re.Contains(resp, "Success!")
+		testutil.Eventually(re, func() bool {
+			actual, err := cli.GetResourceGroup(suite.ctx, name)
+			return err == nil && actual != nil
+		})
 	}
 
 	cfg := &controller.RequestUnitConfig{
@@ -1280,6 +1286,10 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucket() {
 		resp, err := cli.AddResourceGroup(suite.ctx, group)
 		re.NoError(err)
 		re.Contains(resp, "Success!")
+		testutil.Eventually(re, func() bool {
+			actual, err := cli.GetResourceGroup(suite.ctx, group.Name)
+			return err == nil && actual != nil
+		})
 	}
 	reqs := &rmpb.TokenBucketsRequest{
 		Requests:              make([]*rmpb.TokenBucketRequest, 0),
@@ -2180,6 +2190,63 @@ func (suite *resourceManagerClientTestSuite) TestResourceGroupControllerConfigCh
 	re.Equal(expectRUCfg, c1.GetConfig())
 }
 
+func (suite *resourceManagerClientTestSuite) TestCSEGroupGetAndAcquireTokenBuckets() {
+	re := suite.Require()
+	client := suite.setupKeyspaceClient(re, 100)
+	defer client.Close()
+
+	storage := suite.cluster.GetLeaderServer().GetServer().GetStorage()
+	re.NoError(storage.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+		return storage.SaveKeyspaceMeta(txn, &keyspacepb.KeyspaceMeta{
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 100},
+			Name:     "cse-keyspace",
+		})
+	}))
+	legacy := &rmpb.ResourceGroup{
+		Name: "100",
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 300}},
+		},
+	}
+	_, err := suite.client.AddResourceGroup(suite.ctx, legacy)
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		_, err := suite.client.GetResourceGroup(suite.ctx, legacy.GetName())
+		return err == nil
+	}, testutil.WithTickInterval(50*time.Millisecond))
+
+	group, err := client.GetResourceGroup(suite.ctx, "100")
+	re.NoError(err)
+	re.Equal("100", group.GetName())
+	re.Equal(uint32(100), group.GetKeyspaceId().GetValue())
+	re.Equal(uint64(300), group.GetRUSettings().GetRU().GetSettings().GetFillRate())
+
+	// The same request name must work immediately, without waiting for the watcher.
+	buckets, err := client.AcquireTokenBuckets(suite.ctx, &rmpb.TokenBucketsRequest{
+		ClientUniqueId:        1,
+		TargetRequestPeriodMs: 1000,
+		Requests: []*rmpb.TokenBucketRequest{{
+			KeyspaceId:                  group.GetKeyspaceId(),
+			ResourceGroupName:           group.GetName(),
+			ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 5},
+			Request: &rmpb.TokenBucketRequest_RuItems{RuItems: &rmpb.TokenBucketRequest_RequestRU{
+				RequestRU: []*rmpb.RequestUnitItem{{Type: rmpb.RequestUnitType_RU, Value: 10}},
+			}},
+		}},
+	})
+	re.NoError(err)
+	re.Len(buckets, 1)
+	re.Equal("100", buckets[0].GetResourceGroupName())
+	re.Len(buckets[0].GetGrantedRUTokens(), 1)
+	re.Positive(buckets[0].GetGrantedRUTokens()[0].GetGrantedTokens().GetTokens())
+
+	testutil.Eventually(re, func() bool {
+		group, err := client.GetResourceGroup(suite.ctx, server.DefaultResourceGroupName, pd.WithRUStats)
+		return err == nil && group.GetRUStats().GetRRU() == 5
+	}, testutil.WithTickInterval(50*time.Millisecond))
+}
+
 func (suite *resourceManagerClientTestSuite) TestResourceGroupCURDWithKeyspace() {
 	re := suite.Require()
 	cli := suite.client
@@ -2327,9 +2394,14 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucketsWithMultiKey
 	const numKeyspaces = 5
 	var (
 		groups       = make([]*rmpb.ResourceGroup, numKeyspaces)
-		clients      = make([]pd.Client, numKeyspaces)
+		clients      = make([]pd.Client, 0, numKeyspaces)
 		consumptions = make([]*rmpb.Consumption, numKeyspaces)
 	)
+	defer func() {
+		for _, client := range clients {
+			client.Close()
+		}
+	}()
 
 	// Setup: Use a loop to create 5 keyspaces, resource groups, and clients
 	for i := range numKeyspaces {
@@ -2338,7 +2410,7 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucketsWithMultiKey
 		groupName := fmt.Sprintf("rg_multi_%d", keyspaceID)
 		// Create a specific client for this keyspace
 		client := suite.setupKeyspaceClient(re, keyspaceID)
-		clients[i] = client
+		clients = append(clients, client)
 		// Create and save keyspace metadata
 		keyspaceMeta := &keyspacepb.KeyspaceMeta{
 			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID},
@@ -2357,6 +2429,11 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucketsWithMultiKey
 		}
 		_, err = clients[i].AddResourceGroup(ctx, groups[i])
 		re.NoError(err)
+		// Standalone RM observes metadata writes through its background watch.
+		testutil.Eventually(re, func() bool {
+			group, err := client.GetResourceGroup(ctx, groupName)
+			return err == nil && group != nil
+		})
 		// Prepare consumption data for later request
 		consumptions[i] = &rmpb.Consumption{
 			RRU: float64(100 * (i + 1)), // Use different values to distinguish
@@ -2417,7 +2494,10 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucketsWithMultiKey
 	for i := range numKeyspaces {
 		_, err = clients[i].DeleteResourceGroup(ctx, groups[i].Name)
 		re.NoError(err)
-		clients[i].Close()
+		testutil.Eventually(re, func() bool {
+			_, err := clients[i].GetResourceGroup(ctx, groups[i].Name)
+			return err != nil && strings.Contains(err.Error(), "resource group does not exist")
+		})
 	}
 }
 

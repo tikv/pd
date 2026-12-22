@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	mconfig "github.com/pingcap/metering_sdk/config"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/response"
@@ -206,32 +207,7 @@ func (suite *middlewareTestSuite) TestRequestInfoMiddleware() {
 }
 
 func BenchmarkDoRequestWithServiceMiddleware(b *testing.B) {
-	re := require.New(b)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cluster, err := tests.NewTestCluster(ctx, 1)
-	re.NoError(err)
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-	cluster.WaitLeader()
-	leader := cluster.GetLeaderServer()
-	input := map[string]any{
-		"enable-audit": "true",
-	}
-	data, err := json.Marshal(input)
-	re.NoError(err)
-	req, err := http.NewRequest(http.MethodPost, leader.GetAddr()+"/pd/api/v1/service-middleware/config", bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(req)
-	re.NoError(err)
-	resp.Body.Close()
-
-	for b.Loop() {
-		err = doTestRequestWithLogAudit(leader)
-		re.NoError(err)
-	}
-	cancel()
-	cluster.Destroy()
+	benchmarkServiceMiddleware(b, "true", doTestRequestWithLogAudit)
 }
 
 func (suite *middlewareTestSuite) TestRateLimitMiddleware() {
@@ -574,61 +550,11 @@ func BenchmarkDoRequestWithLocalLogAudit(b *testing.B) {
 }
 
 func BenchmarkDoRequestWithPrometheusAudit(b *testing.B) {
-	re := require.New(b)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cluster, err := tests.NewTestCluster(ctx, 1)
-	re.NoError(err)
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-	cluster.WaitLeader()
-	leader := cluster.GetLeaderServer()
-	input := map[string]any{
-		"enable-audit": "true",
-	}
-	data, err := json.Marshal(input)
-	re.NoError(err)
-	req, err := http.NewRequest(http.MethodPost, leader.GetAddr()+"/pd/api/v1/service-middleware/config", bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(req)
-	re.NoError(err)
-	resp.Body.Close()
-
-	for b.Loop() {
-		err = doTestRequestWithPrometheus(leader)
-		re.NoError(err)
-	}
-	cancel()
-	cluster.Destroy()
+	benchmarkServiceMiddleware(b, "true", doTestRequestWithPrometheus)
 }
 
 func BenchmarkDoRequestWithoutServiceMiddleware(b *testing.B) {
-	re := require.New(b)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cluster, err := tests.NewTestCluster(ctx, 1)
-	re.NoError(err)
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-	cluster.WaitLeader()
-	leader := cluster.GetLeaderServer()
-	input := map[string]any{
-		"enable-audit": "false",
-	}
-	data, err := json.Marshal(input)
-	re.NoError(err)
-	req, err := http.NewRequest(http.MethodPost, leader.GetAddr()+"/pd/api/v1/service-middleware/config", bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(req)
-	re.NoError(err)
-	resp.Body.Close()
-
-	for b.Loop() {
-		err = doTestRequestWithLogAudit(leader)
-		re.NoError(err)
-	}
-	cancel()
-	cluster.Destroy()
+	benchmarkServiceMiddleware(b, "false", doTestRequestWithLogAudit)
 }
 
 func doTestRequestWithLogAudit(srv *tests.TestServer) error {
@@ -1107,19 +1033,22 @@ func mustRequestSuccess(re *require.Assertions, s *server.Server) http.Header {
 func TestRemovingProgress(t *testing.T) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs", `return(true)`))
+	defer func() { re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs")) }()
 	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
 		conf.Replication.MaxReplicas = 1
 	})
 	re.NoError(err)
 	defer cluster.Destroy()
+	triggerCheckStores, resumeCheckStores := controlStoreChecks(t)
+	defer resumeCheckStores()
 
 	err = cluster.RunInitialServers()
 	re.NoError(err)
 
 	re.NotEmpty(cluster.WaitLeader())
 	leader := cluster.GetLeaderServer()
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leader.GetAddr())
 	defer conn.Close()
 	clusterID := leader.GetClusterID()
 	req := &pdpb.BootstrapRequest{
@@ -1184,6 +1113,9 @@ func TestRemovingProgress(t *testing.T) {
 	sendRequest(re, leader.GetAddr()+"/pd/api/v1/store/1", http.MethodDelete, http.StatusOK)
 	sendRequest(re, leader.GetAddr()+"/pd/api/v1/store/2", http.MethodDelete, http.StatusOK)
 
+	// Establish both stores' original sizes before changing either fixture.
+	leader.GetRaftCluster().UpdateAllStoreStatus()
+	triggerCheckStores()
 	testutil.Eventually(re, func() bool {
 		_, err := leader.GetRaftCluster().GetProgressByAction("removing")
 		return err == nil
@@ -1200,6 +1132,7 @@ func TestRemovingProgress(t *testing.T) {
 	// update size
 	tests.MustPutRegion(re, cluster, 1000, 1, []byte("a"), []byte("b"), core.SetApproximateSize(20))
 	tests.MustPutRegion(re, cluster, 1001, 2, []byte("c"), []byte("d"), core.SetApproximateSize(10))
+	leader.GetRaftCluster().UpdateAllStoreStatus()
 
 	if !leader.GetRaftCluster().IsPrepared() {
 		testutil.Eventually(re, func() bool {
@@ -1216,6 +1149,8 @@ func TestRemovingProgress(t *testing.T) {
 				return false
 			}
 			// is not prepared
+			output, err := io.ReadAll(resp.Body)
+			re.NoError(err)
 			re.NoError(json.Unmarshal(output, &p))
 			re.Equal("removing", p.Action)
 			re.Equal(0.0, p.Progress)
@@ -1226,6 +1161,7 @@ func TestRemovingProgress(t *testing.T) {
 	}
 
 	testutil.Eventually(re, func() bool {
+		defer triggerCheckStores()
 		// wait for cluster prepare
 		if leader.GetRaftCluster() == nil {
 			return false
@@ -1290,8 +1226,6 @@ func TestRemovingProgress(t *testing.T) {
 		}
 		return true
 	})
-
-	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs"))
 }
 
 type forwardTestSuite struct {
@@ -1309,7 +1243,19 @@ func (suite *forwardTestSuite) SetupSuite() {
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/skipStoreConfigSync", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/api/enableAddServerNameHeader", `return`))
-	suite.env = tests.NewSchedulingTestEnvironment(suite.T())
+	suite.env = tests.NewSchedulingTestEnvironment(suite.T(), func(conf *config.Config, serverName string) {
+		// Leave Type empty so no cloud metering writer starts while exercising config GET endpoints.
+		conf.Metering = mconfig.MeteringConfig{
+			Region: "cn-beijing",
+			Bucket: "metering",
+			TOS: &mconfig.MeteringTOSConfig{
+				AssumeRoleARN:   "trn:iam::1:role/" + serverName,
+				AccessKey:       "test-ak-" + serverName,
+				SecretAccessKey: "test-sk-" + serverName,
+				SessionToken:    "test-token-" + serverName,
+			},
+		}
+	})
 	suite.env.PDCount = 3
 	suite.env.RunFunc(func(cluster *tests.TestCluster) {
 		suite.leader = cluster.GetLeaderServer().GetServer()
@@ -1385,25 +1331,57 @@ func (suite *forwardTestSuite) checkGetRequest(_ *tests.TestCluster) {
 	}
 }
 
-func (suite *forwardTestSuite) checkConfig(_ *tests.TestCluster) {
+func (suite *forwardTestSuite) checkConfig(cluster *tests.TestCluster) {
 	re := suite.Require()
-	followerURL := suite.follower.GetAddr() + "/pd/api/v1/config"
-	followerName := suite.follower.GetConfig().Name
+	leader := cluster.GetLeaderServer().GetServer()
+	var follower *server.Server
+	for _, svr := range cluster.GetServers() {
+		if svr.GetAddr() != leader.GetAddr() {
+			follower = svr.GetServer()
+			break
+		}
+	}
+	re.NotNil(follower)
+
+	followerURL := follower.GetAddr() + "/pd/api/v1/config"
+	followerName := follower.GetConfig().Name
 	// Test local config
 	var followerCfg config.Config
 	err := testutil.ReadGetJSON(re, tests.TestDialClient, followerURL, &followerCfg,
 		testutil.StatusOK(re))
 	re.NoError(err)
-	re.Equal(suite.follower.GetConfig().ClientUrls, followerCfg.ClientUrls)
-	re.NotEqual(suite.leader.GetConfig().ClientUrls, followerCfg.ClientUrls)
-	re.Equal(suite.follower.GetConfig().AdvertiseClientUrls, followerCfg.AdvertiseClientUrls)
-	re.NotEqual(suite.leader.GetConfig().AdvertiseClientUrls, followerCfg.AdvertiseClientUrls)
-	re.Equal(suite.follower.GetConfig().Name, followerCfg.Name)
-	re.NotEqual(suite.leader.GetConfig().Name, followerCfg.Name)
-	re.Equal(suite.follower.GetConfig().PeerUrls, followerCfg.PeerUrls)
-	re.NotEqual(suite.leader.GetConfig().PeerUrls, followerCfg.PeerUrls)
+	re.Equal(follower.GetConfig().ClientUrls, followerCfg.ClientUrls)
+	re.NotEqual(leader.GetConfig().ClientUrls, followerCfg.ClientUrls)
+	re.Equal(follower.GetConfig().AdvertiseClientUrls, followerCfg.AdvertiseClientUrls)
+	re.NotEqual(leader.GetConfig().AdvertiseClientUrls, followerCfg.AdvertiseClientUrls)
+	re.Equal(follower.GetConfig().Name, followerCfg.Name)
+	re.NotEqual(leader.GetConfig().Name, followerCfg.Name)
+	re.Equal(follower.GetConfig().PeerUrls, followerCfg.PeerUrls)
+	re.NotEqual(leader.GetConfig().PeerUrls, followerCfg.PeerUrls)
+	assertRedactedTOS := func(name string, got, live *mconfig.MeteringTOSConfig) {
+		const redactedValue = "***REDACTED***"
+		re.NotNil(got)
+		re.Equal("trn:iam::1:role/"+name, got.AssumeRoleARN)
+		re.Equal(redactedValue, got.AccessKey)
+		re.Equal(redactedValue, got.SecretAccessKey)
+		re.Equal(redactedValue, got.SessionToken)
+		re.NotNil(live)
+		re.Equal("test-ak-"+name, live.AccessKey)
+		re.Equal("test-sk-"+name, live.SecretAccessKey)
+		re.Equal("test-token-"+name, live.SessionToken)
+	}
+	assertRedactedTOS(followerName, followerCfg.Metering.TOS, follower.GetConfig().Metering.TOS)
+
+	// Test leader config GET redaction
+	leaderURL := leader.GetAddr() + "/pd/api/v1/config"
+	leaderName := leader.GetConfig().Name
+	var leaderCfg config.Config
+	err = testutil.ReadGetJSON(re, tests.TestDialClient, leaderURL, &leaderCfg,
+		testutil.StatusOK(re))
+	re.NoError(err)
+	assertRedactedTOS(leaderName, leaderCfg.Metering.TOS, leader.GetConfig().Metering.TOS)
+
 	// Test sync config
-	leaderURL := suite.leader.GetAddr() + "/pd/api/v1/config"
 	reqData, err := json.Marshal(map[string]any{
 		"max-replicas": 4,
 	})
@@ -1437,7 +1415,7 @@ func TestSendApiWhenRestartRaftCluster(t *testing.T) {
 	re.NotEmpty(cluster.WaitLeader())
 	leader := cluster.GetLeaderServer()
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leader.GetAddr())
 	defer conn.Close()
 	clusterID := leader.GetClusterID()
 	req := &pdpb.BootstrapRequest{
@@ -1467,6 +1445,7 @@ func TestSendApiWhenRestartRaftCluster(t *testing.T) {
 func TestPreparingProgress(t *testing.T) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs", `return(true)`))
+	defer func() { re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs")) }()
 	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
 		conf.Replication.MaxReplicas = 1
@@ -1477,13 +1456,15 @@ func TestPreparingProgress(t *testing.T) {
 	})
 	re.NoError(err)
 	defer cluster.Destroy()
+	triggerCheckStores, resumeCheckStores := controlStoreChecks(t)
+	defer resumeCheckStores()
 
 	err = cluster.RunInitialServers()
 	re.NoError(err)
 
 	re.NotEmpty(cluster.WaitLeader())
 	leader := cluster.GetLeaderServer()
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leader.GetAddr())
 	defer conn.Close()
 	clusterID := leader.GetClusterID()
 	req := &pdpb.BootstrapRequest{
@@ -1541,16 +1522,6 @@ func TestPreparingProgress(t *testing.T) {
 		}
 		return leader.GetRaftCluster().GetTotalRegionCount() == core.InitClusterRegionThreshold
 	})
-
-	ch := make(chan struct{})
-	defer close(ch)
-	re.NoError(failpoint.EnableCall("github.com/tikv/pd/server/cluster/blockCheckStores", func() {
-		<-ch
-	}))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/blockCheckStores"))
-	}()
-	triggerCheckStores := func() { ch <- struct{}{} }
 
 	// to avoid forcing the store to the `serving` state with too few regions
 	for _, store := range stores[2:] {
@@ -1670,8 +1641,49 @@ func TestPreparingProgress(t *testing.T) {
 
 		return true
 	})
+}
 
-	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs"))
+// controlStoreChecks pauses complete background passes between fixture changes.
+func controlStoreChecks(t *testing.T) (step, cleanup func()) {
+	t.Helper()
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	requests := make(chan chan struct{})
+	var completed chan struct{}
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/server/cluster/blockCheckStores", func() {
+		if completed != nil {
+			close(completed)
+			completed = nil
+		}
+		select {
+		case completed = <-requests:
+		case <-ctx.Done():
+		}
+	}))
+	step = func() {
+		done := make(chan struct{})
+		testutil.Eventually(re, func() bool {
+			select {
+			case requests <- done:
+				return true
+			default:
+				return false
+			}
+		})
+		testutil.Eventually(re, func() bool {
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
+		})
+	}
+	cleanup = func() {
+		cancel()
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/blockCheckStores"))
+	}
+	return step, cleanup
 }
 
 func sendRequest(re *require.Assertions, url string, method string, statusCode int) (output []byte) {
@@ -1699,4 +1711,34 @@ func sendRequest(re *require.Assertions, url string, method string, statusCode i
 	})
 
 	return output
+}
+
+func benchmarkServiceMiddleware(b *testing.B, audit string, request func(*tests.TestServer) error) {
+	b.Helper()
+	re := require.New(b)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cluster, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	err = cluster.RunInitialServers()
+	re.NoError(err)
+	cluster.WaitLeader()
+	leader := cluster.GetLeaderServer()
+	input := map[string]any{
+		"enable-audit": audit,
+	}
+	data, err := json.Marshal(input)
+	re.NoError(err)
+	req, err := http.NewRequest(http.MethodPost, leader.GetAddr()+"/pd/api/v1/service-middleware/config", bytes.NewBuffer(data))
+	re.NoError(err)
+	resp, err := tests.TestDialClient.Do(req)
+	re.NoError(err)
+	resp.Body.Close()
+
+	for b.Loop() {
+		err = request(leader)
+		re.NoError(err)
+	}
+	cancel()
+	cluster.Destroy()
 }

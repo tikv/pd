@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/failpoint"
 
 	"github.com/tikv/pd/pkg/id"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/mock/mockid"
@@ -58,6 +59,30 @@ func TestKeyspaceGroupTestsuite(t *testing.T) {
 	suite.Run(t, new(keyspaceGroupTestSuite))
 }
 
+func TestKeyspaceGroupTearDownAfterPartialSetup(t *testing.T) {
+	for _, hasPDCluster := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pd-cluster-%t", hasPDCluster), func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s := &keyspaceGroupTestSuite{ctx: ctx, cancel: cancel}
+			s.SetT(t)
+			if hasPDCluster {
+				s.cluster = &pdTests.TestCluster{}
+			}
+			for _, name := range []string{
+				"github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes",
+				"github.com/tikv/pd/server/delayStartServerLoop",
+			} {
+				re.NoError(failpoint.Enable(name, `return(true)`))
+				t.Cleanup(func() { re.NoError(failpoint.Disable(name)) })
+			}
+			re.NotPanics(s.TearDownTest)
+			re.ErrorIs(ctx.Err(), context.Canceled)
+		})
+	}
+}
+
 func (suite *keyspaceGroupTestSuite) TestShowKeyspaceGroupShowsKeyspacesByDefault() {
 	re := suite.Require()
 	cmd := ctl.GetRootCmd()
@@ -76,7 +101,7 @@ func (suite *keyspaceGroupTestSuite) TestShowKeyspaceGroupShowsKeyspacesByDefaul
 		if keyspaceGroup.ID != constant.DefaultKeyspaceGroupID {
 			return false
 		}
-		return slices.Contains(keyspaceGroup.Keyspaces, constant.DefaultKeyspaceID)
+		return slices.Contains(keyspaceGroup.Keyspaces, keyspace.GetBootstrapKeyspaceID())
 	})
 
 	output, err := tests.ExecuteCommand(cmd, "-u", suite.pdAddr, "keyspace-group", "--hide-keyspaces", defaultKeyspaceGroupID)
@@ -91,6 +116,8 @@ func (suite *keyspaceGroupTestSuite) TestShowKeyspaceGroupShowsKeyspacesByDefaul
 func (suite *keyspaceGroupTestSuite) SetupTest() {
 	re := suite.Require()
 	suite.ctx, suite.cancel = context.WithCancel(context.Background())
+	suite.cluster = nil
+	suite.tsoCluster = nil
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/delayStartServerLoop", `return(true)`))
 
@@ -106,11 +133,11 @@ func (suite *keyspaceGroupTestSuite) SetupTest() {
 		conf.Keyspace.WaitRegionSplit = false
 	})
 	re.NoError(err)
+	suite.cluster = tc
 	re.NoError(tc.RunInitialServers())
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
 	re.NoError(leaderServer.BootstrapCluster())
-	suite.cluster = tc
 	suite.pdAddr = tc.GetConfig().GetClientURL()
 
 	suite.tsoCluster, err = pdTests.NewTestTSOCluster(suite.ctx, 2, suite.pdAddr)
@@ -123,9 +150,14 @@ func (suite *keyspaceGroupTestSuite) SetupTest() {
 
 func (suite *keyspaceGroupTestSuite) TearDownTest() {
 	re := suite.Require()
+	// Cancel background keyspace creation before destroying the etcd cluster.
 	suite.cancel()
-	suite.tsoCluster.Destroy()
-	suite.cluster.Destroy()
+	if suite.tsoCluster != nil {
+		suite.tsoCluster.Destroy()
+	}
+	if suite.cluster != nil {
+		suite.cluster.Destroy()
+	}
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes"))
 	re.NoError(failpoint.Disable("github.com/tikv/pd/server/delayStartServerLoop"))
 }
@@ -136,7 +168,7 @@ func (suite *keyspaceGroupTestSuite) TestSplitKeyspaceGroup() {
 	leaderServer := suite.cluster.GetLeaderServer()
 
 	// Show keyspace group information.
-	suite.checkKeyspaceContains(constant.DefaultKeyspaceGroupID, constant.DefaultKeyspaceID)
+	suite.checkKeyspaceContains(constant.DefaultKeyspaceGroupID, keyspace.GetBootstrapKeyspaceID())
 	args := []string{"-u", suite.pdAddr, "keyspace-group"}
 
 	// Split keyspace group.
@@ -207,7 +239,7 @@ func TestExternalAllocNodeWhenStart(t *testing.T) {
 			return false
 		}
 		return len(keyspaceGroup.Keyspaces) == len(keyspaces)+1 &&
-			slices.Contains(keyspaceGroup.Keyspaces, constant.DefaultKeyspaceID) &&
+			slices.Contains(keyspaceGroup.Keyspaces, keyspace.GetBootstrapKeyspaceID()) &&
 			slices.Equal(keyspaceGroup.Members, []endpoint.KeyspaceGroupMember{
 				{Address: "127.0.0.1:2379", Priority: mcs.DefaultKeyspaceGroupReplicaPriority},
 				{Address: "127.0.0.1:2380", Priority: mcs.DefaultKeyspaceGroupReplicaPriority},

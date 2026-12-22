@@ -154,18 +154,18 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsKVLeaderColdRead() {
 	_, cached := s.manager.gcStateCache.load(2)
 	re.False(cached)
 	expected := GCState{KeyspaceID: 2, IsKeyspaceLevel: true, TxnSafePoint: 90, GCSafePoint: 70}
-	state, err := s.manager.GetGCState(2, true)
+	state, err := s.manager.GetGCState(context.Background(), 2, true)
 	re.NoError(err)
 	re.Equal(expected, state)
 
 	s.manager.OnNodeBecomesLeader()
 	wrapped.failReads = true
-	_, err = s.manager.GetGCState(2, true)
+	_, err = s.manager.GetGCState(context.Background(), 2, true)
 	re.ErrorContains(err, "invalid GC safe point batch response")
 	_, cached = s.manager.gcStateCache.load(2)
 	re.False(cached, "failed reads must not populate the cache")
 	wrapped.failReads = false
-	state, err = s.manager.GetGCState(2, true)
+	state, err = s.manager.GetGCState(context.Background(), 2, true)
 	re.NoError(err)
 	re.Equal(expected, state)
 }
@@ -331,8 +331,8 @@ func TestBarrierMetricsRegistrationAndLeadership(t *testing.T) {
 	now := time.Unix(2_000_000_000, 0)
 	cfg := config.NewConfig()
 	require.NoError(t, cfg.Adjust(nil, false))
-	first := NewGCStateManager(endpoint.GCStateProvider{}, cfg.PDServerCfg, nil, nil)
-	second := NewGCStateManager(endpoint.GCStateProvider{}, cfg.PDServerCfg, nil, nil)
+	first := NewGCStateManager(endpoint.GCStateProvider{}, cfg.PDServerCfg, nil, nil, nil, 0)
+	second := NewGCStateManager(endpoint.GCStateProvider{}, cfg.PDServerCfg, nil, nil, nil, 0)
 	first.barrierMetrics.now = func() time.Time { return now }
 	second.barrierMetrics.now = func() time.Time { return now }
 	t.Cleanup(first.CloseBarrierMetrics)
@@ -397,7 +397,7 @@ func TestBarrierMetricsConcurrentLifecycleAndScrapes(t *testing.T) {
 
 func TestBarrierMetricsManagerFixedWarningAge(t *testing.T) {
 	now := time.Unix(2_000_000_000, 0)
-	m := NewGCStateManager(endpoint.GCStateProvider{}, config.PDServerConfig{}, nil, nil)
+	m := NewGCStateManager(endpoint.GCStateProvider{}, config.PDServerConfig{}, nil, nil, nil, 0)
 	barriers := []*endpoint.GCBarrier{endpoint.NewGCBarrier("old", uint64(now.Add(-48*time.Hour).UnixMilli())<<18, nil)}
 	require.Len(t, m.barrierMetrics.observeMetrics(m.barrierMetrics.generation(), 42, "tenant-a", barriers, nil, now), 1, "barriers older than 24 hours must warn without configuration")
 }
@@ -546,8 +546,8 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsAdvancementAndWrites() {
 	_, err = s.manager.DeleteGlobalGCBarrier(context.Background(), "global")
 	re.NoError(err)
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
-	// Compatibility paths share the successful set/delete/advance hooks.
-	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(constant.NullKeyspaceID, "native_br", newerTS, 3600, now)
+	// Local compatibility and native global operations both publish observations.
+	_, err = s.manager.SetGlobalGCBarrier(context.Background(), "native_br", newerTS, time.Hour, now)
 	re.NoError(err)
 	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(2, "compat", newerTS, 3600, now)
 	re.NoError(err)
@@ -557,7 +557,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsAdvancementAndWrites() {
 	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(2, "compat", ts(time.Hour), 3600, now)
 	re.NoError(err)
 	re.Len(gatherBarrierMetrics(s.T(), registry), 1)
-	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(constant.NullKeyspaceID, "native_br", newerTS, 0, now)
+	_, err = s.manager.DeleteGlobalGCBarrier(context.Background(), "native_br")
 	re.NoError(err)
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
 }
@@ -594,14 +594,15 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsDisabledKeyspace() {
 	}
 	_, err = m.AdvanceTxnSafePoint(2, ts, now)
 	re.NoError(err)
-	re.Equal(map[string]float64{"keyspace/2/old": 1_999_712_000, "global//global": 1_999_712_000}, gatherBarrierMetrics(s.T(), registry))
+	expected := map[string]float64{"keyspace/2/old": float64(ts>>18) / 1000, "global//global": float64(ts>>18) / 1000}
+	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
 	re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 2)
 	counted.afterCommit = nil
 	// Compatibility gc_worker advancement must discover the same disabled scope.
 	m.OnNodeBecomesLeader()
 	_, _, err = m.CompatibleUpdateServiceGCSafePoint(2, "gc_worker", ts, math.MaxInt64, now)
 	re.NoError(err)
-	re.Equal(map[string]float64{"keyspace/2/old": 1_999_712_000, "global//global": 1_999_712_000}, gatherBarrierMetrics(s.T(), registry))
+	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
 	re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 4)
 }
 
@@ -836,7 +837,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRejectedRequestsDoNotDiscove
 	re.NoError(err)
 	// Seed unsupported metadata directly so this rejection is covered in both
 	// classic and NextGen builds, independent of keyspace creation defaults.
-	meta, err := m.keyspaceManager.LoadKeyspaceByID(2)
+	meta, err := m.keyspaceManager.LoadKeyspaceByID(s.T().Context(), 2)
 	re.NoError(err)
 	meta.Config[keyspace.GCManagementType] = keyspace.UnifiedGC
 	re.NoError(s.storage.RunInTxn(context.Background(), func(txn kv.Txn) error {

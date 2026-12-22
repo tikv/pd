@@ -90,7 +90,7 @@ func (suite *tsoConsistencyTestSuite) SetupSuite() {
 	re.NoError(err)
 	backendEndpoints := suite.pdLeaderServer.GetAddr()
 	if suite.legacy {
-		suite.pdClient, suite.conn = testutil.MustNewGrpcClient(re, backendEndpoints)
+		suite.pdClient, suite.conn = testutil.MustNewGRPCClient(suite.ctx, re, backendEndpoints)
 	} else {
 		suite.tsoServer, suite.tsoServerCleanup = tests.StartSingleTSOTestServer(suite.ctx, re, backendEndpoints, tempurl.Alloc())
 		suite.tsoClientConn, suite.tsoClient = tso.MustNewGrpcClient(re, suite.tsoServer.GetAddr())
@@ -157,7 +157,7 @@ func (suite *tsoConsistencyTestSuite) request(ctx context.Context, count uint32)
 		resp, err = tsoClient.Recv()
 		closeErr := tsoClient.CloseSend()
 		return err == nil && closeErr == nil && resp != nil
-	}, 20*time.Second, 100*time.Millisecond) {
+	}, 20*time.Second, 10*time.Millisecond) {
 		return nil
 	}
 	return checkAndReturnTimestampResponse(as, resp)
@@ -182,7 +182,7 @@ func (suite *tsoConsistencyTestSuite) TestRequestTSOConcurrently() {
 			return leader.GetServer().GetTSOAllocator().IsInitialize()
 		})
 		re.NoError(suite.conn.Close())
-		suite.pdClient, suite.conn = testutil.MustNewGrpcClient(re, leader.GetAddr())
+		suite.pdClient, suite.conn = testutil.MustNewGRPCClient(suite.T().Context(), re, leader.GetAddr())
 	}
 	suite.requestTSOConcurrently(lastTS)
 }
