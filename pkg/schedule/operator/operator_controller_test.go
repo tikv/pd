@@ -46,6 +46,39 @@ type operatorControllerTestSuite struct {
 	cancel context.CancelFunc
 }
 
+func TestMergeTimeoutAllowsRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+		cluster.AddRegionStore(1, 1)
+		streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
+		defer streams.Close()
+		oc := NewController(t.Context(), cluster.GetBasicCluster(), cluster.GetSharedConfig(), streams)
+		peer := &metapb.Peer{Id: 1, StoreId: 1}
+		source := core.NewRegionInfo(&metapb.Region{Id: 1, StartKey: []byte("a"), EndKey: []byte("b"),
+			RegionEpoch: &metapb.RegionEpoch{}, Peers: []*metapb.Peer{peer}}, peer)
+		target := source.Clone(core.WithNewRegionID(2), core.WithStartKey([]byte("b")), core.WithEndKey([]byte("c")))
+		cluster.PutRegion(source)
+		cluster.PutRegion(target)
+		ops, err := CreateMergeRegionOperator("merge-region", cluster, source, target, OpMerge)
+		re.NoError(err)
+		re.Equal(2, oc.AddWaitingOperator(ops...))
+		re.Equal(uint64(2), oc.OperatorCount(OpMerge))
+
+		time.Sleep(time.Minute + time.Second)
+		oc.Dispatch(source, DispatchFromNotifierQueue, func(uint64) {})
+		re.Empty(oc.GetOperators())
+		re.Zero(oc.OperatorCount(OpMerge))
+		re.Equal(TIMEOUT, ops[0].Status())
+		re.Equal(CANCELED, ops[1].Status())
+
+		retry, err := CreateMergeRegionOperator("merge-region", cluster, source, target, OpMerge)
+		re.NoError(err)
+		re.Equal(2, oc.AddWaitingOperator(retry...))
+		re.Equal(uint64(2), oc.OperatorCount(OpMerge))
+	})
+}
+
 func TestOperatorControllerTestSuite(t *testing.T) {
 	suite.Run(t, new(operatorControllerTestSuite))
 }

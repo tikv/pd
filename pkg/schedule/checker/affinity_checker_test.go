@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
@@ -90,6 +91,577 @@ func deleteAffinityGroupForTest(manager *affinity.Manager, groupID string, force
 }
 
 func TestAffinityCheckerInvalidCache(t *testing.T) {
+<<<<<<< HEAD
+=======
+	for _, name := range []string{
+		"valid", "abnormal-replica", "temporary", "specialUse", "rejected-target", "first-win",
+		"stale-leader", "stale-version", "stale-confver", "stale-rejected-target",
+	} {
+		t.Run(name, func(t *testing.T) {
+			re := require.New(t)
+			f := newAffinityBalanceTest(t, 4)
+			manager := f.affinityManager
+			id := balanceTestGroupID("_tidb_pt_100_p1")
+			f.group(id, 1, 1, []uint64{1, 2, 3}, "a", "b", "c")
+			f.AddLeaderRegionWithRange(2, balanceTestKey("b"), balanceTestKey("c"), 4, 1, 3)
+			stale := f.GetRegion(2)
+			var advance core.RegionCreateOption
+			switch name {
+			case "abnormal-replica":
+				stale = stale.Clone(core.WithRemoveStorePeer(3))
+				f.PutRegion(stale)
+			case "temporary":
+				for i, zone := range []string{"a", "a", "b", "c"} {
+					f.SetStoreLabel(uint64(i+1), map[string]string{"zone": zone})
+				}
+				rule := f.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+				rule.LocationLabels = []string{"zone"}
+				f.setRules(rule)
+				f.SetStoreBusy(4, true)
+			case "specialUse":
+				f.SetStoreLabel(4, map[string]string{filter.SpecialUseKey: filter.SpecialUseHotRegion})
+				manager.ExpireAffinityGroup(id)
+			case "rejected-target", "stale-rejected-target":
+				f.SetStoreLabel(2, map[string]string{"zone": "excluded"})
+				rule := f.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+				rule.LabelConstraints = []placement.LabelConstraint{{Key: "zone", Op: placement.NotIn, Values: []string{"excluded"}}}
+				f.setRules(rule)
+				if name == "stale-rejected-target" {
+					advance = core.WithIncConfVer()
+				}
+			case "first-win":
+				manager.ExpireAffinityGroup(id)
+			case "stale-leader":
+				advance = core.WithLeader(stale.GetStoreVoter(1))
+				manager.ExpireAffinityGroup(id)
+			case "stale-version":
+				advance = core.WithIncVersion()
+				manager.ExpireAffinityGroup(id)
+			case "stale-confver":
+				advance = core.WithIncConfVer()
+				manager.ExpireAffinityGroup(id)
+			}
+
+			wantRegionCount := 1
+			if advance == nil {
+				survivor := f.GetRegion(1)
+				f.PutRegion(survivor.Clone(core.WithEndKey(stale.GetEndKey()), core.WithIncVersion()))
+				manager.InvalidCache(stale.GetID()) // The overlap handler has already run.
+				re.Nil(f.GetRegion(stale.GetID()))
+			} else {
+				f.PutRegion(stale.Clone(advance))
+				manager.GetAndCacheRegionAffinityGroupState(f.GetRegion(stale.GetID()))
+				wantRegionCount = 2
+			}
+
+			before := manager.GetAffinityGroupState(id)
+			re.Equal(wantRegionCount, before.RegionCount)
+			if name == "valid" {
+				re.Equal(1, before.AffinityRegionCount)
+			}
+			if before.AffinitySchedulingAllowed {
+				wantPhase := affinity.PhaseStable
+				if name == "stale-rejected-target" {
+					wantPhase = affinity.PhasePreparing
+				}
+				re.Equal(wantPhase, before.Phase)
+			}
+			saved, err := f.GetStorage().LoadAffinityGroup(id)
+			re.NoError(err)
+
+			re.Empty(f.Check(stale))
+			after := manager.GetAffinityGroupState(id)
+			re.Equal(before.RegionCount, after.RegionCount)
+			re.Equal(before.AffinityRegionCount, after.AffinityRegionCount)
+			re.Equal(before.Phase, after.Phase)
+			re.True(before.MatchesTarget(after))
+			persisted, err := f.GetStorage().LoadAffinityGroup(id)
+			re.NoError(err)
+			re.Equal(saved, persisted)
+		})
+	}
+}
+
+func TestAffinityCheckerPatrolSnapshotAfterPriorityRangeChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		f := newAffinityBalanceTest(t, 3)
+		groupID := balanceTestGroupID("_tidb_pt_100_p1")
+		start, end, nextEnd := balanceTestKey("a"), balanceTestKey("b"), balanceTestKey("c")
+		group := &affinity.Group{ID: groupID, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
+		re.NoError(createAffinityGroupForTest(f.affinityManager, group, keyutil.NewKeyRange(start, end)))
+		f.AddLeaderRegionWithRange(1, start, end, 1, 2, 3)
+		old := f.GetRegion(1)
+		current := old.Clone(core.WithEndKey([]byte(nextEnd)), core.WithIncVersion())
+		re.NotEmpty(f.GetRegionLabeler().GetSplitKeys(current.GetStartKey(), current.GetEndKey()))
+
+		ctx := t.Context()
+		ops := operator.NewController(ctx, f.BasicCluster, f.GetSharedConfig(), nil)
+		controller := NewController(ctx, f.Cluster, f.PersistOptions, ops)
+		controller.splitChecker.PauseOrResume(60)
+		controller.workerCount = 1
+		patrol := controller.patrolRegionContext
+		patrol.init(ctx)
+		patrol.startPatrolRegionWorkers(controller)
+		defer patrol.stop()
+
+		parked, resume := make(chan struct{}), make(chan struct{})
+		resumePatrol := sync.OnceFunc(func() { close(resume) })
+		defer resumePatrol()
+		const lookupHook = "github.com/tikv/pd/pkg/schedule/affinity/afterRegionLabelLookup"
+		re.NoError(failpoint.EnableCall(lookupHook, func() {
+			select {
+			case <-parked:
+			default:
+				close(parked)
+				<-resume
+			}
+		}))
+		t.Cleanup(func() { re.NoError(failpoint.Disable(lookupHook)) })
+
+		patrol.regionChan <- old
+		synctest.Wait()
+		select {
+		case <-parked:
+		default:
+			t.Fatal("patrol did not reach the affinity lookup")
+		}
+		re.Zero(f.affinityManager.GetAffinityGroupState(groupID).RegionCount)
+
+		f.PutRegion(current)
+		controller.priorityInspector.addOrRemoveRegion(-1, current.GetID())
+		synctest.Sleep(f.GetCheckerConfig().GetPatrolRegionInterval()*10 + time.Nanosecond)
+		re.Equal([]uint64{current.GetID()}, controller.GetPriorityRegions())
+		checks := promtestutil.ToFloat64(affinityCheckerCounter)
+		controller.checkPriorityRegions()
+		re.Equal(checks+1, promtestutil.ToFloat64(affinityCheckerCounter))
+
+		resumePatrol()
+		synctest.Wait()
+		state := f.affinityManager.GetAffinityGroupState(groupID)
+		re.Zero(state.RegionCount)
+		re.Zero(state.AffinityRegionCount)
+	})
+}
+
+func newAffinityCheckerTest(t *testing.T, stores uint64) (*mockcluster.Cluster, *AffinityChecker) {
+	t.Helper()
+	opt := newAffinityTestOptions()
+	cluster := mockcluster.NewCluster(t.Context(), opt)
+	for id := uint64(1); id <= stores; id++ {
+		cluster.AddRegionStore(id, 10)
+	}
+	return cluster, newTestAffinityChecker(t.Context(), cluster, opt)
+}
+
+func requireAffinityTestGroup(t *testing.T, cluster *mockcluster.Cluster, id string, leader uint64, voters []uint64, ranges ...keyutil.KeyRange) {
+	t.Helper()
+	require.NoError(t, createAffinityGroupForTest(cluster.GetAffinityManager(),
+		&affinity.Group{ID: id, LeaderStoreID: leader, VoterStoreIDs: voters}, ranges...))
+}
+
+func TestAffinityCheckerGates(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		regionOptions []core.RegionCreateOption
+		run           func(*testing.T, *mockcluster.Cluster, *AffinityChecker, *core.RegionInfo)
+	}{
+		{name: "pause and resume", run: func(t *testing.T, _ *mockcluster.Cluster, checker *AffinityChecker, region *core.RegionInfo) {
+			checker.PauseOrResume(60)
+			require.Nil(t, checker.Check(region))
+			checker.PauseOrResume(0)
+			requireAffinityMove(t, checker.Check(region))
+		}},
+		{name: "multiple groups", run: func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker, _ *core.RegionInfo) {
+			cluster.PutRegion(cluster.GetRegion(1).Clone(withAffinityTestRange("", "m")))
+			region := cluster.MockRegionInfo(2, 2, []uint64{3, 4}, nil, nil)
+			cluster.PutRegion(region.Clone(withAffinityTestRange("m", "")))
+			requireAffinityTestGroup(t, cluster, "test_group", 2, []uint64{1, 2, 3}, affinityTestRange("", "m"))
+			requireAffinityTestGroup(t, cluster, "other", 2, []uint64{2, 3, 4}, affinityTestRange("m", ""))
+			requireAffinityMove(t, checker.Check(cluster.GetRegion(1)))
+			require.Nil(t, checker.Check(cluster.GetRegion(2)))
+		}},
+		{name: "outside group", run: func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker, region *core.RegionInfo) {
+			require.False(t, checker.hasAffinityGroups())
+			requireAffinityTestGroup(t, cluster, "test_group", 2, []uint64{1, 2, 3}, affinityTestRange("z", ""))
+			require.True(t, checker.hasAffinityGroups())
+			require.Nil(t, checker.Check(region))
+		}},
+		{name: "concurrent group deletion", run: func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker, region *core.RegionInfo) {
+			require.NotNil(t, checker.Check(region))
+			barrier := &getStoreBarrierCluster{CheckerCluster: cluster, entered: make(chan struct{}), release: make(chan struct{})}
+			checker.cluster = barrier
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				checker.Check(region)
+			}()
+			select {
+			case <-barrier.entered:
+			case <-time.After(3 * time.Second):
+				close(barrier.release)
+				<-done
+				t.Fatal("checker did not reach store lookup")
+			}
+			err := cluster.GetAffinityManager().DeleteAffinityGroups([]string{"test_group"}, true)
+			close(barrier.release)
+			<-done
+			require.NoError(t, err)
+			require.Nil(t, checker.Check(region))
+		}},
+		{name: "no leader", regionOptions: []core.RegionCreateOption{core.WithLeader(nil)}},
+		{name: "unhealthy", regionOptions: []core.RegionCreateOption{func(region *core.RegionInfo) {
+			core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(2)}})(region)
+		}}},
+		{name: "group unavailable", run: func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker, region *core.RegionInfo) {
+			cluster.SetStoreEvictLeader(2, true)
+			state := waitAffinityAvailability(t, cluster.GetAffinityManager(), false)
+			require.Equal(t, affinity.PhasePending, state.Phase)
+			require.Nil(t, checker.Check(region))
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.name == "group unavailable" {
+				enableFastAffinityAvailabilityCheck(t)
+			}
+			cluster, checker := newAffinityCheckerTest(t, 4)
+			addAffinityTestRegion(cluster, 1, 1, 2, 3)
+			region := cluster.GetRegion(1).Clone(tt.regionOptions...)
+			cluster.PutRegion(region)
+			if tt.name != "multiple groups" && tt.name != "outside group" {
+				requireAffinityTestGroup(t, cluster, "test_group", 2, []uint64{1, 2, 3}, affinityTestRange("", ""))
+			}
+			if tt.run != nil {
+				tt.run(t, cluster, checker, region)
+			} else {
+				require.Nil(t, checker.Check(region))
+			}
+		})
+	}
+
+	t.Run("target layout", checkAffinityTargetLayouts)
+	t.Run("leader transfer restrictions", checkAffinityLeaderTransferRestrictions)
+}
+
+func waitAffinityAvailability(t *testing.T, manager *affinity.Manager, allowed bool) *affinity.GroupState {
+	t.Helper()
+	var state *affinity.GroupState
+	testutil.Eventually(require.New(t), func() bool {
+		state = manager.GetAffinityGroupState("test_group")
+		return state != nil && state.AffinitySchedulingAllowed == allowed
+	})
+	require.NotNil(t, state)
+	require.Equal(t, allowed, state.AffinitySchedulingAllowed)
+	return state
+}
+
+func TestAffinityAvailabilityCheck(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		check func(*testing.T, *mockcluster.Cluster, *AffinityChecker)
+	}{
+		{"offline", func(t *testing.T, cluster *mockcluster.Cluster, _ *AffinityChecker) {
+			cluster.SetStoreOffline(2)
+			state := waitAffinityAvailability(t, cluster.GetAffinityManager(), false)
+			require.Equal(t, affinity.PhasePending, state.Phase)
+		}},
+		{"unhealthy", func(t *testing.T, cluster *mockcluster.Cluster, _ *AffinityChecker) {
+			manager := cluster.GetAffinityManager()
+			cluster.SetStoreDisconnect(2)
+			cluster.SetStoreDisconnect(3)
+			require.Equal(t, affinity.PhasePending, waitAffinityAvailability(t, manager, false).Phase)
+			cluster.SetStoreUp(2)
+			cluster.SetStoreUp(3)
+			require.Equal(t, affinity.PhasePreparing, waitAffinityAvailability(t, manager, true).Phase)
+
+			cluster.SetStoreDown(3)
+			require.Equal(t, affinity.PhasePending, waitAffinityAvailability(t, manager, false).Phase)
+			cluster.SetStoreUp(3)
+			synctest.Sleep(2 * time.Second)
+			state := manager.GetAffinityGroupState("test_group")
+			require.NotNil(t, state)
+			require.True(t, state.RegularSchedulingAllowed)
+			require.Equal(t, affinity.PhasePending, state.Phase)
+
+			testutil.Eventually(require.New(t), func() bool {
+				region := cluster.GetRegion(1)
+				manager.ObserveAvailableRegion(region, manager.GetAffinityGroupState("test_group"))
+				_, aligned := manager.GetAndCacheRegionAffinityGroupState(region)
+				return aligned
+			})
+			state = manager.GetAffinityGroupState("test_group")
+			require.NotNil(t, state)
+			require.True(t, state.AffinitySchedulingAllowed)
+			require.Equal(t, affinity.PhaseStable, state.Phase)
+		}},
+		{"degraded and restored", func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker) {
+			addAffinityTestRegion(cluster, 100, 4, 2, 3)
+			region := cluster.GetRegion(100)
+			manager := cluster.GetAffinityManager()
+			manager.DegradeAffinityGroup("test_group")
+			synctest.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			require.True(t, manager.GetAffinityGroupState("test_group").AffinitySchedulingAllowed)
+
+			requireAffinityMove(t, checker.Check(region))
+			manager.DegradeAffinityGroup("test_group")
+			require.Nil(t, checker.Check(region))
+			manager.RestoreAffinityGroup("test_group")
+			requireAffinityMove(t, checker.Check(region))
+		}},
+		{"recovery with same voters", func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker) {
+			region := cluster.GetRegion(1)
+			manager := cluster.GetAffinityManager()
+			// Establish the store availability snapshot before asking the
+			// checker to learn a new leader from the existing voters.
+			synctest.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			requireAffinityMove(t, checker.Check(region))
+			manager.DegradeAffinityGroup("test_group")
+			require.Nil(t, checker.Check(region))
+			state := manager.GetAffinityGroupState("test_group")
+			require.True(t, state.AffinitySchedulingAllowed)
+			require.Equal(t, uint64(1), state.LeaderStoreID)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				enableFastAffinityAvailabilityCheck(t)
+				cluster, checker := newAffinityCheckerTest(t, 4)
+				leader := uint64(1)
+				if tt.name == "degraded and restored" || tt.name == "recovery with same voters" {
+					leader = 2
+				}
+				addAffinityTestRegion(cluster, 1, 1, 2, 3)
+				requireAffinityTestGroup(t, cluster, "test_group", leader, []uint64{1, 2, 3}, affinityTestRange("", ""))
+				state := cluster.GetAffinityManager().GetAffinityGroupState("test_group")
+				require.NotNil(t, state)
+				require.True(t, state.AffinitySchedulingAllowed)
+				require.Equal(t, affinity.PhasePreparing, state.Phase)
+				tt.check(t, cluster, checker)
+			})
+		})
+	}
+}
+
+func TestAffinityMergeCheck(t *testing.T) {
+	tableKey := func(raw []byte) string {
+		if kerneltype.IsNextGen() {
+			return string(raw)
+		}
+		return string(codec.EncodeBytes(raw))
+	}
+	withIA := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.SetApproximateIAKvSize(1))
+	}
+	previousTableWithIA := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.SetApproximateIAKvSize(1),
+			core.WithStartKey(testutil.TxnKeyspaceKey([]byte(tableKey(codec.GenerateRowKey(99, 1))))))
+	}
+	rowKey := func(key string) string {
+		if key == "" {
+			return ""
+		}
+		return tableKey(codec.GenerateRowKey(100, int64(key[0])))
+	}
+	down := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2)}}))
+	}
+	otherLeader := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.WithLeader(r.GetStorePeer(2)))
+	}
+	extraLearner := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.WithAddPeer(&metapb.Peer{Id: 104, StoreId: 4, Role: metapb.PeerRole_Learner}))
+	}
+	neighborWithKeys := func(keys int64) func(*core.RegionInfo) *core.RegionInfo {
+		return func(r *core.RegionInfo) *core.RegionInfo {
+			return r.Clone(core.SetApproximateKeys(keys))
+		}
+	}
+	b, c := hex.EncodeToString(testutil.TxnKeyspaceKey([]byte(rowKey("b")))),
+		hex.EncodeToString(testutil.TxnKeyspaceKey([]byte(rowKey("c"))))
+	keysPerMiB := scheconfig.AffinityRegionSizeToKeysRatio()
+	for _, tt := range []struct {
+		name                                                   string
+		size, neighborSize                                     int64
+		affinityMax                                            int
+		configure                                              func(*testing.T, *mockcluster.Cluster)
+		source, neighbor, previous                             func(*core.RegionInfo) *core.RegionInfo
+		noNeighbor, differentGroups, bothDirections, fromCheck bool
+		rejections                                             prometheus.Counter
+		wantMove, wantMerge                                    bool
+		wantTarget                                             uint64
+		crossTable                                             bool
+	}{
+		{name: "same group", wantMerge: true},
+		{name: "saturated size and key limits", affinityMax: math.MaxInt64, wantMerge: true},
+		{name: "through checker", fromCheck: true, size: 5, neighborSize: 5, wantMerge: true},
+		{name: "no neighbor", noNeighbor: true},
+		{name: "different groups", differentGroups: true},
+		{name: "oversized source", size: 70, affinityMax: 60},
+		{name: "oversized result", size: 45, neighborSize: 25, affinityMax: 60},
+		{name: "combined keys at limit", neighborSize: 5, neighbor: neighborWithKeys(10 * keysPerMiB), wantMerge: true},
+		{name: "combined keys above limit", neighborSize: 5, neighbor: neighborWithKeys(10*keysPerMiB + 1), rejections: affinityMergeCheckerTargetTooBigCounter},
+		{name: "stricter affinity limit", size: 15, neighborSize: 6},
+		{name: "affinity size zero", configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
+			cluster.SetMaxAffinityMergeRegionSize(0)
+		}},
+		{name: "global size zero", configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
+			cluster.SetMaxMergeRegionSize(0)
+		}},
+		{name: "merge limit zero", configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
+			cluster.SetMergeScheduleLimit(0)
+		}},
+		{name: "neighbor not aligned", neighbor: otherLeader},
+		{name: "source not aligned", source: otherLeader, fromCheck: true, size: 5, neighborSize: 5, wantMove: true},
+		{name: "unhealthy source", source: down, fromCheck: true, size: 5, neighborSize: 5, rejections: affinityCheckerUnhealthyRegionCounter},
+		{name: "unhealthy neighbor", neighbor: down},
+		{name: "IA source with non-IA neighbor", source: withIA},
+		{name: "non-IA source with IA neighbor", neighbor: withIA},
+		{name: "IA source with IA neighbor", source: withIA, neighbor: withIA, wantMerge: true},
+		{name: "IA neighbors from different tables", source: withIA, neighbor: withIA, crossTable: true},
+		{name: "both directions", bothDirections: true, wantMerge: true, wantTarget: 3},
+		{name: "skip smaller IA neighbor", bothDirections: true, previous: withIA, wantMerge: true, wantTarget: 2},
+		{name: "both neighbors have incompatible IA data", bothDirections: true, neighbor: withIA, previous: withIA},
+		{name: "both neighbors have matching IA data", bothDirections: true, source: withIA, neighbor: withIA, previous: withIA, wantMerge: true, wantTarget: 3},
+		{name: "skip smaller cross-table IA neighbor", bothDirections: true, source: withIA, neighbor: withIA, previous: previousTableWithIA, wantMerge: true, wantTarget: 2},
+		{name: "peer store mismatch", neighbor: extraLearner, rejections: affinityMergeCheckerAdjAbnormalPeerStoreCounter},
+		{name: "abnormal replica", neighbor: extraLearner, rejections: affinityMergeCheckerAdjAbnormalReplicaCounter,
+			configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
+				cluster.AddRegionStore(4, 100)
+				cluster.SetMaxReplicasWithLabel(true, 3)
+			}},
+		{name: "placement split key", configure: func(t *testing.T, cluster *mockcluster.Cluster) {
+			cluster.SetMaxReplicasWithLabel(true, 3)
+			require.NoError(t, cluster.GetRuleManager().SetRule(&placement.Rule{
+				GroupID: "test", ID: "test_rule", Role: placement.Voter, Count: 3, StartKeyHex: b, EndKeyHex: c,
+			}))
+		}},
+		{name: "labeler split key", configure: func(t *testing.T, cluster *mockcluster.Cluster) {
+			require.NoError(t, cluster.GetRegionLabeler().SetLabelRule(&labeler.LabelRule{
+				ID: "test_rule", Labels: []labeler.RegionLabel{{Key: "test", Value: "value"}},
+				RuleType: labeler.KeyRange, Data: labeler.MakeKeyRanges(b, c),
+			}))
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			re := require.New(t)
+			cluster, checker := newAffinityCheckerTest(t, 3)
+			cluster.SetMaxAffinityMergeRegionSize(20)
+			cluster.SetMaxMergeRegionSize(54)
+			cluster.SetMergeScheduleLimit(1)
+			if tt.affinityMax != 0 {
+				cluster.SetMaxAffinityMergeRegionSize(tt.affinityMax)
+			}
+			if tt.configure != nil {
+				tt.configure(t, cluster)
+			}
+			key := func(value string) string {
+				if tt.crossTable {
+					switch value {
+					case "b":
+						return tableKey(codec.GenerateTableKey(101))
+					case "c":
+						return tableKey(codec.GenerateRowKey(101, 1))
+					}
+				}
+				return rowKey(value)
+			}
+			put := func(id uint64, start, end string, size int64, change func(*core.RegionInfo) *core.RegionInfo) *core.RegionInfo {
+				if size == 0 {
+					size = 10
+				}
+				return putAffinityMergeRegion(cluster, id, key(start), key(end), size, change)
+			}
+			source := put(1, "a", "b", tt.size, tt.source)
+			if !tt.noNeighbor {
+				put(2, "b", "c", tt.neighborSize, tt.neighbor)
+			}
+			if tt.bothDirections {
+				put(3, "0", "a", 5, tt.previous)
+			}
+
+			manager := cluster.GetAffinityManager()
+			groupRange := affinityTestRange("", "")
+			if tt.differentGroups {
+				groupRange = affinityTestRange(key("a"), key("b"))
+				requireAffinityTestGroup(t, cluster, "other", 1, []uint64{1, 2, 3}, affinityTestRange(key("b"), key("c")))
+			}
+			requireAffinityTestGroup(t, cluster, "test_group", 1, []uint64{1, 2, 3}, groupRange)
+			state, _ := manager.GetRegionAffinityGroupState(source)
+			re.NotNil(state)
+			var before float64
+			if tt.rejections != nil {
+				before = promtestutil.ToFloat64(tt.rejections)
+			}
+			var ops []*operator.Operator
+			if tt.fromCheck {
+				ops = checker.Check(source)
+			} else {
+				ops = checker.mergeCheck(source, state)
+			}
+			if tt.wantMove {
+				requireAffinityMove(t, ops)
+				return
+			}
+			if !tt.wantMerge {
+				re.Nil(ops)
+				if tt.rejections != nil {
+					re.Equal(1.0, promtestutil.ToFloat64(tt.rejections)-before)
+				}
+				return
+			}
+			re.Len(ops, 2)
+			if tt.wantTarget != 0 {
+				re.Equal(tt.wantTarget, ops[0].GetRelatedMergeRegion())
+			}
+			re.Contains(ops[0].Desc(), "merge")
+			re.Zero(ops[0].Kind() & operator.OpMerge)
+			for _, op := range ops {
+				re.Equal(operator.OpAffinity, op.Kind()&operator.OpAffinity)
+				re.Equal(operator.OpAffinity, op.SchedulerKind())
+			}
+			if tt.name == "same group" {
+				// The source can hold a stale target while its neighbor has already aligned.
+				_, err := manager.UpdateAffinityGroupPeers("test_group", 2, []uint64{1, 2, 3})
+				re.NoError(err)
+				neighbor := otherLeader(cluster.GetRegion(2))
+				cluster.PutRegion(neighbor)
+				_, aligned := manager.GetRegionAffinityGroupState(neighbor)
+				re.True(aligned)
+				re.Empty(checker.mergeCheck(source, state))
+			}
+		})
+	}
+
+	t.Run("keyspace metadata", func(t *testing.T) {
+		const modeFlag = "github.com/tikv/pd/pkg/versioninfo/kerneltype/mockNextGenBuildFlag"
+		for _, mode := range []struct{ name, value string }{
+			{"classic", "return(false)"}, {"nextgen", "return(true)"},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				require.NoError(t, failpoint.Enable(modeFlag, mode.value))
+				t.Cleanup(func() { require.NoError(t, failpoint.Disable(modeFlag)) })
+				require.Equal(t, mode.name == "nextgen", kerneltype.IsNextGen())
+				checkAffinityMergeKeyspaceMetadata(t)
+			})
+		}
+	})
+	t.Run("operator controller", checkAffinityMergeOperatorSuccess)
+}
+
+func putAffinityMergeRegion(cluster *mockcluster.Cluster, id uint64, start, end string, size int64, change func(*core.RegionInfo) *core.RegionInfo) *core.RegionInfo {
+	region := cluster.AddLeaderRegion(id, 1, 2, 3).Clone(withAffinityTestRange(start, end),
+		core.SetApproximateSize(size), core.SetApproximateKeys(size*scheconfig.AffinityRegionSizeToKeysRatio()))
+	if change != nil {
+		region = change(region)
+	}
+	cluster.PutRegion(region)
+	return region
+}
+
+func checkAffinityMergeOperatorSuccess(t *testing.T) {
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
