@@ -218,13 +218,36 @@ type etcdTxn struct {
 
 // RunInTxn runs user provided function f in a transaction.
 func (kv *etcdKVBase) RunInTxn(ctx context.Context, f func(txn Txn) error) error {
+<<<<<<< HEAD
+=======
+	_, err := kv.RunInTxnWithRevision(ctx, f)
+	return err
+}
+
+// RunInTxnWithRevision returns the revision from the successful commit response.
+func (kv *etcdKVBase) RunInTxnWithRevision(ctx context.Context, f func(Txn) error) (int64, error) {
+	return kv.runTxn(ctx, nil, f)
+}
+
+// RunInTxnWithConditions runs user provided function f in a transaction with
+// additional etcd comparisons.
+func (kv *etcdKVBase) RunInTxnWithConditions(
+	ctx context.Context,
+	conditions []clientv3.Cmp,
+	f func(txn Txn) error,
+) error {
+	_, err := kv.runTxn(ctx, conditions, f)
+	return err
+}
+
+func (kv *etcdKVBase) runTxn(ctx context.Context, conditions []clientv3.Cmp, f func(Txn) error) (int64, error) {
+>>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
 	txn := &etcdTxn{
 		kv:  kv,
 		ctx: ctx,
 	}
-	err := f(txn)
-	if err != nil {
-		return err
+	if err := f(txn); err != nil {
+		return 0, err
 	}
 	return txn.commit()
 }
@@ -289,7 +312,12 @@ func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, val
 }
 
 // commit perform the operations on etcd, with pre-condition that values observed by user have not been changed.
+<<<<<<< HEAD
 func (txn *etcdTxn) commit() error {
+=======
+func (txn *etcdTxn) commit() (int64, error) {
+	failpoint.InjectCall("beforeTxnCommit", txn.operations)
+>>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
 	failpoint.Inject("slowTxn", func() {
 		time.Sleep(10 * time.Second)
 	})
@@ -299,12 +327,12 @@ func (txn *etcdTxn) commit() error {
 	slowLogTxn.Then(txn.operations...)
 	resp, err := slowLogTxn.Commit()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !resp.Succeeded {
-		return errs.ErrEtcdTxnConflict.FastGenByArgs()
+		return 0, errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
-	return nil
+	return resp.Header.Revision, nil
 }
 
 type rawTxnWrapper struct {

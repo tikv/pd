@@ -24,11 +24,13 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/keyspace/constant"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
 // ResourceGroupStorage defines the storage operations on the resource group.
 type ResourceGroupStorage interface {
+	kv.RevisionTxnRunner
 	LoadResourceGroupSettings(f func(keyspaceID uint32, name, rawValue string)) error
 	SaveResourceGroupSetting(keyspaceID uint32, name string, msg proto.Message) error
 	DeleteResourceGroupSetting(keyspaceID uint32, name string) error
