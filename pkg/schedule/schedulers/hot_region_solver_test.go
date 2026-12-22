@@ -51,33 +51,69 @@ import (
 var benchmarkBalanceSolvers [2]*balanceSolver
 
 func BenchmarkNewBalanceReadSolvers(b *testing.B) {
-	cancel, _, tc, oc := prepareSchedulersTest()
-	b.Cleanup(cancel)
-	scheduler, err := CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
-		ConfigSliceDecoder(types.BalanceHotRegionScheduler, nil))
-	if err != nil {
-		b.Fatal(err)
-	}
-	hot := scheduler.(*hotScheduler)
-	for id := uint64(1); id <= 1000; id++ {
-		detail := &statistics.StoreLoadDetail{
-			StoreSummaryInfo: &statistics.StoreSummaryInfo{
-				StoreInfo: core.NewStoreInfoWithLabel(id, map[string]string{
+	for _, tcCase := range []struct {
+		name       string
+		restricted bool
+	}{
+		{name: "unconstrained"},
+		{name: "restricted", restricted: true},
+	} {
+		b.Run(tcCase.name, func(b *testing.B) {
+			cancel, _, tc, oc := prepareSchedulersTest()
+			b.Cleanup(cancel)
+			tc.SetEnablePlacementRules(true)
+			if tcCase.restricted {
+				if err := tc.SetRule(&placement.Rule{
+					GroupID: placement.DefaultGroupID,
+					ID:      placement.DefaultRuleID,
+					Role:    placement.Voter,
+					Count:   3,
+					LabelConstraints: []placement.LabelConstraint{
+						{Key: "zone", Op: placement.In, Values: []string{"z1"}},
+					},
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			scheduler, err := CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+				ConfigSliceDecoder(types.BalanceHotRegionScheduler, nil))
+			if err != nil {
+				b.Fatal(err)
+			}
+			hot := scheduler.(*hotScheduler)
+			for id := uint64(1); id <= 1000; id++ {
+				store := core.NewStoreInfoWithLabel(id, map[string]string{
 					"zone": "z1",
 					"rack": "r1",
 					"host": "h1",
-				}),
-			},
-			LoadPred: (statistics.StoreLoad{}).ToLoadPred(utils.Read, nil),
-		}
-		hot.stLoadInfos[readLeader][id] = detail
-		hot.stLoadInfos[readPeer][id] = detail
-	}
+				})
+				tc.PutStore(store)
+				detail := &statistics.StoreLoadDetail{
+					StoreSummaryInfo: &statistics.StoreSummaryInfo{
+						StoreInfo: store,
+					},
+					LoadPred: (statistics.StoreLoad{}).ToLoadPred(utils.Read, nil),
+				}
+				hot.stLoadInfos[readLeader][id] = detail
+				hot.stLoadInfos[readPeer][id] = detail
+			}
+			if len(tc.GetStores()) != 1000 {
+				b.Fatalf("expected 1000 stores in cluster, got %d", len(tc.GetStores()))
+			}
+			leaderSolver, _ := newBalanceReadSolvers(hot, tc)
+			if leaderSolver.placementV2Enabled != tcCase.restricted {
+				b.Fatalf("expected placementV2Enabled=%v, got %v", tcCase.restricted, leaderSolver.placementV2Enabled)
+			}
+			if tcCase.restricted && (leaderSolver.placementPopulationIndex == nil || len(leaderSolver.placementPopulationIndex.stores) != 1000) {
+				b.Fatalf("expected population index for 1000 stores")
+			}
 
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		benchmarkBalanceSolvers[0], benchmarkBalanceSolvers[1] = newBalanceReadSolvers(hot, tc)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				benchmarkBalanceSolvers[0], benchmarkBalanceSolvers[1] = newBalanceReadSolvers(hot, tc)
+			}
+		})
 	}
 }
 
@@ -852,8 +888,11 @@ func TestPlacementLoadScopePreservesExpectationGuards(t *testing.T) {
 	re.False(bs.checkSrcByPriorityAndTolerance(details[1].LoadPred.Min(), &scope.expect, 1.05))
 	re.False(bs.checkSrcHistoryLoadsByPriorityAndTolerance(&details[1].LoadPred.Current, &scope.expect, 1.05))
 
+	bs.placementV2Enabled = true
 	bs.cur = &solution{}
 	bs.curScope = scope
+	details[1].LoadPred.Stddev.Loads[utils.ByteDim] = 1
+	re.False(details[1].IsUniform(utils.ByteDim, stddevThreshold*0.5))
 	re.True(bs.isUniformFirstPriority(details[1]))
 	unconstrainedRule := &placement.Rule{}
 	re.Nil(bs.getPlacementLoadScope([]*placement.Rule{unconstrainedRule}, true))
@@ -1115,6 +1154,16 @@ func TestPrepareForRegionCountsEngineFallback(t *testing.T) {
 	before := promtestutil.ToFloat64(hotSchedulerPlacementScopeFallbackCounter)
 	re.Nil(bs.prepareForRegion(region, fit, source))
 	re.Greater(promtestutil.ToFloat64(hotSchedulerPlacementScopeFallbackCounter), before)
+
+	// A rule covering the full engine population uses the normal global path
+	// and must not increment the fallback counter.
+	fullEngineRule := &placement.Rule{Role: placement.Voter, LabelConstraints: []placement.LabelConstraint{
+		{Key: "pool", Op: placement.In, Values: []string{"old"}},
+	}}
+	fullEngineFit := &placement.RegionFit{RuleFits: []*placement.RuleFit{{Rule: fullEngineRule, Peers: peers}}}
+	beforeFullEngine := promtestutil.ToFloat64(hotSchedulerPlacementScopeFallbackCounter)
+	re.Nil(bs.prepareForRegion(region, fullEngineFit, source))
+	re.Equal(beforeFullEngine, promtestutil.ToFloat64(hotSchedulerPlacementScopeFallbackCounter))
 }
 
 func TestRevertRegionPlacementSafeguard(t *testing.T) {
