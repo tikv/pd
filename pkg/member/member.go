@@ -264,8 +264,8 @@ func (m *Member) preCheckLeader() error {
 }
 
 // getPersistentLeader gets the corresponding leader from etcd by given leaderPath (as the key).
-func (m *Member) getPersistentLeader() (*pdpb.Member, int64, int64, error) {
-	leader := &pdpb.Member{}
+func (m *Member) getPersistentLeader() (leader *pdpb.Member, modRev, headerRev int64, err error) {
+	leader = &pdpb.Member{}
 	ok, modRev, headerRev, err := etcdutil.GetProtoMsgWithRevs(m.client, m.GetElectionPath(), leader)
 	if err != nil {
 		return nil, 0, 0, err
@@ -314,9 +314,10 @@ func (m *Member) CheckLeader() (*Leader, bool) {
 	// Watch starting after the linearizable read Header.Revision so an already-compacted
 	// ModRevision does not immediately fail with CompactRevision.
 	return &Leader{
-		wrapper:  m,
-		member:   leader,
-		revision: headerRev + 1,
+		wrapper:       m,
+		member:        leader,
+		modRevision:   modRev,
+		watchRevision: headerRev + 1,
 	}, false
 }
 
@@ -653,9 +654,10 @@ func (m *Member) Close() {
 
 // Leader is the leader in the election group backed by the embedded etcd.
 type Leader struct {
-	wrapper  *Member
-	member   *pdpb.Member
-	revision int64
+	wrapper       *Member
+	member        *pdpb.Member
+	modRevision   int64
+	watchRevision int64
 }
 
 // GetListenUrls returns current leader's client urls
@@ -665,7 +667,7 @@ func (l *Leader) GetListenUrls() []string {
 
 // GetRevision the revision of the leader in etcd
 func (l *Leader) GetRevision() int64 {
-	return l.revision
+	return l.modRevision
 }
 
 // String declares fmt.Stringer
@@ -675,5 +677,5 @@ func (l *Leader) String() string {
 
 // Watch on the leader
 func (l *Leader) Watch(ctx context.Context) {
-	l.wrapper.WatchLeader(ctx, l.member, l.revision)
+	l.wrapper.WatchLeader(ctx, l.member, l.watchRevision)
 }

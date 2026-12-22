@@ -297,7 +297,7 @@ func GetProtoMsgWithModRev(c *clientv3.Client, key string, msg proto.Message, op
 
 // GetProtoMsgWithRevs returns whether the key exists along with its ModRevision
 // and the etcd response Header.Revision at which the read was served.
-func GetProtoMsgWithRevs(c *clientv3.Client, key string, msg proto.Message, opts ...clientv3.OpOption) (bool, int64, int64, error) {
+func GetProtoMsgWithRevs(c *clientv3.Client, key string, msg proto.Message, opts ...clientv3.OpOption) (ok bool, modRev, headerRev int64, err error) {
 	resp, err := get(c, key, opts...)
 	if err != nil {
 		return false, 0, 0, err

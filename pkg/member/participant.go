@@ -205,8 +205,8 @@ func (p *Participant) CampaignWithCmps(_ context.Context, leaseTimeout int64, cm
 }
 
 // getPersistentPrimary gets the corresponding primary from etcd by given electionPath (as the key).
-func (p *Participant) getPersistentPrimary() (participant, int64, int64, error) {
-	primary := NewParticipantByService(p.ServiceName)
+func (p *Participant) getPersistentPrimary() (primary participant, modRev, headerRev int64, err error) {
+	primary = NewParticipantByService(p.ServiceName)
 	ok, modRev, headerRev, err := etcdutil.GetProtoMsgWithRevs(p.client, p.GetElectionPath(), primary)
 	if err != nil {
 		return nil, 0, 0, err
@@ -249,9 +249,10 @@ func (p *Participant) CheckPrimary() (*Primary, bool) {
 	// Watch starting after the linearizable read Header.Revision so an already-compacted
 	// ModRevision does not immediately fail with CompactRevision.
 	return &Primary{
-		wrapper:     p,
-		participant: primary,
-		revision:    headerRev + 1,
+		wrapper:       p,
+		participant:   primary,
+		modRevision:   modRev,
+		watchRevision: headerRev + 1,
 	}, false
 }
 
@@ -313,9 +314,10 @@ func NewParticipantByService(serviceName string) (p participant) {
 // Primary is the primary in the election group backed by the etcd, but it's
 // decoupled from the embedded etcd.
 type Primary struct {
-	wrapper     *Participant
-	participant participant
-	revision    int64
+	wrapper       *Participant
+	participant   participant
+	modRevision   int64
+	watchRevision int64
 }
 
 // GetListenUrls returns current primary's client urls
@@ -325,7 +327,7 @@ func (l *Primary) GetListenUrls() []string {
 
 // GetRevision the revision of the primary in etcd
 func (l *Primary) GetRevision() int64 {
-	return l.revision
+	return l.modRevision
 }
 
 // String declares fmt.Stringer
@@ -335,5 +337,5 @@ func (l *Primary) String() string {
 
 // Watch on the primary
 func (l *Primary) Watch(ctx context.Context) {
-	l.wrapper.WatchLeader(ctx, l.participant, l.revision)
+	l.wrapper.WatchLeader(ctx, l.participant, l.watchRevision)
 }

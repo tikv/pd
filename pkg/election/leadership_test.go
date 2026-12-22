@@ -560,12 +560,15 @@ func TestWatchExitsAfterCompaction(t *testing.T) {
 
 func TestWatchExitsWhenChannelClosed(t *testing.T) {
 	re := require.New(t)
+	fname := testutil.InitTempFileLogger(t, "info")
 	servers, client1, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	defer clean()
 
 	var delayNextHealthCheck atomic.Bool
 	inHealthCheck := make(chan struct{}, 1)
 	releaseHealthCheck := make(chan struct{})
+	closeRelease := sync.OnceFunc(func() { close(releaseHealthCheck) })
+	defer closeRelease()
 
 	endpoints := make([]string, 0, len(servers[0].Config().ListenClientUrls))
 	for _, u := range servers[0].Config().ListenClientUrls {
@@ -589,14 +592,27 @@ func TestWatchExitsWhenChannelClosed(t *testing.T) {
 		},
 	})
 	re.NoError(err)
+	closeClient2 := sync.OnceFunc(func() { _ = client2.Close() })
+	defer closeClient2()
 
 	leaderKey := "/test_watch_exits_when_channel_closed"
 	ls1 := NewLeadership(client1, leaderKey, "leader1", "pd1")
 	ls2 := NewLeadership(client2, leaderKey, "leader2", "pd2")
 
 	re.NoError(ls1.Campaign(defaultLeaseTimeout, "pd1"))
+	keepCtx, keepCancel := context.WithCancel(context.Background())
+	defer keepCancel()
+	ls1.Keep(keepCtx)
+	defer ls1.Reset()
+
 	resp1, err := client1.Get(context.Background(), leaderKey)
 	re.NoError(err)
+
+	started := make(chan struct{})
+	notifyStarted := sync.OnceFunc(func() { close(started) })
+	const hook = "github.com/tikv/pd/pkg/election/watchLeaderReady"
+	re.NoError(failpoint.EnableCall(hook, notifyStarted))
+	defer func() { re.NoError(failpoint.Disable(hook)) }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -606,8 +622,12 @@ func TestWatchExitsWhenChannelClosed(t *testing.T) {
 		close(done)
 	}()
 
-	// Let Watch establish the initial watch channel before arming the health-check delay.
-	time.Sleep(200 * time.Millisecond)
+	// Wait for the initial watch channel to be created before arming the ticker health-check delay.
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		re.Fail("Watch did not establish initial watch channel")
+	}
 	delayNextHealthCheck.Store(true)
 
 	select {
@@ -622,9 +642,9 @@ func TestWatchExitsWhenChannelClosed(t *testing.T) {
 	_, err = client1.Put(context.Background(), leaderKey, "pd1-refresh")
 	re.NoError(err)
 	time.Sleep(100 * time.Millisecond)
-	re.NoError(client2.Close())
+	closeClient2()
 	time.Sleep(400 * time.Millisecond)
-	close(releaseHealthCheck)
+	closeRelease()
 
 	select {
 	case <-done:
@@ -633,4 +653,8 @@ func TestWatchExitsWhenChannelClosed(t *testing.T) {
 		<-done
 		re.Fail("Watch did not exit after watchChan was closed")
 	}
+
+	b, err := os.ReadFile(fname)
+	re.NoError(err)
+	re.Contains(string(b), "watch channel is closed, exit leader watch loop")
 }
