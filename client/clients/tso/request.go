@@ -107,6 +107,9 @@ func (req *Request) waitCtx(ctx context.Context) (physical int64, logical int64,
 	case <-ctx.Done():
 		return 0, 0, errors.WithStack(ctx.Err())
 	case <-req.clientCtx.Done():
+		if ctx.Err() != nil {
+			return 0, 0, errors.WithStack(ctx.Err())
+		}
 		return 0, 0, errors.WithStack(clientContextError(req.clientCtx))
 	}
 }

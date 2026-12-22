@@ -17,8 +17,11 @@ package tso
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 
@@ -54,30 +57,65 @@ func TestTsoRequestWait(t *testing.T) {
 	re.ErrorIs(errors.Cause(err), context.Canceled)
 }
 
+// contextWithoutDone preserves cancellation state while disabling its select case.
+type contextWithoutDone struct{ context.Context }
+
+func (contextWithoutDone) Done() <-chan struct{} { return nil }
+
 func TestTSOProviderCancellationCause(t *testing.T) {
-	for _, shutdown := range []string{"close", "retire", "parent cancellation", "parent cause"} {
-		t.Run(shutdown, func(t *testing.T) {
-			ctx, cancel := context.WithCancelCause(t.Context())
-			defer cancel(nil)
-			cli := NewClient(ctx, opt.NewOption(), sd.NewMockServiceDiscovery(nil, nil), &PDStreamBuilderFactory{})
-			t.Cleanup(cli.Close)
-			req := cli.GetTSORequest(t.Context())
-			switch shutdown {
-			case "close":
-				cli.Close()
-			case "retire":
-				cli.Retire()
-			case "parent cancellation":
-				cancel(nil)
-			case "parent cause":
-				cancel(errors.New("caller shutdown"))
-			}
-			_, _, err := req.Wait()
-			if shutdown == "retire" {
-				require.True(t, errs.ErrClientTSOStreamClosed.Equal(err))
-			} else {
-				require.ErrorIs(t, err, context.Canceled)
-			}
-		})
+	for _, shutdown := range []string{"close", "retire", "parent cancellation", "parent cause", "caller cancellation", "caller deadline"} {
+		for _, completion := range []struct {
+			name string
+			err  error
+		}{
+			{name: "provider context"},
+			{name: "canceled completion", err: context.Canceled},
+			{name: "grpc canceled completion", err: status.Error(codes.Canceled, "request canceled")},
+		} {
+			t.Run(shutdown+"/"+completion.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				cli := NewClient(ctx, opt.NewOption(), sd.NewMockServiceDiscovery(nil, nil), &PDStreamBuilderFactory{})
+				t.Cleanup(cli.Close)
+				requestCtx := t.Context()
+				switch shutdown {
+				case "caller cancellation":
+					var cancelRequest context.CancelFunc
+					requestCtx, cancelRequest = context.WithCancel(requestCtx)
+					cancelRequest()
+				case "caller deadline":
+					var cancelRequest context.CancelFunc
+					requestCtx, cancelRequest = context.WithDeadline(requestCtx, time.Time{})
+					defer cancelRequest()
+				}
+				// Isolate provider and done completions even when the caller is canceled.
+				req := cli.GetTSORequest(contextWithoutDone{requestCtx})
+				switch shutdown {
+				case "close":
+					cli.Close()
+				case "retire", "caller cancellation", "caller deadline":
+					cli.Retire()
+				case "parent cancellation":
+					cancel(nil)
+				case "parent cause":
+					cancel(errors.New("caller shutdown"))
+				}
+				if completion.err != nil {
+					req.TryDone(completion.err)
+					req.clientCtx = contextWithoutDone{req.clientCtx}
+				}
+				_, _, err := req.Wait()
+				switch {
+				case requestCtx.Err() != nil:
+					require.ErrorIs(t, err, requestCtx.Err())
+				case shutdown == "retire":
+					require.True(t, errs.ErrClientTSOStreamClosed.Equal(err))
+				case completion.err != nil:
+					require.ErrorIs(t, err, completion.err)
+				default:
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			})
+		}
 	}
 }
