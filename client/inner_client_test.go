@@ -53,6 +53,7 @@ type serviceModeTestPD struct {
 	meta_storagepb.UnimplementedMetaStorageServer
 	url           string
 	unimplemented bool
+	tsoURLs       atomic.Pointer[[]string]
 }
 
 func (s *serviceModeTestPD) GetMembers(context.Context, *pdpb.GetMembersRequest) (*pdpb.GetMembersResponse, error) {
@@ -64,8 +65,12 @@ func (s *serviceModeTestPD) GetClusterInfo(context.Context, *pdpb.GetClusterInfo
 	if s.unimplemented {
 		return nil, status.Error(codes.Unimplemented, "GetClusterInfo is unavailable")
 	}
+	tsoURLs := []string{s.url}
+	if urls := s.tsoURLs.Load(); urls != nil {
+		tsoURLs = *urls
+	}
 	return &pdpb.GetClusterInfoResponse{
-		Header: &pdpb.ResponseHeader{ClusterId: 1}, ServiceModes: []pdpb.ServiceMode{pdpb.ServiceMode_PD_SVC_MODE}, TsoUrls: []string{s.url},
+		Header: &pdpb.ResponseHeader{ClusterId: 1}, ServiceModes: []pdpb.ServiceMode{pdpb.ServiceMode_PD_SVC_MODE}, TsoUrls: tsoURLs,
 	}, nil
 }
 
@@ -161,6 +166,43 @@ func TestServiceModeSwitchRetriesFailedInitialization(t *testing.T) {
 	require.Nil(t, c.inner.getResourceManagerDiscovery())
 	_, _, err = c.GetTS(t.Context())
 	require.NoError(t, err)
+}
+
+func TestServiceModeRecoveryWithUnavailableFirstTSOServer(t *testing.T) {
+	c, healthy := newServiceModeTestClient(t, false)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	t.Cleanup(server.Stop)
+	unavailable := &serviceModeTestTSO{}
+	unavailable.failFind.Store(true)
+	tsopb.RegisterTSOServer(server, unavailable)
+	go func() { _ = server.Serve(listener) }()
+	urls := []string{"http://" + listener.Addr().String(), healthy.url}
+	healthy.pd.tsoURLs.Store(&urls)
+
+	oldClient := c.inner.getTSOClient()
+	healthy.failFind.Store(true)
+	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	require.Same(t, oldClient, c.inner.getTSOClient())
+	require.False(t, oldClient.IsClosed())
+	require.Equal(t, pdpb.ServiceMode_API_SVC_MODE, c.inner.serviceMode)
+
+	finds := healthy.finds.Load()
+	healthy.failFind.Store(false)
+	// Each new discovery chooses independently. With two URLs, 64 attempts
+	// make the probability of missing the healthy endpoint less than 1e-19.
+	for range 64 {
+		c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+		if c.inner.getTSOProvider() == tsoProviderTSOServer {
+			break
+		}
+	}
+	require.Equal(t, tsoProviderTSOServer, c.inner.getTSOProvider(),
+		"recovery must reach a healthy TSO server while the first remains unavailable")
+	require.Greater(t, healthy.finds.Load(), finds)
+	require.Equal(t, healthy.url, c.inner.tsoSvcDiscovery.GetServingURL())
+	require.True(t, oldClient.IsClosed())
 }
 
 type serviceModeRecoveryTestPD struct {

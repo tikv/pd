@@ -800,7 +800,9 @@ func (c *tsoServiceDiscovery) getTSOServer(sd ServiceDiscovery) (string, error) 
 	if len(t.urls) == 0 || !EqualWithoutOrder(t.urls, urls) {
 		log.Info("update tso server URLs", zap.Strings("sorted-urls", urls))
 		t.urls = urls
-		t.selectIdx = 0
+		// Recovery may create a discovery for just one attempt. Vary the starting
+		// point so an unavailable first URL cannot pin every recovery retry.
+		t.selectIdx = rand.IntN(len(urls))
 	}
 
 	// Pick a TSO server in a round-robin way.
