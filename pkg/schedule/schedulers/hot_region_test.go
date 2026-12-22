@@ -757,6 +757,66 @@ func TestHotReadPeerScheduleWithPlacementScope(t *testing.T) {
 	operatorutil.CheckTransferPeer(re, ops[0], operator.OpHotRegion, 1, 4)
 }
 
+func TestHotReadScheduleWithPlacementScopeDefaultPriorities(t *testing.T) {
+	t.Run("read-leader", func(t *testing.T) {
+		re := require.New(t)
+		tc, hb := preparePlacementHotScheduler(t, readType, readLeader)
+		tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.HotScheduleWithQuery))
+		re.Equal([]string{utils.QueryPriority, utils.BytePriority}, hb.conf.getReadPriorities())
+
+		for id := uint64(1); id <= 6; id++ {
+			pool := "other"
+			queryLoad := uint64(100000 * utils.StoreHeartBeatReportInterval)
+			if id <= 3 {
+				pool = "target"
+				queryLoad = 0
+			}
+			tc.AddLabelsStore(id, 1, map[string]string{"pool": pool})
+			tc.UpdateStorageReadStats(id, 0, 0)
+			tc.UpdateStorageReadQuery(id, queryLoad)
+		}
+		tc.UpdateStorageReadQuery(1, 20000*utils.StoreHeartBeatReportInterval)
+		setPoolPlacementRule(t, tc)
+
+		addRegionLeaderReadInfo(tc, []testRegionInfo{
+			{1, []uint64{1, 2, 3}, 0, 0, 5000},
+		})
+
+		ops, _ := hb.Schedule(tc, false)
+		re.Len(ops, 1)
+		operatorutil.CheckTransferLeaderFrom(re, ops[0], operator.OpHotRegion, 1)
+	})
+
+	t.Run("read-peer", func(t *testing.T) {
+		re := require.New(t)
+		tc, hb := preparePlacementHotScheduler(t, readType, readPeer)
+		tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.HotScheduleWithQuery))
+		re.Equal([]string{utils.QueryPriority, utils.BytePriority}, hb.conf.getReadPriorities())
+
+		for id := uint64(1); id <= 6; id++ {
+			pool := "other"
+			queryLoad := uint64(100000 * utils.StoreHeartBeatReportInterval)
+			if id <= 4 {
+				pool = "target"
+				queryLoad = 0
+			}
+			tc.AddLabelsStore(id, 1, map[string]string{"pool": pool})
+			tc.UpdateStorageReadStats(id, 0, 0)
+			tc.UpdateStorageReadQuery(id, queryLoad)
+		}
+		tc.UpdateStorageReadQuery(1, 20000*utils.StoreHeartBeatReportInterval)
+		setPoolPlacementRule(t, tc)
+
+		addRegionInfo(tc, utils.Read, []testRegionInfo{
+			{1, []uint64{3, 1, 2}, 0, 0, 5000},
+		})
+
+		ops, _ := hb.Schedule(tc, false)
+		re.Len(ops, 1)
+		operatorutil.CheckTransferPeer(re, ops[0], operator.OpHotRegion, 1, 4)
+	})
+}
+
 func checkHotWriteRegionScheduleByteRateOnly(re *require.Assertions, enablePlacementRules bool) {
 	cancel, opt, tc, oc := prepareSchedulersTest()
 	defer cancel()
