@@ -320,12 +320,14 @@ func (m *GCStateManager) registerGCStateWatcher(
 	skipLoadingInitial bool,
 	cfg gcStateWatchConfig,
 ) (*GCStateWatcher, error) {
-	watcher := newGCStateWatcher(ctx, cfg, skipLoadingInitial)
 	generation := m.activeGeneration.Load()
 	if generation == nil {
-		watcher.cancel(errs.ErrNotLeader)
 		return nil, errs.ErrNotLeader
 	}
+	if !skipLoadingInitial && m.etcdClient != nil && generation.index == nil {
+		return nil, errs.ErrGCStateInitialLoadDisabled
+	}
+	watcher := newGCStateWatcher(ctx, cfg, skipLoadingInitial)
 	if !skipLoadingInitial {
 		if index := generation.index; index != nil {
 			failpoint.InjectCall("watchGCStatesBeforeCacheReady")
@@ -456,10 +458,15 @@ func (m *GCStateManager) iterateEnabledKeyspacesGCStates(
 			continue
 		}
 		state, err := m.getGCStateImpl(ctx, entry.id, true)
-		if err != nil {
+		if err == nil {
+			cb(state)
+			continue
+		}
+		if !canSkipKeyspaceGCState(entry.id, err) {
 			return err
 		}
-		cb(state)
+		log.Error("skipping keyspace during GC watch initialization",
+			zap.Uint32("keyspace-id", entry.id), zap.Error(err))
 	}
 	return nil
 }

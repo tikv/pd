@@ -529,8 +529,23 @@ func (o *PersistOptions) GetStoreLimit(storeID uint64) (returnSC sc.StoreLimitCo
 }
 
 // GetStoreLimitByType returns the limit of a store with a given type.
-func (o *PersistOptions) GetStoreLimitByType(storeID uint64, typ storelimit.Type) (returned float64) {
-	limit := o.GetStoreLimit(storeID)
+func (o *PersistOptions) GetStoreLimitByType(storeID uint64, typ storelimit.Type) float64 {
+	return storeLimitByType(o.GetStoreLimit(storeID), typ)
+}
+
+// PeekStoreLimitByType returns the configured limit without creating a store entry.
+// Limit refreshes use it so that tombstoned stores can use the default rate
+// without recreating an entry deleted by RemoveStoreLimit.
+func (o *PersistOptions) PeekStoreLimitByType(storeID uint64, typ storelimit.Type) float64 {
+	cfg := o.GetScheduleConfig()
+	limit, ok := cfg.StoreLimit[storeID]
+	if !ok {
+		limit = cfg.GetDefaultStoreLimit()
+	}
+	return storeLimitByType(limit, typ)
+}
+
+func storeLimitByType(limit sc.StoreLimitConfig, typ storelimit.Type) float64 {
 	switch typ {
 	case storelimit.AddPeer:
 		return limit.AddPeer
@@ -873,7 +888,7 @@ func (o *PersistOptions) Reload(storage endpoint.ConfigStorage) error {
 	if err != nil {
 		return err
 	}
-	if err := cfg.PDServerCfg.validateGCConcurrency(); err != nil {
+	if err := cfg.PDServerCfg.validateGCStateCacheWarmupConcurrency(); err != nil {
 		return err
 	}
 	adjustScheduleCfg(&cfg.Schedule)

@@ -26,6 +26,7 @@ import (
 
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
+	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	"github.com/tikv/pd/server/config"
 	pdTests "github.com/tikv/pd/tests"
@@ -117,7 +118,7 @@ func TestGCState(t *testing.T) {
 	leaderServer := cluster.GetLeaderServer()
 	re.NoError(leaderServer.BootstrapCluster())
 
-	keyspaceLevel, err := leaderServer.GetKeyspaceManager().CreateKeyspace(
+	keyspaceLevel, err := pdTests.CreateKeyspaceWithHistoricalGCMode(ctx, leaderServer.GetServer(),
 		&keyspace.CreateKeyspaceRequest{
 			Name: "gc_state_ks_level",
 			Config: map[string]string{
@@ -133,10 +134,7 @@ func TestGCState(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		unified, err := leaderServer.GetKeyspaceManager().CreateKeyspace(
 			&keyspace.CreateKeyspaceRequest{
-				Name: "gc_state_unified",
-				Config: map[string]string{
-					keyspace.GCManagementType: keyspace.UnifiedGC,
-				},
+				Name:       "gc_state_unified",
 				CreateTime: time.Now().Unix(),
 			},
 		)
@@ -198,35 +196,26 @@ func TestGCState(t *testing.T) {
 	)
 	re.NoError(err)
 
-	_, err = manager.SetGlobalGCBarrier(
-		ctx,
-		"z-global",
-		320,
-		time.Duration(math.MaxInt64),
-		now,
-	)
-	re.NoError(err)
-	_, err = manager.SetGlobalGCBarrier(
-		ctx,
-		"a-global",
-		310,
-		time.Duration(math.MaxInt64),
-		now,
-	)
-	re.NoError(err)
-	_, err = manager.SetGlobalGCBarrier(
-		ctx,
-		"expired-global",
-		330,
-		time.Hour,
-		now.Add(-2*time.Hour),
-	)
-	re.NoError(err)
+	// Seed the global records, including the expired one, for the read-only command.
+	provider := leaderServer.GetServer().GetStorage().GetGCStateProvider()
+	re.NoError(provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+		expiredAt := now.Add(-time.Hour)
+		for _, barrier := range []*endpoint.GlobalGCBarrier{
+			endpoint.NewGlobalGCBarrier("z-global", 320, nil),
+			endpoint.NewGlobalGCBarrier("a-global", 310, nil),
+			endpoint.NewGlobalGCBarrier("expired-global", 330, &expiredAt),
+		} {
+			if err := wb.SetGlobalGCBarrier(barrier); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 
 	pdAddr := cluster.GetConfig().GetClientURL()
 	keyspaceLevelIDString := strconv.FormatUint(uint64(keyspaceLevelID), 10)
 	output, err := tests.ExecuteCommand(
-		ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "keyspace", keyspaceLevelIDString,
+		ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "keyspace", keyspaceLevelIDString,
 	)
 	re.NoError(err)
 	var singleProperties map[string]json.RawMessage
@@ -253,7 +242,7 @@ func TestGCState(t *testing.T) {
 	)
 
 	output, err = tests.ExecuteCommand(
-		ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "keyspace", keyspaceLevelIDString,
+		ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "keyspace", keyspaceLevelIDString,
 		"--include-expired",
 	)
 	re.NoError(err)
@@ -278,7 +267,8 @@ func TestGCState(t *testing.T) {
 		ctl.GetRootCmd(),
 		"-u",
 		pdAddr,
-		"gc-state",
+		"gc",
+		"state",
 		"keyspace",
 		keyspaceLevelIDString,
 		"--exclude-global-barriers",
@@ -302,7 +292,8 @@ func TestGCState(t *testing.T) {
 		ctl.GetRootCmd(),
 		"-u",
 		pdAddr,
-		"gc-state",
+		"gc",
+		"state",
 		"keyspace",
 		keyspaceLevelIDString,
 		"--include-expired",
@@ -325,7 +316,7 @@ func TestGCState(t *testing.T) {
 	)
 
 	output, err = tests.ExecuteCommand(
-		ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "keyspace", "4294967295",
+		ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "keyspace", "4294967295",
 	)
 	re.NoError(err)
 	var nullKeyspaceResponse gcStateCommandSingle
@@ -349,11 +340,11 @@ func TestGCState(t *testing.T) {
 	)
 
 	_, err = tests.ExecuteCommand(
-		ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "keyspace", "16770000",
+		ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "keyspace", "16770000",
 	)
 	re.ErrorContains(err, "failed to get GC state for keyspace 16770000")
 
-	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "all")
+	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "all")
 	re.NoError(err)
 	re.Equal(1, bytes.Count(output, []byte(`"global_gc_barriers"`)), string(output))
 	var all gcStateCommandAll
@@ -392,7 +383,7 @@ func TestGCState(t *testing.T) {
 	})
 
 	output, err = tests.ExecuteCommand(
-		ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "all", "--include-expired",
+		ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "all", "--include-expired",
 	)
 	re.NoError(err)
 	var allWithExpired gcStateCommandAll
@@ -418,7 +409,8 @@ func TestGCState(t *testing.T) {
 		ctl.GetRootCmd(),
 		"-u",
 		pdAddr,
-		"gc-state",
+		"gc",
+		"state",
 		"all",
 		"--exclude-global-barriers",
 	)
@@ -460,7 +452,8 @@ func TestGCState(t *testing.T) {
 		ctl.GetRootCmd(),
 		"-u",
 		pdAddr,
-		"gc-state",
+		"gc",
+		"state",
 		"all",
 		"--include-expired",
 		"--exclude-global-barriers",
@@ -510,7 +503,7 @@ func TestGCState(t *testing.T) {
 	} else {
 		unifiedKeyspaceIDString := strconv.FormatUint(uint64(unifiedKeyspaceID), 10)
 		output, err = tests.ExecuteCommand(
-			ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "keyspace", unifiedKeyspaceIDString,
+			ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "keyspace", unifiedKeyspaceIDString,
 		)
 		re.NoError(err)
 		var unifiedKeyspaceResponse gcStateCommandSingle

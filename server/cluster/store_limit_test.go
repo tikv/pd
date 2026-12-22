@@ -35,22 +35,7 @@ import (
 	"github.com/tikv/pd/server/config"
 )
 
-type storeLimitRefreshReadHook struct {
-	*config.PersistOptions
-	beforeRead func()
-}
-
-func (c *storeLimitRefreshReadHook) GetStoreLimitByType(storeID uint64, typ storelimit.Type) float64 {
-	c.beforeRead()
-	return c.PersistOptions.GetStoreLimitByType(storeID, typ)
-}
-
-func (c *storeLimitRefreshReadHook) PeekStoreLimitByType(storeID uint64, typ storelimit.Type) float64 {
-	c.beforeRead()
-	return c.PersistOptions.PeekStoreLimitByType(storeID, typ)
-}
-
-func TestStoreLimitRefreshDoesNotWaitForPersistence(t *testing.T) {
+func TestStoreLimitRefreshAfterRemoval(t *testing.T) {
 	for _, typ := range []storelimit.Type{storelimit.AddPeer, storelimit.RemovePeer, storelimit.TransferLeaderIn} {
 		t.Run(typ.String(), func(t *testing.T) {
 			re := require.New(t)
@@ -70,6 +55,9 @@ func TestStoreLimitRefreshDoesNotWaitForPersistence(t *testing.T) {
 			backend := storage.NewStorageWithMemoryBackend()
 			rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, backend)
 			rc.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}))
+			rc.RemoveStoreLimit(1)
+			re.NotContains(opt.GetScheduleConfig().StoreLimit, uint64(1))
+
 			peers := []*metapb.Peer{{Id: 2, StoreId: 2}}
 			var step operator.OpStep = operator.AddPeer{ToStore: 1, PeerID: 1}
 			if typ != storelimit.AddPeer {
@@ -82,49 +70,11 @@ func TestStoreLimitRefreshDoesNotWaitForPersistence(t *testing.T) {
 			region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[0], core.SetApproximateSize(96))
 			rc.PutRegion(region)
 
-			// Pause the controller's second config read, which runs while
-			// Refresh holds the limiter lock. Hook both getters so switching
-			// back to the mutating getter also exercises this interleaving.
-			refreshLocked := make(chan struct{})
-			resumeRead := make(chan struct{})
-			reads := 0
-			provider := &storeLimitRefreshReadHook{PersistOptions: opt, beforeRead: func() {
-				reads++
-				if reads == 2 {
-					close(refreshLocked)
-					select {
-					case <-resumeRead:
-					case <-ctx.Done():
-					}
-				}
-			}}
-			controller := operator.NewController(ctx, rc.BasicCluster, provider, nil)
+			controller := operator.NewController(ctx, rc.BasicCluster, opt, nil)
 			op := operator.NewTestOperator(1, region.GetRegionEpoch(), operator.OpRegion, step)
-			admissionDone := make(chan bool, 1)
-			wg.Go(func() {
-				admissionDone <- controller.ExceedStoreLimit(op)
-			})
-			select {
-			case <-refreshLocked:
-			case <-time.After(5 * time.Second):
-				re.FailNow("controller did not reach the locked config read")
-			}
 
-			// Removal publishes the missing entry before resetting the limiter.
-			// Its reset must wait for the controller to release the limiter lock.
-			removalDone := make(chan error, 1)
-			wg.Go(func() {
-				removalDone <- rc.RemoveStoreLimit(1)
-			})
-			re.Eventually(func() bool {
-				_, ok := opt.GetScheduleConfig().StoreLimit[1]
-				return !ok
-			}, 5*time.Second, time.Millisecond)
-
-			// Pin the persistence transaction that addStoreLimitInternal uses
-			// before it reads StoresInfo. Admission must finish without waiting
-			// for this transaction, breaking limiter -> persistMu -> StoresInfo
-			// -> limiter. Cancellation releases it even if the regression returns.
+			// Filling a missing entry during admission would wait on the
+			// persistence lock. Cancellation releases it on test failure.
 			persistLocked := make(chan struct{})
 			resumePersistence := make(chan struct{})
 			persistenceDone := make(chan error, 1)
@@ -143,7 +93,10 @@ func TestStoreLimitRefreshDoesNotWaitForPersistence(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				re.FailNow("config transaction did not acquire the persistence lock")
 			}
-			close(resumeRead)
+			admissionDone := make(chan bool, 1)
+			wg.Go(func() {
+				admissionDone <- controller.ExceedStoreLimit(op)
+			})
 			select {
 			case exceeded := <-admissionDone:
 				re.False(exceeded)
@@ -152,8 +105,22 @@ func TestStoreLimitRefreshDoesNotWaitForPersistence(t *testing.T) {
 			}
 			close(resumePersistence)
 			re.NoError(<-persistenceDone)
-			re.NoError(<-removalDone)
 			re.NotContains(opt.GetScheduleConfig().StoreLimit, uint64(1))
+
+			// The global update refreshes stores that are still in StoresInfo.
+			previousDefault := sc.DefaultStoreLimit.GetDefaultStoreLimit(typ)
+			t.Cleanup(func() { sc.DefaultStoreLimit.SetDefaultStoreLimit(typ, previousDefault) })
+			const ratePerMin = 300
+			re.NoError(rc.SetAllStoresLimit(typ, ratePerMin))
+			limiter := rc.GetStore(1).GetStoreLimit().(*storelimit.StoreRateLimit)
+			re.Equal(ratePerMin/operator.StoreBalanceBaseTime, limiter.Rate(typ))
+			re.NotContains(opt.GetScheduleConfig().StoreLimit, uint64(1))
+
+			var persisted config.Config
+			found, err := backend.LoadConfig(&persisted)
+			re.NoError(err)
+			re.True(found)
+			re.NotContains(persisted.Schedule.StoreLimit, uint64(1))
 		})
 	}
 }

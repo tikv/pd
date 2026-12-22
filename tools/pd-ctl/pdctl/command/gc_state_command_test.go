@@ -354,7 +354,7 @@ func TestGCStateOutputRejectsExcludedBarriers(t *testing.T) {
 		state := gc.NewGCStateWithGCBarriers(42, 100, 90, nil)
 		_, err := newKeyspaceGCStateOutput(42, state, false, true)
 		require.EqualError(t, err,
-			"gc-state keyspace requires a PD server whose GetGCState supports global GC barriers; "+
+			"gc state keyspace requires a PD server whose GetGCState supports global GC barriers; "+
 				"retry with --exclude-global-barriers")
 	})
 
@@ -374,7 +374,7 @@ func TestGCStateOutputRejectsExcludedBarriers(t *testing.T) {
 		)
 		_, err := newAllGCStatesOutput(clusterState, false, true)
 		require.EqualError(t, err,
-			"gc-state all response does not include global GC barriers; "+
+			"gc state all response does not include global GC barriers; "+
 				"retry with --exclude-global-barriers")
 	})
 
@@ -407,6 +407,24 @@ func TestGCStateAPIOptions(t *testing.T) {
 	}
 }
 
+func newGCTestRoot(stateFactory gcStateReaderFactory, barrierFactory pdClientFactory) *cobra.Command {
+	root := &cobra.Command{Use: "pd-ctl", SilenceErrors: true}
+	root.PersistentFlags().StringP("pd", "u", "http://pd:2379", "")
+	for _, flag := range []string{"cacert", "cert", "key"} {
+		root.PersistentFlags().String(flag, flag+".pem", "")
+	}
+	root.AddCommand(buildGCCommand(stateFactory, barrierFactory))
+	return root
+}
+
+func runGCState(out io.Writer, factory gcStateReaderFactory, args ...string) error {
+	root := newGCTestRoot(factory, nil)
+	root.SetOut(out)
+	root.SetErr(io.Discard)
+	root.SetArgs(append([]string{"gc", "state"}, args...))
+	return root.Execute()
+}
+
 func TestNewPDGCStateReaderUsesConfiguredTimeout(t *testing.T) {
 	for _, testCase := range []struct {
 		name        string
@@ -432,24 +450,13 @@ func TestNewPDGCStateReaderUsesConfiguredTimeout(t *testing.T) {
 				require.Equal(t, testCase.wantTimeout, options.Timeout)
 				return &unusedPDClient{}, wantErr
 			}
-			gcStateCommand := buildGCStateCommand(func(cmd *cobra.Command) (gcStateReader, error) {
-				return newPDGCStateReaderWithClientFactory(cmd, clientFactory)
-			})
-			rootCommand := &cobra.Command{Use: "pd-ctl", SilenceUsage: true}
-			rootCommand.PersistentFlags().String("pd", "http://127.0.0.1:2379", "")
-			rootCommand.PersistentFlags().String("cacert", "", "")
-			rootCommand.PersistentFlags().String("cert", "", "")
-			rootCommand.PersistentFlags().String("key", "", "")
-			rootCommand.AddCommand(gcStateCommand)
-			args := []string{"gc-state", "all"}
+			args := []string{"all"}
 			if testCase.flagValue != "" {
 				args = append(args, "--timeout", testCase.flagValue)
 			}
-			rootCommand.SetArgs(args)
-			rootCommand.SetOut(io.Discard)
-			rootCommand.SetErr(io.Discard)
-
-			err := rootCommand.Execute()
+			err := runGCState(io.Discard, func(cmd *cobra.Command) (gcStateReader, error) {
+				return newPDGCStateReaderWithClientFactory(cmd, clientFactory)
+			}, args...)
 			require.ErrorIs(t, err, wantErr)
 		})
 	}
@@ -475,16 +482,12 @@ func TestGCStateCommandTimeout(t *testing.T) {
 				),
 			}
 			var gotTimeout time.Duration
-			cmd := buildGCStateCommand(func(cmd *cobra.Command) (gcStateReader, error) {
+			err := runGCState(io.Discard, func(cmd *cobra.Command) (gcStateReader, error) {
 				var err error
-				gotTimeout, err = cmd.Flags().GetDuration(gcStateTimeoutFlag)
+				gotTimeout, err = cmd.Flags().GetDuration(gcTimeoutFlag)
 				return reader, err
-			})
-			cmd.SetOut(io.Discard)
-			cmd.SetErr(io.Discard)
-			cmd.SetArgs(testCase.args)
-
-			require.NoError(t, cmd.Execute())
+			}, testCase.args...)
+			require.NoError(t, err)
 			require.Equal(t, testCase.wantTimeout, gotTimeout)
 		})
 	}
@@ -494,15 +497,10 @@ func TestGCStateCommandRejectsNonPositiveTimeout(t *testing.T) {
 	for _, timeout := range []string{"0s", "-1s"} {
 		t.Run(timeout, func(t *testing.T) {
 			factoryCalled := false
-			cmd := buildGCStateCommand(func(*cobra.Command) (gcStateReader, error) {
+			err := runGCState(io.Discard, func(*cobra.Command) (gcStateReader, error) {
 				factoryCalled = true
 				return nil, errors.New("factory must not run")
-			})
-			cmd.SetOut(io.Discard)
-			cmd.SetErr(io.Discard)
-			cmd.SetArgs([]string{"all", "--timeout", timeout})
-
-			err := cmd.Execute()
+			}, "all", "--timeout", timeout)
 			require.EqualError(t, err, "timeout must be a positive duration")
 			require.False(t, factoryCalled)
 		})
@@ -529,15 +527,11 @@ func TestGCStateCommandGlobalBarrierFlag(t *testing.T) {
 					nil,
 				),
 			}
-			cmd := buildGCStateCommand(func(*cobra.Command) (gcStateReader, error) {
+			var output bytes.Buffer
+			err := runGCState(&output, func(*cobra.Command) (gcStateReader, error) {
 				return reader, nil
-			})
-			output := new(bytes.Buffer)
-			cmd.SetOut(output)
-			cmd.SetErr(output)
-			cmd.SetArgs(testCase.args)
-
-			require.NoError(t, cmd.Execute())
+			}, testCase.args...)
+			require.NoError(t, err)
 			require.Equal(t, testCase.wantInclude,
 				reader.includeGlobalGCBarriers)
 			if testCase.wantInclude {
@@ -555,16 +549,12 @@ func TestGCStateKeyspaceCommand(t *testing.T) {
 	state.IsKeyspaceLevelGC = true
 	reader := &fakeGCStateReader{state: state}
 	factoryCalls := 0
-	cmd := buildGCStateCommand(func(*cobra.Command) (gcStateReader, error) {
+	var output bytes.Buffer
+	err := runGCState(&output, func(*cobra.Command) (gcStateReader, error) {
 		factoryCalls++
 		return reader, nil
-	})
-	output := new(bytes.Buffer)
-	cmd.SetOut(output)
-	cmd.SetErr(output)
-	cmd.SetArgs([]string{"keyspace", "42"})
-
-	require.NoError(t, cmd.Execute())
+	}, "keyspace", "42")
+	require.NoError(t, err)
 	require.Equal(t, 1, factoryCalls)
 	require.Equal(t, 1, reader.getStateCalls)
 	require.Zero(t, reader.getAllCalls)
@@ -586,15 +576,11 @@ func TestGCStateAllCommand(t *testing.T) {
 			nil,
 		),
 	}
-	cmd := buildGCStateCommand(func(*cobra.Command) (gcStateReader, error) {
+	var output bytes.Buffer
+	err := runGCState(&output, func(*cobra.Command) (gcStateReader, error) {
 		return reader, nil
-	})
-	output := new(bytes.Buffer)
-	cmd.SetOut(output)
-	cmd.SetErr(output)
-	cmd.SetArgs([]string{"all"})
-
-	require.NoError(t, cmd.Execute())
+	}, "all")
+	require.NoError(t, err)
 	require.Equal(t, 1, reader.getAllCalls)
 	require.Zero(t, reader.getStateCalls)
 	require.True(t, reader.closed)
@@ -675,15 +661,11 @@ func TestGCStateCommandExpiredBarrierVisibility(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			reader := &fakeGCStateReader{state: state, clusterState: clusterState}
-			cmd := buildGCStateCommand(func(*cobra.Command) (gcStateReader, error) {
+			var output bytes.Buffer
+			err := runGCState(&output, func(*cobra.Command) (gcStateReader, error) {
 				return reader, nil
-			})
-			output := new(bytes.Buffer)
-			cmd.SetOut(output)
-			cmd.SetErr(output)
-			cmd.SetArgs(testCase.args)
-
-			require.NoError(t, cmd.Execute())
+			}, testCase.args...)
+			require.NoError(t, err)
 			switch testCase.args[0] {
 			case "keyspace":
 				var decoded keyspaceGCStateOutput
@@ -721,16 +703,10 @@ func TestGCStateCommandValidatesBeforeCreatingClient(t *testing.T) {
 	} {
 		t.Run(strings.Join(args, "-"), func(t *testing.T) {
 			factoryCalled := false
-			cmd := buildGCStateCommand(
-				func(*cobra.Command) (gcStateReader, error) {
-					factoryCalled = true
-					return nil, errors.New("factory must not run")
-				},
-			)
-			cmd.SetOut(io.Discard)
-			cmd.SetErr(io.Discard)
-			cmd.SetArgs(args)
-			err := cmd.Execute()
+			err := runGCState(io.Discard, func(*cobra.Command) (gcStateReader, error) {
+				factoryCalled = true
+				return nil, errors.New("factory must not run")
+			}, args...)
 			if len(args) == 0 {
 				require.NoError(t, err)
 			} else {
@@ -772,7 +748,7 @@ func TestGCStateCommandErrors(t *testing.T) {
 					err: status.Error(codes.DeadlineExceeded, "deadline exceeded"),
 				}, nil
 			},
-			wantMessage: "gc-state keyspace timed out after 45s; retry with a longer --timeout",
+			wantMessage: "gc state keyspace timed out after 45s; retry with a longer --timeout",
 		},
 		{
 			name: "single-wrapped-unimplemented",
@@ -783,7 +759,7 @@ func TestGCStateCommandErrors(t *testing.T) {
 						status.Error(codes.Unimplemented, "method unavailable")),
 				}, nil
 			},
-			wantMessage: "gc-state requires a PD server that supports GetGCState",
+			wantMessage: "gc state requires a PD server that supports GetGCState",
 		},
 		{
 			name: "single-missing-barriers",
@@ -821,7 +797,7 @@ func TestGCStateCommandErrors(t *testing.T) {
 					err: status.Error(codes.DeadlineExceeded, "deadline exceeded"),
 				}, nil
 			},
-			wantMessage: "gc-state all timed out after 2m0s; retry with a longer --timeout",
+			wantMessage: "gc state all timed out after 2m0s; retry with a longer --timeout",
 		},
 		{
 			name: "all-wrapped-unimplemented",
@@ -832,7 +808,7 @@ func TestGCStateCommandErrors(t *testing.T) {
 						status.Error(codes.Unimplemented, "method unavailable")),
 				}, nil
 			},
-			wantMessage: "gc-state all requires a PD server that supports " +
+			wantMessage: "gc state all requires a PD server that supports " +
 				"GetAllKeyspacesGCStates",
 		},
 		{
@@ -849,20 +825,16 @@ func TestGCStateCommandErrors(t *testing.T) {
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			cmd := buildGCStateCommand(testCase.factory)
-			cmd.SetOut(io.Discard)
-			cmd.SetErr(io.Discard)
-			cmd.SetArgs(testCase.args)
-			err := cmd.Execute()
+			err := runGCState(io.Discard, testCase.factory, testCase.args...)
 			require.ErrorContains(t, err, testCase.wantMessage)
 		})
 	}
 }
 
 func TestGCStateCommandHelpContract(t *testing.T) {
-	cmd := buildGCStateCommand(func(*cobra.Command) (gcStateReader, error) {
-		return nil, errors.New("help must not create a reader")
-	})
+	gcCmd := NewGCCommand()
+	cmd, _, err := gcCmd.Find([]string{"state"})
+	require.NoError(t, err)
 	require.Equal(t, "show keyspace and cluster-wide GC state", cmd.Short)
 	require.Equal(t, "Show effective per-keyspace GC safe points and local and global barriers. Expired barriers awaiting lazy deletion are hidden by default; use --include-expired to include zero-TTL barriers returned by PD. Use keyspace for one effective GC scope or all for every effective GC scope.", cmd.Long)
 	includeExpired := cmd.PersistentFlags().Lookup("include-expired")
@@ -873,10 +845,10 @@ func TestGCStateCommandHelpContract(t *testing.T) {
 	require.NotNil(t, excludeGlobalBarriers)
 	require.Equal(t, "false", excludeGlobalBarriers.DefValue)
 	require.Equal(t, "exclude global GC barriers from the PD request and JSON output", excludeGlobalBarriers.Usage)
-	timeout := cmd.PersistentFlags().Lookup("timeout")
+	timeout := cmd.InheritedFlags().Lookup("timeout")
 	require.NotNil(t, timeout)
 	require.Equal(t, "30s", timeout.DefValue)
-	require.Equal(t, "timeout for GC state RPCs", timeout.Usage)
+	require.Equal(t, "timeout for each GC RPC", timeout.Usage)
 
 	commands := cmd.Commands()
 	require.Len(t, commands, 2)
@@ -889,15 +861,15 @@ func TestGCStateCommandHelpContract(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "keyspace <keyspace-id>", keyspace.Use)
 	require.Equal(t, "show one keyspace's effective GC state", keyspace.Short)
-	require.Equal(t, "Show one keyspace's effective GC safe points and local and global barriers. Use --exclude-global-barriers to omit cluster-wide barriers. Use gc-state all to inspect every effective GC scope. The decimal NullKeyspace ID is 4294967295.", keyspace.Long)
-	require.Equal(t, "  pd-ctl gc-state keyspace 42\n  pd-ctl gc-state keyspace 4294967295", keyspace.Example)
+	require.Equal(t, "Show one keyspace's effective GC safe points and local and global barriers. Use --exclude-global-barriers to omit cluster-wide barriers. Use gc state all to inspect every effective GC scope. The decimal NullKeyspace ID is 4294967295.", keyspace.Long)
+	require.Equal(t, "  pd-ctl gc state keyspace 42\n  pd-ctl gc state keyspace 4294967295", keyspace.Example)
 
 	all, _, err := cmd.Find([]string{"all"})
 	require.NoError(t, err)
 	require.Equal(t, "all", all.Use)
 	require.Equal(t, "show effective GC scopes and cluster-wide GC state", all.Short)
 	require.Equal(t, "Show all effective GC scopes and local barriers, with global barriers once at the top level. Use --exclude-global-barriers to omit cluster-wide barriers.", all.Long)
-	require.Equal(t, "  pd-ctl gc-state all\n  pd-ctl gc-state all --timeout 2m", all.Example)
+	require.Equal(t, "  pd-ctl gc state all\n  pd-ctl gc state all --timeout 2m", all.Example)
 }
 
 type failingWriter struct{}
@@ -910,14 +882,9 @@ func TestGCStateCommandReturnsOutputError(t *testing.T) {
 	state := gc.NewGCStateWithGCBarriers(42, 100, 90, nil).
 		WithGlobalGCBarriers(nil)
 	reader := &fakeGCStateReader{state: state}
-	cmd := buildGCStateCommand(func(*cobra.Command) (gcStateReader, error) {
+	err := runGCState(failingWriter{}, func(*cobra.Command) (gcStateReader, error) {
 		return reader, nil
-	})
-	cmd.SetOut(failingWriter{})
-	cmd.SetErr(io.Discard)
-	cmd.SetArgs([]string{"keyspace", "42"})
-
-	err := cmd.Execute()
-	require.ErrorContains(t, err, "failed to write GC state JSON")
+	}, "keyspace", "42")
+	require.ErrorContains(t, err, "failed to write JSON output")
 	require.True(t, reader.closed)
 }

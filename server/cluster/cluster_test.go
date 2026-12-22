@@ -45,6 +45,8 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/id"
+	"github.com/tikv/pd/pkg/keyspace"
+	keyspaceconstant "github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mock/mockhbstream"
 	"github.com/tikv/pd/pkg/mock/mockid"
 	"github.com/tikv/pd/pkg/progress"
@@ -317,6 +319,78 @@ func TestSetOfflineStore(t *testing.T) {
 	re.NoError(err)
 	cluster.checkStores()
 	re.Nil(cluster.GetStore(1))
+}
+
+func TestRemovingStoreWithZeroRegionSize(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		source      core.RegionSource
+		leaderStore uint64
+		role        metapb.PeerRole
+	}{
+		{name: "storage", source: core.Storage},
+		{name: "synced leader", source: core.Sync, leaderStore: 1},
+		{name: "synced follower", source: core.Sync, leaderStore: 2},
+		{name: "synced learner", source: core.Sync, leaderStore: 2, role: metapb.PeerRole_Learner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			_, opt, err := newTestScheduleConfig()
+			re.NoError(err)
+			cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+			cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+			for _, store := range newTestStores(4, "5.0.0") {
+				re.NoError(cluster.PutMetaStore(store.GetMeta()))
+			}
+			meta := &metapb.Region{
+				Id:          1,
+				RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1},
+				Peers: []*metapb.Peer{
+					{Id: 1, StoreId: 1, Role: tc.role},
+					{Id: 2, StoreId: 2},
+					{Id: 3, StoreId: 3},
+				},
+			}
+			if tc.source == core.Storage {
+				re.NoError(cluster.storage.SaveRegion(meta))
+				re.NoError(cluster.storage.LoadRegions(ctx, cluster.CheckAndPutRegion))
+			} else {
+				cluster.PutRegion(core.NewRegionInfo(meta, meta.Peers[tc.leaderStore-1], core.SetSource(tc.source)))
+			}
+			re.NoError(cluster.RemoveStore(1, false))
+
+			// The Region index is populated before the asynchronous store statistics refresh.
+			re.Equal(1, cluster.GetStoreRegionCount(1))
+			re.Zero(cluster.GetStore(1).GetRegionCount())
+			cluster.checkStores()
+			re.True(cluster.GetStore(1).IsRemoving())
+
+			cluster.UpdateAllStoreStatus()
+			re.Equal(1, cluster.GetStore(1).GetRegionCount())
+			re.Zero(cluster.GetStore(1).GetRegionSize())
+			cluster.checkStores()
+			re.True(cluster.GetStore(1).IsRemoving())
+
+			// Preparation can finish while synced Regions still have no size statistics.
+			cluster.SetPrepared()
+			cluster.checkStores()
+			re.True(cluster.GetStore(1).IsRemoving())
+
+			region := cluster.GetRegion(1).Clone(core.WithRemoveStorePeer(1), core.WithLeader(meta.Peers[1]), core.WithIncConfVer())
+			cluster.PutRegion(region)
+			re.Zero(cluster.GetStoreRegionCount(1))
+			re.Equal(1, cluster.GetStore(1).GetRegionCount())
+			cluster.checkStores()
+			re.True(cluster.GetStore(1).IsRemoving())
+
+			cluster.UpdateAllStoreStatus()
+			cluster.checkStores()
+			re.True(cluster.GetStore(1).IsRemoved())
+			re.Zero(cluster.GetStore(1).GetRegionCount())
+			re.Zero(cluster.GetStore(1).GetRegionSize())
+		})
+	}
 }
 
 func TestSetOfflineWithReplica(t *testing.T) {
@@ -777,6 +851,22 @@ func TestRemovingProcess(t *testing.T) {
 	re.Equal(50.0, p.CurrentSpeed)
 	// left second = 15 * 100 / 50 = 60s
 	re.Equal(30.0, p.LeftSecond)
+
+	// The Region index can become empty before cached store statistics are refreshed.
+	for _, region := range regionInStore1[5:] {
+		cluster.RemoveRegionIfExist(region.GetID())
+	}
+	re.Zero(cluster.GetStoreRegionCount(storeID))
+	re.Positive(cluster.GetStore(storeID).GetRegionCount())
+	re.Positive(cluster.GetStore(storeID).GetRegionSize())
+	cluster.checkStores()
+	re.True(cluster.GetStore(storeID).IsRemoving())
+
+	cluster.UpdateAllStoreStatus()
+	cluster.checkStores()
+	re.True(cluster.GetStore(storeID).IsRemoved())
+	re.Zero(cluster.GetStore(storeID).GetRegionCount())
+	re.Zero(cluster.GetStore(storeID).GetRegionSize())
 }
 
 func TestDeleteStoreUpdatesClusterVersion(t *testing.T) {
@@ -4328,7 +4418,7 @@ func TestDownStoreLimit(t *testing.T) {
 			Peer:        region.GetStorePeer(1),
 			DownSeconds: 24 * 60 * 60,
 		},
-	}), core.SetApproximateSize(1))
+	}), core.SetApproximateSize(1), core.SetApproximateKeys(0))
 	err = tc.putRegion(region)
 	re.NoError(err)
 	for i := uint64(1); i < 20; i++ {
@@ -4752,6 +4842,45 @@ func TestStopDoesNotHoldClusterLockWhileWaitingSchedulingJobs(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("raft cluster stop blocked on scheduling jobs while holding cluster lock")
 	}
+}
+
+func TestBoundaryLookupDuringSchedulingControllerReinit(t *testing.T) {
+	re := require.New(t)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	allocator := mockid.NewIDAllocator()
+	cluster := newTestRaftCluster(t.Context(), allocator, opt, storage.NewStorageWithMemoryBackend())
+
+	// The old session has no watcher. Keep lookups running while the next
+	// session replaces the controller to catch unsynchronized controller reads.
+	started := make(chan struct{})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		const id = keyspaceconstant.StartKeyspaceID
+		ids := &keyspace.IDRange{Start: id, End: id}
+		lookup := func() {
+			_, _, ready := cluster.GetKeyspaceBoundaryIDs(nil, ids, 1, true)
+			assert.False(t, ready)
+		}
+		lookup()
+		close(started)
+		for {
+			lookup()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	})
+	<-started
+	cluster.Lock()
+	err = cluster.InitCluster(allocator, opt, nil, nil)
+	cluster.Unlock()
+	close(stop)
+	wg.Wait()
+	re.NoError(err)
 }
 
 func BenchmarkHandleStatsAsync(b *testing.B) {

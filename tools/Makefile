@@ -44,9 +44,12 @@ gotest: failpoint-enable
 	GOTOOLCHAIN=$(GO_EFFECTIVE_TOOLCHAIN) go test $(GOTEST_ARGS) || { $(MAKE) failpoint-disable && exit 1; }
 	$(MAKE) failpoint-disable
 
+# Native JSON is opt-in; ordinary local/CI commands keep their existing behavior.
+CI_NATIVE_TEST_RUNNER = $(if $(PD_NATIVE_JSON_DIR),python3 ../scripts/native-go-test.py tools --)
+
 ci-test-job:
 	if [ -f covprofile ]; then rm covprofile; fi
-	CGO_ENABLED=1 GOTOOLCHAIN=$(GO_EFFECTIVE_TOOLCHAIN) go test ./... -tags deadlock -race -cover -covermode=atomic -coverprofile=covprofile -coverpkg=../...
+	CGO_ENABLED=1 GOTOOLCHAIN=$(GO_EFFECTIVE_TOOLCHAIN) $(CI_NATIVE_TEST_RUNNER) go test ./... -tags deadlock -race -cover -covermode=atomic -coverprofile=covprofile -coverpkg=../...
 
 failpoint-enable:
 	cd $(ROOT_PATH) && $(MAKE) failpoint-enable

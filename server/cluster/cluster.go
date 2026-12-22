@@ -179,6 +179,9 @@ type RaftCluster struct {
 	minResolvedTS            atomic.Value // Store as uint64
 	externalTS               atomic.Value // Store as uint64
 
+	// Boundary lookups must bypass both the cluster and scheduling controller locks during shutdown.
+	boundaryWatcher atomic.Pointer[embeddedBoundaryWatcher]
+
 	// Keep the previous store limit settings when removing a store.
 	prevStoreLimit sync.Map // map[uint64]map[storelimit.Type]float64
 
@@ -285,6 +288,15 @@ func (c *RaftCluster) GetSchedulerConfig() sc.SchedulerConfigProvider {
 // GetSharedConfig returns the shared config.
 func (c *RaftCluster) GetSharedConfig() sc.SharedConfigProvider {
 	return c.GetOpts()
+}
+
+// GetKeyspaceBoundaryIDs looks up watched keyspace boundaries for embedded scheduling.
+func (c *RaftCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
+	if watch := c.boundaryWatcher.Load(); watch != nil {
+		return watch.watcher.Lookup(raw, txn, limit, watch.options.GetKeyType(), includeUnknown)
+	}
+	// A merge request can reach PD before its watcher starts or after it stops.
+	return nil, nil, false
 }
 
 // LoadClusterStatus loads the cluster status.
@@ -2037,8 +2049,10 @@ func (c *RaftCluster) checkStore(storeID uint64, regionSizes regionSizeCache) (i
 		}
 	case metapb.NodeState_Serving:
 	case metapb.NodeState_Removing:
-		// If the store is empty, it can be buried.
-		needBury := regionSize == 0
+		// Region sizes may be zero after loading from storage or syncing from another PD.
+		// Only bury the store after all its Region peers have been removed.
+		// Wait for cached statistics to catch up so Tombstone stores report no Regions.
+		needBury := store.GetRegionCount() == 0 && regionSize == 0 && c.GetStoreRegionCount(storeID) == 0
 		failpoint.Inject("doNotBuryStore", func(_ failpoint.Value) {
 			needBury = false
 		})
@@ -2662,12 +2676,6 @@ func (c *RaftCluster) refreshStoreRateLimit(storeID uint64, limitType storelimit
 	}
 	// Schedule config stores the unit in rate-per-minute, but limiter uses rate-per-second.
 	const storeBalanceBaseTime = float64(60)
-<<<<<<< HEAD
-	ratePerSec := c.opt.GetStoreLimitByType(storeID, limitType) / storeBalanceBaseTime
-	if limit.Rate(limitType) != ratePerSec {
-		c.ResetStoreLimit(storeID, limitType, ratePerSec)
-	}
-=======
 	// Peek, not Get: this runs for every currently-known store (SetAllStoresLimit
 	// loops all of them), including one whose config entry RemoveStoreLimit just
 	// deleted but that hasn't been finally removed from StoresInfo yet (tombstone
@@ -2678,7 +2686,6 @@ func (c *RaftCluster) refreshStoreRateLimit(storeID uint64, limitType storelimit
 		failpoint.InjectCall("storeLimitRateRead", storeID, limitType, ratePerSec)
 		return ratePerSec
 	})
->>>>>>> e6e8d9364c (schedule: keep store limiter rates in sync with configuration (#11463))
 }
 
 // GetClusterVersion returns the current cluster version.
