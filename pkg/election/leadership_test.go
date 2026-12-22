@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -28,6 +29,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
 
@@ -505,4 +507,130 @@ func TestCampaignTimes(t *testing.T) {
 		leadership.AddCampaignTimes()
 		re.Equal(1, leadership.GetCampaignTimesNum())
 	})
+}
+
+func TestWatchExitsAfterCompaction(t *testing.T) {
+	re := require.New(t)
+	servers, client1, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+
+	client2, err := etcdutil.CreateEtcdClient(nil, servers[0].Config().ListenClientUrls, etcdutil.TestEtcdClientPurpose, true)
+	re.NoError(err)
+	defer client2.Close()
+
+	leaderKey := "/test_watch_exits_after_compaction"
+	ls1 := NewLeadership(client1, leaderKey, "leader1", "pd1")
+	ls2 := NewLeadership(client2, leaderKey, "leader2", "pd2")
+
+	re.NoError(ls1.Campaign(defaultLeaseTimeout, "pd1"))
+	resp1, err := client2.Get(context.Background(), leaderKey)
+	re.NoError(err)
+	re.Len(resp1.Kvs, 1)
+	modRev1 := resp1.Kvs[0].ModRevision
+
+	re.NoError(ls1.DeleteLeaderKeyByRevision(modRev1))
+	ls3 := NewLeadership(client1, leaderKey, "leader3", "pd3")
+	re.NoError(ls3.Campaign(defaultLeaseTimeout, "pd3"))
+	keepCtx, keepCancel := context.WithCancel(context.Background())
+	defer keepCancel()
+	ls3.Keep(keepCtx)
+	defer ls3.Reset()
+
+	resp3, err := client2.Get(context.Background(), leaderKey)
+	re.NoError(err)
+	_, err = client1.Compact(context.Background(), resp3.Header.Revision, clientv3.WithCompactPhysical())
+	re.NoError(err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		ls2.Watch(ctx, modRev1)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-done
+		re.Fail("Watch did not exit after CompactRevision")
+	}
+}
+
+func TestWatchExitsWhenChannelClosed(t *testing.T) {
+	re := require.New(t)
+	servers, client1, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+
+	var delayNextHealthCheck atomic.Bool
+	inHealthCheck := make(chan struct{}, 1)
+	releaseHealthCheck := make(chan struct{})
+
+	endpoints := make([]string, 0, len(servers[0].Config().ListenClientUrls))
+	for _, u := range servers[0].Config().ListenClientUrls {
+		endpoints = append(endpoints, u.String())
+	}
+	client2, err := clientv3.New(clientv3.Config{
+		Endpoints:   endpoints,
+		DialTimeout: 5 * time.Second,
+		DialOptions: []grpc.DialOption{
+			grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if strings.HasSuffix(method, "/Range") && delayNextHealthCheck.CompareAndSwap(true, false) {
+					select {
+					case inHealthCheck <- struct{}{}:
+					default:
+					}
+					<-releaseHealthCheck
+					return nil
+				}
+				return invoker(ctx, method, req, reply, cc, opts...)
+			}),
+		},
+	})
+	re.NoError(err)
+
+	leaderKey := "/test_watch_exits_when_channel_closed"
+	ls1 := NewLeadership(client1, leaderKey, "leader1", "pd1")
+	ls2 := NewLeadership(client2, leaderKey, "leader2", "pd2")
+
+	re.NoError(ls1.Campaign(defaultLeaseTimeout, "pd1"))
+	resp1, err := client1.Get(context.Background(), leaderKey)
+	re.NoError(err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		ls2.Watch(ctx, resp1.Header.Revision)
+		close(done)
+	}()
+
+	// Let Watch establish the initial watch channel before arming the health-check delay.
+	time.Sleep(200 * time.Millisecond)
+	delayNextHealthCheck.Store(true)
+
+	select {
+	case <-inHealthCheck:
+	case <-time.After(5 * time.Second):
+		re.Fail("Watch did not enter ticker health check")
+	}
+
+	// Fill etcd clientv3 ws.outc buffer (cap 1) while Watch is blocked in IsHealthy,
+	// then close client2 and wait past closeSendErrTimeout (250ms) so clientv3 drops
+	// the Canceled response and closes watchChan directly.
+	_, err = client1.Put(context.Background(), leaderKey, "pd1-refresh")
+	re.NoError(err)
+	time.Sleep(100 * time.Millisecond)
+	re.NoError(client2.Close())
+	time.Sleep(400 * time.Millisecond)
+	close(releaseHealthCheck)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-done
+		re.Fail("Watch did not exit after watchChan was closed")
+	}
 }

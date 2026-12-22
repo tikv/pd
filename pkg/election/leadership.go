@@ -447,7 +447,12 @@ func (ls *Leadership) Watch(serverCtx context.Context, revision int64) {
 					zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
 				continue
 			}
-		case wresp := <-watchChan:
+		case wresp, ok := <-watchChan:
+			if !ok {
+				log.Warn("watch channel is closed, exit leader watch loop",
+					zap.Int64("revision", revision), zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
+				return
+			}
 			failpoint.Inject("watchChanBlock", func() {
 				// watchChanBlock is used to simulate the case that the watchChan is blocked for a long time.
 				// So we discard these responses when the failpoint is injected.
@@ -455,18 +460,21 @@ func (ls *Leadership) Watch(serverCtx context.Context, revision int64) {
 			})
 			lastReceivedResponseTime = time.Now()
 			if wresp.CompactRevision != 0 {
-				log.Warn("required revision has been compacted, use the compact revision",
+				log.Warn("required revision has been compacted, exit leader watch loop",
 					zap.Int64("required-revision", revision), zap.Int64("compact-revision", wresp.CompactRevision),
 					zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
-				revision = wresp.CompactRevision
-				continue
+				return
 			} else if err := wresp.Err(); err != nil { // wresp.Err() contains CompactRevision not equal to 0
 				log.Error("leadership watcher is canceled with", errs.ZapError(errs.ErrEtcdWatcherCancel, err),
 					zap.Int64("revision", revision), zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
 				return
-			} else if wresp.IsProgressNotify() {
-				log.Debug("watcher receives progress notify in watch loop",
-					zap.Int64("revision", revision), zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
+			}
+			if len(wresp.Events) == 0 {
+				revision = max(revision, wresp.Header.Revision+1)
+				if wresp.IsProgressNotify() {
+					log.Debug("watcher receives progress notify in watch loop",
+						zap.Int64("revision", revision), zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
+				}
 				goto watchChanLoop
 			}
 
@@ -477,7 +485,8 @@ func (ls *Leadership) Watch(serverCtx context.Context, revision int64) {
 					return
 				}
 			}
-			revision = wresp.Header.Revision + 1
+			lastEvent := wresp.Events[len(wresp.Events)-1]
+			revision = max(revision, lastEvent.Kv.ModRevision+1)
 		}
 		goto watchChanLoop // Use goto to avoid creating a new watchChan
 	}

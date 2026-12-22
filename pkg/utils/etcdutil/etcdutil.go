@@ -291,18 +291,25 @@ func get(c *clientv3.Client, key string, opts ...clientv3.OpOption) (*clientv3.G
 
 // GetProtoMsgWithModRev returns boolean to indicate whether the key exists or not.
 func GetProtoMsgWithModRev(c *clientv3.Client, key string, msg proto.Message, opts ...clientv3.OpOption) (bool, int64, error) {
+	ok, modRev, _, err := GetProtoMsgWithRevs(c, key, msg, opts...)
+	return ok, modRev, err
+}
+
+// GetProtoMsgWithRevs returns whether the key exists along with its ModRevision
+// and the etcd response Header.Revision at which the read was served.
+func GetProtoMsgWithRevs(c *clientv3.Client, key string, msg proto.Message, opts ...clientv3.OpOption) (bool, int64, int64, error) {
 	resp, err := get(c, key, opts...)
 	if err != nil {
-		return false, 0, err
+		return false, 0, 0, err
 	}
 	if resp == nil {
-		return false, 0, nil
+		return false, 0, 0, nil
 	}
 	value := resp.Kvs[0].Value
 	if err = proto.Unmarshal(value, msg); err != nil {
-		return false, 0, errs.ErrProtoUnmarshal.Wrap(err).GenWithStackByCause()
+		return false, 0, 0, errs.ErrProtoUnmarshal.Wrap(err).GenWithStackByCause()
 	}
-	return true, resp.Kvs[0].ModRevision, nil
+	return true, resp.Kvs[0].ModRevision, resp.Header.Revision, nil
 }
 
 // EtcdKVPutWithTTL put (key, value) into etcd with a ttl of ttlSeconds

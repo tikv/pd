@@ -205,23 +205,23 @@ func (p *Participant) CampaignWithCmps(_ context.Context, leaseTimeout int64, cm
 }
 
 // getPersistentPrimary gets the corresponding primary from etcd by given electionPath (as the key).
-func (p *Participant) getPersistentPrimary() (participant, int64, error) {
+func (p *Participant) getPersistentPrimary() (participant, int64, int64, error) {
 	primary := NewParticipantByService(p.ServiceName)
-	ok, rev, err := etcdutil.GetProtoMsgWithModRev(p.client, p.GetElectionPath(), primary)
+	ok, modRev, headerRev, err := etcdutil.GetProtoMsgWithRevs(p.client, p.GetElectionPath(), primary)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	if !ok {
-		return nil, 0, nil
+		return nil, 0, 0, nil
 	}
 
-	return primary, rev, nil
+	return primary, modRev, headerRev, nil
 }
 
 // CheckPrimary checks if someone else is taking the leadership. If yes, returns the primary;
 // otherwise returns a bool which indicates if it is needed to check later.
 func (p *Participant) CheckPrimary() (*Primary, bool) {
-	primary, revision, err := p.getPersistentPrimary()
+	primary, modRev, headerRev, err := p.getPersistentPrimary()
 	if err != nil {
 		log.Error("getting the primary meets error", errs.ZapError(err))
 		time.Sleep(200 * time.Millisecond)
@@ -237,7 +237,7 @@ func (p *Participant) CheckPrimary() (*Primary, bool) {
 		// in previous Campaign. We should delete the leadership and campaign again.
 		log.Warn("the primary has not changed, delete and campaign again", zap.Stringer("old-primary", primary))
 		// Delete the primary itself and let others start a new election again.
-		if err = p.leadership.DeleteLeaderKeyByRevision(revision); err != nil {
+		if err = p.leadership.DeleteLeaderKeyByRevision(modRev); err != nil {
 			log.Error("deleting the primary key meets error", errs.ZapError(err))
 			time.Sleep(200 * time.Millisecond)
 			return nil, true
@@ -246,10 +246,12 @@ func (p *Participant) CheckPrimary() (*Primary, bool) {
 		return nil, false
 	}
 
+	// Watch starting after the linearizable read Header.Revision so an already-compacted
+	// ModRevision does not immediately fail with CompactRevision.
 	return &Primary{
 		wrapper:     p,
 		participant: primary,
-		revision:    revision,
+		revision:    headerRev + 1,
 	}, false
 }
 
