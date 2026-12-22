@@ -74,6 +74,58 @@ func TestNeedMerge(t *testing.T) {
 	}
 }
 
+<<<<<<< HEAD
+=======
+func TestIsEmptyRegion(t *testing.T) {
+	tests := []struct {
+		size  int64
+		keys  int64
+		empty bool
+	}{
+		{size: 1, keys: 0, empty: true},
+		{size: 1, keys: 1, empty: false},
+		{size: 1, keys: 2, empty: false},
+		{size: 2, keys: 1, empty: false},
+		{size: 2, keys: 0, empty: false},
+		{size: 0, keys: 0, empty: true},
+	}
+	for _, tt := range tests {
+		require.Equal(t, tt.empty, IsEmptyRegion(tt.size, tt.keys))
+	}
+}
+
+func TestRegionFromHeartbeatIAKVSize(t *testing.T) {
+	for _, size := range []uint64{0, 1, units.MiB - 1, units.MiB, 40 * units.MiB} {
+		for _, heartbeat := range []RegionHeartbeatRequest{
+			&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{}, ApproximateKvSize: 100 * units.MiB, ApproximateIaKvSize: size},
+			&schedulingpb.RegionHeartbeatRequest{Region: &metapb.Region{}, ApproximateIaKvSize: size},
+		} {
+			t.Run(fmt.Sprintf("%T/%d", heartbeat, size), func(t *testing.T) {
+				re := require.New(t)
+				region := RegionFromHeartbeat(heartbeat, 1)
+				re.Equal(int64(size/units.MiB), region.GetApproximateIAKvSize())
+				re.Equal(size > 0, region.HasIAData())
+				re.Equal(size > 0, region.Clone().HasIAData())
+				re.Equal(region.GetApproximateIAKvSize(), region.Clone().GetApproximateIAKvSize())
+				if _, ok := heartbeat.(*pdpb.RegionHeartbeatRequest); ok {
+					re.Equal(int64(100), region.GetApproximateKvSize())
+				}
+			})
+		}
+	}
+
+	// A sub-MiB IA change must replace the cached region even when both
+	// rounded sizes remain zero.
+	guide := GenerateRegionGuideFunc(false)
+	standard := RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 1}}, 1)
+	ia := RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 1}, ApproximateIaKvSize: 1}, 1)
+	for _, pair := range [][2]*RegionInfo{{standard, ia}, {ia, standard}} {
+		_, saveCache, _, _ := guide(&MetaProcessContext{}, pair[0], pair[1])
+		require.True(t, saveCache)
+	}
+}
+
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 func TestSortedEqual(t *testing.T) {
 	re := require.New(t)
 	testCases := []struct {
@@ -256,6 +308,44 @@ func TestInherit(t *testing.T) {
 		r.Inherit(origin, false)
 		re.Equal(testCase.expectKeys, r.approximateKeys)
 	}
+
+	t.Run("IAStatistics", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			originExists bool
+			originIA     uint64
+			size, ia     uint64
+			expectIA     uint64
+		}{
+			{"no-origin-uninitialized", false, 0, 0, 0, 0},
+			{"no-origin-initialized", false, 0, 10 * units.MiB, 1, 1},
+			{"uninitialized-non-IA", true, 0, 0, 0, 0},
+			{"uninitialized-sub-MiB-IA", true, 1, 0, 0, 1},
+			{"uninitialized-IA", true, units.MiB + 1, 0, 0, units.MiB + 1},
+			{"initialized-zero-IA", true, units.MiB + 1, 10 * units.MiB, 0, 0},
+			{"initialized-new-IA", true, units.MiB + 1, 10 * units.MiB, 7, 7},
+			{"empty-region", true, units.MiB + 1, 1, 0, 0},
+		} {
+			for _, heartbeat := range []RegionHeartbeatRequest{
+				&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 100}, ApproximateSize: tc.size, ApproximateIaKvSize: tc.ia},
+				&schedulingpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 100}, ApproximateSize: tc.size, ApproximateIaKvSize: tc.ia},
+			} {
+				t.Run(fmt.Sprintf("%s/%T", tc.name, heartbeat), func(t *testing.T) {
+					var origin *RegionInfo
+					if tc.originExists {
+						origin = RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+							Region: &metapb.Region{Id: 100}, ApproximateSize: 10 * units.MiB, ApproximateIaKvSize: tc.originIA,
+						}, 1)
+					}
+					region := RegionFromHeartbeat(heartbeat, 1)
+					region.Inherit(origin, false)
+					require.Equal(t, tc.expectIA, region.approximateIAKvSize)
+					require.Equal(t, tc.expectIA > 0, region.HasIAData())
+					require.Equal(t, int64(tc.expectIA/units.MiB), region.GetApproximateIAKvSize())
+				})
+			}
+		}
+	})
 
 	// bucket
 	data := []struct {

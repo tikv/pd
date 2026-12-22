@@ -17,6 +17,12 @@ package operator
 import (
 	"context"
 	"encoding/hex"
+<<<<<<< HEAD
+=======
+	"fmt"
+	"math"
+	"slices"
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 	"testing"
 	"time"
 
@@ -27,6 +33,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
@@ -1293,6 +1300,88 @@ func TestCreateLeaveJointStateOperatorWithoutFitRules(t *testing.T) {
 	re.Len(step1.DemoteVoters, 1)
 	re.Equal(uint64(4), step1.PromoteLearners[0].ToStore)
 	re.Equal(uint64(3), step1.DemoteVoters[0].ToStore)
+}
+
+func (suite *createOperatorTestSuite) TestCreateMergeRegionIAData() {
+	peer := &metapb.Peer{Id: 1, StoreId: 1}
+	encode := func(prefix, key []byte) []byte {
+		return codec.EncodeBytes(slices.Concat(prefix, key))
+	}
+	for _, layout := range []struct {
+		name   string
+		prefix []byte
+	}{
+		{"classic", nil},
+		{"keyspace-zero", codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, 0)},
+		{"keyspace", codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, 42)},
+	} {
+		row := func(tableID, handle int64) []byte {
+			return encode(layout.prefix, codec.GenerateRowKey(tableID, handle))
+		}
+		boundary := func(tableID int64) []byte {
+			return encode(layout.prefix, codec.GenerateTableKey(tableID))
+		}
+		for _, keys := range []struct {
+			name               string
+			start, middle, end []byte
+			allowIA            bool
+		}{
+			{"same-table", row(100, 1), row(100, 2), row(100, 3), true},
+			{"exclusive-table-end", row(100, 1), row(100, 2), boundary(101), true},
+			{"different-tables", row(100, 1), boundary(101), row(101, 1), false},
+			{"spans-tables", row(100, 1), row(100, 2), boundary(102), false},
+			{"unknown-table", encode(layout.prefix, []byte("a")), encode(layout.prefix, []byte("b")), encode(layout.prefix, []byte("c")), false},
+			{"table-zero", row(0, 1), row(0, 2), row(0, 3), false},
+			{"unbounded-end", row(100, 1), row(100, 2), nil, false},
+			{"largest-table", row(math.MaxInt64, 1), row(math.MaxInt64, 2), encode(layout.prefix, []byte("u")), true},
+			{"largest-table-spans-past-end", row(math.MaxInt64, 1), row(math.MaxInt64, 2), encode(layout.prefix, []byte{'u', 0}), false},
+			{"different-keyspaces", row(100, 1), encode(codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, 43), codec.GenerateTableKey(100)),
+				encode(codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, 43), codec.GenerateRowKey(100, 1)), false},
+		} {
+			for _, tc := range []struct {
+				sourceIA uint64
+				targetIA uint64
+				allowed  bool
+			}{
+				{0, 0, true},
+				{0, 1, false},
+				{1, 0, false},
+				{1, 1, true},
+				{1, 1024 * 1024, true},
+			} {
+				suite.Run(fmt.Sprintf("%s/%s/%d/%d", layout.name, keys.name, tc.sourceIA, tc.targetIA), func() {
+					re := suite.Require()
+					source := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+						Region: &metapb.Region{Id: 1, StartKey: keys.start, EndKey: keys.middle, Peers: []*metapb.Peer{peer}}, Leader: peer,
+						ApproximateSize:     10 * 1024 * 1024,
+						ApproximateIaKvSize: tc.sourceIA,
+					}, 1)
+					target := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+						Region: &metapb.Region{Id: 2, StartKey: keys.middle, EndKey: keys.end, Peers: []*metapb.Peer{peer}}, Leader: peer,
+						ApproximateSize:     10 * 1024 * 1024,
+						ApproximateIaKvSize: tc.targetIA,
+					}, 1)
+					// A new leader may report uninitialized statistics in its first heartbeat.
+					inheritedSource := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: source.GetMeta(), Leader: peer}, 1)
+					inheritedTarget := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: target.GetMeta(), Leader: peer}, 1)
+					inheritedSource.Inherit(source, false)
+					inheritedTarget.Inherit(target, false)
+					for _, regions := range [][2]*core.RegionInfo{{source, target}, {inheritedSource, target}, {source, inheritedTarget}, {inheritedSource, inheritedTarget}} {
+						for _, kind := range []OpKind{OpMerge, OpAffinity, OpAdmin} {
+							ops, err := CreateMergeRegionOperator("merge-region", suite.cluster, regions[0], regions[1], kind)
+							if tc.allowed && (tc.sourceIA == 0 || keys.allowIA) {
+								re.NoError(err)
+								re.Len(ops, 2)
+							} else {
+								re.Error(err)
+								re.Empty(ops)
+							}
+						}
+					}
+				})
+			}
+		}
+	}
 }
 
 func (suite *createOperatorTestSuite) TestCreateNonWitnessPeerOperator() {

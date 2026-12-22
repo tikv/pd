@@ -82,8 +82,14 @@ type RegionInfo struct {
 	readBytes                 uint64
 	readKeys                  uint64
 	approximateSize           int64
+<<<<<<< HEAD
 	approximateKvSize         int64 // Unit: MiB
 	approximateColumnarKvSize int64 // Unit: MiB
+=======
+	approximateKvSize         int64  // Unit: MiB
+	approximateIAKvSize       uint64 // Unit: bytes
+	approximateColumnarKvSize int64  // Unit: MiB
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 	approximateKeys           int64
 	interval                  *pdpb.TimeInterval
 	replicationStatus         *replication_modepb.RegionReplicationStatus
@@ -223,6 +229,7 @@ type RegionHeartbeatRequest interface {
 	GetQueryStats() *pdpb.QueryStats
 	GetApproximateSize() uint64
 	GetApproximateKeys() uint64
+	GetApproximateIaKvSize() uint64
 	GetBucketMeta() *metapb.BucketMeta
 }
 
@@ -237,22 +244,23 @@ func RegionFromHeartbeat(heartbeat RegionHeartbeatRequest, flowRoundDivisor uint
 	}
 
 	region := &RegionInfo{
-		term:             heartbeat.GetTerm(),
-		meta:             heartbeat.GetRegion(),
-		leader:           heartbeat.GetLeader(),
-		downPeers:        heartbeat.GetDownPeers(),
-		pendingPeers:     heartbeat.GetPendingPeers(),
-		writtenBytes:     heartbeat.GetBytesWritten(),
-		writtenKeys:      heartbeat.GetKeysWritten(),
-		readBytes:        heartbeat.GetBytesRead(),
-		readKeys:         heartbeat.GetKeysRead(),
-		approximateSize:  int64(regionSize),
-		approximateKeys:  int64(heartbeat.GetApproximateKeys()),
-		interval:         heartbeat.GetInterval(),
-		queryStats:       heartbeat.GetQueryStats(),
-		source:           Heartbeat,
-		flowRoundDivisor: flowRoundDivisor,
-		bucketMeta:       heartbeat.GetBucketMeta(),
+		term:                heartbeat.GetTerm(),
+		meta:                heartbeat.GetRegion(),
+		leader:              heartbeat.GetLeader(),
+		downPeers:           heartbeat.GetDownPeers(),
+		pendingPeers:        heartbeat.GetPendingPeers(),
+		writtenBytes:        heartbeat.GetBytesWritten(),
+		writtenKeys:         heartbeat.GetKeysWritten(),
+		readBytes:           heartbeat.GetBytesRead(),
+		readKeys:            heartbeat.GetKeysRead(),
+		approximateSize:     int64(regionSize),
+		approximateIAKvSize: heartbeat.GetApproximateIaKvSize(),
+		approximateKeys:     int64(heartbeat.GetApproximateKeys()),
+		interval:            heartbeat.GetInterval(),
+		queryStats:          heartbeat.GetQueryStats(),
+		source:              Heartbeat,
+		flowRoundDivisor:    flowRoundDivisor,
+		bucketMeta:          heartbeat.GetBucketMeta(),
 	}
 
 	// scheduling service doesn't need the following fields.
@@ -300,6 +308,7 @@ func (r *RegionInfo) Inherit(origin *RegionInfo, bucketEnable bool) {
 		if origin != nil {
 			r.approximateSize = origin.approximateSize
 			r.approximateKeys = origin.approximateKeys
+			r.approximateIAKvSize = origin.approximateIAKvSize
 		} else {
 			r.approximateSize = EmptyRegionApproximateSize
 		}
@@ -717,6 +726,20 @@ func (r *RegionInfo) GetApproximateKvSize() int64 {
 	return r.approximateKvSize
 }
 
+<<<<<<< HEAD
+=======
+// GetApproximateIAKvSize returns the approximate IA row-based logical KV size in MiB.
+func (r *RegionInfo) GetApproximateIAKvSize() int64 {
+	return int64(r.approximateIAKvSize / units.MiB)
+}
+
+// HasIAData reports whether the region has a positive IA byte count, including
+// sizes below one MiB that GetApproximateIAKvSize rounds down to zero.
+func (r *RegionInfo) HasIAData() bool {
+	return r.approximateIAKvSize > 0
+}
+
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 // GetApproximateColumnarKvSize returns the approximate columnar kv size of the region.
 func (r *RegionInfo) GetApproximateColumnarKvSize() int64 {
 	return r.approximateColumnarKvSize
@@ -986,7 +1009,15 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 				return
 			}
 			if region.GetApproximateSize() != origin.GetApproximateSize() ||
+<<<<<<< HEAD
 				region.GetApproximateKeys() != origin.GetApproximateKeys() {
+=======
+				region.GetApproximateKeys() != origin.GetApproximateKeys() ||
+				region.GetApproximateKvSize() != origin.GetApproximateKvSize() ||
+				region.GetApproximateIAKvSize() != origin.GetApproximateIAKvSize() ||
+				region.HasIAData() != origin.HasIAData() ||
+				region.GetApproximateColumnarKvSize() != origin.GetApproximateColumnarKvSize() {
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 				saveCache = true
 				return
 			}

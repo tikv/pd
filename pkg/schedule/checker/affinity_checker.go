@@ -388,6 +388,7 @@ func (c *AffinityChecker) checkAffinityMergeTarget(region, adjacent *core.Region
 // allowAffinityMerge checks if two regions can be merged according to merge rules.
 // This is based on checker.AllowMerge but adapted for affinity regions.
 func (c *AffinityChecker) allowAffinityMerge(region, adjacent *core.RegionInfo) bool {
+<<<<<<< HEAD
 	var start, end []byte
 	if bytes.Equal(region.GetEndKey(), adjacent.GetStartKey()) && len(region.GetEndKey()) != 0 {
 		start, end = region.GetStartKey(), adjacent.GetEndKey()
@@ -414,6 +415,14 @@ func (c *AffinityChecker) allowAffinityMerge(region, adjacent *core.RegionInfo) 
 	}
 
 	return true
+=======
+	if !operator.IsIAMergeCompatible(region, adjacent) {
+		return false
+	}
+
+	start, middle, end, ok := mergeKeyRange(region, adjacent)
+	return ok && allowMergeAcrossBoundaries(c.cluster, c.cluster.GetRegionLabeler(), start, middle, end)
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 }
 
 // Presence flags for tracking store locations
