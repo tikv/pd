@@ -188,8 +188,6 @@ func TestAddResourceGroup(t *testing.T) {
 	re.Equal(group.GetRUSettings().GetRU().GetSettings().GetBurstLimit(), addedGroup.RUSettings.RU.getBurstLimitSetting())
 }
 
-<<<<<<< HEAD
-=======
 func grantTestRU(group *ResourceGroup, amount float64) float64 {
 	return group.RequestRU(time.Now(), amount, 1000, 1, nil, nil).GetGrantedTokens().GetTokens()
 }
@@ -301,7 +299,6 @@ func TestResourceGroupRejectsUnsupportedModes(t *testing.T) {
 	}
 }
 
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
 func TestModifyResourceGroup(t *testing.T) {
 	re := require.New(t)
 

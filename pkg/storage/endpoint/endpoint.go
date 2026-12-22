@@ -90,8 +90,6 @@ func (se *StorageEndpoint) loadValueWithRevision(ctx context.Context, key string
 	return pairs[0].Value, pairs[0].ModRevision, nil
 }
 
-<<<<<<< HEAD
-=======
 // RunInTxnWithRevision returns the transaction revision without a follow-up read.
 func (se *StorageEndpoint) RunInTxnWithRevision(ctx context.Context, f func(kv.Txn) error) (int64, error) {
 	runner, ok := se.Base.(kv.RevisionTxnRunner)
@@ -101,25 +99,6 @@ func (se *StorageEndpoint) RunInTxnWithRevision(ctx context.Context, f func(kv.T
 	return runner.RunInTxnWithRevision(ctx, f)
 }
 
-// RunInTxnWithConditions runs f in a transaction with additional etcd
-// comparisons. Backends without conditional transaction support may still run
-// transactions that have no additional conditions.
-func (se *StorageEndpoint) RunInTxnWithConditions(
-	ctx context.Context,
-	conditions []clientv3.Cmp,
-	f func(txn kv.Txn) error,
-) error {
-	if len(conditions) == 0 {
-		return se.RunInTxn(ctx, f)
-	}
-	runner, ok := se.Base.(kv.ConditionalTxnRunner)
-	if !ok {
-		return errors.New("storage backend does not support conditional transactions")
-	}
-	return runner.RunInTxnWithConditions(ctx, conditions, f)
-}
-
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
 // loadJSON loads a specific key from the StorageEndpoint, and parses it as JSON into type T.
 func loadJSON[T any](se *StorageEndpoint, key string) (T, error) {
 	value, err := se.Load(key)

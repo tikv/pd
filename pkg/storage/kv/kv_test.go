@@ -47,12 +47,7 @@ func TestEtcd(t *testing.T) {
 	testRange(re, kv)
 	testSaveMultiple(re, kv, 20)
 	testLoadConflict(re, kv)
-<<<<<<< HEAD
-=======
-	testRevisionLoadConflict(re, kv)
 	testCommitRevision(re, kv)
-	testRunInTxnWithConditions(re, kv)
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
 	testRawTxn(re, kv)
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -130,6 +130,9 @@ func validateResourceGroupProto(grouppb *rmpb.ResourceGroup) error {
 	if grouppb.GetPriority() > maxPriority {
 		return errs.ErrInvalidGroup.FastGenByArgs("the group priority")
 	}
+	if grouppb.GetMode() != rmpb.GroupMode_RUMode {
+		return errs.ErrInvalidGroup.FastGenByArgs("the group mode: only RU mode is supported")
+	}
 	return nil
 }
 
@@ -366,11 +369,6 @@ func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.Resour
 	if !krgm.writeRole.AllowsMetadataWrite() {
 		return errMetadataWriteDisabled
 	}
-<<<<<<< HEAD
-	err := curGroup.PatchSettings(group)
-	if err != nil {
-		return err
-=======
 	if err := validateResourceGroupProto(group); err != nil {
 		return err
 	}
@@ -382,7 +380,6 @@ func (krgm *keyspaceResourceGroupManager) modifyResourceGroup(group *rmpb.Resour
 	curGroup.Lock()
 	if curGroup.modify == nil {
 		curGroup.modify = make(chan struct{}, 1)
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
 	}
 	curGroup.Unlock()
 	select {

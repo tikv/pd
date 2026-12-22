@@ -269,11 +269,7 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 				continue
 			}
 			// Send the consumption to update the metrics.
-<<<<<<< HEAD
-			err = s.manager.dispatchConsumption(req)
-=======
-			err = s.manager.dispatchConsumption(clientUniqueID, rg.Name, req)
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
+			err = s.manager.dispatchConsumption(rg.Name, req)
 			if err != nil {
 				return err
 			}

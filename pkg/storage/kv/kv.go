@@ -126,17 +126,6 @@ type Txn interface {
 	BaseReadWrite
 }
 
-<<<<<<< HEAD
-=======
-// Prefetch batches point reads when the transaction supports it. Later loads
-// use the same values and retain their commit comparisons.
-func Prefetch(txn Txn, keys []string) error {
-	if batch, ok := txn.(interface{ Prefetch([]string) error }); ok && len(keys) > 0 {
-		return batch.Prefetch(keys)
-	}
-	return nil
-}
-
 // RevisionTxn is a transaction that can guard a point read by the key's mod revision
 // instead of its value. It avoids copying a large value into the commit request and
 // detects same-value rewrites as conflicts.
@@ -162,13 +151,6 @@ type RevisionTxnRunner interface {
 	RunInTxnWithRevision(ctx context.Context, f func(txn Txn) error) (int64, error)
 }
 
-// ConditionalTxnRunner runs a transaction with additional etcd comparisons.
-// The comparisons and the transaction operations are committed atomically.
-type ConditionalTxnRunner interface {
-	RunInTxnWithConditions(ctx context.Context, conditions []clientv3.Cmp, f func(txn Txn) error) error
-}
-
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
 // Base is an abstract interface for load/save pd cluster data.
 type Base interface {
 	BaseReadWrite

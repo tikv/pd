@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -466,11 +467,7 @@ func checkBackgroundMetricsFlush(ctx context.Context, re *require.Assertions, ma
 		},
 		KeyspaceId: keyspaceIDValue,
 	}
-<<<<<<< HEAD
-	err = manager.dispatchConsumption(req)
-=======
-	err = manager.dispatchConsumption(1, req.GetResourceGroupName(), req)
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
+	err = manager.dispatchConsumption(req.GetResourceGroupName(), req)
 	re.NoError(err)
 
 	keyspaceID := ExtractKeyspaceID(req.GetKeyspaceId())
@@ -484,8 +481,6 @@ func checkBackgroundMetricsFlush(ctx context.Context, re *require.Assertions, ma
 	})
 }
 
-<<<<<<< HEAD
-=======
 func TestConsumptionWorkerSkipsDefaultInit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
@@ -503,7 +498,7 @@ func TestConsumptionWorkerSkipsDefaultInit(t *testing.T) {
 		}
 		re.Nil(requestTestTokens(t, svc, DefaultResourceGroupName, 10))
 		re.Equal(2, store.attempts)
-		re.NoError(m.dispatchConsumption(1, other.Name, &rmpb.TokenBucketRequest{
+		re.NoError(m.dispatchConsumption(other.Name, &rmpb.TokenBucketRequest{
 			KeyspaceId: keyspaceIDValue(101), ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 7},
 		}))
 		// Block any attempt by the worker to initialize a group.
@@ -523,83 +518,6 @@ func TestConsumptionWorkerSkipsDefaultInit(t *testing.T) {
 	})
 }
 
-// TestBackgroundMetricsFlushResetsRUTimeline pins that the RU timeline belongs
-// to one leadership term: the published peaks stop being exposed and the term
-// state is cleared once the flush loop exits.
-func TestBackgroundMetricsFlushResetsRUTimeline(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		re := require.New(t)
-		const start = testTimelineStart
-		m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		m.wg.Add(1)
-		go m.backgroundMetricsFlush(ctx)
-		synctest.Wait()
-
-		timeline := m.metrics.ruTimeline
-		timeline.since = start - 3600
-		timeline.record(timelineReport(1, start, make([][2]float64, 60)), time.Unix(start+65, 0))
-		timeline.flush(time.Unix(start+90, 0))
-		re.Positive(promtestutil.CollectAndCount(ruPeakPerSec))
-
-		cancel()
-		m.wg.Wait()
-		re.Zero(promtestutil.CollectAndCount(ruPeakPerSec))
-		re.Empty(timeline.groups)
-		re.Zero(timeline.since)
-	})
-}
-
-// TestBackgroundMetricsFlushLeavesQueueAfterCancel pins that a flusher whose
-// term ended before it takes any event leaves the queue to the next term's
-// flusher, which waits for it while a report may wait for a keyspace lock held
-// across a storage write.
-func TestBackgroundMetricsFlushLeavesQueueAfterCancel(t *testing.T) {
-	re := require.New(t)
-	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
-	for range 100 {
-		re.NoError(m.dispatchConsumption(1, DefaultResourceGroupName, &rmpb.TokenBucketRequest{}))
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	m.wg.Add(1)
-	m.backgroundMetricsFlush(ctx)
-	re.Len(m.consumptionDispatcher, 100)
-}
-
-// TestInitDoesNotWaitForPreviousTerm pins that a term becomes ready without
-// waiting for the previous term's goroutines, which may wait for locks held
-// across storage writes, while its metrics flusher takes no report until the
-// previous flusher exits, so the two never update the metrics at once and the
-// previous one cannot reset this term's RU timeline.
-func TestInitDoesNotWaitForPreviousTerm(t *testing.T) {
-	re := require.New(t)
-	m := prepareManager()
-	// A previous flusher and persist loop that are still running.
-	m.flushMu.Lock()
-	persistExit := make(chan struct{})
-	m.wg.Go(func() { <-persistExit })
-	inited := make(chan error, 1)
-	go func() { inited <- m.Init(t.Context()) }()
-	select {
-	case err := <-inited:
-		re.NoError(err)
-	case <-time.After(5 * time.Second):
-		re.Fail("Init waited for the previous term")
-	}
-	// A goroutine waiting for a mutex is not durably blocked, so synctest
-	// cannot tell when the new flusher is waiting; give it real time instead.
-	re.NoError(m.dispatchConsumption(1, DefaultResourceGroupName, &rmpb.TokenBucketRequest{}))
-	re.Never(func() bool { return len(m.consumptionDispatcher) == 0 }, 100*time.Millisecond, 10*time.Millisecond,
-		"the flusher took a report before the previous one exited")
-	m.flushMu.Unlock()
-	re.Eventually(func() bool { return len(m.consumptionDispatcher) == 0 }, 5*time.Second, 10*time.Millisecond)
-	close(persistExit)
-	m.close()
-}
-
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
 func TestDispatchConsumptionIncludesOnlyConsumption(t *testing.T) {
 	re := require.New(t)
 	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
@@ -613,11 +531,7 @@ func TestDispatchConsumptionIncludesOnlyConsumption(t *testing.T) {
 		KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 42}},
 	}
 
-<<<<<<< HEAD
-	err := m.dispatchConsumption(req)
-=======
-	err := m.dispatchConsumption(7, DefaultResourceGroupName, req)
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
+	err := m.dispatchConsumption(DefaultResourceGroupName, req)
 	re.NoError(err)
 
 	item := <-m.consumptionDispatcher
@@ -693,9 +607,6 @@ func checkAddAndModifyResourceGroup(re *require.Assertions, manager *Manager, ke
 	})
 }
 
-<<<<<<< HEAD
-func TestCleanUpTicker(t *testing.T) {
-=======
 type singleTokenStream struct {
 	rmpb.ResourceManager_AcquireTokenBucketsServer
 	ctx      context.Context
@@ -1038,8 +949,7 @@ func TestResolveCSEGroup(t *testing.T) {
 	}, rebuilds[0].ContextMap())
 }
 
-func TestCleanUpMetrics(t *testing.T) {
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
+func TestCleanUpTicker(t *testing.T) {
 	re := require.New(t)
 	m := prepareManager()
 
@@ -1366,168 +1276,3 @@ func TestResourceGroupConsumptionPersistsAcrossReload(t *testing.T) {
 		}
 	}
 }
-<<<<<<< HEAD
-=======
-
-func TestManagerMeteringRequiresWriter(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
-			re := require.New(t)
-			provider := &mockConfigProvider{Server: &testBasicServer{}}
-			if enabled {
-				provider.meteringWriter = &metering.Writer{}
-			}
-			m := NewManager[*mockConfigProvider](provider)
-			for _, callback := range provider.startCallbacks {
-				callback()
-			}
-			m.storage = storage.NewStorageWithMemoryBackend()
-			t.Cleanup(m.close)
-			re.NoError(m.Init(t.Context()))
-			re.NoError(m.dispatchConsumption(1, DefaultResourceGroupName, &rmpb.TokenBucketRequest{
-				ResourceGroupName:           DefaultResourceGroupName,
-				ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 10},
-			}))
-			testutil.Eventually(re, func() bool {
-				return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(DefaultResourceGroupName, DefaultResourceGroupName, defaultTypeLabel, "")) == 10
-			})
-			m.close()
-			re.NoError(m.Init(t.Context()))
-			m.close()
-			re.Empty(m.metrics.consumptionRecordMap)
-			if enabled {
-				re.NotNil(m.ruCollector)
-				re.Len(m.ruCollector.Aggregate(), 1, "leadership reset must preserve data awaiting the writer")
-			} else if m.ruCollector != nil {
-				re.Empty(m.ruCollector.Aggregate(), "reports must not accumulate without a writer after the expiry records are reset")
-			}
-		})
-	}
-}
-
-func TestManagerInitResetsPreviousMetrics(t *testing.T) {
-	re := require.New(t)
-	m := prepareManager()
-	t.Cleanup(m.close)
-
-	const (
-		keyspaceName = "reinit-metrics-keyspace"
-		groupName    = "reinit-metrics-group"
-		keyspaceID   = uint32(511)
-	)
-	m.metrics.recordConsumption(&consumptionItem{
-		keyspaceID:        keyspaceID,
-		keyspaceName:      keyspaceName,
-		resourceGroupName: groupName,
-		Consumption:       &rmpb.Consumption{RRU: 1},
-	}, &ControllerConfig{}, time.Now())
-	m.metrics.setServiceLimitMetric(keyspaceName, 100)
-
-	ctx := t.Context()
-	re.NoError(m.Init(ctx))
-	testutil.Eventually(re, func() bool {
-		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)) == 0 &&
-			promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)) == 0
-	})
-	m.close()
-
-	re.Empty(m.metrics.consumptionRecordMap)
-	re.Empty(m.metrics.counterMetricsMap)
-	re.Empty(m.metrics.maxPerSecTrackerMap)
-	re.NotContains(m.metrics.serviceLimitNameSet, keyspaceName)
-	re.Zero(promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)))
-	re.Zero(promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)))
-	t.Cleanup(func() {
-		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
-		serviceLimit.DeleteLabelValues(keyspaceName)
-	})
-}
-
-func TestManagerInitRejectsCanceledContext(t *testing.T) {
-	for _, phase := range []string{"before", "during-load"} {
-		t.Run(phase, func(t *testing.T) {
-			re := require.New(t)
-			m := prepareManager()
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			t.Cleanup(m.close)
-			m.storage = cancelControllerConfigStorage{Storage: storage.NewStorageWithMemoryBackend(), cancel: cancel}
-			if phase == "before" {
-				cancel()
-			}
-			re.ErrorIs(m.Init(ctx), context.Canceled)
-		})
-	}
-}
-
-func TestMetricsResetOnStepDown(t *testing.T) {
-	re := require.New(t)
-	m := prepareManager()
-	t.Cleanup(m.close)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	const (
-		keyspaceName = "step-down-keyspace"
-		groupName    = "step-down-group"
-		keyspaceID   = uint32(507)
-	)
-	keyspaceIDValue := &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}
-	prepareKeyspaceName(ctx, re, m, keyspaceIDValue, keyspaceName)
-	m.updateKeyspaceNameLookup(keyspaceID, keyspaceName)
-	t.Cleanup(func() {
-		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
-		deleteLabelValues(keyspaceName, DefaultResourceGroupName, defaultTypeLabel)
-		serviceLimit.DeleteLabelValues(keyspaceName)
-	})
-
-	re.NoError(m.Init(ctx))
-	re.NoError(m.AddResourceGroup(&rmpb.ResourceGroup{
-		Name:       groupName,
-		Mode:       rmpb.GroupMode_RUMode,
-		KeyspaceId: keyspaceIDValue,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 200}},
-		},
-	}))
-	re.NoError(m.SetKeyspaceServiceLimit(keyspaceID, 100))
-	re.NoError(m.dispatchConsumption(1, groupName, &rmpb.TokenBucketRequest{
-		KeyspaceId:                  keyspaceIDValue,
-		ResourceGroupName:           groupName,
-		ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 1},
-	}))
-
-	// Wait for both consumption and the periodic gauges in the live term.
-	// Prometheus children are safe to inspect while the worker updates them.
-	testutil.Eventually(re, func() bool {
-		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)) == 1 &&
-			promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)) == 100 &&
-			promtestutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(groupName, ruPerSecLabel, keyspaceName)) > 0
-	})
-
-	cancel()
-	m.close()
-
-	re.Empty(m.metrics.consumptionRecordMap)
-	re.Empty(m.metrics.counterMetricsMap)
-	re.Empty(m.metrics.gaugeMetricsMap)
-	re.Empty(m.metrics.maxPerSecTrackerMap)
-	re.Empty(m.metrics.serviceLimitNameSet)
-
-	registry := prometheus.NewRegistry()
-	registry.MustRegister(readRequestUnitCost, writeRequestUnitCost, availableRUCounter,
-		resourceGroupConfigGauge, serviceLimit, readRequestUnitMaxPerSecCost, writeRequestUnitMaxPerSecCost)
-	families, err := registry.Gather()
-	re.NoError(err)
-	for _, family := range families {
-		for _, metric := range family.GetMetric() {
-			for _, label := range metric.GetLabel() {
-				if label.GetName() == keyspaceNameLabel {
-					re.NotEqual(keyspaceName, label.GetValue(), "stale metric series: %s", family.GetName())
-				}
-			}
-		}
-	}
-}
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))

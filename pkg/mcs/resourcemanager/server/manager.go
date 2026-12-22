@@ -651,11 +651,7 @@ func (m *Manager) getKeyspaceResourceGroupManagers() []*keyspaceResourceGroupMan
 	return krgms
 }
 
-<<<<<<< HEAD
-func (m *Manager) dispatchConsumption(req *rmpb.TokenBucketRequest) error {
-=======
-func (m *Manager) dispatchConsumption(clientUniqueID uint64, groupName string, req *rmpb.TokenBucketRequest) error {
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
+func (m *Manager) dispatchConsumption(groupName string, req *rmpb.TokenBucketRequest) error {
 	isBackground := req.GetIsBackground()
 	isTiFlash := req.GetIsTiflash()
 	if isBackground && isTiFlash {
@@ -815,7 +811,8 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 			}
 			// Clean up the stale RU trackers.
 			for _, krgm := range m.getKeyspaceResourceGroupManagers() {
-				for _, group := range krgm.getResourceGroupList(false, true) {
+				groups, _ := krgm.getResourceGroupList(false, true)
+				for _, group := range groups {
 					grt := krgm.getGroupRUTracker(group.Name)
 					if grt == nil {
 						continue
@@ -891,54 +888,4 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 			pushRUMetricsDuration.Observe(time.Since(start).Seconds())
 		}
 	}
-<<<<<<< HEAD
-=======
-	log.Info("resource group manager background metrics flush loop exits")
-}
-
-func (m *Manager) cleanUpMetrics(ctx context.Context) {
-	// Clean up the metrics that have not been updated for a long time.
-	groupRecordCount := make(map[trackerKey]int, len(m.metrics.consumptionRecordMap))
-	for r := range m.metrics.consumptionRecordMap {
-		groupRecordCount[trackerKey{r.keyspaceID, r.groupName}]++
-	}
-	var groupRefs map[groupMetricsKey]int
-	for r, lastTime := range m.metrics.consumptionRecordMap {
-		if time.Since(lastTime) <= metricsCleanupTimeout {
-			continue
-		}
-		keyspaceName, err := m.getKeyspaceNameByID(ctx, r.keyspaceID)
-		if err != nil {
-			continue
-		}
-		if groupRefs == nil {
-			// Count registered labels before discarding any cache entries.
-			groupRefs = m.metrics.groupMetricsReferences()
-		}
-		groupKey := trackerKey{r.keyspaceID, r.groupName}
-		groupRecordCount[groupKey]--
-		m.metrics.cleanupStaleRecord(r, groupRecordCount[groupKey] == 0, groupRefs)
-		if m.ruCollector != nil {
-			m.ruCollector.remove(keyspaceName)
-		}
-	}
-	// Clean up the stale RU trackers.
-	for _, krgm := range m.getKeyspaceResourceGroupManagers() {
-		groups, _ := krgm.getResourceGroupList(false, true)
-		for _, group := range groups {
-			grt := krgm.getGroupRUTracker(group.Name)
-			if grt == nil {
-				continue
-			}
-			if staleClientUniqueIDs := grt.cleanupStaleRUTrackers(); len(staleClientUniqueIDs) > 0 {
-				log.Info("cleaned up stale ru trackers",
-					zap.Uint32("keyspace-id", krgm.keyspaceID),
-					zap.String("group-name", group.Name),
-					zap.Int("stale-client-unique-ids-count", len(staleClientUniqueIDs)),
-					zap.Uint64s("stale-client-unique-ids", staleClientUniqueIDs),
-				)
-			}
-		}
-	}
->>>>>>> 95397056f0 (resourcemanager: support legacy CSE resource group lookups (#11903))
 }
