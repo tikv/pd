@@ -77,7 +77,10 @@ type Limiter struct {
 	tokens   float64
 	burst    int64
 	// last is the last time the limiter's tokens field was updated
-	last                time.Time
+	last time.Time
+	// trickleDeadline is the end of the latest trickled grant. The server has already
+	// charged the tokens that fillRate adds before it, but not those added after it.
+	trickleDeadline     time.Time
 	notifyThreshold     float64
 	lowTokensNotifyChan chan<- notifyMsg
 	// To prevent too many chan sent, the notifyThreshold is set to 0 after notify.
@@ -198,13 +201,7 @@ func (r *Reservation) CancelAt(now time.Time) {
 	if r.tokens == 0 || r.lim.burst < 0 || r.lim.fillRate == Inf {
 		return
 	}
-	_, tokens := r.lim.getTokens(now)
-	// calculate new number of tokens
-	tokens += r.tokens
-
-	// update state
-	r.lim.updateLast(now)
-	r.lim.tokens = tokens
+	r.lim.returnTokensLocked(now, r.tokens)
 }
 
 // Reserve returns a Reservation that indicates how long the caller must wait before n events happen.
@@ -328,20 +325,26 @@ func (lim *Limiter) RemoveTokens(now time.Time, amount float64) {
 
 // RefundTokens adds tokens back to the limiter.
 //
-// Token overshoot above burst is intentional here: getTokens clamps the
-// value on the next call, so RefundTokens never permanently leaks past
-// the burst cap. maybeNotify is intentionally not called either —
-// refunding can only raise the token count, never push the limiter into
-// the low-token state.
+// maybeNotify is intentionally not called: refunding can only raise the
+// token count, never push the limiter into the low-token state.
 func (lim *Limiter) RefundTokens(now time.Time, amount float64) {
 	lim.mu.Lock()
 	defer lim.mu.Unlock()
 	if lim.burst < 0 || lim.fillRate == Inf {
 		return
 	}
+	lim.returnTokensLocked(now, amount)
+}
+
+// returnTokensLocked puts back tokens that were taken before. The refill may
+// have replaced them in the meantime, so they cannot raise the balance above burst.
+func (lim *Limiter) returnTokensLocked(now time.Time, amount float64) {
 	_, tokens := lim.getTokens(now)
 	lim.updateLast(now)
 	lim.tokens = tokens + amount
+	if lim.burst > 0 {
+		lim.tokens = math.Max(tokens, math.Min(lim.tokens, float64(lim.burst)))
+	}
 }
 
 type tokenBucketReconfigureArgs struct {
@@ -349,6 +352,10 @@ type tokenBucketReconfigureArgs struct {
 	newFillRate        float64
 	newBurst           int64
 	newNotifyThreshold float64
+	// trickleDeadline is the end of the trickled grant, or zero if there is none.
+	trickleDeadline time.Time
+	// cutBalance cuts the current balance to newBurst if newBurst is positive.
+	cutBalance bool
 }
 
 // LimiterOption configures Limiter.
@@ -377,11 +384,17 @@ func (lim *Limiter) Reconfigure(now time.Time,
 		lim.tokens = args.newTokens
 	} else {
 		_, tokens := lim.getTokens(now)
+		// Without a burst limit, the balance may include tokens that the server did
+		// not grant, so do not keep more than newBurst.
+		if args.newBurst > 0 && (args.cutBalance || lim.burst <= 0) {
+			tokens = math.Min(tokens, float64(args.newBurst))
+		}
 		lim.updateLast(now)
 		lim.tokens = tokens + args.newTokens
 	}
 	lim.fillRate = fillRate(args.newFillRate)
 	lim.burst = args.newBurst
+	lim.trickleDeadline = args.trickleDeadline
 	lim.notifyThreshold = args.newNotifyThreshold
 	for _, opt := range opts {
 		opt(lim)
@@ -515,9 +528,11 @@ func (lim *Limiter) getTokens(now time.Time) (newLast time.Time, newTokens float
 	delta := lim.fillRate.tokensFromDuration(elapsed)
 	tokens := lim.tokens + delta
 	if lim.burst > 0 {
-		if burst := float64(lim.burst); tokens > burst {
-			tokens = burst
-		}
+		// The burst limits only the refill that the server has not charged, so keep
+		// the balance and the rest of the trickled grant above it.
+		trickled := max(0, min(elapsed, lim.trickleDeadline.Sub(last)))
+		charged := lim.tokens + lim.fillRate.tokensFromDuration(trickled)
+		tokens = math.Min(tokens, math.Max(float64(lim.burst), charged))
 	}
 	return last, tokens
 }

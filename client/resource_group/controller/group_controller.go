@@ -208,6 +208,9 @@ type tokenCounter struct {
 
 	limiter *Limiter
 
+	// groupBurst is the burst limit of the group at the latest response.
+	groupBurst int64
+
 	inDegradedMode bool
 }
 
@@ -285,6 +288,7 @@ func (gc *groupCostController) initRunState() {
 		avgRUPerSec: 0,
 		avgLastTime: now,
 		fillRate:    gc.meta.RUSettings.RU.Settings.FillRate,
+		groupBurst:  gc.meta.RUSettings.RU.Settings.BurstLimit,
 	}
 	gc.run.requestUnitTokens = counter
 	gc.burstable.Store(isBurstable)
@@ -443,9 +447,14 @@ func (gc *groupCostController) modifyTokenCounter(counter *tokenCounter, bucket 
 		}
 	}
 	initCounterNotify(counter)
-	counter.inDegradedMode = false
 	var cfg tokenBucketReconfigureArgs
 	cfg.newBurst = bucket.GetSettings().GetBurstLimit()
+	// Keep the granted tokens above newBurst, unless the burst limit of the group has
+	// changed or the degraded mode has added tokens that the server did not grant.
+	groupBurst := gc.getMeta().GetRUSettings().GetRU().GetSettings().GetBurstLimit()
+	cfg.cutBalance = counter.inDegradedMode || groupBurst != counter.groupBurst
+	counter.groupBurst = groupBurst
+	counter.inDegradedMode = false
 	// When trickleTimeMs equals zero, server has enough tokens and does not need to
 	// limit client consume token. So all token is granted to client right now.
 	if trickleTimeMs == 0 {
@@ -463,6 +472,7 @@ func (gc *groupCostController) modifyTokenCounter(counter *tokenCounter, bucket 
 		trickleDuration := time.Duration(trickleTimeMs) * time.Millisecond
 		deadline := gc.run.now.Add(trickleDuration)
 		cfg.newFillRate = float64(bucket.GetSettings().FillRate) + granted/trickleDuration.Seconds()
+		cfg.trickleDeadline = deadline
 
 		timerDuration := trickleDuration - trickleReserveDuration
 		if timerDuration <= 0 {

@@ -1366,3 +1366,44 @@ func TestThrottledResponseCountsConsumption(t *testing.T) {
 	re.True(errs.ErrClientResourceGroupThrottled.Equal(err))
 	re.InDelta(500, gc.mu.consumption.RRU, 1e-9)
 }
+
+func TestGrantedTokensAreKept(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re)
+	setGroupBurst := func(burst int64) {
+		gc.modifyMeta(&rmpb.ResourceGroup{Name: gc.name, RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 3000, BurstLimit: burst}},
+		}})
+	}
+	setGroupBurst(3000)
+	counter := gc.run.requestUnitTokens
+	counter.groupBurst = 3000
+	now := time.Now()
+	counter.limiter = NewLimiter(now, 0, 1000, 0, gc.lowRUNotifyChan)
+	t.Cleanup(func() { initCounterNotify(counter) })
+	grant := func(after time.Duration, tokens float64, burst, trickleMs int64) float64 {
+		now = now.Add(after)
+		gc.run.now = now
+		gc.modifyTokenCounter(counter, &rmpb.TokenBucket{
+			Tokens: tokens, Settings: &rmpb.TokenLimitSettings{BurstLimit: burst},
+		}, trickleMs)
+		return counter.limiter.AvailableTokens(now)
+	}
+	// An immediate grant takes over the 4000 RU that the trickle has not delivered.
+	grant(0, 5000, 1000, 5000)
+	counter.limiter.RemoveTokens(now.Add(time.Second), 1000)
+	re.InDelta(4500, grant(time.Second, 500, 3000, 0), 1e-6)
+	// A trickled grant with the smaller burst of the slot keeps the balance, and all
+	// its tokens arrive.
+	re.InDelta(4500, grant(time.Second, 100, 1000, 5000), 1e-6)
+	re.InDelta(4600, grant(5*time.Second, 0, 1000, 0), 1e-6)
+	// A new burst limit of the group takes effect with the next response.
+	setGroupBurst(100)
+	re.InDelta(50, grant(time.Second, 0, 50, 0), 1e-6)
+	// The tokens that the degraded mode added are not kept.
+	counter.fillRate = 1000
+	counter.limiter.notify()
+	gc.applyDegradedMode()
+	re.True(counter.inDegradedMode)
+	re.InDelta(50, grant(time.Second, 0, 50, 0), 1e-6)
+}
