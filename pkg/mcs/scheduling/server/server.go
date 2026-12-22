@@ -46,10 +46,10 @@ import (
 	"github.com/tikv/pd/pkg/cgroup"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/mcs/discovery"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/affinity"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
-	"github.com/tikv/pd/pkg/mcs/scheduling/server/keyspace_meta"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/meta"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/rule"
 	"github.com/tikv/pd/pkg/mcs/server"
@@ -212,7 +212,7 @@ func (s *Server) updatePDMemberLoop() {
 					return true
 				}
 				cluster := s.GetCluster()
-				if cluster == nil || !cluster.SwitchPDLeader(pdpb.NewPDClient(cc)) {
+				if cluster == nil || !cluster.SwitchPDLeader(pdpb.NewPDClient(cc), ep.ClientURLs[0]) {
 					return false
 				}
 				if status.Leader != curLeader {
@@ -524,7 +524,7 @@ func (s *Server) startCluster(ctx context.Context) error {
 		metaWatcher     *meta.Watcher
 		ruleWatcher     *rule.Watcher
 		affinityWatcher *affinity.Watcher
-		keyspaceWatcher *keyspace_meta.Watcher
+		keyspaceWatcher *keyspace.BoundaryWatcher
 		cluster         *Cluster
 		err             error
 	)
@@ -582,7 +582,7 @@ func (s *Server) startCluster(ctx context.Context) error {
 	am := cluster.GetAffinityManager()
 	configWatcher.SetSchedulersController(cluster.GetCoordinator().GetSchedulersController())
 	ruleWatcher, err = rule.NewWatcher(ctx, s.GetClient(), cluster.GetStorage(),
-		cluster.GetCoordinator().GetCheckerController(), cluster.GetRuleManager(), cluster.GetRegionLabeler())
+		cluster.GetCoordinator().GetCheckerController(), cluster.GetRuleManager(), cluster.GetRegionLabeler(), am)
 	if err != nil {
 		return err
 	}
@@ -590,8 +590,11 @@ func (s *Server) startCluster(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// keyspaceWatcher is not started yet: nothing consumes cluster.GetKeyspaceCache()
-	// for merge/split decisions. A follow-up PR wires it up and starts it here.
+	keyspaceWatcher = keyspace.StartBoundaryWatcher(ctx, s.GetClient(), "scheduling-keyspace-meta-watcher",
+		cluster.GetKeyspaceBoundaryCache(), cluster.GetCoordinator().GetCheckerController().AddSuspectKeyRange, false /* retryInitialLoad */)
+	if err = keyspaceWatcher.WaitLoad(); err != nil {
+		return err
+	}
 
 	cluster.SetRuntimeResources(metaWatcher, configWatcher, ruleWatcher, affinityWatcher, keyspaceWatcher)
 	// Set watchers to nil to avoid being closed in defer when cluster initialization is successful,
@@ -623,7 +626,7 @@ func (s *Server) startMetaConfWatcher(
 	if err != nil {
 		return nil, nil, err
 	}
-	configWatcher, err = config.NewWatcher(ctx, s.GetClient(), s.persistConfig, storage)
+	configWatcher, err = config.NewWatcher(ctx, s.GetClient(), s.persistConfig, basicCluster, storage)
 	if err != nil {
 		metaWatcher.Close()
 		return nil, nil, err

@@ -38,6 +38,7 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	api "github.com/tikv/pd/server/apiv2/handlers"
 	"github.com/tikv/pd/server/config"
 	pdTests "github.com/tikv/pd/tests"
@@ -156,8 +157,8 @@ func (suite *keyspaceTestSuite) TearDownTest() {
 
 func (suite *keyspaceTestSuite) TestShowKeyspace() {
 	re := suite.Require()
-	keyspaceName := constant.DefaultKeyspaceName
-	keyspaceID := uint32(0)
+	keyspaceName := keyspace.GetBootstrapKeyspaceName()
+	keyspaceID := keyspace.GetBootstrapKeyspaceID()
 	var k1, k2 api.KeyspaceMeta
 	// Show by name.
 	args := []string{"-u", suite.pdAddr, "keyspace", "show", "name", keyspaceName}
@@ -321,7 +322,7 @@ func (suite *keyspaceTestSuite) TestListKeyspace() {
 		}
 		suite.mustCreateKeyspace(param)
 	}
-	// List all keyspaces, there should be 11 of them (default + 10 created above).
+	// List all keyspaces, there should be 11 of them (bootstrap + 10 created above).
 	args := []string{"-u", suite.pdAddr, "keyspace", "list"}
 	output, err := tests.ExecuteCommand(ctl.GetRootCmd(), args...)
 	re.NoError(err)
@@ -329,8 +330,17 @@ func (suite *keyspaceTestSuite) TestListKeyspace() {
 	re.NoError(json.Unmarshal(output, &resp))
 	re.Len(resp.Keyspaces, 11)
 	re.Empty(resp.NextPageToken) // No next page token since we load them all.
-	re.Equal(constant.DefaultKeyspaceName, resp.Keyspaces[0].GetName())
-	for i, meta := range resp.Keyspaces[1:] {
+	// Keyspaces are ordered by ID; the NextGen system keyspace comes last.
+	bootstrapIndex := 0
+	createdKeyspaces := resp.Keyspaces[1:]
+	if kerneltype.IsNextGen() {
+		bootstrapIndex = len(resp.Keyspaces) - 1
+		createdKeyspaces = resp.Keyspaces[:bootstrapIndex]
+	}
+	re.Equal(keyspace.GetBootstrapKeyspaceName(), resp.Keyspaces[bootstrapIndex].GetName())
+	re.Equal(keyspace.GetBootstrapKeyspaceID(), resp.Keyspaces[bootstrapIndex].GetId())
+	for i, meta := range createdKeyspaces {
+		re.Equal(uint32(i+1), meta.GetId())
 		re.Equal(fmt.Sprintf("test_keyspace_%d", i), meta.GetName())
 		re.Equal(fmt.Sprintf("bar_%d", i), meta.Config["foo"])
 	}
@@ -356,8 +366,8 @@ func (suite *keyspaceTestSuite) TestKeyspaceGroupUninitialized() {
 	kgm := leaderServer.GetKeyspaceGroupManager()
 	leaderServer.SetKeyspaceGroupManager(nil)
 	defer leaderServer.SetKeyspaceGroupManager(kgm)
-	keyspaceName := constant.DefaultKeyspaceName
-	keyspaceID := uint32(0)
+	keyspaceName := keyspace.GetBootstrapKeyspaceName()
+	keyspaceID := keyspace.GetBootstrapKeyspaceID()
 	args := []string{"-u", suite.pdAddr, "keyspace", "show", "name", keyspaceName}
 	output, err := tests.ExecuteCommand(ctl.GetRootCmd(), args...)
 	re.NoError(err)
@@ -831,9 +841,9 @@ func (suite *keyspaceTestSuite) mustCreateKeyspace(param api.CreateKeyspaceParam
 
 func (suite *keyspaceTestSuite) TestShowKeyspaceRange() {
 	re := suite.Require()
-	// Use the default keyspace which always exists
-	keyspaceID := uint32(0)
-	keyspaceName := constant.DefaultKeyspaceName
+	// Use the bootstrap keyspace which always exists.
+	keyspaceID := keyspace.GetBootstrapKeyspaceID()
+	keyspaceName := keyspace.GetBootstrapKeyspaceName()
 
 	// Test range by ID with default (txn) mode
 	args := []string{"-u", suite.pdAddr, "keyspace", "range", "id", strconv.Itoa(int(keyspaceID))}
@@ -892,4 +902,40 @@ func (suite *keyspaceTestSuite) TestShowKeyspaceRange() {
 	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), args...)
 	re.NoError(err)
 	re.Contains(string(output), "Fail")
+}
+
+func (suite *keyspaceTestSuite) TestGCModePolicy() {
+	re := suite.Require()
+	mode, opposite := "unified", "keyspace_level"
+	if kerneltype.IsNextGen() {
+		mode, opposite = opposite, mode
+	}
+	meta := suite.mustCreateKeyspace(api.CreateKeyspaceParams{Name: "gc_policy"})
+	re.Equal(mode, meta.Config[keyspace.GCManagementType])
+	output, err := tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "update-config", meta.Name, "--update", "gc_management_type="+mode)
+	re.NoError(err)
+	re.NoError(json.Unmarshal(output, &meta))
+	re.Equal(mode, meta.Config[keyspace.GCManagementType])
+	for _, flags := range [][]string{{"--update", "gc_management_type=" + opposite}, {"--update", "gc_management_type=invalid"}, {"--update", "safe_point_version=v2"}, {"--remove", "safe_point_version"}} {
+		args := append([]string{"-u", suite.pdAddr, "keyspace", "update-config", meta.Name}, flags...)
+		output, err = tests.ExecuteCommand(ctl.GetRootCmd(), args...)
+		re.NoError(err)
+		re.Contains(string(output), "400")
+	}
+	// Repeat a grandfathered mode and reject the reverse conversion as well.
+	historical, err := pdTests.CreateKeyspaceWithHistoricalGCMode(suite.ctx, suite.cluster.GetLeaderServer().GetServer(), &keyspace.CreateKeyspaceRequest{Name: "gc_history", Config: map[string]string{keyspace.GCManagementType: opposite}})
+	re.NoError(err)
+	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "update-config", historical.Name, "--update", "gc_management_type="+opposite)
+	re.NoError(err)
+	re.NoError(json.Unmarshal(output, &meta))
+	re.Equal(opposite, meta.Config[keyspace.GCManagementType])
+	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "update-config", historical.Name, "--update", "gc_management_type="+mode)
+	re.NoError(err)
+	re.Contains(string(output), "400")
+
+	for index, config := range []string{"gc_management_type=" + opposite, "gc_management_type=invalid", "safe_point_version=v2"} {
+		output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "create", fmt.Sprintf("gc_rejected_%d", index), "--config", config)
+		re.NoError(err)
+		re.Contains(string(output), "400")
+	}
 }

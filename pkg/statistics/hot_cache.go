@@ -276,7 +276,10 @@ func (w *HotCache) updateItems(queue *chanx.UnboundedChan[func(*HotPeerCache)], 
 		select {
 		case <-w.ctx.Done():
 			return
-		case task := <-queue.Out:
+		case task, ok := <-queue.Out:
+			if !ok {
+				return
+			}
 			runTask(task)
 		}
 	}
@@ -343,9 +346,26 @@ func (w *HotCache) GetThresholds(kind utils.RWType, storeID uint64) []float64 {
 	return nil
 }
 
-// CleanCache cleans the cache.
+// CleanCache clears each cache after its pending updates have finished.
 // This is used for test purpose.
 func (w *HotCache) CleanCache() {
-	w.writeCache.removeAllItem()
-	w.readCache.removeAllItem()
+	done := make(chan struct{}, 2)
+	clearCache := func(cache *HotPeerCache) {
+		cache.removeAllItem()
+		done <- struct{}{}
+	}
+	for _, cache := range []*HotPeerCache{w.writeCache, w.readCache} {
+		select {
+		case cache.taskQueue.In <- clearCache:
+		case <-w.ctx.Done():
+			return
+		}
+	}
+	for range 2 {
+		select {
+		case <-done:
+		case <-w.ctx.Done():
+			return
+		}
+	}
 }

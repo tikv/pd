@@ -357,6 +357,7 @@ func newClient(tlsConfig *tls.Config, endpoints []string, opts ...CreateEtcdClie
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	failpoint.InjectCall("configureEtcdClient", &cfg)
 	client, err := clientv3.New(cfg)
 	return client, err
 }
@@ -433,6 +434,8 @@ type LoopWatcher struct {
 	deleteFn func(*mvccpb.KeyValue) error
 	// postEventsFn is used to call after handling all events.
 	postEventsFn func([]*clientv3.Event) error
+	beforeLoadFn func()
+	afterLoadFn  func(complete bool)
 	// preEventsFn is used to call before handling all events.
 	preEventsFn func([]*clientv3.Event) error
 	// initialLoadSuccessFn is called after the initial load succeeds and before watching starts.
@@ -448,6 +451,8 @@ type LoopWatcher struct {
 
 	// loadRetryTimes is used to set the retry times for loading data from etcd.
 	loadRetryTimes int
+	// retryInitialLoad keeps retrying the first snapshot for asynchronous consumers.
+	retryInitialLoad bool
 	// loadBatchSize is used to set the batch size for loading data from etcd.
 	loadBatchSize int64
 	// consistentLoad pins paginated full loads to one etcd revision.
@@ -551,6 +556,14 @@ func (lw *LoopWatcher) StartWatchLoop() {
 }
 
 func (lw *LoopWatcher) initFromEtcd(ctx context.Context) int64 {
+	if lw.retryInitialLoad {
+		revision, loaded := lw.reloadWithRetry(ctx, lw.load)
+		if loaded && lw.initialLoadSuccessFn != nil {
+			lw.initialLoadSuccessFn()
+		}
+		lw.isLoadedCh <- ctx.Err()
+		return revision
+	}
 	var (
 		watchStartRevision int64
 		err                error
@@ -596,24 +609,22 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 		watcher       clientv3.Watcher
 		watcherCancel context.CancelFunc
 	)
-	defer func() {
+	closeWatch := func() {
 		if watcherCancel != nil {
 			watcherCancel()
+			watcherCancel = nil
 		}
 		if watcher != nil {
 			watcher.Close()
+			watcher = nil
 		}
-	}()
+	}
+	defer closeWatch()
 	ticker := time.NewTicker(RequestProgressInterval)
 	defer ticker.Stop()
 
 	for {
-		if watcherCancel != nil {
-			watcherCancel()
-		}
-		if watcher != nil {
-			watcher.Close()
-		}
+		closeWatch()
 		watcher = clientv3.NewWatcher(lw.client)
 		// In order to prevent a watch stream being stuck in a partitioned node,
 		// make sure to wrap context with "WithRequireLeader".
@@ -673,7 +684,13 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
 				continue
 			}
-		case wresp := <-watchChan:
+		case wresp, ok := <-watchChan:
+			if !ok {
+				if ctx.Err() != nil {
+					return revision, nil
+				}
+				return revision, errs.ErrEtcdWatcherCancel.FastGen("watch channel closed")
+			}
 			failpoint.Inject("watchChanBlock", func() {
 				// Discard events and progress notifications to simulate a blocked watch,
 				// but preserve terminal responses before etcd closes the channel.
@@ -703,10 +720,13 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 				log.Error("watcher is canceled in watch loop", errs.ZapError(errs.ErrEtcdWatcherCancel, err),
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
 				return revision, err
-			} else if wresp.IsProgressNotify() {
+			}
+			if len(wresp.Events) == 0 {
 				revision = max(revision, wresp.Header.Revision+1)
-				log.Debug("watcher receives progress notify in watch loop",
-					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
+				if wresp.IsProgressNotify() {
+					log.Debug("watcher receives progress notify in watch loop",
+						zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
+				}
 				goto watchChanLoop
 			}
 			if err := lw.preEventsFn(wresp.Events); err != nil {
@@ -763,6 +783,9 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 					reloadFn = lw.load
 				}
 				if reloadFn != nil {
+					// The snapshot supersedes the stream. Stop receiving events
+					// while reload retries may back off indefinitely.
+					closeWatch()
 					loadedRevision, shouldContinue := lw.reloadWithRetry(ctx, reloadFn)
 					if !shouldContinue {
 						return max(revision, loadedRevision), nil
@@ -779,7 +802,10 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 					}
 				}
 			}
-			revision = wresp.Header.Revision + 1
+			// For batched history, the header can be ahead of the last event.
+			// Resume after the last event so a new watch still sees later batches.
+			lastEvent := wresp.Events[len(wresp.Events)-1]
+			revision = max(revision, lastEvent.Kv.ModRevision+1)
 		}
 		goto watchChanLoop // Use goto to avoid creating a new watchChan
 	}
@@ -844,14 +870,20 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 	)
 	opts := lw.buildLoadingOpts(limit, snapshotRevision)
 
+	if lw.beforeLoadFn != nil {
+		lw.beforeLoadFn()
+	}
 	if err := lw.preEventsFn([]*clientv3.Event{}); err != nil {
 		preErr = err
 		log.Error("run pre event failed in watch loop", zap.String("name", lw.name),
 			zap.String("key", lw.key), zap.Error(err))
 	}
 	defer func() {
-		if consistentLoad && lw.atomicLoadCallbacks &&
-			(preErr != nil || callbackErr != nil || !loadCompleted) {
+		complete := preErr == nil && callbackErr == nil && loadCompleted
+		if lw.afterLoadFn != nil {
+			lw.afterLoadFn(complete)
+		}
+		if consistentLoad && lw.atomicLoadCallbacks && !complete {
 			return
 		}
 		if postErr := lw.postEventsFn([]*clientv3.Event{}); postErr != nil {
@@ -949,7 +981,7 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 			// Note: if there are no keys in etcd, the resp.More is false. It also means the load is finished.
 			if !resp.More {
 				if callbackErr == nil {
-					reconciledDeletedKeys, callbackErr = lw.reconcileLoadedKeys(snapshotKeys)
+					reconciledDeletedKeys, callbackErr = lw.reconcileLoadedKeys(snapshotKeys, snapshotRevision)
 				}
 				loadCompleted = true
 				return snapshotRevision + 1, callbackErr
@@ -987,7 +1019,7 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 	}
 }
 
-func (lw *LoopWatcher) reconcileLoadedKeys(snapshotKeys map[string]struct{}) ([]string, error) {
+func (lw *LoopWatcher) reconcileLoadedKeys(snapshotKeys map[string]struct{}, revision int64) ([]string, error) {
 	if !lw.reconcileDeletedKeys {
 		return nil, nil
 	}
@@ -997,14 +1029,13 @@ func (lw *LoopWatcher) reconcileLoadedKeys(snapshotKeys map[string]struct{}) ([]
 		if _, ok := snapshotKeys[key]; ok {
 			continue
 		}
-		kv := &mvccpb.KeyValue{Key: []byte(key)}
+		kv := &mvccpb.KeyValue{Key: []byte(key), ModRevision: revision}
 		if err := lw.deleteFn(kv); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			log.Warn("delete failed in watch loop when reconciling loaded keys",
-				zap.String("name", lw.name), zap.String("watch-key", lw.key),
-				zap.String("key", key), zap.Error(err))
+				zap.String("name", lw.name), zap.String("key", key), zap.Error(err))
 			continue
 		}
 		reconciledDeletedKeys = append(reconciledDeletedKeys, key)
@@ -1073,6 +1104,13 @@ func (lw *LoopWatcher) SetLoadRetryTimes(times int) {
 	lw.loadRetryTimes = times
 }
 
+// SetRetryInitialLoad retries the normal full load with backoff until it
+// succeeds or the watcher stops. Call it before StartWatchLoop for consumers
+// that can run before the initial snapshot is available.
+func (lw *LoopWatcher) SetRetryInitialLoad() {
+	lw.retryInitialLoad = true
+}
+
 // SetLoadBatchSize sets the batch size when loading data from etcd.
 func (lw *LoopWatcher) SetLoadBatchSize(size int64) {
 	lw.loadBatchSize = size
@@ -1093,6 +1131,16 @@ func (lw *LoopWatcher) SetConsistentLoad() {
 // SetConsistentLoad.
 func (lw *LoopWatcher) SetAtomicLoadCallbacks() {
 	lw.atomicLoadCallbacks = true
+}
+
+// SetSnapshotCallbacks enables revision-consistent full loads, atomic load
+// callbacks, and reloading after compaction. The before callback runs before
+// each load; after reports whether the snapshot read and all item callbacks
+// completed. It must be called before StartWatchLoop.
+func (lw *LoopWatcher) SetSnapshotCallbacks(before func(), after func(complete bool)) {
+	lw.SetReloadOnCompaction()
+	lw.SetAtomicLoadCallbacks()
+	lw.beforeLoadFn, lw.afterLoadFn = before, after
 }
 
 // SetInitialLoadSuccessFn sets a callback that runs after the initial load succeeds.

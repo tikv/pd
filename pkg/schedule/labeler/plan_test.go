@@ -25,14 +25,17 @@ import (
 	"github.com/tikv/pd/pkg/storage/kv"
 )
 
+func newTestPlan(t *testing.T) (*endpoint.StorageEndpoint, *RegionLabeler, *Plan) {
+	t.Helper()
+	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	labeler, err := NewRegionLabeler(t.Context(), store, 10*time.Millisecond)
+	require.NoError(t, err)
+	return store, labeler, labeler.NewPlan()
+}
+
 func TestPlanSetLabelRule(t *testing.T) {
 	re := require.New(t)
-	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
-	ctx := t.Context()
-	labeler, err := NewRegionLabeler(ctx, store, time.Millisecond*10)
-	re.NoError(err)
-
-	plan := labeler.NewPlan()
+	_, _, plan := newTestPlan(t)
 
 	// Test valid rule
 	rule := &LabelRule{
@@ -42,7 +45,7 @@ func TestPlanSetLabelRule(t *testing.T) {
 		Data:     MakeKeyRanges("1234", "5678"),
 	}
 
-	err = plan.SetLabelRule(rule)
+	err := plan.SetLabelRule(rule)
 	re.NoError(err)
 	re.Len(plan.commitOps, 1)
 	re.Len(plan.applyLockedOps, 1)
@@ -72,15 +75,10 @@ func TestPlanSetLabelRule(t *testing.T) {
 
 func TestPlanDeleteLabelRule(t *testing.T) {
 	re := require.New(t)
-	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
-	ctx := t.Context()
-	labeler, err := NewRegionLabeler(ctx, store, time.Millisecond*10)
-	re.NoError(err)
-
-	plan := labeler.NewPlan()
+	_, _, plan := newTestPlan(t)
 
 	// Delete a rule
-	err = plan.DeleteLabelRule("rule1")
+	err := plan.DeleteLabelRule("rule1")
 	re.NoError(err)
 	re.Len(plan.commitOps, 1)
 	re.Len(plan.applyLockedOps, 1)
@@ -94,12 +92,7 @@ func TestPlanDeleteLabelRule(t *testing.T) {
 
 func TestPlanCommitOps(t *testing.T) {
 	re := require.New(t)
-	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
-	ctx := t.Context()
-	labeler, err := NewRegionLabeler(ctx, store, time.Millisecond*10)
-	re.NoError(err)
-
-	plan := labeler.NewPlan()
+	_, _, plan := newTestPlan(t)
 
 	// No ops initially
 	ops := plan.CommitOps()
@@ -112,16 +105,14 @@ func TestPlanCommitOps(t *testing.T) {
 		RuleType: "key-range",
 		Data:     MakeKeyRanges("1234", "5678"),
 	}
-	err = plan.SetLabelRule(rule)
-	re.NoError(err)
+	re.NoError(plan.SetLabelRule(rule))
 
 	// Should have one op
 	ops = plan.CommitOps()
 	re.Len(ops, 1)
 
 	// Add delete
-	err = plan.DeleteLabelRule("rule2")
-	re.NoError(err)
+	re.NoError(plan.DeleteLabelRule("rule2"))
 
 	// Should have two ops
 	ops = plan.CommitOps()
@@ -135,10 +126,7 @@ func TestPlanCommitOps(t *testing.T) {
 
 func TestPlanApply(t *testing.T) {
 	re := require.New(t)
-	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
-	ctx := t.Context()
-	labeler, err := NewRegionLabeler(ctx, store, time.Millisecond*10)
-	re.NoError(err)
+	store, labeler, plan := newTestPlan(t)
 
 	// First, add a rule to the labeler
 	existingRule := &LabelRule{
@@ -147,10 +135,7 @@ func TestPlanApply(t *testing.T) {
 		RuleType: "key-range",
 		Data:     MakeKeyRanges("0000", "1111"),
 	}
-	err = labeler.SetLabelRule(existingRule)
-	re.NoError(err)
-
-	plan := labeler.NewPlan()
+	re.NoError(labeler.SetLabelRule(existingRule))
 
 	// Add operations to the plan
 	rule1 := &LabelRule{
@@ -159,8 +144,7 @@ func TestPlanApply(t *testing.T) {
 		RuleType: "key-range",
 		Data:     MakeKeyRanges("1234", "5678"),
 	}
-	err = plan.SetLabelRule(rule1)
-	re.NoError(err)
+	re.NoError(plan.SetLabelRule(rule1))
 
 	rule2 := &LabelRule{
 		ID:       "rule2",
@@ -168,26 +152,28 @@ func TestPlanApply(t *testing.T) {
 		RuleType: "key-range",
 		Data:     MakeKeyRanges("abcd", "efef"),
 	}
-	err = plan.SetLabelRule(rule2)
-	re.NoError(err)
+	re.NoError(plan.SetLabelRule(rule2))
 
-	err = plan.DeleteLabelRule("existing")
-	re.NoError(err)
+	re.NoError(plan.DeleteLabelRule("existing"))
+
+	// Appending to a prefix must preserve the original plan's remaining operations.
+	re.NoError(plan.Prefix(1).DeleteLabelRule("rule1"))
 
 	// Execute commit operations first (simulate transaction commit)
 	commitOps := plan.CommitOps()
 	re.Len(commitOps, 3) // 2 sets + 1 delete
 
 	// Run commit ops in a transaction
-	err = store.RunInTxn(ctx, func(txn kv.Txn) error {
-		for _, op := range commitOps {
-			if err := op(txn); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	re.NoError(err)
+	re.NoError(endpoint.RunBatchOpInTxn(t.Context(), store, commitOps))
+
+	var storedRuleIDs []string
+	re.NoError(store.LoadRegionRules(func(id, _ string) {
+		storedRuleIDs = append(storedRuleIDs, id)
+	}))
+	re.ElementsMatch([]string{"rule1", "rule2"}, storedRuleIDs)
+	re.Equal(existingRule, labeler.GetLabelRule(existingRule.ID))
+	re.Nil(labeler.GetLabelRule(rule1.ID))
+	re.Nil(labeler.GetLabelRule(rule2.ID))
 
 	// Now apply the changes to memory
 	plan.Apply()
@@ -206,12 +192,7 @@ func TestPlanApply(t *testing.T) {
 
 func TestPlanApplyWithError(t *testing.T) {
 	re := require.New(t)
-	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
-	ctx := t.Context()
-	labeler, err := NewRegionLabeler(ctx, store, time.Millisecond*10)
-	re.NoError(err)
-
-	plan := labeler.NewPlan()
+	_, labeler, plan := newTestPlan(t)
 
 	// Add a valid rule
 	rule := &LabelRule{
@@ -220,8 +201,7 @@ func TestPlanApplyWithError(t *testing.T) {
 		RuleType: "key-range",
 		Data:     MakeKeyRanges("1234", "5678"),
 	}
-	err = plan.SetLabelRule(rule)
-	re.NoError(err)
+	re.NoError(plan.SetLabelRule(rule))
 
 	// Set an error
 	plan.err = errs.ErrRegionRuleContent.FastGenByArgs("test error")
@@ -233,14 +213,30 @@ func TestPlanApplyWithError(t *testing.T) {
 	re.Nil(labeler.GetLabelRule("rule1"))
 }
 
+func TestPlanApplyPrefixBounds(t *testing.T) {
+	re := require.New(t)
+	_, labeler, plan := newTestPlan(t)
+	rule := &LabelRule{
+		ID:       "rule1",
+		Labels:   []RegionLabel{{Key: "k1", Value: "v1"}},
+		RuleType: "key-range",
+		Data:     MakeKeyRanges("1234", "5678"),
+	}
+	re.NoError(plan.SetLabelRule(rule))
+
+	plan.ApplyPrefix(-1)
+	re.Nil(labeler.GetLabelRule(rule.ID))
+	plan.ApplyPrefix(0)
+	re.Nil(labeler.GetLabelRule(rule.ID))
+
+	// A combined batch can count operations that follow the labeler operations.
+	plan.ApplyPrefix(len(plan.CommitOps()) + 1)
+	re.Equal(rule, labeler.GetLabelRule(rule.ID))
+}
+
 func TestPlanMultipleOperations(t *testing.T) {
 	re := require.New(t)
-	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
-	ctx := t.Context()
-	labeler, err := NewRegionLabeler(ctx, store, time.Millisecond*10)
-	re.NoError(err)
-
-	plan := labeler.NewPlan()
+	store, labeler, plan := newTestPlan(t)
 
 	// Add multiple rules
 	for i := range 5 {
@@ -250,30 +246,19 @@ func TestPlanMultipleOperations(t *testing.T) {
 			RuleType: "key-range",
 			Data:     MakeKeyRanges("1234", "5678"),
 		}
-		err = plan.SetLabelRule(rule)
-		re.NoError(err)
+		re.NoError(plan.SetLabelRule(rule))
 	}
 
 	// Delete some rules
-	err = plan.DeleteLabelRule("rule0")
-	re.NoError(err)
-	err = plan.DeleteLabelRule("rule2")
-	re.NoError(err)
+	re.NoError(plan.DeleteLabelRule("rule0"))
+	re.NoError(plan.DeleteLabelRule("rule2"))
 
 	// Verify commit ops count
 	ops := plan.CommitOps()
 	re.Len(ops, 7) // 5 sets + 2 deletes
 
 	// Execute the plan
-	err = store.RunInTxn(ctx, func(txn kv.Txn) error {
-		for _, op := range ops {
-			if err := op(txn); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	re.NoError(err)
+	re.NoError(endpoint.RunBatchOpInTxn(t.Context(), store, ops))
 
 	plan.Apply()
 
@@ -287,30 +272,16 @@ func TestPlanMultipleOperations(t *testing.T) {
 
 func TestPlanDeleteNonExistentRule(t *testing.T) {
 	re := require.New(t)
-	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
-	ctx := t.Context()
-	labeler, err := NewRegionLabeler(ctx, store, time.Millisecond*10)
-	re.NoError(err)
-
-	plan := labeler.NewPlan()
+	store, labeler, plan := newTestPlan(t)
 
 	// Delete a rule that doesn't exist should not cause an error
-	err = plan.DeleteLabelRule("nonexistent")
-	re.NoError(err)
+	re.NoError(plan.DeleteLabelRule("nonexistent"))
 
 	// Execute the plan
 	ops := plan.CommitOps()
 	re.Len(ops, 1)
 
-	err = store.RunInTxn(ctx, func(txn kv.Txn) error {
-		for _, op := range ops {
-			if err := op(txn); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	re.NoError(err)
+	re.NoError(endpoint.RunBatchOpInTxn(t.Context(), store, ops))
 
 	plan.Apply()
 

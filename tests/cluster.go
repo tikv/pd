@@ -924,7 +924,7 @@ func (c *TestCluster) waitLeaderExcept(oldLeader string, ops ...WaitOption) stri
 			}
 		}
 		for name, num := range counter {
-			if name != oldLeader && num == running && c.GetServer(name).IsLeader() {
+			if server := c.GetServer(name); name != oldLeader && num == running && server != nil && server.IsLeader() {
 				time.Sleep(WaitLeaderReturnDelay)
 				return name
 			}

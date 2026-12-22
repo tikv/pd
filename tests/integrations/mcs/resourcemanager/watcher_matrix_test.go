@@ -16,6 +16,7 @@ package resourcemanager_test
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -182,20 +183,58 @@ func (suite *resourceManagerWatcherMatrixTestSuite) TestWatcherRecoversAfterComp
 		KeyspaceId:        &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: suite.keyspaceID}},
 	}
 	suite.waitForGroup(re, rmClient, req, 5, 500)
+	removedGroup := newWatcherMatrixResourceGroup("compaction_removed_group", 5, 500, &suite.keyspaceID)
+	suite.putResourceGroup(re, pdClient, removedGroup)
+	suite.waitForGroup(re, rmClient, &rmpb.GetResourceGroupRequest{
+		ResourceGroupName: removedGroup.GetName(),
+		KeyspaceId:        req.KeyspaceId,
+	}, 5, 500)
 
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock", "return(true)"))
+
+	// This group is cached through RM's HTTP path while its watcher is paused,
+	// so LoopWatcher's loadedKeys never records its settings key.
+	localGroup := newWatcherMatrixResourceGroup("compaction_local_group", 5, 500, &suite.keyspaceID)
+	suite.putResourceGroup(re, pdClient, localGroup)
+	_, status := sendRequest(re, primary.GetAddr(), http.MethodPost, "/config/group", nil, localGroup)
+	re.Equal(http.StatusOK, status)
+	suite.waitForGroup(re, rmClient, &rmpb.GetResourceGroupRequest{
+		ResourceGroupName: localGroup.GetName(), KeyspaceId: req.KeyspaceId,
+	}, 5, 500)
+	deletedLocal, err := pdClient.DeleteResourceGroup(suite.ctx, &rmpb.DeleteResourceGroupRequest{
+		ResourceGroupName: localGroup.GetName(), KeyspaceId: req.KeyspaceId,
+	})
+	re.NoError(err)
+	re.Nil(deletedLocal.GetError())
 
 	group.Priority = 6
 	group.RUSettings.RU.Settings.FillRate = 600
 	suite.putResourceGroup(re, pdClient, group)
-	// Advance compaction past the revision where the blocked watcher resumes.
-	group.RUSettings.RU.Settings.FillRate = 601
-	suite.putResourceGroup(re, pdClient, group)
+	deleted, err := pdClient.DeleteResourceGroup(suite.ctx, &rmpb.DeleteResourceGroupRequest{
+		ResourceGroupName: removedGroup.GetName(),
+		KeyspaceId:        req.KeyspaceId,
+	})
+	re.NoError(err)
+	re.Nil(deleted.GetError())
 	suite.compactGroupSetting(re, group.GetName(), suite.keyspaceID)
 
 	waitForWatcherLog("watch channel is blocked for a long time")
 	waitForWatcherLog("required revision has been compacted")
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock"))
+	// Recover the compacted update before another write can hide a missed event.
+	suite.waitForGroup(re, rmClient, req, 6, 600)
+	testutil.Eventually(re, func() bool {
+		groups, err := rmClient.ListResourceGroups(suite.ctx, &rmpb.ListResourceGroupsRequest{KeyspaceId: req.KeyspaceId})
+		if err != nil || groups.GetError() != nil {
+			return false
+		}
+		for _, group := range groups.GetGroups() {
+			if group.GetName() == removedGroup.GetName() || group.GetName() == localGroup.GetName() {
+				return false
+			}
+		}
+		return true
+	})
 
 	group.Priority = 7
 	group.RUSettings.RU.Settings.FillRate = 700
@@ -290,6 +329,11 @@ func (suite *resourceManagerWatcherMatrixTestSuite) compactGroupSetting(re *requ
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err = client.Compact(ctx, resp.Header.Revision)
+	// Compact strictly past the update, so restarting at the compact revision
+	// cannot replay it. The fence is outside the resource-group watch prefix.
+	fence, err := client.Put(ctx, "/test/watcher-compaction-fence", "")
+	re.NoError(err)
+	re.Greater(fence.Header.Revision, resp.Header.Revision)
+	_, err = client.Compact(ctx, fence.Header.Revision)
 	re.NoError(err)
 }
