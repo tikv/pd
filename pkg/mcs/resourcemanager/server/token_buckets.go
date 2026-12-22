@@ -383,6 +383,11 @@ func (gtb *GroupTokenBucket) balanceSlotTokens(
 			allocationMap[clientUniqueID] += avg
 		}
 	}
+	// A full group bucket drops further refill, so no slot can be in debt to it.
+	// Give each slot its full share. Otherwise a new slot starts without tokens, and
+	// an idle slot keeps taking refill that it cannot hold while an active slot
+	// falls deeper into debt.
+	bucketFull := gtb.getBurstableMode() == limited && totalBurstLimit > 0 && gtb.Tokens >= float64(totalBurstLimit)
 	// Finally, distribute the fill rate and burst limit to each slot based on the allocation.
 	for clientUniqueID, slot := range gtb.tokenSlots {
 		// Distribute the fill rate.
@@ -391,8 +396,12 @@ func (gtb *GroupTokenBucket) balanceSlotTokens(
 		ratio := fillRate / allocationBudget
 		burstLimit := float64(totalBurstLimit) * ratio
 		assignTokens := tokensForBalance * ratio
-		// Need to reserve burst limit to next balance.
-		if burstLimit > 0 && slot.curTokenCapacity > burstLimit {
+		if bucketFull {
+			slot.curTokenCapacity = gtb.Tokens * ratio
+			slot.lastTokenCapacity = slot.curTokenCapacity
+			assignTokens = 0
+		} else if burstLimit > 0 && slot.curTokenCapacity > burstLimit {
+			// Need to reserve burst limit to next balance.
 			reservedTokens := slot.curTokenCapacity - burstLimit
 			gtb.reservedBurstTokens += reservedTokens
 			gtb.Tokens -= reservedTokens
@@ -573,6 +582,14 @@ func (gtb *GroupTokenBucket) request(
 		)
 	}
 	res, trickleDuration := slot.assignSlotTokens(requiredToken, targetPeriodMs)
+	// When the effective group fill rate is unlimited, there is no group rate to
+	// smooth a loan against. Without this, a slot that holds no tokens (new or in
+	// debt) gets the whole target period as trickle, which holds the client to
+	// grant/period. The Service Limit, when set, still applies its own minimum
+	// trickle in RequestRU.
+	if res.Tokens > 0 && gtb.getFillRate() >= UnlimitedRate {
+		trickleDuration = 0
+	}
 	// Inspect the group token bucket and the assigned token result to catch any anomalies.
 	if isAnomaly := gtb.inspectAnomalies(res, slot, []zap.Field{
 		zap.Time("now", now),
@@ -588,22 +605,16 @@ func (gtb *GroupTokenBucket) request(
 	// Update bucket to record all tokens.
 	gtb.Tokens -= slot.lastTokenCapacity - slot.curTokenCapacity
 	slot.lastTokenCapacity = slot.curTokenCapacity
-	// A slot that holds no tokens, either new or in debt, gets its grant as a
-	// loan trickled over the whole target period, which holds the client to
-	// grant/period. Skip the trickle when there is nothing to smooth:
-	//   - The effective group fill rate is unlimited, so there is no group rate
-	//     to smooth the loan against.
-	//   - The group bucket still covers the grant, and the slot owes less than
-	//     its fill rate repays in one target period. Such a slot only lacks its
-	//     share of the group tokens, for example when it joins or is recreated
-	//     while the group bucket is full.
-	// The Service Limit, when set, still applies its own minimum trickle in RequestRU.
-	if res.Tokens > 0 {
-		owed := -slot.curTokenCapacity
-		coveredByGroup := gtb.Tokens >= 0 && owed < slot.fillRate*float64(targetPeriodMs)/1000
-		if gtb.getFillRate() >= UnlimitedRate || coveredByGroup {
-			trickleDuration = 0
-		}
+	// Do not smooth a grant that the group bucket still covers while the slot owes
+	// less than its fill rate repays in one target period. A Service Limit override
+	// keeps smoothing, because the client must stay within its slot burst limit.
+	if burst := gtb.getBurstLimit(); res.Tokens > 0 && gtb.getBurstableMode() == limited &&
+		gtb.overrideFillRate < 0 && gtb.overrideBurstLimit < 0 && gtb.Tokens >= 0 &&
+		-slot.curTokenCapacity < slot.fillRate*float64(targetPeriodMs)/1000 {
+		trickleDuration = 0
+		// The client drops the tokens above BurstLimit. The grant may exceed the burst
+		// limit of the slot but not that of the group, so return the latter.
+		res.Settings.BurstLimit = burst
 	}
 	return res, trickleDuration
 }

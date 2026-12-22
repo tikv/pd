@@ -736,6 +736,10 @@ func (gc *groupCostController) onResponseWaitImpl(
 	// TiKV has already done the work, so the timeline records it even if the
 	// wait below fails.
 	gc.ruTimeline.record(reportedDelta.RRU, reportedDelta.WRU)
+	// Count the cost before waiting, so that the token request covers it.
+	gc.mu.Lock()
+	add(gc.mu.consumption, reportedDelta)
+	gc.mu.Unlock()
 	// `count` is the full per-request consumption (BeforeKVRequest + AfterKVRequest).
 	count := &rmpb.Consumption{}
 	*count = *delta
@@ -778,7 +782,6 @@ func (gc *groupCostController) onResponseWaitImpl(
 	}
 
 	gc.mu.Lock()
-	add(gc.mu.consumption, reportedDelta)
 	add(gc.mu.storeCounter[req.StoreID()], count)
 	add(gc.mu.globalCounter, count)
 	gc.mu.Unlock()

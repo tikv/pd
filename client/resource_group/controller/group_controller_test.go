@@ -1352,3 +1352,17 @@ func TestAcquireTokensCancelKeepsLastMonotonic(t *testing.T) {
 
 	re.False(counter.limiter.last.Before(tMid), "stale CancelAt rewound lim.last")
 }
+
+func TestThrottledResponseCountsConsumption(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re)
+	gc.mainCfg.WaitRetryTimes = 1
+	gc.burstable.Store(false)
+	gc.isThrottled.Store(true)
+	gc.run.requestUnitTokens.limiter.Reconfigure(time.Now(), tokenBucketReconfigureArgs{newBurst: 100})
+	// TiKV has already done the work, so the cost counts even if the wait fails.
+	resp := &TestResponseInfo{readBytes: 500 * 64 * 1024, succeed: true}
+	_, _, err := gc.onResponseWaitImpl(context.Background(), &TestRequestInfo{}, resp)
+	re.True(errs.ErrClientResourceGroupThrottled.Equal(err))
+	re.InDelta(500, gc.mu.consumption.RRU, 1e-9)
+}
