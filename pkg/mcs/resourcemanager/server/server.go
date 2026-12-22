@@ -86,7 +86,7 @@ type Server struct {
 
 	service *Service
 
-	// primaryCallbacks will be called after the server becomes leader.
+	// primaryCallbacks run after winning the campaign and before serving.
 	primaryCallbacks []func(context.Context) error
 
 	// for service registry
@@ -223,15 +223,59 @@ func (s *Server) campaignLeader() bool {
 		cancel()
 		s.participant.Resign()
 		member.ServiceMemberGauge.WithLabelValues(serviceName).Set(0)
+<<<<<<< HEAD
 	})
+=======
+	}
+	defer resetLeaderOnce.Do(resetLeader)
+	stepDownOnLeaseExpiry := func() bool {
+		resetLeaderOnce.Do(resetLeader)
+		if s.serverLoopCtx.Err() != nil {
+			return false
+		}
+		log.Info("no longer a primary/leader because lease has expired during initialization, the resource manager primary/leader will step down",
+			zap.String("campaign-resource-manager-primary-name", s.participant.Name()))
+		return false
+	}
+>>>>>>> c6de407acf (resourcemanager: cancel initialization when the primary lease expires (#11947))
 
-	// maintain the leadership, after this, Resource Manager could be ready to provide service.
-	s.participant.GetLeadership().Keep(ctx)
+	leadership := s.participant.GetLeadership()
+	leadership.Keep(ctx)
+
+	// Monitor the lease while the election loop runs the callbacks synchronously.
+	initializing, finishInitialization := context.WithCancel(ctx)
+	var leasePoller sync.WaitGroup
+	stopLeasePolling := func() {
+		finishInitialization()
+		leasePoller.Wait()
+	}
+	defer stopLeasePolling()
+	leasePoller.Go(func() {
+		ticker := time.NewTicker(constant.LeaderTickInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-initializing.Done():
+				return
+			case <-ticker.C:
+				if !leadership.Check() {
+					cancel()
+					return
+				}
+			}
+		}
+	})
 	log.Info("campaign resource manager primary ok", zap.String("campaign-resource-manager-primary-name", s.participant.Name()))
 
 	log.Info("triggering the primary callback functions")
 	for _, cb := range s.primaryCallbacks {
+		if ctx.Err() != nil || !leadership.Check() {
+			return stepDownOnLeaseExpiry()
+		}
 		if err := cb(ctx); err != nil {
+			if ctx.Err() != nil || !leadership.Check() {
+				return stepDownOnLeaseExpiry()
+			}
 			log.Error("failed to trigger the primary callback function", errs.ZapError(err))
 			// Do not promote a half-initialized primary: callback failures mean the
 			// service-ready state was not established, so this campaign must step down.
@@ -239,6 +283,7 @@ func (s *Server) campaignLeader() bool {
 			return true
 		}
 	}
+<<<<<<< HEAD
 	// Check expected primary and watch the primary.
 	exitPrimary := make(chan struct{})
 	lease, err := utils.KeepExpectedPrimaryAlive(ctx, s.GetClient(), exitPrimary,
@@ -249,6 +294,19 @@ func (s *Server) campaignLeader() bool {
 	}
 	s.participant.SetExpectedPrimaryLease(lease)
 
+=======
+	if ctx.Err() != nil || !leadership.Check() {
+		return stepDownOnLeaseExpiry()
+	}
+	// The ready log is written before the promotion for the same reason as in
+	// PD's campaignLeader: between the promotion and the loop below nothing
+	// checks the lease, so nothing that can block may sit there.
+	log.Info("resource manager primary is ready to serve", zap.String("resource-manager-primary-name", s.participant.Name()))
+	stopLeasePolling()
+	if ctx.Err() != nil || !leadership.Check() {
+		return stepDownOnLeaseExpiry()
+	}
+>>>>>>> c6de407acf (resourcemanager: cancel initialization when the primary lease expires (#11947))
 	s.participant.PromoteSelf()
 	member.ServiceMemberGauge.WithLabelValues(serviceName).Set(1)
 	log.Info("resource manager primary is ready to serve", zap.String("resource-manager-primary-name", s.participant.Name()))
