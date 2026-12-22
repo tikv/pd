@@ -407,7 +407,7 @@ func checkExitWatch(t *testing.T, leaderKey string, injectFunc func(server *embe
 	started := make(chan struct{})
 	notifyStarted := sync.OnceFunc(func() { close(started) })
 	const hook = "github.com/tikv/pd/pkg/election/watchLeaderReady"
-	re.NoError(failpoint.EnableCall(hook, notifyStarted))
+	re.NoError(failpoint.EnableCall(hook, func(clientv3.WatchChan) { notifyStarted() }))
 	defer func() { re.NoError(failpoint.Disable(hook)) }()
 	done := make(chan struct{})
 	go func() {
@@ -608,10 +608,14 @@ func TestWatchExitsWhenChannelClosed(t *testing.T) {
 	resp1, err := client1.Get(context.Background(), leaderKey)
 	re.NoError(err)
 
-	started := make(chan struct{})
-	notifyStarted := sync.OnceFunc(func() { close(started) })
+	started := make(chan clientv3.WatchChan, 1)
 	const hook = "github.com/tikv/pd/pkg/election/watchLeaderReady"
-	re.NoError(failpoint.EnableCall(hook, notifyStarted))
+	re.NoError(failpoint.EnableCall(hook, func(ch clientv3.WatchChan) {
+		select {
+		case started <- ch:
+		default:
+		}
+	}))
 	defer func() { re.NoError(failpoint.Disable(hook)) }()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -623,8 +627,9 @@ func TestWatchExitsWhenChannelClosed(t *testing.T) {
 	}()
 
 	// Wait for the initial watch channel to be created before arming the ticker health-check delay.
+	var watchCh clientv3.WatchChan
 	select {
-	case <-started:
+	case watchCh = <-started:
 	case <-time.After(5 * time.Second):
 		re.Fail("Watch did not establish initial watch channel")
 	}
@@ -641,7 +646,9 @@ func TestWatchExitsWhenChannelClosed(t *testing.T) {
 	// the Canceled response and closes watchChan directly.
 	_, err = client1.Put(context.Background(), leaderKey, "pd1-refresh")
 	re.NoError(err)
-	time.Sleep(100 * time.Millisecond)
+	re.Eventually(func() bool {
+		return len(watchCh) == 1
+	}, 5*time.Second, 10*time.Millisecond)
 	closeClient2()
 	time.Sleep(400 * time.Millisecond)
 	closeRelease()
