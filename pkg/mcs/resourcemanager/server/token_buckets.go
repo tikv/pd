@@ -77,8 +77,6 @@ type GroupTokenBucket struct {
 	// MaxTokens limits the number of tokens that can be accumulated
 	Settings              *rmpb.TokenLimitSettings `json:"settings,omitempty"`
 	GroupTokenBucketState `json:"state"`
-	// configuredSettings retains the input before init applies runtime defaults.
-	configuredSettings *rmpb.TokenLimitSettings
 }
 
 func (gtb *GroupTokenBucket) getFillRate() float64 {
@@ -128,7 +126,6 @@ func (gtb *GroupTokenBucket) clone() *GroupTokenBucket {
 	return &GroupTokenBucket{
 		Settings:              settings,
 		GroupTokenBucketState: stateClone,
-		configuredSettings:    gtb.configuredSettings,
 	}
 }
 
@@ -424,21 +421,19 @@ func (gtb *GroupTokenBucket) getFillRateAndBurstLimit() (fillRate float64, burst
 	return
 }
 
-// NewGroupTokenBucket returns a new GroupTokenBucket
+// NewGroupTokenBucket initializes runtime state even when settings arrive later.
 func NewGroupTokenBucket(resourceGroupName string, tokenBucket *rmpb.TokenBucket) *GroupTokenBucket {
-	if tokenBucket == nil || tokenBucket.GetSettings() == nil {
-		return &GroupTokenBucket{}
-	}
-	settings := proto.Clone(tokenBucket.GetSettings()).(*rmpb.TokenLimitSettings)
-	return &GroupTokenBucket{
-		Settings:           settings,
-		configuredSettings: proto.Clone(settings).(*rmpb.TokenLimitSettings),
-		Tokens:             tokenBucket.GetTokens(),
+	gtb := &GroupTokenBucket{
 		resourceGroupName:  resourceGroupName,
 		tokenSlots:         make(map[uint64]*tokenSlot),
 		overrideFillRate:   -1,
 		overrideBurstLimit: -1,
 	}
+	if settings := tokenBucket.GetSettings(); settings != nil {
+		gtb.Settings = proto.Clone(settings).(*rmpb.TokenLimitSettings)
+		gtb.Tokens = tokenBucket.GetTokens()
+	}
+	return gtb
 }
 
 // GetTokenBucket returns the grpc protoc struct of GroupTokenBucket.
@@ -468,18 +463,9 @@ func (gtb *GroupTokenBucket) applySettings(tb *rmpb.TokenBucket) {
 	if tb == nil {
 		return
 	}
-	configured := gtb.configuredSettings
-	if configured == nil {
-		configured = gtb.Settings
-	}
-	if settings := tb.GetSettings(); settings != nil && !proto.Equal(configured, settings) {
-		gtb.configuredSettings = proto.Clone(settings).(*rmpb.TokenLimitSettings)
-		// Persisting the normalized limits changes their configured identity,
-		// but does not change the effective limits or invalidate existing loans.
-		if proto.Equal(gtb.Settings, settings) {
-			return
-		}
-		gtb.Settings = proto.Clone(settings).(*rmpb.TokenLimitSettings)
+	if settings := tb.GetSettings(); settings != nil && !proto.Equal(gtb.Settings, settings) {
+		setting := proto.Clone(settings).(*rmpb.TokenLimitSettings)
+		gtb.Settings = setting
 		gtb.settingChanged = true
 	}
 }

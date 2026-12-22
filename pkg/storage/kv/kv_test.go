@@ -50,18 +50,9 @@ func TestEtcd(t *testing.T) {
 	testSaveMultiple(re, kv, 20)
 	testLoadConflict(re, kv)
 	testRevisionLoadConflict(re, kv)
+	testCommitRevision(re, kv)
 	testRunInTxnWithConditions(re, kv)
 	testRawTxn(re, kv)
-	first, err := kv.SaveWithCreateRevision("generation", "first")
-	re.NoError(err)
-	re.Positive(first)
-	same, err := kv.SaveWithCreateRevision("generation", "updated")
-	re.NoError(err)
-	re.Equal(first, same)
-	re.NoError(kv.Remove("generation"))
-	next, err := kv.SaveWithCreateRevision("generation", "recreated")
-	re.NoError(err)
-	re.Greater(next, first)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -283,6 +274,56 @@ func TestMemKV(t *testing.T) {
 	testReadWrite(re, kv)
 	testRange(re, kv)
 	testSaveMultiple(re, kv, 20)
+	testCommitRevision(re, kv.(RevisionTxnRunner))
+}
+
+func testCommitRevision(re *require.Assertions, runner RevisionTxnRunner) {
+	const key = "commit-revision"
+	ctx := context.Background()
+	write := func(txn Txn) error { return txn.Save(key, "value") }
+	created, err := runner.RunInTxnWithRevision(ctx, write)
+	re.NoError(err)
+	re.Positive(created)
+	var rewritten int64
+	failed, err := runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
+		_, revision, generation, err := LoadWithRevisions(txn, key)
+		re.NoError(err)
+		re.Equal(created, revision)
+		re.Equal(created, generation)
+		// A same-value write must still invalidate the previous read.
+		rewritten, err = runner.RunInTxnWithRevision(ctx, write)
+		re.NoError(err)
+		re.Greater(rewritten, created)
+		return txn.Remove(key)
+	})
+	re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+	re.Zero(failed)
+	deleted, err := runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
+		_, revision, generation, err := LoadWithRevisions(txn, key)
+		re.NoError(err)
+		re.Equal(rewritten, revision)
+		re.Equal(created, generation)
+		return txn.Remove(key)
+	})
+	re.NoError(err)
+	re.Greater(deleted, rewritten)
+	missing, err := runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
+		return txn.Remove(key)
+	})
+	re.NoError(err)
+	re.Equal(deleted, missing, "deleting a missing key must not advance the revision")
+	recreated, err := runner.RunInTxnWithRevision(ctx, write)
+	re.NoError(err)
+	re.Greater(recreated, deleted)
+	_, err = runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
+		value, revision, generation, err := LoadWithRevisions(txn, key)
+		re.NoError(err)
+		re.Equal("value", value)
+		re.Equal(recreated, revision)
+		re.Equal(recreated, generation)
+		return nil
+	})
+	re.NoError(err)
 }
 
 func testReadWrite(re *require.Assertions, kv Base) {

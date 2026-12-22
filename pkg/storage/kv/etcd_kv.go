@@ -123,41 +123,21 @@ func (kv *etcdKVBase) loadRangeWithMetadata(ctx context.Context, key, endKey str
 
 // Save puts a key-value pair to etcd.
 func (kv *etcdKVBase) Save(key, value string) error {
-	_, err := kv.saveValue(key, value, false)
-	return err
-}
-
-// SaveWithCreateRevision saves a value and returns the key's creation revision
-// from the same transaction, including when the key already exists.
-func (kv *etcdKVBase) SaveWithCreateRevision(key, value string) (int64, error) {
-	return kv.saveValue(key, value, true)
-}
-
-func (kv *etcdKVBase) saveValue(key, value string, withCreateRevision bool) (int64, error) {
 	failpoint.Inject("etcdSaveFailed", func() {
-		failpoint.Return(int64(0), errors.New("save failed"))
+		failpoint.Return(errors.New("save failed"))
 	})
 
-	var opts []clientv3.OpOption
-	if withCreateRevision {
-		opts = append(opts, clientv3.WithPrevKV())
-	}
 	txn := NewSlowLogTxn(kv.client)
-	resp, err := txn.Then(clientv3.OpPut(key, value, opts...)).Commit()
+	resp, err := txn.Then(clientv3.OpPut(key, value)).Commit()
 	if err != nil {
 		e := errs.ErrEtcdKVPut.Wrap(err).GenWithStackByCause()
 		log.Error("save to etcd meet error", zap.String("key", key), zap.String("value", value), errs.ZapError(e))
-		return 0, e
+		return e
 	}
 	if !resp.Succeeded {
-		return 0, errs.ErrEtcdTxnConflict.FastGenByArgs()
+		return errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
-	if withCreateRevision {
-		if previous := resp.Responses[0].GetResponsePut().PrevKv; previous != nil {
-			return previous.CreateRevision, nil
-		}
-	}
-	return resp.Header.Revision, nil
+	return nil
 }
 
 // Remove removes the key from etcd.
@@ -268,14 +248,21 @@ type etcdTxn struct {
 }
 
 type txnRead struct {
-	value       string
-	modRevision int64
-	condition   int
+	value          string
+	modRevision    int64
+	createRevision int64
+	condition      int
 }
 
 // RunInTxn runs user provided function f in a transaction.
 func (kv *etcdKVBase) RunInTxn(ctx context.Context, f func(txn Txn) error) error {
-	return kv.RunInTxnWithConditions(ctx, nil, f)
+	_, err := kv.RunInTxnWithRevision(ctx, f)
+	return err
+}
+
+// RunInTxnWithRevision returns the revision from the successful commit response.
+func (kv *etcdKVBase) RunInTxnWithRevision(ctx context.Context, f func(Txn) error) (int64, error) {
+	return kv.runTxn(ctx, nil, f)
 }
 
 // RunInTxnWithConditions runs user provided function f in a transaction with
@@ -285,14 +272,18 @@ func (kv *etcdKVBase) RunInTxnWithConditions(
 	conditions []clientv3.Cmp,
 	f func(txn Txn) error,
 ) error {
+	_, err := kv.runTxn(ctx, conditions, f)
+	return err
+}
+
+func (kv *etcdKVBase) runTxn(ctx context.Context, conditions []clientv3.Cmp, f func(Txn) error) (int64, error) {
 	txn := &etcdTxn{
 		kv:         kv,
 		ctx:        ctx,
 		conditions: slices.Clone(conditions),
 	}
-	err := f(txn)
-	if err != nil {
-		return err
+	if err := f(txn); err != nil {
+		return 0, err
 	}
 	return txn.commit()
 }
@@ -360,6 +351,12 @@ func (txn *etcdTxn) LoadWithRevision(key string) (string, int64, error) {
 	return txn.loadValue(key, true)
 }
 
+// LoadWithRevisions also returns the creation revision from the guarded read.
+func (txn *etcdTxn) LoadWithRevisions(key string) (value string, modRevision, createRevision int64, err error) {
+	value, modRevision, err = txn.loadValue(key, true)
+	return value, modRevision, txn.loaded[key].createRevision, err
+}
+
 func (txn *etcdTxn) loadValue(key string, compareRevision bool) (string, int64, error) {
 	if read, ok := txn.loaded[key]; ok {
 		if compareRevision && read.modRevision != 0 {
@@ -401,7 +398,11 @@ func (txn *etcdTxn) recordRead(key string, values []*mvccpb.KeyValue, compareRev
 	if txn.loaded == nil {
 		txn.loaded = make(map[string]txnRead)
 	}
-	txn.loaded[key] = txnRead{value: value, modRevision: revision, condition: len(txn.conditions)}
+	var createRevision int64
+	if len(values) == 1 {
+		createRevision = values[0].CreateRevision
+	}
+	txn.loaded[key] = txnRead{value: value, modRevision: revision, createRevision: createRevision, condition: len(txn.conditions)}
 	txn.conditions = append(txn.conditions, condition)
 	return value, revision, nil
 }
@@ -423,7 +424,7 @@ func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, val
 }
 
 // commit perform the operations on etcd, with pre-condition that values observed by user have not been changed.
-func (txn *etcdTxn) commit() error {
+func (txn *etcdTxn) commit() (int64, error) {
 	failpoint.InjectCall("beforeTxnCommit", txn.operations)
 	failpoint.Inject("slowTxn", func() {
 		time.Sleep(10 * time.Second)
@@ -434,12 +435,12 @@ func (txn *etcdTxn) commit() error {
 	slowLogTxn.Then(txn.operations...)
 	resp, err := slowLogTxn.Commit()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !resp.Succeeded {
-		return errs.ErrEtcdTxnConflict.FastGenByArgs()
+		return 0, errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
-	return nil
+	return resp.Header.Revision, nil
 }
 
 type rawTxnWrapper struct {

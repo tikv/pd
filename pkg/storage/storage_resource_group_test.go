@@ -105,9 +105,13 @@ func TestResourceGroupSettingsGeneration(t *testing.T) {
 				for i := range endpoint.MinKVRangeLimit + 1 {
 					name := "group-" + strconv.Itoa(i)
 					group := &rmpb.ResourceGroup{Name: name}
-					revision, err := store.SaveResourceGroupSettingWithCreateRevision(keyspaceID, name, group)
-					re.NoError(err)
+					re.NoError(store.SaveResourceGroupSetting(keyspaceID, name, group))
+					var revision int64
 					if backend.name == "etcd" {
+						resp, err := client.Get(t.Context(), keypath.KeyspaceResourceGroupSettingPath(keyspaceID, name))
+						re.NoError(err)
+						re.Len(resp.Kvs, 1)
+						revision = resp.Kvs[0].CreateRevision
 						re.Positive(revision)
 					} else {
 						re.Zero(revision)

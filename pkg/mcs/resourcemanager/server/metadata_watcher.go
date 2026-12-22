@@ -64,7 +64,7 @@ type metadataLoopWatcher interface {
 // have been observed by LoopWatcher's deleted-key reconciliation.
 type metadataSnapshot struct {
 	puts     []*mvccpb.KeyValue
-	deletes  []string
+	deletes  []*mvccpb.KeyValue
 	previous map[uint32]map[string]*ResourceGroup
 }
 
@@ -102,11 +102,11 @@ func (m *Manager) applyMetadataSnapshot(snapshot *metadataSnapshot) error {
 		krgm.ensureReservedDefaultGroupInCache()
 		for name := range names {
 			group := loaded.krgms[keyspaceID].groups[name]
-			if err := krgm.upsertResourceGroup(group.IntoProtoResourceGroup(keyspaceID), group.settingsCreateRevision, group.GetGroupStates()); err != nil {
-				log.Error("failed to apply resource group settings from snapshot",
-					zap.Uint32("keyspace-id", keyspaceID), zap.String("name", name), zap.Error(err))
-				return err
-			}
+			krgm.cacheResolvedGroup(name, groupSettings{
+				group:          group.IntoProtoResourceGroup(keyspaceID),
+				revision:       loaded.krgms[keyspaceID].settingsRevisions[name],
+				createRevision: group.settingsCreateRevision, state: group.GetGroupStates(),
+			})
 		}
 	}
 	for _, item := range snapshot.puts {
@@ -121,12 +121,13 @@ func (m *Manager) applyMetadataSnapshot(snapshot *metadataSnapshot) error {
 	for keyspaceID, previous := range snapshot.previous {
 		m.getKeyspaceResourceGroupManager(keyspaceID).reconcileResourceGroups(previous, present[keyspaceID])
 	}
-	for _, key := range snapshot.deletes {
+	for _, item := range snapshot.deletes {
+		key := string(item.Key)
 		target, ok := parseResourceGroupWatchPath(key)
 		if !ok || target.entryType == resourceGroupWatchEntrySettings {
 			continue // Settings deletions were reconciled against actual cache membership.
 		}
-		if err := m.handleMetadataWatchDelete(key); err != nil {
+		if err := m.handleMetadataWatchDelete(key, item.ModRevision); err != nil {
 			return err
 		}
 	}
@@ -246,10 +247,10 @@ func (m *Manager) initializeMetadataWatcher(ctx context.Context) error {
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
 		if snapshot != nil {
-			snapshot.deletes = append(snapshot.deletes, string(kv.Key))
+			snapshot.deletes = append(snapshot.deletes, kv)
 			return nil
 		}
-		return m.handleMetadataWatchDelete(string(kv.Key))
+		return m.handleMetadataWatchDelete(string(kv.Key), kv.ModRevision)
 	}
 	postEventsFn := func([]*clientv3.Event) error {
 		if snapshot == nil {
@@ -302,9 +303,9 @@ func (m *Manager) handleMetadataWatchPut(kv *mvccpb.KeyValue) error {
 	case resourceGroupWatchEntryController:
 		return m.applyControllerConfigFromRaw(rawValue)
 	case resourceGroupWatchEntrySettings:
-		return m.applyResourceGroupSettingFromRaw(target.keyspaceID, target.groupName, rawValue, kv.CreateRevision)
+		return m.applyResourceGroupSettingFromRaw(target.keyspaceID, target.groupName, rawValue, kv.ModRevision, kv.CreateRevision)
 	case resourceGroupWatchEntryStates:
-		return m.applyResourceGroupStatesFromRaw(target.keyspaceID, target.groupName, rawValue)
+		return m.applyResourceGroupStatesFromRaw(target.keyspaceID, target.groupName, rawValue, kv.ModRevision)
 	case resourceGroupWatchEntryServiceLimit:
 		return m.applyServiceLimitFromRaw(target.keyspaceID, rawValue)
 	default:
@@ -312,7 +313,7 @@ func (m *Manager) handleMetadataWatchPut(kv *mvccpb.KeyValue) error {
 	}
 }
 
-func (m *Manager) handleMetadataWatchDelete(key string) error {
+func (m *Manager) handleMetadataWatchDelete(key string, revision int64) error {
 	target, ok := parseResourceGroupWatchPath(key)
 	if !ok {
 		return nil
@@ -335,19 +336,8 @@ func (m *Manager) handleMetadataWatchDelete(key string) error {
 	if target.entryType != resourceGroupWatchEntrySettings {
 		return nil
 	}
-	// Keep the reserved group alive.
-	if target.groupName == DefaultResourceGroupName {
-		m.getOrCreateKeyspaceResourceGroupManager(target.keyspaceID, false).restoreDefaultResourceGroupFromReserved()
-		return nil
-	}
-	krgm := m.getKeyspaceResourceGroupManager(target.keyspaceID)
-	if krgm == nil {
-		log.Debug("skip deleting resource group without corresponding manager",
-			zap.String("key", key),
-			zap.Uint32("keyspace-id", target.keyspaceID),
-			zap.String("group-name", target.groupName))
-		return nil
-	}
-	krgm.deleteResourceGroupFromCache(target.groupName)
+	// An in-flight lookup can predate the creation of the keyspace cache.
+	krgm := m.getOrCreateKeyspaceResourceGroupManager(target.keyspaceID, false)
+	krgm.deleteResourceGroupFromCache(target.groupName, revision)
 	return nil
 }

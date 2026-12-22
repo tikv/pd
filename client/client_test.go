@@ -215,9 +215,10 @@ type mockCompatibilityPDServer struct {
 	member    *pdpb.Member
 	url       string
 
-	mu      sync.RWMutex
-	members []*pdpb.Member
-	leader  *pdpb.Member
+	mu          sync.RWMutex
+	members     []*pdpb.Member
+	leader      *pdpb.Member
+	serviceMode pdpb.ServiceMode
 
 	region  *metapb.Region
 	peer    *metapb.Peer
@@ -228,18 +229,21 @@ type mockCompatibilityPDServer struct {
 	queryRegionHook func(stream pdpb.PD_QueryRegionServer, req *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error)
 	unaryErr        error
 
+	getMembersCount       atomic.Uint64
 	getRegionCount        atomic.Int32
 	getPrevRegionCount    atomic.Int32
 	getRegionByIDCount    atomic.Int32
 	queryRegionOpenCount  atomic.Int32
 	queryRegionActive     atomic.Int32
 	queryRegionFrameCount atomic.Int32
+	externalTS            *atomic.Uint64
 }
 
 func startMockCompatibilityPDCluster(t *testing.T, supportedFlags ...bool) ([]*mockCompatibilityPDServer, func(leaderIdx int)) {
 	t.Helper()
 	re := require.New(t)
 	const clusterID = uint64(4242)
+	sharedExternalTS := &atomic.Uint64{}
 
 	servers := make([]*mockCompatibilityPDServer, 0, len(supportedFlags))
 	grpcServers := make([]*grpc.Server, 0, len(supportedFlags))
@@ -256,12 +260,14 @@ func startMockCompatibilityPDCluster(t *testing.T, supportedFlags ...bool) ([]*m
 			ClientUrls: []string{u},
 		}
 		srv := &mockCompatibilityPDServer{
-			clusterID: clusterID,
-			member:    m,
-			url:       u,
-			region:    &metapb.Region{Id: 2, StartKey: []byte("a"), EndKey: []byte("z")},
-			peer:      &metapb.Peer{Id: 3, StoreId: 4},
-			buckets:   &metapb.Buckets{RegionId: 2, Version: 7, Keys: [][]byte{[]byte("a"), []byte("z")}},
+			clusterID:   clusterID,
+			serviceMode: pdpb.ServiceMode_PD_SVC_MODE,
+			externalTS:  sharedExternalTS,
+			member:      m,
+			url:         u,
+			region:      &metapb.Region{Id: 2, StartKey: []byte("a"), EndKey: []byte("z")},
+			peer:        &metapb.Peer{Id: 3, StoreId: 4},
+			buckets:     &metapb.Buckets{RegionId: 2, Version: 7, Keys: [][]byte{[]byte("a"), []byte("z")}},
 		}
 		srv.queryRegionSupported.Store(supported)
 		servers = append(servers, srv)
@@ -303,6 +309,7 @@ func (s *mockCompatibilityPDServer) responseHeader() *pdpb.ResponseHeader {
 }
 
 func (s *mockCompatibilityPDServer) GetMembers(context.Context, *pdpb.GetMembersRequest) (*pdpb.GetMembersResponse, error) {
+	s.getMembersCount.Add(1)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return &pdpb.GetMembersResponse{
@@ -313,9 +320,11 @@ func (s *mockCompatibilityPDServer) GetMembers(context.Context, *pdpb.GetMembers
 }
 
 func (s *mockCompatibilityPDServer) GetClusterInfo(context.Context, *pdpb.GetClusterInfoRequest) (*pdpb.GetClusterInfoResponse, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return &pdpb.GetClusterInfoResponse{
 		Header:       s.responseHeader(),
-		ServiceModes: []pdpb.ServiceMode{pdpb.ServiceMode_PD_SVC_MODE},
+		ServiceModes: []pdpb.ServiceMode{s.serviceMode},
 	}, nil
 }
 
@@ -999,4 +1008,116 @@ func TestQueryRegionRecordsLegacyCmdFailedMetrics(t *testing.T) {
 			re.Equal(tc.delta(before, after), after, tc.name)
 		}
 	})
+}
+
+func (s *mockCompatibilityPDServer) isLeader() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.leader != nil && s.leader.GetMemberId() == s.member.GetMemberId()
+}
+
+func (s *mockCompatibilityPDServer) GetExternalTimestamp(context.Context, *pdpb.GetExternalTimestampRequest) (*pdpb.GetExternalTimestampResponse, error) {
+	if !s.isLeader() {
+		return nil, status.Error(codes.Unavailable, errs.NotLeaderErr)
+	}
+	return &pdpb.GetExternalTimestampResponse{
+		Header:    s.responseHeader(),
+		Timestamp: s.externalTS.Load(),
+	}, nil
+}
+
+func (s *mockCompatibilityPDServer) SetExternalTimestamp(_ context.Context, req *pdpb.SetExternalTimestampRequest) (*pdpb.SetExternalTimestampResponse, error) {
+	if !s.isLeader() {
+		return nil, status.Error(codes.Unavailable, errs.NotLeaderErr)
+	}
+	if req.GetTimestamp() <= s.externalTS.Load() {
+		return &pdpb.SetExternalTimestampResponse{
+			Header: &pdpb.ResponseHeader{
+				ClusterId: s.clusterID,
+				Error: &pdpb.Error{
+					Type:    pdpb.ErrorType_INVALID_VALUE,
+					Message: "the external timestamp should be larger than current external timestamp",
+				},
+			},
+		}, nil
+	}
+	s.externalTS.Store(req.GetTimestamp())
+	return &pdpb.SetExternalTimestampResponse{Header: s.responseHeader()}, nil
+}
+
+func TestExternalTimestampLeaderTransferRecovery(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	sampleCount := func(observer prometheus.Observer) uint64 {
+		m := &dto.Metric{}
+		re.NoError(observer.(prometheus.Metric).Write(m))
+		return m.GetHistogram().GetSampleCount()
+	}
+
+	servers, setLeader := startMockCompatibilityPDCluster(t, false, false)
+	// Keep TSO and router workers from scheduling unrelated member checks.
+	for _, srv := range servers {
+		srv.mu.Lock()
+		srv.serviceMode = pdpb.ServiceMode_UNKNOWN_SVC_MODE
+		srv.mu.Unlock()
+	}
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{servers[0].url, servers[1].url}, SecurityOption{}, opt.WithEnableRouterClient(false))
+	re.NoError(err)
+	t.Cleanup(cli.Close)
+	discovery := cli.GetServiceDiscovery()
+	getMembersCount := func() uint64 {
+		return servers[0].getMembersCount.Load() + servers[1].getMembersCount.Load()
+	}
+
+	getCmdBefore := sampleCount(metrics.CmdDurationGetExternalTimestamp)
+	getFailBefore := sampleCount(metrics.CmdFailedDurationGetExternalTimestamp)
+	setCmdBefore := sampleCount(metrics.CmdDurationSetExternalTimestamp)
+	setFailBefore := sampleCount(metrics.CmdFailedDurationSetExternalTimestamp)
+
+	re.NoError(cli.SetExternalTimestamp(ctx, 100))
+	ts, err := cli.GetExternalTimestamp(ctx)
+	re.NoError(err)
+	re.Equal(uint64(100), ts)
+	re.Equal(setCmdBefore+1, sampleCount(metrics.CmdDurationSetExternalTimestamp))
+	re.Equal(getCmdBefore+1, sampleCount(metrics.CmdDurationGetExternalTimestamp))
+	re.Equal(setFailBefore, sampleCount(metrics.CmdFailedDurationSetExternalTimestamp))
+	re.Equal(getFailBefore, sampleCount(metrics.CmdFailedDurationGetExternalTimestamp))
+
+	// Application header errors record failed duration without scheduling member discovery.
+	membersBefore := getMembersCount()
+	err = cli.SetExternalTimestamp(ctx, 50)
+	re.ErrorContains(err, "should be larger")
+	re.Equal(setFailBefore+1, sampleCount(metrics.CmdFailedDurationSetExternalTimestamp))
+	re.Never(func() bool {
+		return getMembersCount() != membersBefore
+	}, 100*time.Millisecond, 10*time.Millisecond, "INVALID_VALUE triggered member discovery")
+
+	// Switch leader pd-1 -> pd-2: GetExternalTimestamp hits NotLeader and schedules member discovery.
+	setLeader(1)
+	_, err = cli.GetExternalTimestamp(ctx)
+	re.Error(err)
+	re.Equal(codes.Unavailable, status.Code(err))
+	re.Equal(getFailBefore+1, sampleCount(metrics.CmdFailedDurationGetExternalTimestamp))
+	// Wait for the scheduled check without sending more RPCs to the old leader.
+	re.Eventually(func() bool {
+		return discovery.GetServingURL() == servers[1].url
+	}, 2*time.Second, 10*time.Millisecond)
+	ts, err = cli.GetExternalTimestamp(ctx)
+	re.NoError(err)
+	re.Equal(uint64(100), ts)
+
+	// Switch leader pd-2 -> pd-1: SetExternalTimestamp hits NotLeader and schedules member discovery.
+	setLeader(0)
+	err = cli.SetExternalTimestamp(ctx, 200)
+	re.Error(err)
+	re.Equal(codes.Unavailable, status.Code(err))
+	re.Equal(setFailBefore+2, sampleCount(metrics.CmdFailedDurationSetExternalTimestamp))
+	re.Eventually(func() bool {
+		return discovery.GetServingURL() == servers[0].url
+	}, 2*time.Second, 10*time.Millisecond)
+	re.NoError(cli.SetExternalTimestamp(ctx, 200))
+
+	ts, err = cli.GetExternalTimestamp(ctx)
+	re.NoError(err)
+	re.Equal(uint64(200), ts)
 }
