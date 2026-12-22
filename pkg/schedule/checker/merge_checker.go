@@ -231,12 +231,21 @@ func (c *MergeChecker) checkTarget(region, adjacent *core.RegionInfo) bool {
 
 // AllowMerge returns true if two regions can be merged according to the key type.
 func AllowMerge(cluster sche.SharedCluster, region, adjacent *core.RegionInfo) bool {
+<<<<<<< HEAD
 	var start, end []byte
 	if bytes.Equal(region.GetEndKey(), adjacent.GetStartKey()) && len(region.GetEndKey()) != 0 {
 		start, end = region.GetStartKey(), adjacent.GetEndKey()
 	} else if bytes.Equal(adjacent.GetEndKey(), region.GetStartKey()) && len(adjacent.GetEndKey()) != 0 {
 		start, end = adjacent.GetStartKey(), region.GetEndKey()
 	} else {
+=======
+	if !operator.IsIAMergeCompatible(region, adjacent) {
+		return false
+	}
+
+	start, middle, end, ok := mergeKeyRange(region, adjacent)
+	if !ok {
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 		return false
 	}
 

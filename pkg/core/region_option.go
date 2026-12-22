@@ -19,6 +19,8 @@ import (
 	"math/rand/v2"
 	"sort"
 
+	"github.com/docker/go-units"
+
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/replication_modepb"
@@ -308,6 +310,16 @@ func SetApproximateKvSize(v int64) RegionCreateOption {
 	}
 }
 
+<<<<<<< HEAD
+=======
+// SetApproximateIAKvSize sets the approximate IA size for the region in MiB.
+func SetApproximateIAKvSize(v int64) RegionCreateOption {
+	return func(region *RegionInfo) {
+		region.approximateIAKvSize = uint64(v) * units.MiB
+	}
+}
+
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 // SetApproximateKeys sets the approximate keys for the region.
 func SetApproximateKeys(v int64) RegionCreateOption {
 	return func(region *RegionInfo) {
