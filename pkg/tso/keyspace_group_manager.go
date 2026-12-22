@@ -431,6 +431,9 @@ type KeyspaceGroupManager struct {
 	finishSplitMu sync.Mutex
 
 	primaryPriorityCheckInterval time.Duration
+	// primaryElectionReady delays election reads and campaigns until startup admission.
+	// It is configured before Initialize and never changed afterwards.
+	primaryElectionReady <-chan struct{}
 
 	// tsoNodes is the registered tso servers.
 	tsoNodes sync.Map // store as map[string]struct{}
@@ -478,6 +481,12 @@ func NewKeyspaceGroupManager(
 	kgm.compiledKGMembershipIDRegexp = keypath.GetCompiledKeyspaceGroupIDRegexp()
 	kgm.initialize()
 	return kgm
+}
+
+// SetPrimaryElectionReady delays primary elections until ready is closed.
+// It must be called before Initialize. A nil channel leaves elections ungated.
+func (kgm *KeyspaceGroupManager) SetPrimaryElectionReady(ready <-chan struct{}) {
+	kgm.primaryElectionReady = ready
 }
 
 // Initialize this KeyspaceGroupManager
@@ -864,7 +873,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 	}
 	// Initialize all kinds of maps.
 	allocator := NewAllocator(kgm.ctx, group.ID, participant, kgm.storage, kgm.cfg)
-	allocator.startPrimaryElectionLoop()
+	allocator.startPrimaryElectionLoopWhenReady(kgm.primaryElectionReady)
 	log.Info("created tso allocator",
 		zap.Uint32("keyspace-group-id", group.ID))
 	kgm.Lock()
