@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/pingcap/failpoint"
 
 	"github.com/tikv/pd/pkg/ratelimit"
+	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/config"
@@ -332,6 +334,68 @@ func (suite *rateLimitConfigTestSuite) checkUpdateRateLimitConfig(cluster *tests
 	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
 		testutil.StatusNotOK(re), testutil.StringEqual(re, "This service is in allow list whose config can not be changed."))
 	re.NoError(err)
+}
+
+func TestConcurrentGRPCRateLimitHTTPUpdates(t *testing.T) {
+	re := require.New(t)
+	cluster, err := tests.NewTestCluster(t.Context(), 1)
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+
+	leader := cluster.GetLeaderServer()
+	url := fmt.Sprintf("%s/pd/api/v1/service-middleware/config/grpc-rate-limit", leader.GetAddr())
+	labels := []string{
+		"GetMembers", "GetRegion", "GetPrevRegion", "GetRegionByID", "ReportSplit",
+		"ReportBatchSplit", "GetStore", "PutStore", "StoreHeartbeat", "GetClusterConfig",
+	}
+
+	type postResult struct {
+		status int
+		body   string
+		err    error
+	}
+	start := make(chan struct{})
+	resultCh := make(chan postResult, len(labels))
+	var wg sync.WaitGroup
+	for _, label := range labels {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			jsonBody, err := json.Marshal(map[string]any{"label": label, "qps": 200})
+			if err != nil {
+				resultCh <- postResult{err: err}
+				return
+			}
+			resp, err := apiutil.PostJSON(tests.TestDialClient, url, jsonBody)
+			if err != nil {
+				resultCh <- postResult{err: err}
+				return
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			resultCh <- postResult{status: resp.StatusCode, body: string(body), err: err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(resultCh)
+	for result := range resultCh {
+		re.NoError(result.err)
+		re.Equal(http.StatusOK, result.status, result.body)
+		re.Contains(result.body, "gRPC limiter is updated.")
+	}
+
+	persisted := config.NewServiceMiddlewareConfig()
+	found, err := leader.GetServer().GetStorage().LoadServiceMiddlewareConfig(persisted)
+	re.NoError(err)
+	re.True(found)
+	for _, label := range labels {
+		re.Equal(200., persisted.GRPCRateLimitConfig.LimiterConfig[label].QPS, label)
+		re.Equal(200., leader.GetServer().GetGRPCRateLimitConfig().LimiterConfig[label].QPS, label)
+	}
 }
 
 func (suite *rateLimitConfigTestSuite) checkUpdateGRPCRateLimitConfig(cluster *tests.TestCluster) {

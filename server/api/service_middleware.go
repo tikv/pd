@@ -228,18 +228,14 @@ func (h *serviceMiddlewareHandler) setRateLimiter(w http.ResponseWriter, input m
 	persist := h.svr.UpdateRateLimitConfig
 	key, name := "limiter-config", "Rate limiter"
 	remove := func() error {
-		cfg := h.svr.GetServiceMiddlewareConfig()
-		delete(cfg.RateLimitConfig.LimiterConfig, label)
-		return h.svr.SetRateLimitConfig(cfg.RateLimitConfig)
+		return h.svr.DeleteRateLimitConfig(label)
 	}
 	if grpc {
 		old = h.svr.GetGRPCRateLimitConfig().Clone().LimiterConfig[label]
 		update, persist = h.svr.UpdateGRPCServiceRateLimiter, h.svr.UpdateGRPCRateLimitConfig
 		key, name = "grpc-limiter-config", "gRPC limiter"
 		remove = func() error {
-			cfg := h.svr.GetServiceMiddlewareConfig()
-			delete(cfg.GRPCRateLimitConfig.LimiterConfig, label)
-			return h.svr.SetGRPCRateLimitConfig(cfg.GRPCRateLimitConfig)
+			return h.svr.DeleteGRPCRateLimitConfig(label)
 		}
 	} else {
 		old = h.svr.GetRateLimitConfig().Clone().LimiterConfig[label]

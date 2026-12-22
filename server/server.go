@@ -1526,10 +1526,13 @@ func (s *Server) GetAuditConfig() *config.AuditConfig {
 
 // SetAuditConfig sets the audit config.
 func (s *Server) SetAuditConfig(cfg config.AuditConfig) error {
-	old := s.serviceMiddlewarePersistOptions.GetAuditConfig()
-	s.serviceMiddlewarePersistOptions.SetAuditConfig(&cfg)
-	if err := s.serviceMiddlewarePersistOptions.Persist(s.storage); err != nil {
-		s.serviceMiddlewarePersistOptions.SetAuditConfig(old)
+	var old *config.AuditConfig
+	err := s.serviceMiddlewarePersistOptions.UpdateAuditConfig(s.storage, func(current, next *config.AuditConfig) (bool, error) {
+		old = current
+		*next = cfg
+		return *current != cfg, nil
+	})
+	if err != nil {
 		log.Error("failed to update Audit config",
 			zap.Reflect("new", cfg),
 			zap.Reflect("old", old),
@@ -1542,28 +1545,36 @@ func (s *Server) SetAuditConfig(cfg config.AuditConfig) error {
 
 // UpdateRateLimitConfig is used to update rate-limit config which will reserve old limiter-config
 func (s *Server) UpdateRateLimitConfig(key, label string, value ratelimit.DimensionConfig) error {
-	cfg := s.GetServiceMiddlewareConfig()
-	rateLimitCfg := make(map[string]ratelimit.DimensionConfig)
-	maps.Copy(rateLimitCfg, cfg.RateLimitConfig.LimiterConfig)
-	rateLimitCfg[label] = value
-	return s.UpdateRateLimit(&cfg.RateLimitConfig, key, &rateLimitCfg)
+	return s.persistRateLimitConfigUpdate(func(next *config.RateLimitConfig) (bool, error) {
+		rateLimitCfg := make(map[string]ratelimit.DimensionConfig, len(next.LimiterConfig)+1)
+		maps.Copy(rateLimitCfg, next.LimiterConfig)
+		rateLimitCfg[label] = value
+		return applyServiceMiddlewareConfigItem(next, key, &rateLimitCfg)
+	})
 }
 
-// UpdateRateLimit is used to update rate-limit config which will overwrite limiter-config
-func (s *Server) UpdateRateLimit(cfg *config.RateLimitConfig, key string, value any) error {
-	updated, found, err := jsonutil.AddKeyValue(cfg, key, value)
-	if err != nil {
-		return err
-	}
+// UpdateRateLimit is used to update rate-limit config which will overwrite limiter-config.
+// The cfg argument is ignored so the update is applied to the latest persisted config.
+func (s *Server) UpdateRateLimit(_ *config.RateLimitConfig, key string, value any) error {
+	return s.persistRateLimitConfigUpdate(func(next *config.RateLimitConfig) (bool, error) {
+		return applyServiceMiddlewareConfigItem(next, key, value)
+	})
+}
 
-	if !found {
-		return errors.Errorf("config item %s not found", key)
-	}
+// DeleteRateLimitConfig removes one rate-limit label from the latest persisted config.
+func (s *Server) DeleteRateLimitConfig(label string) error {
+	return s.persistRateLimitConfigUpdate(func(next *config.RateLimitConfig) (bool, error) {
+		if _, ok := next.LimiterConfig[label]; !ok {
+			return false, nil
+		}
+		delete(next.LimiterConfig, label)
+		return true, nil
+	})
+}
 
-	if updated {
-		err = s.SetRateLimitConfig(*cfg)
-	}
-	return err
+func (s *Server) persistRateLimitConfigUpdate(update func(next *config.RateLimitConfig) (bool, error)) error {
+	return persistConfigUpdate(s.serviceMiddlewarePersistOptions.UpdateRateLimitConfig, s.storage, update,
+		"failed to update rate limit config", "rate limit config is updated")
 }
 
 // GetRateLimitConfig gets the rate limit config information.
@@ -1573,44 +1584,87 @@ func (s *Server) GetRateLimitConfig() *config.RateLimitConfig {
 
 // SetRateLimitConfig sets the rate limit config.
 func (s *Server) SetRateLimitConfig(cfg config.RateLimitConfig) error {
-	old := s.serviceMiddlewarePersistOptions.GetRateLimitConfig()
-	s.serviceMiddlewarePersistOptions.SetRateLimitConfig(&cfg)
-	if err := s.serviceMiddlewarePersistOptions.Persist(s.storage); err != nil {
-		s.serviceMiddlewarePersistOptions.SetRateLimitConfig(old)
-		log.Error("failed to update rate limit config",
-			zap.Reflect("new", cfg),
-			zap.Reflect("old", old),
-			errs.ZapError(err))
-		return err
-	}
-	log.Info("rate limit config is updated", zap.Reflect("new", cfg), zap.Reflect("old", old))
-	return nil
+	return s.persistRateLimitConfigUpdate(func(next *config.RateLimitConfig) (bool, error) {
+		cloned := cfg.Clone()
+		*next = *cloned
+		return true, nil
+	})
 }
 
 // UpdateGRPCRateLimitConfig is used to update rate-limit config which will reserve old limiter-config
 func (s *Server) UpdateGRPCRateLimitConfig(key, label string, value ratelimit.DimensionConfig) error {
-	cfg := s.GetServiceMiddlewareConfig()
-	rateLimitCfg := make(map[string]ratelimit.DimensionConfig)
-	maps.Copy(rateLimitCfg, cfg.GRPCRateLimitConfig.LimiterConfig)
-	rateLimitCfg[label] = value
-	return s.UpdateGRPCRateLimit(&cfg.GRPCRateLimitConfig, key, &rateLimitCfg)
+	return s.persistGRPCRateLimitConfigUpdate(func(next *config.GRPCRateLimitConfig) (bool, error) {
+		rateLimitCfg := make(map[string]ratelimit.DimensionConfig, len(next.LimiterConfig)+1)
+		maps.Copy(rateLimitCfg, next.LimiterConfig)
+		rateLimitCfg[label] = value
+		return applyServiceMiddlewareConfigItem(next, key, &rateLimitCfg)
+	})
 }
 
-// UpdateGRPCRateLimit is used to update gRPC rate-limit config which will overwrite limiter-config
-func (s *Server) UpdateGRPCRateLimit(cfg *config.GRPCRateLimitConfig, key string, value any) error {
-	updated, found, err := jsonutil.AddKeyValue(cfg, key, value)
+// UpdateGRPCRateLimit is used to update gRPC rate-limit config which will overwrite limiter-config.
+// The cfg argument is ignored so the update is applied to the latest persisted config.
+func (s *Server) UpdateGRPCRateLimit(_ *config.GRPCRateLimitConfig, key string, value any) error {
+	return s.persistGRPCRateLimitConfigUpdate(func(next *config.GRPCRateLimitConfig) (bool, error) {
+		return applyServiceMiddlewareConfigItem(next, key, value)
+	})
+}
+
+// DeleteGRPCRateLimitConfig removes one gRPC rate-limit label from the latest persisted config.
+func (s *Server) DeleteGRPCRateLimitConfig(label string) error {
+	return s.persistGRPCRateLimitConfigUpdate(func(next *config.GRPCRateLimitConfig) (bool, error) {
+		if _, ok := next.LimiterConfig[label]; !ok {
+			return false, nil
+		}
+		delete(next.LimiterConfig, label)
+		return true, nil
+	})
+}
+
+func (s *Server) persistGRPCRateLimitConfigUpdate(update func(next *config.GRPCRateLimitConfig) (bool, error)) error {
+	return persistConfigUpdate(s.serviceMiddlewarePersistOptions.UpdateGRPCRateLimitConfig, s.storage, update,
+		"failed to update gRPC rate limit config", "gRPC rate limit config is updated")
+}
+
+func persistConfigUpdate[T any](
+	persist func(endpoint.ServiceMiddlewareStorage, func(current, next *T) (bool, error)) error,
+	storage endpoint.ServiceMiddlewareStorage,
+	update func(next *T) (bool, error),
+	failMsg, successMsg string,
+) error {
+	var oldCfg, newCfg *T
+	var applied bool
+	err := persist(storage, func(current, next *T) (bool, error) {
+		changed, err := update(next)
+		oldCfg, newCfg = current, next
+		if err != nil || !changed {
+			return changed, err
+		}
+		applied = true
+		return true, nil
+	})
 	if err != nil {
+		log.Error(failMsg,
+			zap.Reflect("new", newCfg),
+			zap.Reflect("old", oldCfg),
+			errs.ZapError(err))
 		return err
 	}
+	if !applied {
+		return nil
+	}
+	log.Info(successMsg, zap.Reflect("new", newCfg), zap.Reflect("old", oldCfg))
+	return nil
+}
 
+func applyServiceMiddlewareConfigItem(cfg any, key string, value any) (bool, error) {
+	updated, found, err := jsonutil.AddKeyValue(cfg, key, value)
+	if err != nil {
+		return false, err
+	}
 	if !found {
-		return errors.Errorf("config item %s not found", key)
+		return false, errors.Errorf("config item %s not found", key)
 	}
-
-	if updated {
-		err = s.SetGRPCRateLimitConfig(*cfg)
-	}
-	return err
+	return updated, nil
 }
 
 // GetGRPCRateLimitConfig gets the rate limit config information.
@@ -1620,18 +1674,11 @@ func (s *Server) GetGRPCRateLimitConfig() *config.GRPCRateLimitConfig {
 
 // SetGRPCRateLimitConfig sets the rate limit config.
 func (s *Server) SetGRPCRateLimitConfig(cfg config.GRPCRateLimitConfig) error {
-	old := s.serviceMiddlewarePersistOptions.GetGRPCRateLimitConfig()
-	s.serviceMiddlewarePersistOptions.SetGRPCRateLimitConfig(&cfg)
-	if err := s.serviceMiddlewarePersistOptions.Persist(s.storage); err != nil {
-		s.serviceMiddlewarePersistOptions.SetGRPCRateLimitConfig(old)
-		log.Error("failed to update gRPC rate limit config",
-			zap.Reflect("new", cfg),
-			zap.Reflect("old", old),
-			errs.ZapError(err))
-		return err
-	}
-	log.Info("gRPC rate limit config is updated", zap.Reflect("new", cfg), zap.Reflect("old", old))
-	return nil
+	return s.persistGRPCRateLimitConfigUpdate(func(next *config.GRPCRateLimitConfig) (bool, error) {
+		cloned := cfg.Clone()
+		*next = *cloned
+		return true, nil
+	})
 }
 
 // GetPDServerConfig gets the balance config information.
