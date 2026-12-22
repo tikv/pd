@@ -112,6 +112,28 @@ func NewManager[T factoryProvider](srv bs.Server) *Manager {
 	return m
 }
 
+<<<<<<< HEAD
+=======
+// NewMetadataOnlyManager creates a metadata-only manager without registering lifecycle callbacks.
+func NewMetadataOnlyManager[T metadataFactoryProvider](srv bs.Server) (*Manager, error) {
+	fp := srv.(T)
+	writeRole := ResourceGroupWriteRoleLegacyAll
+	if provider, ok := any(fp).(writeRoleProvider); ok {
+		writeRole = provider.GetResourceGroupWriteRole()
+	}
+	m := newManagerBase(fp.GetControllerConfig(), writeRole)
+	m.storage = endpoint.NewStorageEndpoint(
+		kv.NewEtcdKVBase(srv.GetClient()),
+		nil,
+	)
+	m.srv = srv
+	if err := m.initMetadata(srv.Context()); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+>>>>>>> c6de407acf (resourcemanager: cancel initialization when the primary lease expires (#11947))
 // This is used for testing only now.
 func (m *Manager) close() {
 	if m.cancel != nil {
@@ -183,7 +205,64 @@ func (m *Manager) accessKeyspaceResourceGroupManager(keyspaceID uint32, groupNam
 
 // Init initializes the resource group manager.
 func (m *Manager) Init(ctx context.Context) error {
+<<<<<<< HEAD
+=======
+	if m.cancel != nil {
+		m.cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.enableMetadataWatcher {
+		if err := m.initControllerConfig(ctx); err != nil {
+			return err
+		}
+		// This context is derived from the leader/primary context, it will be canceled
+		// from the outside loop when the leader/primary step down.
+		ctx, m.cancel = context.WithCancel(ctx)
+		if err := m.initializeMetadataWatcher(ctx); err != nil {
+			m.cancel()
+			m.wg.Wait()
+			return err
+		}
+	} else {
+		if err := m.initMetadata(ctx); err != nil {
+			return err
+		}
+		// This context is derived from the leader/primary context, it will be canceled
+		// from the outside loop when the leader/primary step down.
+		ctx, m.cancel = context.WithCancel(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		m.cancel()
+		return err
+	}
+	m.wg.Add(1)
+	// Start the background metrics flusher.
+	go m.backgroundMetricsFlush(ctx)
+	if m.writeRole.AllowsStateWrite() {
+		m.wg.Add(1)
+		go func() {
+			defer logutil.LogPanic()
+			m.persistLoop(ctx)
+		}()
+	}
+	// TODO: Add a goroutine to loadKeyspaceResourceGroups periodically to avoid
+	// the resource group exists gap between PD server and resource manager service
+	// during redirection.
+	log.Info("resource group manager finishes initialization")
+	return nil
+}
+
+func (m *Manager) initControllerConfig(ctx context.Context) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+>>>>>>> c6de407acf (resourcemanager: cancel initialization when the primary lease expires (#11947))
 	v, err := m.storage.LoadControllerConfig()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if err != nil {
 		log.Error("resource controller config load failed", zap.Error(err), zap.String("v", v))
 		return err
@@ -193,7 +272,20 @@ func (m *Manager) Init(ctx context.Context) error {
 	}
 
 	// re-save the config to make sure the config has been persisted.
+<<<<<<< HEAD
 	if err := m.storage.SaveControllerConfig(m.controllerConfig); err != nil {
+=======
+	if m.writeRole.AllowsMetadataWrite() {
+		if err := m.storage.SaveControllerConfig(m.controllerConfig); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) initMetadata(ctx context.Context) error {
+	if err := m.initControllerConfig(ctx); err != nil {
+>>>>>>> c6de407acf (resourcemanager: cancel initialization when the primary lease expires (#11947))
 		return err
 	}
 
