@@ -47,6 +47,11 @@ type ResourceGroup struct {
 	Background *rmpb.BackgroundSettings `json:"background_settings,omitempty"`
 	// total ru consumption
 	RUConsumption *rmpb.Consumption `json:"ru_consumption,omitempty"`
+	// Before the first local adjustment or grant, a newer default checkpoint
+	// can still overtake an older one. Initialized itself can come from storage.
+	balanceInUse  bool
+	stateRevision int64
+	modify        chan struct{}
 }
 
 // RequestUnitSettings is the definition of the RU settings.
@@ -89,10 +94,12 @@ func (rg *ResourceGroup) Clone(withStats bool) *ResourceGroup {
 	rg.RLock()
 	defer rg.RUnlock()
 	newRG := &ResourceGroup{
-		Name:       rg.Name,
-		Mode:       rg.Mode,
-		Priority:   rg.Priority,
-		RUSettings: rg.RUSettings.Clone(),
+		Name:          rg.Name,
+		Mode:          rg.Mode,
+		Priority:      rg.Priority,
+		RUSettings:    rg.RUSettings.Clone(),
+		balanceInUse:  rg.balanceInUse,
+		stateRevision: rg.stateRevision,
 	}
 	if rg.Runaway != nil {
 		newRG.Runaway = proto.Clone(rg.Runaway).(*rmpb.RunawaySettings)
@@ -215,6 +222,18 @@ func (rg *ResourceGroup) ApplySettings(metaGroup *rmpb.ResourceGroup) error {
 	return rg.patchSettingsLocked(metaGroup, false)
 }
 
+// applyCommittedSettingsLocked publishes committed settings without
+// replaying the persisted balance or replacing the live per-client slots.
+func (rg *ResourceGroup) applyCommittedSettingsLocked(updated *rmpb.ResourceGroup) {
+	rg.Priority = updated.Priority
+	rg.Runaway = updated.RunawaySettings
+	rg.Background = updated.BackgroundSettings
+	bucket := rg.RUSettings.RU
+	if ru := updated.GetRUSettings().GetRU(); !proto.Equal(bucket.Settings, ru.GetSettings()) {
+		bucket.applySettings(ru)
+	}
+}
+
 func (rg *ResourceGroup) patchSettingsLocked(metaGroup *rmpb.ResourceGroup, patchTokens bool) error {
 	if metaGroup.GetMode() != rg.Mode {
 		return errors.New("only support reconfigure in same mode, maybe you should delete and create a new one")
@@ -292,6 +311,9 @@ func (rg *ResourceGroup) RequestRU(
 	}
 	// Then, try to apply the service limit.
 	grantedTokens := tb.GetTokens()
+	if grantedTokens > 0 {
+		rg.balanceInUse = true
+	}
 	limitedTokens, minTrickleTimeMs := sl.applyServiceLimit(now, grantedTokens)
 	if limitedTokens < grantedTokens {
 		tb.Tokens = limitedTokens
@@ -322,7 +344,7 @@ func (rg *ResourceGroup) IntoProtoResourceGroup(keyspaceID uint32) *rmpb.Resourc
 			},
 			RunawaySettings:    rg.Runaway,
 			BackgroundSettings: rg.Background,
-			KeyspaceId:         &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}},
+			KeyspaceId:         keyspaceIDValue(keyspaceID),
 		}
 
 		if rg.RUConsumption != nil {
@@ -336,15 +358,9 @@ func (rg *ResourceGroup) IntoProtoResourceGroup(keyspaceID uint32) *rmpb.Resourc
 	return nil
 }
 
-// persistSettings persists the resource group settings.
-// TODO: persist the state of the group separately.
-func (rg *ResourceGroup) persistSettings(keyspaceID uint32, storage endpoint.ResourceGroupStorage) error {
-	metaGroup := rg.IntoProtoResourceGroup(keyspaceID)
-	return storage.SaveResourceGroupSetting(keyspaceID, rg.Name, metaGroup)
-}
-
 // GroupStates is the tokens set of a resource group.
 type GroupStates struct {
+	revision int64 // ModRevision of the state key; never persisted in the snapshot.
 	// RU tokens
 	RU *GroupTokenBucketState `json:"r_u,omitempty"`
 	// RU consumption
@@ -378,36 +394,50 @@ func (rg *ResourceGroup) GetGroupStates() *GroupStates {
 func (rg *ResourceGroup) SetStatesIntoResourceGroup(states *GroupStates) {
 	rg.Lock()
 	defer rg.Unlock()
+	rg.setStatesLocked(states)
+}
+
+func (rg *ResourceGroup) setStatesLocked(states *GroupStates) {
 	switch rg.Mode {
 	case rmpb.GroupMode_RUMode:
-		if state := states.RU; state != nil {
+		// A settings watch says nothing about the checkpoint. Merge counters
+		// independently, even when the default balance is already in use.
+		restore := rg.Name != DefaultResourceGroupName ||
+			(!rg.balanceInUse && (rg.stateRevision == 0 || states.revision > rg.stateRevision))
+		if state := states.RU; state != nil && restore {
 			rg.RUSettings.RU.setState(state)
+			rg.stateRevision = states.revision
+			rg.balanceInUse = states.revision == 0
 			log.Debug("update group token bucket state", zap.String("name", rg.Name), zap.Any("state", state))
 		}
-		if restored := states.RUConsumption; restored != nil {
-			if rg.RUConsumption == nil {
-				rg.RUConsumption = &rmpb.Consumption{}
-			}
-			// Settings and running state can contain overlapping cumulative snapshots
-			// saved at different times. Preserve the newest value of each counter.
-			current := rg.RUConsumption
-			current.RRU = max(current.RRU, restored.RRU)
-			current.WRU = max(current.WRU, restored.WRU)
-			current.ReadBytes = max(current.ReadBytes, restored.ReadBytes)
-			current.WriteBytes = max(current.WriteBytes, restored.WriteBytes)
-			current.TotalCpuTimeMs = max(current.TotalCpuTimeMs, restored.TotalCpuTimeMs)
-			current.SqlLayerCpuTimeMs = max(current.SqlLayerCpuTimeMs, restored.SqlLayerCpuTimeMs)
-			current.KvReadRpcCount = max(current.KvReadRpcCount, restored.KvReadRpcCount)
-			current.KvWriteRpcCount = max(current.KvWriteRpcCount, restored.KvWriteRpcCount)
-			current.ReadCrossAzTrafficBytes = max(current.ReadCrossAzTrafficBytes, restored.ReadCrossAzTrafficBytes)
-			current.WriteCrossAzTrafficBytes = max(current.WriteCrossAzTrafficBytes, restored.WriteCrossAzTrafficBytes)
-			current.TikvRUV2 = max(current.TikvRUV2, restored.TikvRUV2)
-			current.TidbRUV2 = max(current.TidbRUV2, restored.TidbRUV2)
-			current.TiflashRUV2 = max(current.TiflashRUV2, restored.TiflashRUV2)
-		}
+		rg.RUConsumption = mergeConsumption(rg.RUConsumption, states.RUConsumption)
 	case rmpb.GroupMode_RawMode:
 		panic("no implementation")
 	}
+}
+
+// Settings and running state can contain overlapping cumulative snapshots
+// saved at different times. Preserve the newest value of each counter.
+func mergeConsumption(current, restored *rmpb.Consumption) *rmpb.Consumption {
+	if current == nil {
+		current = &rmpb.Consumption{}
+	}
+	if restored != nil {
+		current.RRU = max(current.RRU, restored.RRU)
+		current.WRU = max(current.WRU, restored.WRU)
+		current.ReadBytes = max(current.ReadBytes, restored.ReadBytes)
+		current.WriteBytes = max(current.WriteBytes, restored.WriteBytes)
+		current.TotalCpuTimeMs = max(current.TotalCpuTimeMs, restored.TotalCpuTimeMs)
+		current.SqlLayerCpuTimeMs = max(current.SqlLayerCpuTimeMs, restored.SqlLayerCpuTimeMs)
+		current.KvReadRpcCount = max(current.KvReadRpcCount, restored.KvReadRpcCount)
+		current.KvWriteRpcCount = max(current.KvWriteRpcCount, restored.KvWriteRpcCount)
+		current.ReadCrossAzTrafficBytes = max(current.ReadCrossAzTrafficBytes, restored.ReadCrossAzTrafficBytes)
+		current.WriteCrossAzTrafficBytes = max(current.WriteCrossAzTrafficBytes, restored.WriteCrossAzTrafficBytes)
+		current.TikvRUV2 = max(current.TikvRUV2, restored.TikvRUV2)
+		current.TidbRUV2 = max(current.TidbRUV2, restored.TidbRUV2)
+		current.TiflashRUV2 = max(current.TiflashRUV2, restored.TiflashRUV2)
+	}
+	return current
 }
 
 // UpdateRUConsumption add delta consumption data to group ru statistics.
