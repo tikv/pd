@@ -150,21 +150,24 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 	c.serviceModeMu.Lock()
 	defer c.serviceModeMu.Unlock()
 	useTSOServer := newMode == pdpb.ServiceMode_API_SVC_MODE && !c.option.UseTSOServerProxy
-	if newMode == c.serviceMode && c.tsoClient != nil && (c.tsoSvcDiscovery != nil) == useTSOServer {
+	providerMatches := c.tsoClient != nil && (c.tsoSvcDiscovery != nil) == useTSOServer
+	if newMode == c.serviceMode && providerMatches {
 		return
 	}
 	if newMode != pdpb.ServiceMode_PD_SVC_MODE && newMode != pdpb.ServiceMode_API_SVC_MODE {
 		log.Warn("[pd] intend to switch to unknown service mode, just return")
 		return
 	}
-	maxRetryTimes := c.option.MaxRetryTimes
-	if newMode == c.serviceMode {
-		// The mode polling loop owns recovery retries. Return after one attempt
-		// so it can observe a newer mode before trying the same provider again.
-		maxRetryTimes = 1
-	}
-	if err := c.resetTSOClient(newMode, maxRetryTimes); err != nil {
-		log.Error("[pd] failed to switch tso provider", zap.String("new-mode", newMode.String()), zap.Error(err))
+	if !providerMatches {
+		maxRetryTimes := c.option.MaxRetryTimes
+		if c.serviceMode != pdpb.ServiceMode_UNKNOWN_SVC_MODE {
+			// The mode polling loop owns runtime retries. Return after one attempt
+			// so it can observe a newer mode before trying the same provider again.
+			maxRetryTimes = 1
+		}
+		if err := c.resetTSOClient(newMode, maxRetryTimes); err != nil {
+			log.Error("[pd] failed to switch tso provider", zap.String("new-mode", newMode.String()), zap.Error(err))
+		}
 	}
 	if c.ctx.Err() != nil {
 		return
@@ -192,6 +195,22 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) e
 	newTSOCli, newTSOSvcDiscovery, err := c.prepareTSOClient(mode, maxRetryTimes)
 	if err != nil {
 		return err
+	}
+	if c.tsoClient != nil && newTSOSvcDiscovery != nil {
+		// Membership can be learned from a secondary while its primary is
+		// unreachable. Keep the active provider until the replacement serves TSO.
+		ctx, cancel := context.WithTimeout(c.ctx, c.option.Timeout)
+		req, _, dispatchErr := dispatchTSOAttempt(ctx, newTSOCli, nil)
+		if dispatchErr != nil {
+			req.TryDone(dispatchErr)
+		}
+		_, _, err := req.Wait()
+		cancel()
+		if err != nil {
+			newTSOCli.Close()
+			newTSOSvcDiscovery.Close()
+			return err
+		}
 	}
 	c.Lock()
 	if err := c.ctx.Err(); err != nil {

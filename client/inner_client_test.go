@@ -84,6 +84,9 @@ type serviceModeTestTSO struct {
 	url         string
 	failFind    atomic.Bool
 	finds       atomic.Int32
+	primaryURL  atomic.Pointer[string]
+	tsoRequests atomic.Int32
+	logical     atomic.Int64
 	findStarted chan struct{}
 	releaseFind <-chan struct{}
 }
@@ -104,10 +107,31 @@ func (s *serviceModeTestTSO) FindGroupByKeyspaceID(ctx context.Context, _ *tsopb
 	if s.failFind.Load() {
 		return nil, status.Error(codes.Unavailable, "tso is not ready")
 	}
+	primaryURL := s.url
+	if url := s.primaryURL.Load(); url != nil {
+		primaryURL = *url
+	}
 	return &tsopb.FindGroupByKeyspaceIDResponse{
 		Header: &tsopb.ResponseHeader{ClusterId: 1}, ModRevision: 1,
-		KeyspaceGroup: &tsopb.KeyspaceGroup{Members: []*tsopb.KeyspaceGroupMember{{Address: s.url, IsPrimary: true}}},
+		KeyspaceGroup: &tsopb.KeyspaceGroup{Members: []*tsopb.KeyspaceGroupMember{{Address: primaryURL, IsPrimary: true}}},
 	}, nil
+}
+
+func (s *serviceModeTestTSO) Tso(stream tsopb.TSO_TsoServer) error {
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		s.tsoRequests.Add(1)
+		if err := stream.Send(&tsopb.TsoResponse{
+			Header:    &tsopb.ResponseHeader{ClusterId: 1},
+			Count:     req.GetCount(),
+			Timestamp: &pdpb.Timestamp{Physical: 100, Logical: s.logical.Add(int64(req.GetCount()))},
+		}); err != nil {
+			return err
+		}
+	}
 }
 
 func newServiceModeTestClient(t *testing.T, unimplemented bool, options ...opt.ClientOption) (*client, *serviceModeTestTSO) {
@@ -127,7 +151,7 @@ func newServiceModeTestClient(t *testing.T, unimplemented bool, options ...opt.C
 	meta_storagepb.RegisterMetaStorageServer(server, pdServer)
 	tsopb.RegisterTSOServer(server, tsoServer)
 	go func() { _ = server.Serve(listener) }()
-	options = append(options, opt.WithMaxErrorRetry(1))
+	options = append([]opt.ClientOption{opt.WithMaxErrorRetry(1)}, options...)
 	cli, err := NewClientWithContext(t.Context(), "test", []string{url}, SecurityOption{}, options...)
 	require.NoError(t, err)
 	t.Cleanup(cli.Close)
@@ -205,6 +229,79 @@ func TestServiceModeRecoveryWithUnavailableFirstTSOServer(t *testing.T) {
 	require.True(t, oldClient.IsClosed())
 }
 
+func TestServiceModeSwitchPreservesProviderUntilTSOReady(t *testing.T) {
+	for name, retry := range map[string]bool{"initial switch": false, "retry after failure": true} {
+		t.Run(name, func(t *testing.T) {
+			c, server := newServiceModeTestClient(t, false, opt.WithCustomTimeoutOption(200*time.Millisecond))
+			oldClient := c.inner.getTSOClient()
+			if retry {
+				server.failFind.Store(true)
+				c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+				server.failFind.Store(false)
+			}
+			// The secondary can answer membership queries, but the reported primary
+			// only accepts TCP connections and cannot serve gRPC or timestamps.
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, listener.Close()) })
+			unavailablePrimary := "http://" + listener.Addr().String()
+			server.primaryURL.Store(&unavailablePrimary)
+			finds := server.finds.Load()
+			c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+			require.Greater(t, server.finds.Load(), finds, "the secondary must answer discovery")
+			require.Same(t, oldClient, c.inner.getTSOClient(), "unusable TSO must not replace the active provider")
+			require.False(t, oldClient.IsClosed())
+			rmDiscovery := c.inner.getResourceManagerDiscovery()
+			require.NotNil(t, rmDiscovery)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, _, err = c.GetTS(ctx)
+			require.NoError(t, err, "PD must remain usable after unsuccessful TSO preparation")
+
+			server.primaryURL.Store(nil)
+			c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+			require.NotSame(t, oldClient, c.inner.getTSOClient())
+			require.True(t, oldClient.IsClosed())
+			require.Positive(t, server.tsoRequests.Load(), "the replacement must allocate before publication")
+			require.Same(t, rmDiscovery, c.inner.getResourceManagerDiscovery())
+			_, _, err = c.GetTS(ctx)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestServiceModeRollbackReusesRetainedPDProvider(t *testing.T) {
+	c, server := newServiceModeTestClient(t, false)
+	oldClient := c.inner.getTSOClient()
+	server.failFind.Store(true)
+	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	require.Same(t, oldClient, c.inner.getTSOClient())
+	require.NotNil(t, c.inner.getResourceManagerDiscovery())
+	c.inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
+	require.Same(t, oldClient, c.inner.getTSOClient())
+	require.False(t, oldClient.IsClosed())
+	require.Equal(t, pdpb.ServiceMode_PD_SVC_MODE, c.inner.serviceMode)
+	require.Nil(t, c.inner.getResourceManagerDiscovery())
+	_, _, err := c.GetTS(t.Context())
+	require.NoError(t, err)
+}
+
+func TestServiceModeRuntimeSwitchUsesSingleInitializationAttempt(t *testing.T) {
+	c, server := newServiceModeTestClient(t, false, opt.WithMaxErrorRetry(3))
+	oldClient := c.inner.getTSOClient()
+	server.failFind.Store(true)
+	finds := server.finds.Load()
+	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	require.Equal(t, int32(1), server.finds.Load()-finds, "runtime switching must return after one initialization attempt")
+	require.Same(t, oldClient, c.inner.getTSOClient())
+	require.NotNil(t, c.inner.getResourceManagerDiscovery(), "failed TSO initialization must not delay RM discovery")
+
+	finds = server.finds.Load()
+	c.ResetTSOClient()
+	require.Equal(t, int32(3), server.finds.Load()-finds, "explicit reset must retain the configured initialization budget")
+	require.Same(t, oldClient, c.inner.getTSOClient())
+}
+
 type serviceModeRecoveryTestPD struct {
 	*serviceModeTestPD
 	mode atomic.Int32
@@ -275,12 +372,15 @@ func TestServiceModeSwitchCompatibility(t *testing.T) {
 	})
 	t.Run("proxy only affects tso", func(t *testing.T) {
 		c, server := newServiceModeTestClient(t, false, opt.WithTSOServerProxyOption(true))
+		oldClient := c.inner.getTSOClient()
 		c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+		require.Same(t, oldClient, c.inner.getTSOClient())
 		require.Equal(t, pdpb.ServiceMode_API_SVC_MODE, c.inner.serviceMode)
 		require.Equal(t, tsoProviderPD, c.inner.getTSOProvider())
 		require.NotNil(t, c.inner.getResourceManagerDiscovery())
 		require.Zero(t, server.finds.Load())
 		c.inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
+		require.Same(t, oldClient, c.inner.getTSOClient())
 		require.Nil(t, c.inner.getResourceManagerDiscovery())
 		_, _, err := c.GetTS(t.Context())
 		require.NoError(t, err)
