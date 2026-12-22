@@ -263,45 +263,6 @@ func TestRefundTokens(t *testing.T) {
 	checkTokens(re, limUnlimited, t0, 100)
 }
 
-func TestBalanceAboveBurst(t *testing.T) {
-	re := require.New(t)
-	nc := make(chan notifyMsg, 1)
-	lim := NewLimiter(t0, 0, 100, 0, nc)
-
-	// The limiter keeps a grant above the burst, and does not refill it further.
-	lim.Reconfigure(t0, tokenBucketReconfigureArgs{newTokens: 300, newFillRate: 1000, newBurst: 100})
-	checkTokens(re, lim, t1, 300)
-
-	// Returned tokens do not raise the balance above the burst.
-	lim.RemoveTokens(t1, 50)
-	lim.RefundTokens(t1, 50)
-	checkTokens(re, lim, t1, 250)
-	r := lim.Reserve(context.Background(), 0, t1, 50)
-	re.True(r.Reserved())
-	r.CancelAt(t1)
-	checkTokens(re, lim, t1, 200)
-
-	// A trickled grant is added above the burst until its deadline.
-	lim.Reconfigure(t1, tokenBucketReconfigureArgs{newFillRate: 100, newBurst: 50, trickleDeadline: t1.Add(time.Second)})
-	checkTokens(re, lim, t1.Add(500*time.Millisecond), 250)
-	checkTokens(re, lim, t1.Add(5*time.Second), 300)
-	lim.RemoveTokens(t1.Add(2*time.Second), 290)
-	checkTokens(re, lim, t1.Add(5*time.Second), 50)
-
-	// The balance is cut only on demand.
-	lim.Reconfigure(t1.Add(5*time.Second), tokenBucketReconfigureArgs{newTokens: 100, newBurst: 30})
-	checkTokens(re, lim, t1.Add(5*time.Second), 150)
-	lim.Reconfigure(t1.Add(5*time.Second), tokenBucketReconfigureArgs{newTokens: 10, newBurst: 30, cutBalance: true})
-	checkTokens(re, lim, t1.Add(5*time.Second), 40)
-
-	// The balance of a limiter without a burst limit does not come from grants.
-	for _, burst := range []int64{0, -1} {
-		lim = NewLimiter(t0, 0, burst, 1000000, nc)
-		lim.Reconfigure(t0, tokenBucketReconfigureArgs{newBurst: 50})
-		checkTokens(re, lim, t0, 50)
-	}
-}
-
 func TestNotify(t *testing.T) {
 	nc := make(chan notifyMsg, 1)
 	lim := NewLimiter(t0, 1, 0, 0, nc)

@@ -614,7 +614,7 @@ func TestGroupTokenBucketRequestUnlimitedFillRateLoan(t *testing.T) {
 	re.Equal(int64(5000), trickle)
 }
 
-func TestGroupTokenBucketIdleSlotKeepsNoRefill(t *testing.T) {
+func TestGroupTokenBucketFullBucketSharesTokens(t *testing.T) {
 	re := require.New(t)
 	gtb := NewGroupTokenBucket(testResourceGroupName, &rmpb.TokenBucket{
 		Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 100},
@@ -623,42 +623,73 @@ func TestGroupTokenBucketIdleSlotKeepsNoRefill(t *testing.T) {
 	// Client 1 goes idle and keeps its slot. Client 2 uses about 10% of the fill
 	// rate, so the bucket is full again before each of its requests.
 	gtb.request(now, 1, 5000, 1)
-	for range 10 {
+	for range 5 {
 		now = now.Add(5 * time.Second)
-		grant, trickle := gtb.request(now, 56, 5000, 2)
-		re.InDelta(56, grant.Tokens, 1e-9)
+		grant, trickle := gtb.request(now, 27, 5000, 2)
+		re.InDelta(27, grant.Tokens, 1e-9)
 		re.Zero(trickle)
-		// The grant exceeds the slot burst limit. The client must be able to hold it.
-		re.Equal(int64(100), grant.Settings.BurstLimit)
+		grant, trickle = gtb.request(now, 29, 5000, 2)
+		re.InDelta(29, grant.Tokens, 1e-9)
+		// The loan is paced, but it does not use the whole target period.
+		re.Positive(trickle)
+		re.Less(trickle, int64(5000))
 		re.InDelta(44, gtb.Tokens, 1e-9)
+		// The slot debt does not grow, and the slots hold what the group holds.
 		re.InDelta(-6, gtb.tokenSlots[2].curTokenCapacity, 1e-9)
 		re.InDelta(gtb.Tokens, gtb.tokenSlots[1].curTokenCapacity+gtb.tokenSlots[2].curTokenCapacity, 1e-9)
 	}
-	// Once the group bucket is overdrawn, the loan is smoothed again.
-	grant, trickle := gtb.request(now, 60, 5000, 2)
-	re.Negative(gtb.Tokens)
-	re.Equal(int64(5000), trickle)
-	re.Equal(int64(50), grant.Settings.BurstLimit)
+}
 
-	// A slot that owes more than its fill rate repays in one target period is
-	// smoothed too, even if other slots still hold group tokens.
-	gtb = NewGroupTokenBucket(testResourceGroupName, &rmpb.TokenBucket{
-		Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 100000},
+func TestGroupTokenBucketIdleSlotHoldsNoFillRate(t *testing.T) {
+	re := require.New(t)
+	gtb := NewGroupTokenBucket(testResourceGroupName, &rmpb.TokenBucket{
+		Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 100},
 	})
-	gtb.request(now, 1, 5000, 1)
-	for range 10 {
-		_, trickle = gtb.request(now, 100, 5000, 2)
+	gtb.grt = newGroupRUTracker()
+	now := time.Now()
+	request := func(clientUniqueID uint64, ru float64) (*rmpb.TokenBucket, int64) {
+		gtb.grt.sample(clientUniqueID, now, ru)
+		return gtb.request(now, ru, 5000, clientUniqueID)
 	}
-	re.Equal(int64(5000), trickle)
-	re.Positive(gtb.Tokens)
-	// The moderated mode has no refill to drop, so it keeps smoothing even if the
-	// group has more tokens than the burst limit.
-	gtb = NewGroupTokenBucket(testResourceGroupName, &rmpb.TokenBucket{
-		Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: -2},
-		Tokens:   200000,
+	// Client 1 is busy while client 2 needs 10 RU/s.
+	for range 5 {
+		now = now.Add(5 * time.Second)
+		request(1, 1000)
+		request(2, 50)
+	}
+	re.InDelta(90, gtb.tokenSlots[1].fillRate, 1)
+	re.InDelta(10, gtb.tokenSlots[2].fillRate, 1)
+	// Client 1 goes idle. Its old demand must not keep the fill rate from client 2.
+	now = now.Add(slotIdleTimeout + time.Second)
+	request(2, 50)
+	now = now.Add(5 * time.Second)
+	grant, trickle := request(2, 50)
+	re.InDelta(50, grant.Tokens, 1e-9)
+	re.Less(trickle, int64(5000))
+	re.Greater(gtb.tokenSlots[2].fillRate, 50.0)
+	// Client 1 gets its share back as soon as it is active again.
+	request(1, 1000)
+	re.Greater(gtb.tokenSlots[1].fillRate, 40.0)
+}
+
+func TestGroupTokenBucketIdleSlotReleasesTokens(t *testing.T) {
+	re := require.New(t)
+	gtb := NewGroupTokenBucket(testResourceGroupName, &rmpb.TokenBucket{
+		Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 10000},
+		Tokens:   10000,
 	})
+	gtb.grt = newGroupRUTracker()
+	now := time.Now()
+	gtb.grt.sample(1, now, 0)
 	gtb.request(now, 1, 5000, 1)
-	_, trickle = gtb.request(now, 100, 5000, 2)
-	re.Positive(trickle)
-	re.Positive(gtb.Tokens)
+	// Client 2 uses more than the fill rate, so the bucket is never full again.
+	for range 10 {
+		now = now.Add(5 * time.Second)
+		gtb.grt.sample(2, now, 750)
+		gtb.request(now, 750, 5000, 2)
+	}
+	re.Less(gtb.Tokens, 10000.0)
+	re.Zero(gtb.tokenSlots[1].burstLimit)
+	re.LessOrEqual(gtb.tokenSlots[1].curTokenCapacity, 0.0)
+	re.Greater(gtb.tokenSlots[2].curTokenCapacity, 5000.0)
 }

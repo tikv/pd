@@ -33,6 +33,8 @@ const (
 	defaultReserveRatio       = 0.5
 	defaultLoanCoefficient    = 2
 	slotExpireTimeout         = 10 * time.Minute
+	// A client that consumes RUs sends a request at least every 20 seconds.
+	slotIdleTimeout = 30 * time.Second
 )
 
 type burstableMode int
@@ -351,7 +353,13 @@ func (gtb *GroupTokenBucket) balanceSlotTokens(
 	if gtb.grt == nil {
 		gtb.grt = newGroupRUTracker()
 	}
-	for clientUniqueID := range gtb.tokenSlots {
+	for clientUniqueID, slot := range gtb.tokenSlots {
+		// An idle client sends no request, so its RU tracker keeps the last demand.
+		// Do not hold the fill rate for that demand.
+		if now.Sub(slot.lastReqTime) > slotIdleTimeout {
+			allocationMap[clientUniqueID] = 0
+			continue
+		}
 		ruTracker := gtb.grt.getOrCreateRUTracker(clientUniqueID)
 		allocation := ruTracker.getRUPerSec()
 		// If the RU demand is greater than the basic fill rate, allocate the basic fill rate first.
@@ -400,7 +408,7 @@ func (gtb *GroupTokenBucket) balanceSlotTokens(
 			slot.curTokenCapacity = gtb.Tokens * ratio
 			slot.lastTokenCapacity = slot.curTokenCapacity
 			assignTokens = 0
-		} else if burstLimit > 0 && slot.curTokenCapacity > burstLimit {
+		} else if totalBurstLimit > 0 && slot.curTokenCapacity > burstLimit {
 			// Need to reserve burst limit to next balance.
 			reservedTokens := slot.curTokenCapacity - burstLimit
 			gtb.reservedBurstTokens += reservedTokens
@@ -605,17 +613,6 @@ func (gtb *GroupTokenBucket) request(
 	// Update bucket to record all tokens.
 	gtb.Tokens -= slot.lastTokenCapacity - slot.curTokenCapacity
 	slot.lastTokenCapacity = slot.curTokenCapacity
-	// Do not smooth a grant that the group bucket still covers while the slot owes
-	// less than its fill rate repays in one target period. A Service Limit override
-	// keeps smoothing, because the client must stay within its slot burst limit.
-	if burst := gtb.getBurstLimit(); res.Tokens > 0 && gtb.getBurstableMode() == limited &&
-		gtb.overrideFillRate < 0 && gtb.overrideBurstLimit < 0 && gtb.Tokens >= 0 &&
-		-slot.curTokenCapacity < slot.fillRate*float64(targetPeriodMs)/1000 {
-		trickleDuration = 0
-		// The client drops the tokens above BurstLimit. The grant may exceed the burst
-		// limit of the slot but not that of the group, so return the latter.
-		res.Settings.BurstLimit = burst
-	}
 	return res, trickleDuration
 }
 
