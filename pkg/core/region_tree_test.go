@@ -231,6 +231,39 @@ func TestRegionTree(t *testing.T) {
 	re.Equal(regionE, tree.search([]byte("e")))
 }
 
+func TestRegionTreeOverlapsInvalidBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		start, end   string
+		queryStart   string
+		queryEnd     string
+		wantOverlaps bool
+	}{
+		{"gap", "a", "b", "c", "e", false},
+		{"adjacent", "a", "c", "c", "e", false},
+		{"interior", "a", "d", "c", "e", true},
+		{"unbounded", "a", "", "c", "", true},
+		{"same start empty", "c", "c", "c", "e", true},
+		{"same start reversed", "c", "b", "c", "e", true},
+		{"later empty", "d", "d", "c", "e", true},
+		{"later reversed", "d", "b", "c", "e", true},
+		{"at query end", "e", "b", "c", "e", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			tree := newRegionTree()
+			region := NewTestRegionInfo(1, 1, []byte(tc.start), []byte(tc.end))
+			updateNewItem(tree, region)
+			overlaps := tree.overlaps(newRegionItem([]byte(tc.queryStart), []byte(tc.queryEnd)))
+			if tc.wantOverlaps {
+				re.Equal([]*RegionInfo{region}, overlaps)
+			} else {
+				re.Empty(overlaps)
+			}
+		})
+	}
+}
+
 func updateRegions(re *require.Assertions, tree *regionTree, regions []*RegionInfo) {
 	for _, region := range regions {
 		updateNewItem(tree, region)

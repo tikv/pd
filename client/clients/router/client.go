@@ -734,6 +734,21 @@ func (c *Cli) updateConnection(ctx context.Context) {
 	// TODO: support the forwarding mechanism for the router client.
 }
 
+// keepActiveRegionRequest filters out requests whose caller context already
+// expired. clientCtx is the parent of dispatcher's ctx and is handled there.
+func keepActiveRegionRequest(req *Request) bool {
+	if reqErr := req.requestCtx.Err(); reqErr != nil {
+		finishRegionRequest(req, nil, reqErr)
+		return false
+	}
+	return true
+}
+
+func (c *Cli) filterCanceledRequests() bool {
+	c.batchController.FilterCollectedRequests(keepActiveRegionRequest)
+	return c.batchController.GetCollectedRequestCount() > 0
+}
+
 func (c *Cli) dispatcher() {
 	defer c.wg.Done()
 
@@ -759,6 +774,7 @@ func (c *Cli) dispatcher() {
 			timeoutTimer.Stop()
 		}
 		cancelErr := ctx.Err()
+		c.cancelCollectedRequests(cancelErr)
 		for len(leaderRetryCh) > 0 {
 			finishRegionRequest(<-leaderRetryCh, nil, cancelErr)
 		}
@@ -788,6 +804,12 @@ batchLoop:
 				log.Error("[router] failed to fetch the pending router requests", errs.ZapError(err))
 			}
 			return
+		}
+
+		// Drop requests whose caller context already expired while queued
+		// (or drained from leaderRetryCh) so they are never dispatched.
+		if !c.filterCanceledRequests() {
+			continue batchLoop
 		}
 
 		// Step 2: Choose a stream connection to send the router request.
@@ -822,6 +844,11 @@ batchLoop:
 					isMsStream = false
 					processQueryFunc, streamURL, retry = c.sendToPD(ctx, false)
 				}
+			}
+			// Drop requests that expired during connection selection before
+			// retrying or dispatching the batch over the stream.
+			if !c.filterCanceledRequests() {
+				continue batchLoop
 			}
 			if retry {
 				continue connectionCtxChoosingLoop

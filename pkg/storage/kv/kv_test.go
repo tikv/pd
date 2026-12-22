@@ -50,6 +50,7 @@ func TestEtcd(t *testing.T) {
 	testSaveMultiple(re, kv, 20)
 	testLoadConflict(re, kv)
 	testRevisionLoadConflict(re, kv)
+	testCommitRevision(re, kv)
 	testRunInTxnWithConditions(re, kv)
 	testRawTxn(re, kv)
 
@@ -59,6 +60,59 @@ func TestEtcd(t *testing.T) {
 		_, err := txn.Load("canceled-key")
 		return err
 	}), context.Canceled)
+}
+
+func TestEtcdTxnLoadRange(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, &etcdutil.TestEtcdClusterOptions{
+		ClientCfgModifier: func(config *clientv3.Config) {
+			config.DialOptions = append(config.DialOptions, grpc.WithChainUnaryInterceptor(
+				func(rpcCtx context.Context, method string, req, reply any, cc *grpc.ClientConn,
+					invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+					if r, ok := req.(*etcdserverpb.RangeRequest); ok && string(r.Key) == "blocked/" {
+						cancel()
+						select {
+						case <-rpcCtx.Done():
+							return rpcCtx.Err()
+						case <-time.After(3 * time.Second):
+							return context.DeadlineExceeded
+						}
+					}
+					return invoker(rpcCtx, method, req, reply, cc, opts...)
+				},
+			))
+		},
+	})
+	defer clean()
+	re := require.New(t)
+	base := NewEtcdKVBase(client)
+	re.ErrorIs(base.RunInTxn(ctx, func(txn Txn) error {
+		_, _, err := txn.LoadRange("blocked/", "\x00", 1)
+		re.ErrorIs(err, context.Canceled)
+		return err
+	}), context.Canceled)
+
+	re.NoError(base.Save("range/a", "first"))
+	re.NoError(base.Save("range/b", "second"))
+	re.NoError(base.RunInTxn(t.Context(), func(txn Txn) error {
+		keys, values, err := txn.LoadRange("range/", "\x00", 1)
+		re.NoError(err)
+		re.Equal([]string{"range/a"}, keys)
+		re.Equal([]string{"first"}, values)
+		return txn.Save("copy", values[0])
+	}))
+	re.ErrorIs(base.RunInTxn(t.Context(), func(txn Txn) error {
+		keys, values, err := txn.LoadRange("range/a", "range/c", 0)
+		re.NoError(err)
+		re.Equal([]string{"range/a", "range/b"}, keys)
+		re.Equal([]string{"first", "second"}, values)
+		re.NoError(base.Save("range/b", "changed"))
+		return txn.Save("copy", values[1])
+	}), errs.ErrEtcdTxnConflict)
+	value, err := base.Load("copy")
+	re.NoError(err)
+	re.Equal("first", value)
 }
 
 func TestPrefetch(t *testing.T) {
@@ -220,6 +274,42 @@ func TestMemKV(t *testing.T) {
 	testReadWrite(re, kv)
 	testRange(re, kv)
 	testSaveMultiple(re, kv, 20)
+	testCommitRevision(re, kv.(RevisionTxnRunner))
+}
+
+func testCommitRevision(re *require.Assertions, runner RevisionTxnRunner) {
+	const key = "commit-revision"
+	ctx := context.Background()
+	write := func(txn Txn) error { return txn.Save(key, "value") }
+	created, err := runner.RunInTxnWithRevision(ctx, write)
+	re.NoError(err)
+	re.Positive(created)
+	var rewritten int64
+	failed, err := runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
+		_, revision, err := LoadWithRevision(txn, key)
+		re.NoError(err)
+		re.Equal(created, revision)
+		// A same-value write must still invalidate the previous read.
+		rewritten, err = runner.RunInTxnWithRevision(ctx, write)
+		re.NoError(err)
+		re.Greater(rewritten, created)
+		return txn.Remove(key)
+	})
+	re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+	re.Zero(failed)
+	deleted, err := runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
+		_, revision, err := LoadWithRevision(txn, key)
+		re.NoError(err)
+		re.Equal(rewritten, revision)
+		return txn.Remove(key)
+	})
+	re.NoError(err)
+	re.Greater(deleted, rewritten)
+	missing, err := runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
+		return txn.Remove(key)
+	})
+	re.NoError(err)
+	re.Equal(deleted, missing, "deleting a missing key must not advance the revision")
 }
 
 func testReadWrite(re *require.Assertions, kv Base) {

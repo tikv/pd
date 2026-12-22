@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/client/constants"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/batch"
@@ -82,7 +83,11 @@ func (m *mockTSOServiceProvider) updateConnectionCtxs(ctx context.Context) bool 
 	if m.createStream == nil {
 		stream = newTSOStream(cctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
 	} else {
-		stream = m.createStream(ctx)
+		stream = m.createStream(cctx)
+	}
+	if stream == nil {
+		cancel()
+		return false
 	}
 	return m.conCtxMgr.Store(cctx, cancel, mockStreamURL, stream)
 }
@@ -410,6 +415,157 @@ func (s *testTSODispatcherSuite) TestBasic() {
 	s.streamInner.generateNext()
 	req = s.sendReq(ctx)
 	s.reqMustNotReady(req)
+}
+
+func (s *testTSODispatcherSuite) TestPublishedStreamWakesEmptyRecovery() {
+	provider := s.dispatcher.provider.(*mockTSOServiceProvider)
+	provider.conCtxMgr.ReleaseAll()
+	attempted := make(chan struct{})
+	notifyAttempted := sync.OnceFunc(func() { close(attempted) })
+	provider.createStream = func(context.Context) *tsoStream {
+		notifyAttempted()
+		return nil
+	}
+	req := s.sendReq(context.Background())
+	select {
+	case <-attempted:
+	case <-time.After(time.Second):
+		s.T().Fatal("stream recovery did not start")
+	}
+	ctx, cancel := context.WithCancel(s.dispatcher.ctx)
+	stream := newTSOStream(ctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+	stream.stream.(*mockTSOStreamImpl).resGenPhysical += 10000
+	defer func() {
+		cancel()
+		stream.WaitForClosed()
+	}()
+	s.re.True(provider.conCtxMgr.Store(ctx, cancel, mockStreamURL, stream))
+	physical, _, err := req.waitTimeout(constants.RetryInterval / 2)
+	s.re.NoError(err, "a published stream must wake recovery before the polling interval")
+	s.re.Positive(physical)
+}
+
+func TestPublishedStreamDuringFailedRecovery(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removed=%t", remove), func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			option := opt.NewOption()
+			option.Timeout = 100 * time.Millisecond
+			provider := newMockTSOServiceProvider(option, nil)
+			var attempts atomic.Int32
+			var published *tsoStream
+			provider.createStream = func(context.Context) *tsoStream {
+				if attempts.Add(1) == 1 {
+					streamCtx, streamCancel := context.WithCancel(ctx)
+					published = newTSOStream(streamCtx, mockStreamURL, newMockTSOStreamImpl(streamCtx, resultModeGenerated))
+					provider.conCtxMgr.Store(streamCtx, streamCancel, mockStreamURL, published)
+					if remove {
+						provider.conCtxMgr.Release(mockStreamURL)
+					}
+					// The dispatcher starts its timeout before calling recovery. Keep
+					// recovery blocked until that timeout has expired.
+					<-time.After(2 * option.Timeout)
+				}
+				return nil
+			}
+			dispatcher := newTSODispatcher(ctx, provider)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go dispatcher.handleDispatcher(&wg)
+			defer func() {
+				dispatcher.close()
+				wg.Wait()
+				if published != nil {
+					published.WaitForClosed()
+				}
+			}()
+			req := &Request{
+				requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1),
+				start: time.Now(), pool: new(sync.Pool),
+			}
+			dispatcher.push(req)
+			physical, _, err := req.waitTimeout(5 * time.Second)
+			if remove {
+				re.True(errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
+			} else {
+				re.NoError(err, "the stream published during recovery must take precedence over the expired retry-wait timeout")
+				re.Positive(physical)
+			}
+			re.Equal(int32(1), attempts.Load(), "a removed publication must not trigger another recovery after timeout")
+		})
+	}
+}
+
+func TestUnusablePublicationPreservesRetryWait(t *testing.T) {
+	for _, timeout := range []time.Duration{constants.RetryInterval / 5, 2 * constants.RetryInterval} {
+		for _, remove := range []bool{false, true} {
+			t.Run(fmt.Sprintf("timeout=%s/removed=%t", timeout, remove), func(t *testing.T) {
+				re := require.New(t)
+				option := opt.NewOption()
+				option.Timeout = timeout
+				provider := newMockTSOServiceProvider(option, nil)
+				var attempts atomic.Int32
+				retried := make(chan time.Time, 1)
+				provider.createStream = func(ctx context.Context) *tsoStream {
+					if attempts.Add(1) == 1 {
+						return nil
+					}
+					retried <- time.Now()
+					if timeout < constants.RetryInterval {
+						<-ctx.Done()
+						return nil
+					}
+					return newTSOStream(ctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+				}
+				dispatcher := newTSODispatcher(t.Context(), provider)
+				var published *tsoStream
+				publicationDone := make(chan struct{})
+				publish := sync.OnceFunc(func() {
+					ctx, cancel := context.WithCancel(dispatcher.ctx)
+					published = newTSOStream(ctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+					provider.conCtxMgr.Store(ctx, cancel, mockStreamURL, published)
+					cancel()
+					if remove {
+						provider.conCtxMgr.Release(mockStreamURL)
+					}
+					close(publicationDone)
+				})
+				const waitFailpoint = "github.com/tikv/pd/client/clients/tso/beforeTSOStreamRetryWait"
+				re.NoError(failpoint.EnableCall(waitFailpoint, publish))
+				defer func() { re.NoError(failpoint.Disable(waitFailpoint)) }()
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go dispatcher.handleDispatcher(&wg)
+				defer func() {
+					dispatcher.close()
+					wg.Wait()
+					if published != nil {
+						published.WaitForClosed()
+					}
+				}()
+				req := &Request{
+					requestCtx: t.Context(), clientCtx: t.Context(), done: make(chan error, 1),
+					start: time.Now(), pool: new(sync.Pool),
+				}
+				started := time.Now()
+				dispatcher.push(req)
+				select {
+				case <-publicationDone:
+				case <-time.After(time.Second):
+					t.Fatal("the publication did not occur after subscribing to the notification")
+				}
+				_, _, err := req.waitTimeout(2 * time.Second)
+				if timeout < constants.RetryInterval {
+					re.True(errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
+					re.Equal(int32(1), attempts.Load(), "an unusable publication must not start recovery before the batch deadline")
+				} else {
+					re.NoError(err)
+					re.GreaterOrEqual((<-retried).Sub(started), constants.RetryInterval, "an unusable publication must preserve the original backoff")
+				}
+			})
+		}
+	}
 }
 
 func (s *testTSODispatcherSuite) TestDispatchRequestCancellationAfterEnqueue() {

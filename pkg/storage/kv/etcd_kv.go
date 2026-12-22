@@ -49,7 +49,10 @@ type etcdKVBase struct {
 	client *clientv3.Client
 }
 
-var _ ConditionalTxnRunner = (*etcdKVBase)(nil)
+var (
+	_ ConditionalTxnRunner   = (*etcdKVBase)(nil)
+	_ ReadWithContextCapable = (*etcdKVBase)(nil)
+)
 
 // NewEtcdKVBase creates a new etcd kv.
 func NewEtcdKVBase(client *clientv3.Client) *etcdKVBase {
@@ -58,7 +61,12 @@ func NewEtcdKVBase(client *clientv3.Client) *etcdKVBase {
 
 // Load loads the value of the key from etcd.
 func (kv *etcdKVBase) Load(key string) (string, error) {
-	resp, err := etcdutil.EtcdKVGet(kv.client, key)
+	return kv.LoadWithContext(kv.client.Ctx(), key)
+}
+
+// LoadWithContext loads a key from etcd using the caller's context.
+func (kv *etcdKVBase) LoadWithContext(ctx context.Context, key string) (string, error) {
+	resp, err := etcdutil.EtcdKVGetWithContext(ctx, kv.client, key)
 	if err != nil {
 		return "", err
 	}
@@ -72,6 +80,11 @@ func (kv *etcdKVBase) Load(key string) (string, error) {
 
 // LoadRange loads a range of keys [key, endKey) from etcd.
 func (kv *etcdKVBase) LoadRange(key, endKey string, limit int) (keys, values []string, err error) {
+	return kv.LoadRangeWithContext(kv.client.Ctx(), key, endKey, limit)
+}
+
+// LoadRangeWithContext loads a range of keys from etcd using the caller's context.
+func (kv *etcdKVBase) LoadRangeWithContext(ctx context.Context, key, endKey string, limit int) (keys, values []string, err error) {
 	var OpOption []clientv3.OpOption
 	// If endKey is "\x00", it means to scan with prefix.
 	// If the key is empty and endKey is "\x00", it means to scan all keys.
@@ -82,7 +95,7 @@ func (kv *etcdKVBase) LoadRange(key, endKey string, limit int) (keys, values []s
 	}
 
 	OpOption = append(OpOption, clientv3.WithLimit(int64(limit)))
-	resp, err := etcdutil.EtcdKVGet(kv.client, key, OpOption...)
+	resp, err := etcdutil.EtcdKVGetWithContext(ctx, kv.client, key, OpOption...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -229,7 +242,13 @@ type txnRead struct {
 
 // RunInTxn runs user provided function f in a transaction.
 func (kv *etcdKVBase) RunInTxn(ctx context.Context, f func(txn Txn) error) error {
-	return kv.RunInTxnWithConditions(ctx, nil, f)
+	_, err := kv.RunInTxnWithRevision(ctx, f)
+	return err
+}
+
+// RunInTxnWithRevision returns the revision from the successful commit response.
+func (kv *etcdKVBase) RunInTxnWithRevision(ctx context.Context, f func(Txn) error) (int64, error) {
+	return kv.runTxn(ctx, nil, f)
 }
 
 // RunInTxnWithConditions runs user provided function f in a transaction with
@@ -239,14 +258,18 @@ func (kv *etcdKVBase) RunInTxnWithConditions(
 	conditions []clientv3.Cmp,
 	f func(txn Txn) error,
 ) error {
+	_, err := kv.runTxn(ctx, conditions, f)
+	return err
+}
+
+func (kv *etcdKVBase) runTxn(ctx context.Context, conditions []clientv3.Cmp, f func(Txn) error) (int64, error) {
 	txn := &etcdTxn{
 		kv:         kv,
 		ctx:        ctx,
 		conditions: slices.Clone(conditions),
 	}
-	err := f(txn)
-	if err != nil {
-		return err
+	if err := f(txn); err != nil {
+		return 0, err
 	}
 	return txn.commit()
 }
@@ -363,7 +386,7 @@ func (txn *etcdTxn) recordRead(key string, values []*mvccpb.KeyValue, compareRev
 // LoadRange loads the target range from etcd,
 // Then for each value loaded, it puts a comparator into conditions.
 func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, values []string, err error) {
-	keys, values, err = txn.kv.LoadRange(key, endKey, limit)
+	keys, values, err = txn.kv.LoadRangeWithContext(txn.ctx, key, endKey, limit)
 	// If LoadRange failed, preserve the failure behavior of base LoadRange.
 	if err != nil {
 		return keys, values, err
@@ -377,7 +400,7 @@ func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, val
 }
 
 // commit perform the operations on etcd, with pre-condition that values observed by user have not been changed.
-func (txn *etcdTxn) commit() error {
+func (txn *etcdTxn) commit() (int64, error) {
 	failpoint.InjectCall("beforeTxnCommit", txn.operations)
 	failpoint.Inject("slowTxn", func() {
 		time.Sleep(10 * time.Second)
@@ -388,12 +411,12 @@ func (txn *etcdTxn) commit() error {
 	slowLogTxn.Then(txn.operations...)
 	resp, err := slowLogTxn.Commit()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !resp.Succeeded {
-		return errs.ErrEtcdTxnConflict.FastGenByArgs()
+		return 0, errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
-	return nil
+	return resp.Header.Revision, nil
 }
 
 type rawTxnWrapper struct {

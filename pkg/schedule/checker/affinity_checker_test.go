@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"sync"
@@ -483,8 +484,14 @@ func TestAffinityMergeCheck(t *testing.T) {
 	extraLearner := func(r *core.RegionInfo) *core.RegionInfo {
 		return r.Clone(core.WithAddPeer(&metapb.Peer{Id: 104, StoreId: 4, Role: metapb.PeerRole_Learner}))
 	}
+	neighborWithKeys := func(keys int64) func(*core.RegionInfo) *core.RegionInfo {
+		return func(r *core.RegionInfo) *core.RegionInfo {
+			return r.Clone(core.SetApproximateKeys(keys))
+		}
+	}
 	b, c := hex.EncodeToString(testutil.TxnKeyspaceKey([]byte(rowKey("b")))),
 		hex.EncodeToString(testutil.TxnKeyspaceKey([]byte(rowKey("c"))))
+	keysPerMiB := scheconfig.AffinityRegionSizeToKeysRatio()
 	for _, tt := range []struct {
 		name                                                   string
 		size, neighborSize                                     int64
@@ -498,11 +505,14 @@ func TestAffinityMergeCheck(t *testing.T) {
 		crossTable                                             bool
 	}{
 		{name: "same group", wantMerge: true},
+		{name: "saturated size and key limits", affinityMax: math.MaxInt64, wantMerge: true},
 		{name: "through checker", fromCheck: true, size: 5, neighborSize: 5, wantMerge: true},
 		{name: "no neighbor", noNeighbor: true},
 		{name: "different groups", differentGroups: true},
 		{name: "oversized source", size: 70, affinityMax: 60},
 		{name: "oversized result", size: 45, neighborSize: 25, affinityMax: 60},
+		{name: "combined keys at limit", neighborSize: 5, neighbor: neighborWithKeys(10 * keysPerMiB), wantMerge: true},
+		{name: "combined keys above limit", neighborSize: 5, neighbor: neighborWithKeys(10*keysPerMiB + 1), rejections: affinityMergeCheckerTargetTooBigCounter},
 		{name: "stricter affinity limit", size: 15, neighborSize: 6},
 		{name: "affinity size zero", configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
 			cluster.SetMaxAffinityMergeRegionSize(0)
@@ -653,7 +663,7 @@ func TestAffinityMergeCheck(t *testing.T) {
 
 func putAffinityMergeRegion(cluster *mockcluster.Cluster, id uint64, start, end string, size int64, change func(*core.RegionInfo) *core.RegionInfo) *core.RegionInfo {
 	region := cluster.AddLeaderRegion(id, 1, 2, 3).Clone(withAffinityTestRange(start, end),
-		core.SetApproximateSize(size), core.SetApproximateKeys(size*10000))
+		core.SetApproximateSize(size), core.SetApproximateKeys(size*scheconfig.AffinityRegionSizeToKeysRatio()))
 	if change != nil {
 		region = change(region)
 	}
@@ -1269,7 +1279,7 @@ func TestAffinityTargetStoreConditions(t *testing.T) {
 			default:
 				blocked = f.blockStore(store, tc.name) == balanceTemporarilyBlocked
 			}
-			counter := affinityCheckerTargetStoreRejectedCounter
+			counter := checkerCounter.WithLabelValues(affinityChecker, "target-store-rejected")
 			if blocked {
 				counter = affinityCheckerTargetStoreBlockedCounter
 			}
