@@ -81,7 +81,7 @@ func TestHandleAskBatchSplitChecksAffinityBeforeChildHeartbeat(t *testing.T) {
 	outside := parent.Clone(core.WithNewRegionID(102), core.WithIncVersion(), core.WithEndKey(groupRange.StartKey))
 	crossing := retained.Clone(core.WithNewRegionID(103), core.WithEndKey(parent.GetEndKey()))
 	large := parent.Clone(core.WithNewRegionID(104), core.WithStartKey(largeRange.StartKey), core.WithEndKey(largeRange.EndKey),
-		core.SetApproximateSize(2048))
+		core.SetApproximateSize(8192)) // Above both kernels' default split thresholds.
 	re.NoError(cluster.putRegion(large))
 	for _, tc := range []struct {
 		name   string
