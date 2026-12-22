@@ -301,6 +301,7 @@ func (a *Allocator) primaryElectionLoop() {
 			primary.Watch(a.ctx)
 			log.Info("the tso primary has changed, try to re-campaign a primary",
 				append(a.logFields, zap.Stringer("old-tso-primary", primary))...)
+			continue
 		}
 
 		// To make sure the expected primary(if existed) and new primary are on the same server.

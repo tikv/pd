@@ -414,7 +414,7 @@ func (ls *Leadership) Watch(serverCtx context.Context, revision int64) {
 			}
 		}
 		lastReceivedResponseTime = time.Now()
-		failpoint.InjectCall("watchLeaderReady", watchChan)
+		failpoint.InjectCall("watchLeaderReady")
 		log.Info("watch channel is created", zap.Int64("revision", revision), zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
 
 	watchChanLoop:
@@ -449,6 +449,18 @@ func (ls *Leadership) Watch(serverCtx context.Context, revision int64) {
 			}
 		case wresp, ok := <-watchChan:
 			if !ok {
+				if serverCtx.Err() != nil {
+					log.Info("server is closed, exit leader watch loop",
+						zap.Int64("revision", revision), zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
+					return
+				}
+				if nextRev, same := ls.reloadSameLeaderRevision(serverCtx, revision); same {
+					log.Warn("watch channel is closed, retry watching current leader",
+						zap.Int64("revision", revision), zap.Int64("next-revision", nextRev),
+						zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
+					revision = nextRev
+					continue
+				}
 				log.Warn("watch channel is closed, exit leader watch loop",
 					zap.Int64("revision", revision), zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
 				return
@@ -460,6 +472,14 @@ func (ls *Leadership) Watch(serverCtx context.Context, revision int64) {
 			})
 			lastReceivedResponseTime = time.Now()
 			if wresp.CompactRevision != 0 {
+				if nextRev, same := ls.reloadSameLeaderRevision(serverCtx, revision); same {
+					log.Warn("required revision has been compacted, retry watching current leader",
+						zap.Int64("required-revision", revision), zap.Int64("compact-revision", wresp.CompactRevision),
+						zap.Int64("next-revision", nextRev),
+						zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
+					revision = nextRev
+					continue
+				}
 				log.Warn("required revision has been compacted, exit leader watch loop",
 					zap.Int64("required-revision", revision), zap.Int64("compact-revision", wresp.CompactRevision),
 					zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
@@ -490,6 +510,16 @@ func (ls *Leadership) Watch(serverCtx context.Context, revision int64) {
 		}
 		goto watchChanLoop // Use goto to avoid creating a new watchChan
 	}
+}
+
+func (ls *Leadership) reloadSameLeaderRevision(ctx context.Context, revision int64) (int64, bool) {
+	reqCtx, cancel := context.WithTimeout(clientv3.WithRequireLeader(ctx), etcdutil.DefaultRequestTimeout)
+	defer cancel()
+	resp, err := ls.client.Get(reqCtx, ls.leaderKey)
+	if err != nil || len(resp.Kvs) == 0 || resp.Kvs[0].ModRevision > revision {
+		return 0, false
+	}
+	return max(revision, resp.Header.Revision+1), true
 }
 
 // Reset does some defer jobs such as closing lease, resetting lease etc.
