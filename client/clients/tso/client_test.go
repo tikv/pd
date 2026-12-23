@@ -188,7 +188,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 							<-releaseBuild
 							return nil, status.Error(codes.Unavailable, "transient new leader failure")
 						}
-						stream := newTSOStream(ctx, url, newMockTSOStreamImpl(ctx, resultModeGenerated))
+						stream := newTSOStream(ctx, url, url, newMockTSOStreamImpl(ctx, resultModeGenerated))
 						built := builtStream{ctx: ctx, stream: stream}
 						streamsMu.Lock()
 						streams = append(streams, built)
@@ -225,7 +225,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				}
 				if transition == "new-leader-with-old-stream" {
 					staleCtx, staleCancel := context.WithCancel(ctx)
-					stale := newTSOStream(staleCtx, "previous", newMockTSOStreamImpl(staleCtx, resultModeGenerated))
+					stale := newTSOStream(staleCtx, "previous", "previous", newMockTSOStreamImpl(staleCtx, resultModeGenerated))
 					re.True(cli.conCtxMgr.Store(staleCtx, staleCancel, "previous", stale))
 					streams = append(streams, builtStream{ctx: staleCtx, stream: stale})
 				}
@@ -236,7 +236,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				if path == "recovery" {
 					forwardCtx, cancelForward := context.WithCancel(ctx)
 					forwardCancel = cancelForward
-					forwardStream = newTSOStream(forwardCtx, "backup", newMockTSOStreamImpl(forwardCtx, resultModeManual))
+					forwardStream = newTSOStream(forwardCtx, "backup", "backup", newMockTSOStreamImpl(forwardCtx, resultModeManual))
 					streams = append(streams, builtStream{ctx: forwardCtx, stream: forwardStream})
 					re.True(cli.conCtxMgr.CleanAllAndStore(forwardCtx, forwardCancel, "backup", forwardStream))
 					re.NoError(forwardStream.processRequests(0, 0, 0, 1, time.Now(), func(_ tsoRequestResult, _ uint32, err error) {
@@ -282,7 +282,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 						oldURL = "backup"
 						oldCtx = grpcutil.BuildForwardContext(oldCtx, "old")
 					}
-					concurrentOld := newTSOStream(oldCtx, oldURL, newMockTSOStreamImpl(oldCtx, resultModeGenerated))
+					concurrentOld := newTSOStream(oldCtx, oldURL, oldURL, newMockTSOStreamImpl(oldCtx, resultModeGenerated))
 					concurrentOldCtx = oldCtx
 					re.True(cli.updateStreamsForLeader(leaderSwitched, func() {
 						re.True(cli.conCtxMgr.CleanAllAndStore(oldCtx, oldCancel, oldURL, concurrentOld))
@@ -326,7 +326,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 						for _, url := range []string{"proxy-1", "proxy-2"} {
 							routeCtx, routeCancel := context.WithCancel(ctx)
 							routeCtx = grpcutil.BuildForwardContext(routeCtx, cli.getLeaderURL())
-							route := newTSOStream(routeCtx, url, newMockTSOStreamImpl(routeCtx, resultModeGenerated))
+							route := newTSOStream(routeCtx, url, url, newMockTSOStreamImpl(routeCtx, resultModeGenerated))
 							route.leaderGeneration = generation
 							// Cancel whichever route is checked first, leaving another
 							// usable route regardless of map iteration or random selection.
@@ -455,7 +455,7 @@ func TestCheckLeaderCancellation(t *testing.T) {
 			const backupURL = "http://backup"
 			forwardCtx, forwardCancel := context.WithCancel(ctx)
 			transport := newMockTSOStreamImpl(forwardCtx, resultModeManual)
-			stream := newTSOStream(forwardCtx, backupURL, transport)
+			stream := newTSOStream(forwardCtx, backupURL, backupURL, transport)
 			var replacement *tsoStream
 			t.Cleanup(func() {
 				cancel()
@@ -486,7 +486,7 @@ func TestCheckLeaderCancellation(t *testing.T) {
 				}
 				if transition == "replacement-forward" {
 					replacementCtx, replacementCancel := context.WithCancel(ctx)
-					replacement = newTSOStream(replacementCtx, backupURL, newMockTSOStreamImpl(replacementCtx, resultModeManual))
+					replacement = newTSOStream(replacementCtx, backupURL, backupURL, newMockTSOStreamImpl(replacementCtx, resultModeManual))
 					re.True(cli.conCtxMgr.Store(replacementCtx, replacementCancel, backupURL, replacement, true))
 				}
 			}
@@ -546,7 +546,7 @@ func TestTSODispatcherDeadlineAfterLeaderChange(t *testing.T) {
 				if err := cli.updateTSOLeaderURL("new"); err != nil {
 					return nil, err
 				}
-				candidate = newTSOStream(ctx, "old", newMockTSOStreamImpl(ctx, resultModeManual))
+				candidate = newTSOStream(ctx, "old", "old", newMockTSOStreamImpl(ctx, resultModeManual))
 				return candidate, nil
 			})
 		})
