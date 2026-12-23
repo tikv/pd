@@ -570,7 +570,8 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 		<-done
 		re.Less(max(maxGap, stoppedAt.Sub(lastSuccess)), 400*time.Millisecond)
 		testutil.Eventually(re, func() bool {
-			return tc.WaitForDefaultPrimaryServing(re).GetAddr() == discovery.GetServingURL()
+			primary := tc.GetPrimaryServer(keyspace.GetBootstrapKeyspaceID(), constant.DefaultKeyspaceGroupID)
+			return primary != nil && primary.GetAddr() == discovery.GetServingURL()
 		})
 	}
 	for range 3 {
