@@ -792,6 +792,44 @@ func TestGetRegionSizeByRange(t *testing.T) {
 	}
 }
 
+func TestGetRegionSizeByRangeBoundedScan(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		count          int
+		endGap         int
+		trailingRegion bool
+		wantLocks      int64
+	}{
+		{name: "short", count: 3, wantLocks: 1},
+		{name: "short with end key beyond final region", count: 3, endGap: 1, wantLocks: 1},
+		{name: "short with trailing region", count: 3, trailingRegion: true, wantLocks: 1},
+		{name: "exact batch", count: ScanRegionLimit, trailingRegion: true, wantLocks: 1},
+		{name: "two batches", count: ScanRegionLimit + 1, trailingRegion: true, wantLocks: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			regions := NewRegionsInfo()
+			key := func(i int) []byte {
+				return fmt.Appendf(nil, "%05d", i)
+			}
+			var wantSize int64
+			for i := range tc.count {
+				size := int64(i%5 + 1)
+				regions.PutRegion(NewTestRegionInfo(uint64(i+1), 1, key(i), key(i+1), SetApproximateSize(size)))
+				wantSize += size
+			}
+			endKey := key(tc.count + tc.endGap)
+			if tc.trailingRegion {
+				regions.PutRegion(NewTestRegionInfo(uint64(tc.count+1), 1, endKey, key(tc.count+1), SetApproximateSize(100)))
+			}
+
+			before := regions.t.lockCount.Load()
+			size := regions.GetRegionSizeByRange(key(0), endKey)
+			require.Equal(t, tc.wantLocks, regions.t.lockCount.Load()-before)
+			require.Equal(t, wantSize, size)
+		})
+	}
+}
+
 func BenchmarkRandomSetRegionWithGetRegionSizeByRange(b *testing.B) {
 	regions := NewRegionsInfo()
 	var items []*RegionInfo
