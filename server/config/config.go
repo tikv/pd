@@ -565,6 +565,9 @@ type PDServerConfig struct {
 	// GCStateCacheWarmupConcurrency limits metadata scans and safe point warmup reads independently.
 	// Zero disables both and allows only incremental GC state subscriptions on NextGen.
 	GCStateCacheWarmupConcurrency int `toml:"gc-state-cache-warmup-concurrency" json:"gc-state-cache-warmup-concurrency"`
+	// ExternalTSGCTTL controls how long an external timestamp update holds back unified GC.
+	// Zero disables the barrier.
+	ExternalTSGCTTL typeutil.Duration `toml:"external-ts-gc-ttl" json:"external-ts-gc-ttl"`
 }
 
 func (c *PDServerConfig) adjust(meta *configutil.ConfigMetaData) error {
@@ -647,6 +650,9 @@ func (c *PDServerConfig) Validate() error {
 	if err := c.validateGCStateCacheWarmupConcurrency(); err != nil {
 		return err
 	}
+	if err := c.validateExternalTSGCTTL(); err != nil {
+		return err
+	}
 	switch c.DashboardAddress {
 	case "auto":
 	case "none":
@@ -678,6 +684,18 @@ func (c *PDServerConfig) Validate() error {
 func (c *PDServerConfig) validateGCStateCacheWarmupConcurrency() error {
 	if c.GCStateCacheWarmupConcurrency < 0 || c.GCStateCacheWarmupConcurrency > maxGCStateCacheWarmupConcurrency {
 		return errors.Errorf("gc-state-cache-warmup-concurrency must be between 0 and %d", maxGCStateCacheWarmupConcurrency)
+	}
+	return nil
+}
+
+// MaxExternalTSGCTTL limits how long an external timestamp can hold back GC.
+const MaxExternalTSGCTTL = 72 * time.Hour
+
+func (c *PDServerConfig) validateExternalTSGCTTL() error {
+	ttl := c.ExternalTSGCTTL.Duration
+	if ttl < 0 || ttl > MaxExternalTSGCTTL || ttl%time.Second != 0 {
+		return errors.Errorf("external-ts-gc-ttl must be whole seconds between 0 and %v, got %v",
+			MaxExternalTSGCTTL, ttl)
 	}
 	return nil
 }

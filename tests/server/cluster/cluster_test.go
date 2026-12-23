@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -46,6 +47,7 @@ import (
 	"github.com/tikv/pd/pkg/dashboard"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/id"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mock/mockid"
 	"github.com/tikv/pd/pkg/mock/mockserver"
 	sc "github.com/tikv/pd/pkg/schedule/config"
@@ -2211,6 +2213,390 @@ func TestTransferLeaderBack(t *testing.T) {
 	// check store count
 	re.Equal(meta, rc.GetMetaCluster())
 	re.Equal(3, rc.GetStoreCount())
+}
+
+// newExternalTSTestCluster starts a bootstrapped one-member cluster that accepts external
+// timestamps.
+func newExternalTSTestCluster(
+	ctx context.Context, re *require.Assertions, opts ...tests.ConfigOption,
+) (*tests.TestCluster, *tests.TestServer, pdpb.PDClient, func()) {
+	tc, err := tests.NewTestCluster(ctx, 1, opts...)
+	re.NoError(err)
+	re.NoError(tc.RunInitialServers())
+	tc.WaitLeader()
+	leaderServer := tc.GetLeaderServer()
+	grpcPDClient, conn := testutil.MustNewGRPCClient(ctx, re, leaderServer.GetAddr())
+	clusterID := leaderServer.GetClusterID()
+	bootstrapCluster(re, clusterID, grpcPDClient)
+	store := &metapb.Store{Id: 1, Version: "v6.0.0", Address: "mock://tikv-1:1"}
+	resp, err := putStore(grpcPDClient, clusterID, store)
+	re.NoError(err)
+	re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
+	putRegionWithLeader(re, leaderServer.GetRaftCluster(), leaderServer.GetAllocator(), 1)
+	return tc, leaderServer, grpcPDClient, func() {
+		conn.Close()
+		tc.Destroy()
+	}
+}
+
+func withOneHourExternalTSGCTTL(conf *config.Config, _ string) {
+	conf.PDServerCfg.ExternalTSGCTTL = typeutil.NewDuration(time.Hour)
+}
+
+// externalTSTestHelper drives external ts updates and inspects the GC barrier on a test cluster.
+type externalTSTestHelper struct {
+	ctx       context.Context
+	re        *require.Assertions
+	svr       *server.Server
+	clusterID uint64
+	client    pdpb.PDClient
+	lastTS    uint64
+}
+
+func newExternalTSTestHelper(
+	ctx context.Context, re *require.Assertions,
+	leaderServer *tests.TestServer, client pdpb.PDClient,
+) *externalTSTestHelper {
+	return &externalTSTestHelper{
+		ctx:       ctx,
+		re:        re,
+		svr:       leaderServer.GetServer(),
+		clusterID: leaderServer.GetClusterID(),
+		client:    client,
+		// Physical time a few seconds back, so it never exceeds the global TSO.
+		lastTS: tsoutil.ComposeTS(time.Now().Add(-5*time.Second).UnixMilli(), 0),
+	}
+}
+
+func (h *externalTSTestHelper) nextTS() uint64 {
+	h.lastTS += 10
+	return h.lastTS
+}
+
+// set returns the error reported in the response header, if any.
+func (h *externalTSTestHelper) set(ts uint64) *pdpb.Error {
+	resp, err := h.client.SetExternalTimestamp(h.ctx, &pdpb.SetExternalTimestampRequest{
+		Header:    testutil.NewRequestHeader(h.clusterID),
+		Timestamp: ts,
+	})
+	h.re.NoError(err)
+	return resp.GetHeader().GetError()
+}
+
+func (h *externalTSTestHelper) mustSet(ts uint64) {
+	h.re.Nil(h.set(ts))
+}
+
+func (h *externalTSTestHelper) setTTL(ttl time.Duration) {
+	cfg := h.svr.GetPDServerConfig()
+	cfg.ExternalTSGCTTL = typeutil.NewDuration(ttl)
+	h.re.NoError(h.svr.SetPDServerConfig(*cfg))
+}
+
+func (h *externalTSTestHelper) barrier() (barrierTS uint64, expirationTime *time.Time, found bool) {
+	state, err := h.svr.GetGCStateManager().GetGCState(h.ctx, constant.NullKeyspaceID, false)
+	h.re.NoError(err)
+	for _, b := range state.GCBarriers {
+		if b.BarrierID == server.ExternalTSGCBarrierID {
+			return b.BarrierTS, b.ExpirationTime, true
+		}
+	}
+	return 0, nil, false
+}
+
+func (h *externalTSTestHelper) requireBarrier(barrierTS uint64) {
+	ts, _, found := h.barrier()
+	h.re.True(found)
+	h.re.Equal(barrierTS, ts)
+}
+
+func (h *externalTSTestHelper) requireNoBarrier() {
+	_, _, found := h.barrier()
+	h.re.False(found)
+}
+
+func (h *externalTSTestHelper) deleteBarrier() {
+	_, err := h.svr.GetGCStateManager().DeleteGCBarrier(
+		constant.NullKeyspaceID, server.ExternalTSGCBarrierID)
+	h.re.NoError(err)
+}
+
+// advanceTxnSafePoint emulates the GC worker advancing the txn safe point as of now, and
+// returns where it ended up.
+func (h *externalTSTestHelper) advanceTxnSafePoint(target uint64, now time.Time) uint64 {
+	res, err := h.svr.GetGCStateManager().AdvanceTxnSafePoint(constant.NullKeyspaceID, target, now)
+	h.re.NoError(err)
+	return res.NewTxnSafePoint
+}
+
+func TestExternalTimestampGCBarrier(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, leaderServer, grpcPDClient, cleanup := newExternalTSTestCluster(ctx, re)
+	defer cleanup()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
+
+	// Off by default.
+	ts1 := h.nextTS()
+	h.mustSet(ts1)
+	h.requireNoBarrier()
+
+	// Enabled online: the barrier trails one update and expires after the TTL.
+	h.setTTL(time.Hour)
+	ts2 := h.nextTS()
+	h.mustSet(ts2)
+	barrierTS, expirationTime, found := h.barrier()
+	re.True(found)
+	re.Equal(ts1, barrierTS)
+	re.NotNil(expirationTime)
+	re.WithinDuration(time.Now().Add(time.Hour), *expirationTime, 10*time.Second)
+
+	ts3 := h.nextTS()
+	h.mustSet(ts3)
+	h.requireBarrier(ts2)
+
+	// A rejected (non-increasing) external ts leaves the barrier alone.
+	re.NotNil(h.set(ts3 - 1))
+	h.requireBarrier(ts2)
+	re.Equal(ts3, h.svr.GetExternalTS())
+
+	// Without further external ts updates, the barrier blocks the txn safe point until it
+	// expires. Advance as of before and after the expiry rather than waiting for it.
+	re.Equal(ts2, h.advanceTxnSafePoint(ts3, time.Now().Add(time.Hour-time.Minute)))
+	h.requireBarrier(ts2)
+	re.Equal(ts3, h.advanceTxnSafePoint(ts3, time.Now().Add(time.Hour+time.Minute)))
+	h.requireNoBarrier()
+
+	// Disabling deletes the existing barrier right away, while the external ts is frozen, and
+	// no new one is set.
+	h.mustSet(h.nextTS())
+	h.requireBarrier(ts3)
+	h.setTTL(0)
+	h.requireNoBarrier()
+	h.mustSet(h.nextTS())
+	h.requireNoBarrier()
+}
+
+func TestExternalTimestampGCBarrierDisableRetry(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, leaderServer, client, cleanup := newExternalTSTestCluster(ctx, re, withOneHourExternalTSGCTTL)
+	defer cleanup()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, client)
+	ts := h.nextTS()
+	h.mustSet(ts)
+	h.requireBarrier(ts)
+
+	const removeFP = "github.com/tikv/pd/server/externalTSRemoveGCBarrierFail"
+	re.NoError(failpoint.Enable(removeFP, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(removeFP)) }()
+	url := leaderServer.GetAddr() + "/pd/api/v1/config"
+	data := []byte(`{"pd-server.external-ts-gc-ttl":"0s"}`)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, data, testutil.Status(re, http.StatusBadRequest)))
+	re.Equal(time.Hour, h.svr.GetPDServerConfig().ExternalTSGCTTL.Duration)
+	saved := config.NewConfig()
+	found, err := h.svr.GetStorage().LoadConfig(saved)
+	re.NoError(err)
+	re.True(found)
+	re.Equal(time.Hour, saved.PDServerCfg.ExternalTSGCTTL.Duration)
+	h.requireBarrier(ts)
+
+	re.NoError(failpoint.Disable(removeFP))
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, data, testutil.StatusOK(re)))
+	re.Zero(h.svr.GetPDServerConfig().ExternalTSGCTTL.Duration)
+	h.requireNoBarrier()
+
+	const persistFP = "github.com/tikv/pd/server/config/persistFail"
+	re.NoError(failpoint.Enable(persistFP, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(persistFP)) }()
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, data, testutil.StatusOK(re)))
+}
+
+func TestExternalTimestampGCBarrierDisablePersistFailure(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, leaderServer, client, cleanup := newExternalTSTestCluster(ctx, re, withOneHourExternalTSGCTTL)
+	defer cleanup()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, client)
+	ts := h.nextTS()
+	h.mustSet(ts)
+	h.requireBarrier(ts)
+
+	const persistFP = "github.com/tikv/pd/server/config/persistFail"
+	re.NoError(failpoint.Enable(persistFP, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(persistFP)) }()
+	cfg := h.svr.GetPDServerConfig()
+	cfg.ExternalTSGCTTL = typeutil.NewDuration(0)
+	re.Error(h.svr.SetPDServerConfig(*cfg))
+	re.Equal(time.Hour, h.svr.GetPDServerConfig().ExternalTSGCTTL.Duration)
+	h.requireNoBarrier()
+	re.NoError(failpoint.Disable(persistFP))
+
+	nextTS := h.nextTS()
+	h.mustSet(nextTS)
+	h.requireBarrier(ts)
+
+	re.NoError(failpoint.Enable(persistFP, "return(true)"))
+	re.Error(h.svr.SetPDServerConfig(*cfg))
+	re.NoError(failpoint.Disable(persistFP))
+	re.Equal(nextTS+1, h.advanceTxnSafePoint(nextTS+1, time.Now()))
+	newTS := h.nextTS()
+	h.mustSet(newTS)
+	h.requireBarrier(newTS)
+}
+
+func TestExternalTimestampGCBarrierDeletedOnLeaderStartWhenDisabled(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, leaderServer, grpcPDClient, cleanup := newExternalTSTestCluster(ctx, re,
+		withOneHourExternalTSGCTTL)
+	defer cleanup()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
+	ts := h.nextTS()
+	h.mustSet(ts)
+	h.requireBarrier(ts)
+
+	// Simulate a disabled configuration with a stale barrier.
+	opts := leaderServer.GetPersistOptions()
+	cfg := opts.GetPDServerConfig().Clone()
+	cfg.ExternalTSGCTTL = typeutil.NewDuration(0)
+	opts.SetPDServerConfig(cfg)
+	re.NoError(opts.Persist(h.svr.GetStorage()))
+	h.requireBarrier(ts)
+
+	re.NoError(leaderServer.ResignLeader())
+	re.NotEmpty(tc.WaitLeader())
+	testutil.Eventually(re, func() bool {
+		_, _, found := h.barrier()
+		return !found
+	})
+}
+
+func TestExternalTimestampGCBarrierFallback(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, leaderServer, grpcPDClient, cleanup := newExternalTSTestCluster(ctx, re,
+		withOneHourExternalTSGCTTL)
+	defer cleanup()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
+
+	// No current external ts: set the barrier at the new one.
+	ts1 := h.nextTS()
+	h.mustSet(ts1)
+	h.requireBarrier(ts1)
+
+	// The txn safe point has passed the current external ts: set it at the new one.
+	h.deleteBarrier()
+	re.Equal(ts1+1, h.advanceTxnSafePoint(ts1+1, time.Now()))
+	ts2 := h.nextTS()
+	h.mustSet(ts2)
+	h.requireBarrier(ts2)
+
+	// The txn safe point has passed both: the external ts must not advance.
+	h.deleteBarrier()
+	ts3 := h.nextTS()
+	re.Equal(ts3+1, h.advanceTxnSafePoint(ts3+1, time.Now()))
+	re.NotNil(h.set(ts3))
+	re.Equal(ts2, h.svr.GetExternalTS())
+	h.requireNoBarrier()
+}
+
+func TestExternalTimestampGCBarrierConcurrentSetters(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, leaderServer, grpcPDClient, cleanup := newExternalTSTestCluster(ctx, re,
+		withOneHourExternalTSGCTTL)
+	defer cleanup()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
+
+	// Start from a set external ts so that every racing update sets the barrier at the current
+	// one, not the new one, which is what the watcher's invariant relies on.
+	h.mustSet(h.nextTS())
+	// Interleave timestamps across setters so that updates race with smaller ones.
+	const setters, perSetter = 8, 50
+	tss := make([][]uint64, setters)
+	var maxTS uint64
+	for range perSetter {
+		for i := range setters {
+			maxTS = h.nextTS()
+			tss[i] = append(tss[i], maxTS)
+		}
+	}
+
+	stop := make(chan struct{})
+	watchErr := make(chan error, 1)
+	go func() {
+		var lastTS uint64
+		for {
+			select {
+			case <-stop:
+				watchErr <- nil
+				return
+			default:
+			}
+			// Read the barrier before the external ts: the barrier is at the external ts current
+			// when it was written, so it is never above a later read of the external ts.
+			state, err := h.svr.GetGCStateManager().GetGCState(h.ctx, constant.NullKeyspaceID, false)
+			if err != nil {
+				watchErr <- err
+				return
+			}
+			ts := h.svr.GetExternalTS()
+			if ts < lastTS {
+				watchErr <- fmt.Errorf("external ts moved backwards from %d to %d", lastTS, ts)
+				return
+			}
+			lastTS = ts
+			for _, b := range state.GCBarriers {
+				if b.BarrierID == server.ExternalTSGCBarrierID && b.BarrierTS > ts {
+					watchErr <- fmt.Errorf("GC barrier %d is above external ts %d", b.BarrierTS, ts)
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for _, own := range tss {
+		wg.Go(func() {
+			for _, ts := range own {
+				// Smaller timestamps losing the race are rejected, which is expected.
+				_, _ = grpcPDClient.SetExternalTimestamp(ctx, &pdpb.SetExternalTimestampRequest{
+					Header:    testutil.NewRequestHeader(h.clusterID),
+					Timestamp: ts,
+				})
+			}
+		})
+	}
+	wg.Wait()
+	close(stop)
+	re.NoError(<-watchErr)
+
+	re.Equal(maxTS, h.svr.GetExternalTS())
+	barrierTS, _, found := h.barrier()
+	re.True(found)
+	re.Less(barrierTS, maxTS)
+}
+
+func TestExternalTimestampGCBarrierFailureBlocksUpdate(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, leaderServer, grpcPDClient, cleanup := newExternalTSTestCluster(ctx, re,
+		withOneHourExternalTSGCTTL)
+	defer cleanup()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
+	const fp = "github.com/tikv/pd/server/externalTSGCBarrierFail"
+	re.NoError(failpoint.Enable(fp, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(fp)) }()
+
+	re.NotNil(h.set(h.nextTS()))
+	re.Zero(h.svr.GetExternalTS())
+
+	// Turning the feature off unblocks updates.
+	h.setTTL(0)
+	ts := h.nextTS()
+	h.mustSet(ts)
+	re.Equal(ts, h.svr.GetExternalTS())
 }
 
 func TestExternalTimestamp(t *testing.T) {
