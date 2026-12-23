@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"sync"
@@ -34,6 +35,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/keyspace"
@@ -454,6 +456,25 @@ func TestAffinityAvailabilityCheck(t *testing.T) {
 }
 
 func TestAffinityMergeCheck(t *testing.T) {
+	tableKey := func(raw []byte) string {
+		if kerneltype.IsNextGen() {
+			return string(raw)
+		}
+		return string(codec.EncodeBytes(raw))
+	}
+	withIA := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.SetApproximateIAKvSize(1))
+	}
+	previousTableWithIA := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.SetApproximateIAKvSize(1),
+			core.WithStartKey(testutil.TxnKeyspaceKey([]byte(tableKey(codec.GenerateRowKey(99, 1))))))
+	}
+	rowKey := func(key string) string {
+		if key == "" {
+			return ""
+		}
+		return tableKey(codec.GenerateRowKey(100, int64(key[0])))
+	}
 	down := func(r *core.RegionInfo) *core.RegionInfo {
 		return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2)}}))
 	}
@@ -463,24 +484,35 @@ func TestAffinityMergeCheck(t *testing.T) {
 	extraLearner := func(r *core.RegionInfo) *core.RegionInfo {
 		return r.Clone(core.WithAddPeer(&metapb.Peer{Id: 104, StoreId: 4, Role: metapb.PeerRole_Learner}))
 	}
-	b, c := hex.EncodeToString(testutil.TxnKeyspaceKey([]byte("b"))),
-		hex.EncodeToString(testutil.TxnKeyspaceKey([]byte("c")))
+	neighborWithKeys := func(keys int64) func(*core.RegionInfo) *core.RegionInfo {
+		return func(r *core.RegionInfo) *core.RegionInfo {
+			return r.Clone(core.SetApproximateKeys(keys))
+		}
+	}
+	b, c := hex.EncodeToString(testutil.TxnKeyspaceKey([]byte(rowKey("b")))),
+		hex.EncodeToString(testutil.TxnKeyspaceKey([]byte(rowKey("c"))))
+	keysPerMiB := scheconfig.AffinityRegionSizeToKeysRatio()
 	for _, tt := range []struct {
 		name                                                   string
 		size, neighborSize                                     int64
 		affinityMax                                            int
 		configure                                              func(*testing.T, *mockcluster.Cluster)
-		source, neighbor                                       func(*core.RegionInfo) *core.RegionInfo
+		source, neighbor, previous                             func(*core.RegionInfo) *core.RegionInfo
 		noNeighbor, differentGroups, bothDirections, fromCheck bool
 		rejections                                             prometheus.Counter
 		wantMove, wantMerge                                    bool
+		wantTarget                                             uint64
+		crossTable                                             bool
 	}{
 		{name: "same group", wantMerge: true},
+		{name: "saturated size and key limits", affinityMax: math.MaxInt64, wantMerge: true},
 		{name: "through checker", fromCheck: true, size: 5, neighborSize: 5, wantMerge: true},
 		{name: "no neighbor", noNeighbor: true},
 		{name: "different groups", differentGroups: true},
 		{name: "oversized source", size: 70, affinityMax: 60},
 		{name: "oversized result", size: 45, neighborSize: 25, affinityMax: 60},
+		{name: "combined keys at limit", neighborSize: 5, neighbor: neighborWithKeys(10 * keysPerMiB), wantMerge: true},
+		{name: "combined keys above limit", neighborSize: 5, neighbor: neighborWithKeys(10*keysPerMiB + 1), rejections: affinityMergeCheckerTargetTooBigCounter},
 		{name: "stricter affinity limit", size: 15, neighborSize: 6},
 		{name: "affinity size zero", configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
 			cluster.SetMaxAffinityMergeRegionSize(0)
@@ -495,7 +527,15 @@ func TestAffinityMergeCheck(t *testing.T) {
 		{name: "source not aligned", source: otherLeader, fromCheck: true, size: 5, neighborSize: 5, wantMove: true},
 		{name: "unhealthy source", source: down, fromCheck: true, size: 5, neighborSize: 5, rejections: affinityCheckerUnhealthyRegionCounter},
 		{name: "unhealthy neighbor", neighbor: down},
-		{name: "both directions", bothDirections: true, wantMerge: true},
+		{name: "IA source with non-IA neighbor", source: withIA},
+		{name: "non-IA source with IA neighbor", neighbor: withIA},
+		{name: "IA source with IA neighbor", source: withIA, neighbor: withIA, wantMerge: true},
+		{name: "IA neighbors from different tables", source: withIA, neighbor: withIA, crossTable: true},
+		{name: "both directions", bothDirections: true, wantMerge: true, wantTarget: 3},
+		{name: "skip smaller IA neighbor", bothDirections: true, previous: withIA, wantMerge: true, wantTarget: 2},
+		{name: "both neighbors have incompatible IA data", bothDirections: true, neighbor: withIA, previous: withIA},
+		{name: "both neighbors have matching IA data", bothDirections: true, source: withIA, neighbor: withIA, previous: withIA, wantMerge: true, wantTarget: 3},
+		{name: "skip smaller cross-table IA neighbor", bothDirections: true, source: withIA, neighbor: withIA, previous: previousTableWithIA, wantMerge: true, wantTarget: 2},
 		{name: "peer store mismatch", neighbor: extraLearner, rejections: affinityMergeCheckerAdjAbnormalPeerStoreCounter},
 		{name: "abnormal replica", neighbor: extraLearner, rejections: affinityMergeCheckerAdjAbnormalReplicaCounter,
 			configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
@@ -527,25 +567,36 @@ func TestAffinityMergeCheck(t *testing.T) {
 			if tt.configure != nil {
 				tt.configure(t, cluster)
 			}
+			key := func(value string) string {
+				if tt.crossTable {
+					switch value {
+					case "b":
+						return tableKey(codec.GenerateTableKey(101))
+					case "c":
+						return tableKey(codec.GenerateRowKey(101, 1))
+					}
+				}
+				return rowKey(value)
+			}
 			put := func(id uint64, start, end string, size int64, change func(*core.RegionInfo) *core.RegionInfo) *core.RegionInfo {
 				if size == 0 {
 					size = 10
 				}
-				return putAffinityMergeRegion(cluster, id, start, end, size, change)
+				return putAffinityMergeRegion(cluster, id, key(start), key(end), size, change)
 			}
 			source := put(1, "a", "b", tt.size, tt.source)
 			if !tt.noNeighbor {
 				put(2, "b", "c", tt.neighborSize, tt.neighbor)
 			}
 			if tt.bothDirections {
-				put(3, "0", "a", 5, nil)
+				put(3, "0", "a", 5, tt.previous)
 			}
 
 			manager := cluster.GetAffinityManager()
 			groupRange := affinityTestRange("", "")
 			if tt.differentGroups {
-				groupRange = affinityTestRange("a", "b")
-				requireAffinityTestGroup(t, cluster, "other", 1, []uint64{1, 2, 3}, affinityTestRange("b", "c"))
+				groupRange = affinityTestRange(key("a"), key("b"))
+				requireAffinityTestGroup(t, cluster, "other", 1, []uint64{1, 2, 3}, affinityTestRange(key("b"), key("c")))
 			}
 			requireAffinityTestGroup(t, cluster, "test_group", 1, []uint64{1, 2, 3}, groupRange)
 			state, _ := manager.GetRegionAffinityGroupState(source)
@@ -572,14 +623,16 @@ func TestAffinityMergeCheck(t *testing.T) {
 				return
 			}
 			re.Len(ops, 2)
+			if tt.wantTarget != 0 {
+				re.Equal(tt.wantTarget, ops[0].GetRelatedMergeRegion())
+			}
 			re.Contains(ops[0].Desc(), "merge")
 			re.Zero(ops[0].Kind() & operator.OpMerge)
 			for _, op := range ops {
 				re.Equal(operator.OpAffinity, op.Kind()&operator.OpAffinity)
 				re.Equal(operator.OpAffinity, op.SchedulerKind())
 			}
-			switch tt.name {
-			case "same group":
+			if tt.name == "same group" {
 				// The source can hold a stale target while its neighbor has already aligned.
 				_, err := manager.UpdateAffinityGroupPeers("test_group", 2, []uint64{1, 2, 3})
 				re.NoError(err)
@@ -588,8 +641,6 @@ func TestAffinityMergeCheck(t *testing.T) {
 				_, aligned := manager.GetRegionAffinityGroupState(neighbor)
 				re.True(aligned)
 				re.Empty(checker.mergeCheck(source, state))
-			case "both directions":
-				re.Equal(uint64(3), ops[0].GetRelatedMergeRegion())
 			}
 		})
 	}
@@ -612,7 +663,7 @@ func TestAffinityMergeCheck(t *testing.T) {
 
 func putAffinityMergeRegion(cluster *mockcluster.Cluster, id uint64, start, end string, size int64, change func(*core.RegionInfo) *core.RegionInfo) *core.RegionInfo {
 	region := cluster.AddLeaderRegion(id, 1, 2, 3).Clone(withAffinityTestRange(start, end),
-		core.SetApproximateSize(size), core.SetApproximateKeys(size*10000))
+		core.SetApproximateSize(size), core.SetApproximateKeys(size*scheconfig.AffinityRegionSizeToKeysRatio()))
 	if change != nil {
 		region = change(region)
 	}
@@ -1228,7 +1279,7 @@ func TestAffinityTargetStoreConditions(t *testing.T) {
 			default:
 				blocked = f.blockStore(store, tc.name) == balanceTemporarilyBlocked
 			}
-			counter := affinityCheckerTargetStoreRejectedCounter
+			counter := checkerCounter.WithLabelValues(affinityChecker, "target-store-rejected")
 			if blocked {
 				counter = affinityCheckerTargetStoreBlockedCounter
 			}

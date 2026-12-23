@@ -375,8 +375,7 @@ func (c *AffinityChecker) mergeCheck(region *core.RegionInfo, group *affinity.Gr
 	affinityMergeCheckerCounter.Inc()
 
 	// Region is not small enough
-	maxSize := int64(maxAffinityMergeRegionSize)
-	maxKeys := maxSize * config.RegionSizeToKeysRatio
+	maxSize, maxKeys := config.AffinityRegionLimits(maxAffinityMergeRegionSize)
 	if !region.NeedMerge(maxSize, maxKeys) {
 		affinityMergeCheckerNoNeedCounter.Inc()
 		return nil
@@ -475,6 +474,10 @@ func (c *AffinityChecker) checkAffinityMergeTarget(region, adjacent *core.Region
 
 // allowAffinityMerge enforces hard split boundaries without applying merge_option=deny.
 func (c *AffinityChecker) allowAffinityMerge(region, adjacent *core.RegionInfo) bool {
+	if !operator.IsIAMergeCompatible(region, adjacent) {
+		return false
+	}
+
 	start, middle, end, ok := mergeKeyRange(region, adjacent)
 	return ok && allowMergeAcrossBoundaries(c.cluster, c.cluster.GetRegionLabeler(), start, middle, end)
 }

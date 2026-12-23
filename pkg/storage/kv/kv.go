@@ -165,6 +165,24 @@ func LoadWithRevision(txn Txn, key string) (string, int64, error) {
 	return value, 0, err
 }
 
+// LoadWithRevisions loads the value, modification revision, and creation revision
+// from the same read. Transactions without creation revisions return zero for it.
+func LoadWithRevisions(txn Txn, key string) (value string, modRevision, createRevision int64, err error) {
+	if versioned, ok := txn.(interface {
+		LoadWithRevisions(string) (string, int64, int64, error)
+	}); ok {
+		return versioned.LoadWithRevisions(key)
+	}
+	value, modRevision, err = LoadWithRevision(txn, key)
+	return value, modRevision, 0, err
+}
+
+// RevisionTxnRunner returns the storage revision at which a transaction
+// succeeded. For keys written by the transaction this is their ModRevision.
+type RevisionTxnRunner interface {
+	RunInTxnWithRevision(ctx context.Context, f func(txn Txn) error) (int64, error)
+}
+
 // ConditionalTxnRunner runs a transaction with additional etcd comparisons.
 // The comparisons and the transaction operations are committed atomically.
 type ConditionalTxnRunner interface {

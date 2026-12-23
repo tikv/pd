@@ -63,6 +63,19 @@ func (c *Manager[T]) Exist(url string) bool {
 	return ok
 }
 
+// ExistIf reports whether any registered connection satisfies predicate.
+// The predicate runs under the read lock and must not modify the manager.
+func (c *Manager[T]) ExistIf(predicate func(*ConnectionCtx[T]) bool) bool {
+	c.RLock()
+	defer c.RUnlock()
+	for _, cc := range c.connectionCtxs {
+		if predicate(cc) {
+			return true
+		}
+	}
+	return false
+}
+
 // Store is used to store the connection context, `overwrite` is used to force the store operation
 // no matter whether the connection context exists before, which is false by default.
 // Overwriting evicts the existing connection context of the url.
@@ -168,6 +181,16 @@ func (c *Manager[T]) Release(url string) {
 	c.Lock()
 	defer c.Unlock()
 	c.releaseLocked(url)
+}
+
+// ReleaseIfCurrent releases the connection only if it is still registered at its URL.
+// It does not call onEvict, matching Release.
+func (c *Manager[T]) ReleaseIfCurrent(connectionCtx *ConnectionCtx[T]) {
+	c.Lock()
+	defer c.Unlock()
+	if c.connectionCtxs[connectionCtx.StreamURL] == connectionCtx {
+		c.releaseLocked(connectionCtx.StreamURL)
+	}
 }
 
 // releaseLocked cancels and deletes a connection context without calling onEvict.

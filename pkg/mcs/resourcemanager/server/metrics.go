@@ -236,6 +236,8 @@ type metrics struct {
 	counterMetricsMap map[metricsKey]*counterMetrics
 	// cached gauge metrics for each keyspace, resource group and RU type.
 	gaugeMetricsMap map[metricsKey]*gaugeMetrics
+	// Service-limit labels registered by this manager.
+	serviceLimitNameSet map[string]struct{}
 }
 
 type consumptionRecordKey struct {
@@ -253,6 +255,11 @@ type metricsKey struct {
 type trackerKey struct {
 	keyspaceID uint32
 	groupName  string
+}
+
+type groupMetricsKey struct {
+	keyspaceName string
+	groupName    string
 }
 
 func init() {
@@ -288,6 +295,7 @@ func newMetrics() *metrics {
 		maxPerSecTrackerMap:  make(map[trackerKey]*maxPerSecCostTracker),
 		counterMetricsMap:    make(map[metricsKey]*counterMetrics),
 		gaugeMetricsMap:      make(map[metricsKey]*gaugeMetrics),
+		serviceLimitNameSet:  make(map[string]struct{}),
 	}
 }
 
@@ -334,12 +342,6 @@ func (m *metrics) getGaugeMetrics(keyspaceID uint32, keyspaceName, groupName str
 	return m.gaugeMetricsMap[key]
 }
 
-func (m *metrics) deleteMetrics(keyspaceID uint32, keyspaceName, groupName, ruType string) {
-	delete(m.counterMetricsMap, metricsKey{keyspaceID, groupName, ruType})
-	delete(m.gaugeMetricsMap, metricsKey{keyspaceID, groupName, ""})
-	deleteLabelValues(keyspaceName, groupName, ruType)
-}
-
 func (m *metrics) recordConsumption(
 	consumptionInfo *consumptionItem,
 	controllerConfig *ControllerConfig,
@@ -365,13 +367,72 @@ func (m *metrics) recordConsumption(
 	m.insertConsumptionRecord(keyspaceID, groupName, ruLabelType, now)
 }
 
-func (m *metrics) cleanupAllMetrics(r consumptionRecordKey, keyspaceName string) {
+func (m *metrics) groupMetricsReferences() map[groupMetricsKey]int {
+	refs := make(map[groupMetricsKey]int)
+	for key, metric := range m.counterMetricsMap {
+		refs[groupMetricsKey{metric.keyspaceName, key.groupName}]++
+	}
+	for key, metric := range m.gaugeMetricsMap {
+		refs[groupMetricsKey{metric.keyspaceName, key.groupName}]++
+	}
+	for key, tracker := range m.maxPerSecTrackerMap {
+		refs[groupMetricsKey{tracker.keyspaceName, key.groupName}]++
+	}
+	return refs
+}
+
+func (m *metrics) cleanupStaleRecord(r consumptionRecordKey, clearGroupMetrics bool, groupRefs map[groupMetricsKey]int) {
+	removeGroupReference := func(keyspaceName string) {
+		key := groupMetricsKey{keyspaceName, r.groupName}
+		groupRefs[key]--
+		if groupRefs[key] == 0 {
+			deleteGroupLabelValues(keyspaceName, r.groupName)
+		}
+	}
 	m.deleteConsumptionRecord(r)
-	m.deleteMetrics(r.keyspaceID, keyspaceName, r.groupName, r.ruType)
-	m.deleteMaxPerSecTracker(r.keyspaceID, r.groupName)
+	if metric := m.counterMetricsMap[metricsKey(r)]; metric != nil {
+		deleteRUTypeLabelValues(metric.keyspaceName, r.groupName, r.ruType)
+		delete(m.counterMetricsMap, metricsKey(r))
+		removeGroupReference(metric.keyspaceName)
+	}
+	if clearGroupMetrics {
+		key := metricsKey{r.keyspaceID, r.groupName, ""}
+		if metric := m.gaugeMetricsMap[key]; metric != nil {
+			delete(m.gaugeMetricsMap, key)
+			removeGroupReference(metric.keyspaceName)
+		}
+		if tracker := m.maxPerSecTrackerMap[trackerKey{r.keyspaceID, r.groupName}]; tracker != nil {
+			m.deleteMaxPerSecTracker(r.keyspaceID, r.groupName)
+			removeGroupReference(tracker.keyspaceName)
+		}
+	}
+}
+
+// resetAll removes this manager's metric series without consulting storage.
+func (m *metrics) resetAll() {
+	m.ruTimeline.reset()
+	for key, metric := range m.counterMetricsMap {
+		deleteLabelValues(metric.keyspaceName, key.groupName, key.ruType)
+	}
+	for key, metric := range m.gaugeMetricsMap {
+		deleteGroupLabelValues(metric.keyspaceName, key.groupName)
+	}
+	for key, tracker := range m.maxPerSecTrackerMap {
+		readRequestUnitMaxPerSecCost.DeleteLabelValues(key.groupName, tracker.keyspaceName)
+		writeRequestUnitMaxPerSecCost.DeleteLabelValues(key.groupName, tracker.keyspaceName)
+	}
+	for keyspaceName := range m.serviceLimitNameSet {
+		serviceLimit.DeleteLabelValues(keyspaceName)
+	}
+	m.consumptionRecordMap = make(map[consumptionRecordKey]time.Time)
+	m.counterMetricsMap = make(map[metricsKey]*counterMetrics)
+	m.gaugeMetricsMap = make(map[metricsKey]*gaugeMetrics)
+	m.maxPerSecTrackerMap = make(map[trackerKey]*maxPerSecCostTracker)
+	m.serviceLimitNameSet = make(map[string]struct{})
 }
 
 type counterMetrics struct {
+	keyspaceName               string
 	RRUMetrics                 prometheus.Counter
 	WRUMetrics                 prometheus.Counter
 	ActiveRUMetrics            prometheus.Counter
@@ -392,6 +453,7 @@ type counterMetrics struct {
 
 func newCounterMetrics(keyspaceName, groupName, ruLabelType string) *counterMetrics {
 	return &counterMetrics{
+		keyspaceName:               keyspaceName,
 		RRUMetrics:                 readRequestUnitCost.WithLabelValues(groupName, groupName, ruLabelType, keyspaceName),
 		WRUMetrics:                 writeRequestUnitCost.WithLabelValues(groupName, groupName, ruLabelType, keyspaceName),
 		ActiveRUMetrics:            activeRequestUnitCost.WithLabelValues(groupName, groupName, ruLabelType, keyspaceName),
@@ -491,6 +553,7 @@ func (m *counterMetrics) add(consumption *rmpb.Consumption, controllerConfig *Co
 }
 
 type gaugeMetrics struct {
+	keyspaceName                       string
 	availableRUCounter                 prometheus.Gauge
 	priorityResourceGroupConfigGauge   prometheus.Gauge
 	ruPerSecResourceGroupConfigGauge   prometheus.Gauge
@@ -502,6 +565,7 @@ type gaugeMetrics struct {
 
 func newGaugeMetrics(keyspaceName, groupName string) *gaugeMetrics {
 	return &gaugeMetrics{
+		keyspaceName:                       keyspaceName,
 		availableRUCounter:                 availableRUCounter.WithLabelValues(groupName, groupName, keyspaceName),
 		priorityResourceGroupConfigGauge:   resourceGroupConfigGauge.WithLabelValues(groupName, priorityLabel, keyspaceName),
 		ruPerSecResourceGroupConfigGauge:   resourceGroupConfigGauge.WithLabelValues(groupName, ruPerSecLabel, keyspaceName),
@@ -549,7 +613,18 @@ func setOrRemoveServiceLimitMetrics(keyspaceName string, limit float64) {
 	}
 }
 
+// setServiceLimitMetric retains the label for cleanup even when no group reports consumption.
+func (m *metrics) setServiceLimitMetric(keyspaceName string, limit float64) {
+	m.serviceLimitNameSet[keyspaceName] = struct{}{}
+	setOrRemoveServiceLimitMetrics(keyspaceName, limit)
+}
+
 func deleteLabelValues(keyspaceName, groupName, ruLabelType string) {
+	deleteRUTypeLabelValues(keyspaceName, groupName, ruLabelType)
+	deleteGroupLabelValues(keyspaceName, groupName)
+}
+
+func deleteRUTypeLabelValues(keyspaceName, groupName, ruLabelType string) {
 	readRequestUnitCost.DeleteLabelValues(groupName, groupName, ruLabelType, keyspaceName)
 	writeRequestUnitCost.DeleteLabelValues(groupName, groupName, ruLabelType, keyspaceName)
 	activeRequestUnitCost.DeleteLabelValues(groupName, groupName, ruLabelType, keyspaceName)
@@ -557,11 +632,16 @@ func deleteLabelValues(keyspaceName, groupName, ruLabelType string) {
 	tikvRequestUnitV2Cost.DeleteLabelValues(groupName, groupName, ruLabelType, keyspaceName)
 	tidbRequestUnitV2Cost.DeleteLabelValues(groupName, groupName, ruLabelType, keyspaceName)
 	tiflashRequestUnitV2Cost.DeleteLabelValues(groupName, groupName, ruLabelType, keyspaceName)
-	sqlLayerRequestUnitCost.DeleteLabelValues(groupName, groupName, keyspaceName)
 	readByteCost.DeleteLabelValues(groupName, groupName, ruLabelType, keyspaceName)
 	writeByteCost.DeleteLabelValues(groupName, groupName, ruLabelType, keyspaceName)
 	kvCPUCost.DeleteLabelValues(groupName, groupName, ruLabelType, keyspaceName)
 	sqlCPUCost.DeleteLabelValues(groupName, groupName, ruLabelType, keyspaceName)
+}
+
+func deleteGroupLabelValues(keyspaceName, groupName string) {
+	sqlLayerRequestUnitCost.DeleteLabelValues(groupName, groupName, keyspaceName)
+	crossAZTrafficCost.DeleteLabelValues(groupName, "read", keyspaceName)
+	crossAZTrafficCost.DeleteLabelValues(groupName, "write", keyspaceName)
 	requestCount.DeleteLabelValues(groupName, groupName, readTypeLabel, keyspaceName)
 	requestCount.DeleteLabelValues(groupName, groupName, writeTypeLabel, keyspaceName)
 	availableRUCounter.DeleteLabelValues(groupName, groupName, keyspaceName)
@@ -570,7 +650,9 @@ func deleteLabelValues(keyspaceName, groupName, ruLabelType string) {
 	sampledRequestUnitPerSec.DeleteLabelValues(groupName, keyspaceName)
 	overrideSettings.DeleteLabelValues(groupName, keyspaceName, fillRateLabel)
 	overrideSettings.DeleteLabelValues(groupName, keyspaceName, burstLimitLabel)
-	resourceGroupConfigGauge.DeletePartialMatch(prometheus.Labels{newResourceGroupNameLabel: groupName, keyspaceNameLabel: keyspaceName})
+	resourceGroupConfigGauge.DeleteLabelValues(groupName, priorityLabel, keyspaceName)
+	resourceGroupConfigGauge.DeleteLabelValues(groupName, ruPerSecLabel, keyspaceName)
+	resourceGroupConfigGauge.DeleteLabelValues(groupName, ruCapacityLabel, keyspaceName)
 }
 
 type maxPerSecCostTracker struct {

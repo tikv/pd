@@ -219,6 +219,8 @@ type tsoStream struct {
 	// forwardedHost records the primary known when a proxy stream was built.
 	// A microservice stream handles requests locally, so its receiver can differ.
 	forwardedHost string
+	// leaderGeneration is set before publication and read under Cli.leaderSwitchedMu.
+	leaderGeneration <-chan struct{}
 	// The internal gRPC stream.
 	//   - `pdpb.PD_TsoClient` for a leader/follower in the PD cluster.
 	//   - `tsopb.TSO_TsoClient` for a primary/secondary in the TSO cluster.
@@ -377,11 +379,7 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 			log.Fatal("tsoStream.recvLoop exited without error info", zap.String("stream", s.streamID))
 		}
 
-		if hasReq {
-			// There's an unfinished request, cancel it, otherwise it will be blocked forever.
-			currentReq.callback(tsoRequestResult{}, currentReq.reqKeyspaceGroupID, finishWithErr)
-		}
-
+		// A failed request can trigger another send, so close the stream before notifying its caller.
 		s.stoppedWithErr.Store(&finishWithErr)
 		s.cancel()
 		for !s.state.CompareAndSwap(streamStateIdle, streamStateClosing) {
@@ -395,6 +393,11 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 			default:
 				log.Fatal("unknown tsoStream state", zap.String("stream", s.streamID), zap.Int32("state", state))
 			}
+		}
+
+		if hasReq {
+			// There's an unfinished request, cancel it, otherwise it will be blocked forever.
+			currentReq.callback(tsoRequestResult{}, currentReq.reqKeyspaceGroupID, finishWithErr)
 		}
 
 		log.Info("tsoStream.recvLoop ended", zap.String("stream", s.streamID), zap.Error(finishWithErr))
