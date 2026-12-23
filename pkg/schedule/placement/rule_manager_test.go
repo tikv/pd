@@ -498,6 +498,33 @@ func TestCacheManager(t *testing.T) {
 	cache := manager.cache.regionCaches[1]
 	re.Equal(uint32(minHitCountToCacheHit), cache.hitCount)
 	re.NotNil(cache.bestFit)
+
+	// FitRegionWithoutCache bypasses the populated cache and recomputes without
+	// changing cache contents or hit counts.
+	cachedBestFit := cache.bestFit
+	sameRegionFit := manager.FitRegionWithoutCache(stores, region)
+	re.NotNil(sameRegionFit)
+	re.NotSame(cachedBestFit, sameRegionFit)
+	re.Equal(cachedBestFit.IsSatisfied(), sameRegionFit.IsSatisfied())
+	re.Same(cache, manager.cache.regionCaches[1])
+	re.Same(cachedBestFit, cache.bestFit)
+	re.Equal(uint32(minHitCountToCacheHit), cache.hitCount)
+
+	modifiedRegion := region.Clone(core.SetPeers([]*metapb.Peer{
+		{Id: 11, StoreId: 1111, Role: metapb.PeerRole_Voter},
+		{Id: 12, StoreId: 2111, Role: metapb.PeerRole_Voter},
+		{Id: 14, StoreId: 4111, Role: metapb.PeerRole_Voter},
+	}))
+	uncachedFit := manager.FitRegionWithoutCache(stores, modifiedRegion)
+	re.NotNil(uncachedFit)
+	re.NotSame(cachedBestFit, uncachedFit)
+	re.NotNil(uncachedFit.GetRuleFit(14))
+	re.Nil(uncachedFit.GetRuleFit(13))
+	re.Same(cache, manager.cache.regionCaches[1])
+	re.Same(cachedBestFit, cache.bestFit)
+	re.Equal(uint32(minHitCountToCacheHit), cache.hitCount)
+	re.True(manager.IsRegionFitCached(stores, region))
+
 	// Cache invalidation after change
 	regionMeta.Peers[2] = &metapb.Peer{Id: 14, StoreId: 4111, Role: metapb.PeerRole_Voter}
 	region = core.NewRegionInfo(regionMeta, regionMeta.Peers[0])
