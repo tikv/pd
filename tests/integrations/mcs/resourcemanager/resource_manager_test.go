@@ -160,7 +160,7 @@ func TestResourceManagerClientTestSuite(t *testing.T) {
 func (suite *resourceManagerClientTestSuite) startMicroservicesForDiscovery(re *require.Assertions) {
 	leader := suite.cluster.GetServer(suite.cluster.WaitLeader())
 	re.NotNil(leader)
-	backendEndpoints := leader.GetAddr()
+	backendEndpoints := strings.Join(suite.cluster.GetConfig().GetClientURLs(), ",")
 
 	// Start Resource Manager microservice and wait it is serving.
 	rmServer, cleanup := tests.StartSingleResourceManagerTestServer(suite.ctx, re, backendEndpoints, tempurl.Alloc())
@@ -1297,6 +1297,7 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucket() {
 	}
 	suite.resignAndWaitLeader(re)
 	for range 3 {
+		reqs.Requests = reqs.Requests[:0]
 		for _, group := range groups {
 			requests := make([]*rmpb.RequestUnitItem, 0)
 			requests = append(requests, &rmpb.RequestUnitItem{
