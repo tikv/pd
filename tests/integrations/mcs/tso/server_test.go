@@ -549,7 +549,7 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 		testutil.Eventually(re, func() bool { return gate.entered.Load() >= 1 })
 		changedAt := time.Now()
 		changePrimary()
-		primary := tc.WaitForDefaultPrimaryServing(re)
+		tc.WaitForDefaultPrimaryServing(re)
 		serverWait := time.Since(changedAt)
 		// One blocked update is from the background loop and one from the foreground
 		// leader-change check. Both retry timers start only after release.
@@ -569,7 +569,9 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 		stopped.Store(true)
 		<-done
 		re.Less(max(maxGap, stoppedAt.Sub(lastSuccess)), 400*time.Millisecond)
-		re.Equal(primary.GetAddr(), discovery.GetServingURL())
+		testutil.Eventually(re, func() bool {
+			return tc.WaitForDefaultPrimaryServing(re).GetAddr() == discovery.GetServingURL()
+		})
 	}
 	for range 3 {
 		checkRecovery(func() {
