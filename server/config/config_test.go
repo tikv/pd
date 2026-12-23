@@ -791,31 +791,31 @@ func TestRateLimitClone(t *testing.T) {
 	re.Zero(gdc.ConcurrencyLimit)
 }
 
-func TestExternalTSGCSafePointTTL(t *testing.T) {
+func TestExternalTSGCTTL(t *testing.T) {
 	re := require.New(t)
 	cfg := NewConfig()
 	meta, err := toml.Decode("", &cfg)
 	re.NoError(err)
 	re.NoError(cfg.Adjust(&meta, false))
-	re.Zero(cfg.PDServerCfg.ExternalTSGCSafePointTTL.Duration, "must be off by default")
+	re.Zero(cfg.PDServerCfg.ExternalTSGCTTL.Duration, "must be off by default")
 
 	cfg = NewConfig()
-	meta, err = toml.Decode("[pd-server]\nexternal-ts-gc-safepoint-ttl = \"12h\"\n", &cfg)
+	meta, err = toml.Decode("[pd-server]\nexternal-ts-gc-ttl = \"12h\"\n", &cfg)
 	re.NoError(err)
 	re.NoError(cfg.Adjust(&meta, false))
-	re.Equal(12*time.Hour, cfg.PDServerCfg.ExternalTSGCSafePointTTL.Duration)
+	re.Equal(12*time.Hour, cfg.PDServerCfg.ExternalTSGCTTL.Duration)
 
 	for ttl, ok := range map[time.Duration]bool{
-		0:                           true,
-		time.Second:                 true,
-		MaxExternalTSGCSafePointTTL: true,
-		-time.Second:                false,
-		500 * time.Millisecond:      false,
-		1500 * time.Millisecond:     false,
-		MaxExternalTSGCSafePointTTL + time.Second: false,
+		0:                                true,
+		time.Second:                      true,
+		MaxExternalTSGCTTL:               true,
+		-time.Second:                     false,
+		500 * time.Millisecond:           false,
+		1500 * time.Millisecond:          false,
+		MaxExternalTSGCTTL + time.Second: false,
 	} {
 		c := cfg.PDServerCfg
-		c.ExternalTSGCSafePointTTL = typeutil.NewDuration(ttl)
+		c.ExternalTSGCTTL = typeutil.NewDuration(ttl)
 		if ok {
 			re.NoError(c.Validate(), "ttl %v", ttl)
 		} else {
@@ -826,8 +826,8 @@ func TestExternalTSGCSafePointTTL(t *testing.T) {
 	// block-safe-point-v1 makes every service safepoint update fail.
 	c := cfg.PDServerCfg
 	c.BlockSafePointV1 = true
-	c.ExternalTSGCSafePointTTL = typeutil.NewDuration(0)
+	c.ExternalTSGCTTL = typeutil.NewDuration(0)
 	re.NoError(c.Validate())
-	c.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+	c.ExternalTSGCTTL = typeutil.NewDuration(time.Hour)
 	re.Error(c.Validate())
 }

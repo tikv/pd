@@ -1897,7 +1897,7 @@ func (h *externalTSTestHelper) externalTS() uint64 {
 
 func (h *externalTSTestHelper) setTTL(ttl time.Duration) {
 	cfg := h.svr.GetPDServerConfig()
-	cfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(ttl)
+	cfg.ExternalTSGCTTL = typeutil.NewDuration(ttl)
 	h.re.NoError(h.svr.SetPDServerConfig(*cfg))
 }
 
@@ -1993,7 +1993,7 @@ func TestExternalTimestampGCSafePointDisableRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tc, leaderServer, client := newExternalTSTestCluster(ctx, re, func(conf *config.Config, _ string) {
-		conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+		conf.PDServerCfg.ExternalTSGCTTL = typeutil.NewDuration(time.Hour)
 	})
 	defer tc.Destroy()
 	h := newExternalTSTestHelper(ctx, re, leaderServer, client)
@@ -2005,19 +2005,19 @@ func TestExternalTimestampGCSafePointDisableRetry(t *testing.T) {
 	re.NoError(failpoint.Enable(removeFP, "return(true)"))
 	defer func() { re.NoError(failpoint.Disable(removeFP)) }()
 	url := leaderServer.GetAddr() + "/pd/api/v1/config"
-	data := []byte(`{"pd-server.external-ts-gc-safepoint-ttl":"0s"}`)
+	data := []byte(`{"pd-server.external-ts-gc-ttl":"0s"}`)
 	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, data, testutil.Status(re, http.StatusBadRequest)))
-	re.Equal(time.Hour, h.svr.GetPDServerConfig().ExternalTSGCSafePointTTL.Duration)
+	re.Equal(time.Hour, h.svr.GetPDServerConfig().ExternalTSGCTTL.Duration)
 	saved := config.NewConfig()
 	found, err := h.svr.GetStorage().LoadConfig(saved)
 	re.NoError(err)
 	re.True(found)
-	re.Equal(time.Hour, saved.PDServerCfg.ExternalTSGCSafePointTTL.Duration)
+	re.Equal(time.Hour, saved.PDServerCfg.ExternalTSGCTTL.Duration)
 	h.requireHold(ts)
 
 	re.NoError(failpoint.Disable(removeFP))
 	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, data, testutil.StatusOK(re)))
-	re.Zero(h.svr.GetPDServerConfig().ExternalTSGCSafePointTTL.Duration)
+	re.Zero(h.svr.GetPDServerConfig().ExternalTSGCTTL.Duration)
 	_, _, found = h.hold()
 	re.False(found)
 
@@ -2032,7 +2032,7 @@ func TestExternalTimestampGCSafePointDisablePersistFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tc, leaderServer, client := newExternalTSTestCluster(ctx, re, func(conf *config.Config, _ string) {
-		conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+		conf.PDServerCfg.ExternalTSGCTTL = typeutil.NewDuration(time.Hour)
 	})
 	defer tc.Destroy()
 	h := newExternalTSTestHelper(ctx, re, leaderServer, client)
@@ -2044,9 +2044,9 @@ func TestExternalTimestampGCSafePointDisablePersistFailure(t *testing.T) {
 	re.NoError(failpoint.Enable(persistFP, "return(true)"))
 	defer func() { re.NoError(failpoint.Disable(persistFP)) }()
 	cfg := h.svr.GetPDServerConfig()
-	cfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(0)
+	cfg.ExternalTSGCTTL = typeutil.NewDuration(0)
 	re.Error(h.svr.SetPDServerConfig(*cfg))
-	re.Equal(time.Hour, h.svr.GetPDServerConfig().ExternalTSGCSafePointTTL.Duration)
+	re.Equal(time.Hour, h.svr.GetPDServerConfig().ExternalTSGCTTL.Duration)
 	_, _, found := h.hold()
 	re.False(found)
 	re.NoError(failpoint.Disable(persistFP))
@@ -2070,7 +2070,7 @@ func TestExternalTimestampGCSafePointRemovedOnLeaderStartWhenDisabled(t *testing
 	defer cancel()
 	tc, leaderServer, grpcPDClient := newExternalTSTestCluster(ctx, re,
 		func(conf *config.Config, _ string) {
-			conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+			conf.PDServerCfg.ExternalTSGCTTL = typeutil.NewDuration(time.Hour)
 		})
 	defer tc.Destroy()
 	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
@@ -2081,7 +2081,7 @@ func TestExternalTimestampGCSafePointRemovedOnLeaderStartWhenDisabled(t *testing
 	// Simulate a disabled configuration with a stale hold.
 	opts := leaderServer.GetPersistOptions()
 	cfg := opts.GetPDServerConfig().Clone()
-	cfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(0)
+	cfg.ExternalTSGCTTL = typeutil.NewDuration(0)
 	opts.SetPDServerConfig(cfg)
 	re.NoError(opts.Persist(h.svr.GetStorage()))
 	h.requireHold(ts)
@@ -2100,7 +2100,7 @@ func TestExternalTimestampGCSafePointFallback(t *testing.T) {
 	defer cancel()
 	tc, leaderServer, grpcPDClient := newExternalTSTestCluster(ctx, re,
 		func(conf *config.Config, _ string) {
-			conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+			conf.PDServerCfg.ExternalTSGCTTL = typeutil.NewDuration(time.Hour)
 		})
 	defer tc.Destroy()
 	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
@@ -2133,7 +2133,7 @@ func TestExternalTimestampGCSafePointConcurrentSetters(t *testing.T) {
 	defer cancel()
 	tc, leaderServer, grpcPDClient := newExternalTSTestCluster(ctx, re,
 		func(conf *config.Config, _ string) {
-			conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+			conf.PDServerCfg.ExternalTSGCTTL = typeutil.NewDuration(time.Hour)
 		})
 	defer tc.Destroy()
 	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
@@ -2215,7 +2215,7 @@ func TestExternalTimestampGCSafePointFailureBlocksUpdate(t *testing.T) {
 	defer cancel()
 	tc, leaderServer, grpcPDClient := newExternalTSTestCluster(ctx, re,
 		func(conf *config.Config, _ string) {
-			conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+			conf.PDServerCfg.ExternalTSGCTTL = typeutil.NewDuration(time.Hour)
 		})
 	defer tc.Destroy()
 	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)

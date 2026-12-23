@@ -537,9 +537,9 @@ type PDServerConfig struct {
 	GCTunerThreshold float64 `toml:"gc-tuner-threshold" json:"gc-tuner-threshold"`
 	// BlockSafePointV1 is used to control gc safe point v1 and service safe point v1 can not be updated.
 	BlockSafePointV1 bool `toml:"block-safe-point-v1" json:"block-safe-point-v1,string"`
-	// ExternalTSGCSafePointTTL protects external timestamp reads during a stall.
+	// ExternalTSGCTTL protects external timestamp reads during a stall.
 	// A zero TTL disables the safepoint.
-	ExternalTSGCSafePointTTL typeutil.Duration `toml:"external-ts-gc-safepoint-ttl" json:"external-ts-gc-safepoint-ttl"`
+	ExternalTSGCTTL typeutil.Duration `toml:"external-ts-gc-ttl" json:"external-ts-gc-ttl"`
 }
 
 func (c *PDServerConfig) adjust(meta *configutil.ConfigMetaData) error {
@@ -640,24 +640,24 @@ func (c *PDServerConfig) Validate() error {
 	if c.GCTunerThreshold < minGCTunerThreshold || c.GCTunerThreshold > maxGCTunerThreshold {
 		return errors.New(fmt.Sprintf("gc-tuner-threshold should between %v and %v", minGCTunerThreshold, maxGCTunerThreshold))
 	}
-	return c.validateExternalTSGCSafePointTTL()
+	return c.validateExternalTSGCTTL()
 }
 
-// MaxExternalTSGCSafePointTTL bounds how long a stalled external timestamp can hold GC.
-const MaxExternalTSGCSafePointTTL = 72 * time.Hour
+// MaxExternalTSGCTTL bounds how long a stalled external timestamp can hold GC.
+const MaxExternalTSGCTTL = 72 * time.Hour
 
-func (c *PDServerConfig) validateExternalTSGCSafePointTTL() error {
-	ttl := c.ExternalTSGCSafePointTTL.Duration
+func (c *PDServerConfig) validateExternalTSGCTTL() error {
+	ttl := c.ExternalTSGCTTL.Duration
 	// Service safepoint TTLs use whole seconds; truncating to zero deletes the safepoint.
-	if ttl < 0 || ttl%time.Second != 0 || ttl > MaxExternalTSGCSafePointTTL {
+	if ttl < 0 || ttl%time.Second != 0 || ttl > MaxExternalTSGCTTL {
 		return errors.Errorf(
-			"external-ts-gc-safepoint-ttl should be 0 or whole seconds in [1s, %v], got %v",
-			MaxExternalTSGCSafePointTTL, ttl)
+			"external-ts-gc-ttl should be 0 or whole seconds in [1s, %v], got %v",
+			MaxExternalTSGCTTL, ttl)
 	}
 	// Blocking service safepoint updates would also block external timestamp updates.
 	if ttl > 0 && c.BlockSafePointV1 {
 		return errors.New(
-			"external-ts-gc-safepoint-ttl cannot be set when block-safe-point-v1 is true")
+			"external-ts-gc-ttl cannot be set when block-safe-point-v1 is true")
 	}
 	return nil
 }

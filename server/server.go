@@ -1358,7 +1358,7 @@ func (s *Server) SetPDServerConfig(cfg config.PDServerConfig) error {
 	s.externalTSMu.Lock()
 	defer s.externalTSMu.Unlock()
 	old := s.persistOptions.GetPDServerConfig()
-	if old.ExternalTSGCSafePointTTL.Duration > 0 && cfg.ExternalTSGCSafePointTTL.Duration == 0 {
+	if old.ExternalTSGCTTL.Duration > 0 && cfg.ExternalTSGCTTL.Duration == 0 {
 		failpoint.Inject("externalTSRemoveGCSafePointFail", func() {
 			failpoint.Return(errors.New("injected external ts service GC safepoint removal failure"))
 		})
@@ -2190,13 +2190,13 @@ func (s *Server) SetExternalTS(externalTS, globalTS uint64) error {
 const ExternalTSServiceSafePointID = "external_ts"
 
 // setExternalTSServiceGCSafePoint sets a service GC safepoint at or below newExternalTS
-// that expires after external-ts-gc-safepoint-ttl. Nothing renews it, so a frozen
+// that expires after external-ts-gc-ttl. Nothing renews it, so a frozen
 // external ts stays readable for at least the TTL. The caller must not advance external
 // ts if it fails.
 func (s *Server) setExternalTSServiceGCSafePoint(
 	currentExternalTS, newExternalTS, globalTS uint64,
 ) error {
-	ttl := s.persistOptions.GetPDServerConfig().ExternalTSGCSafePointTTL.Duration
+	ttl := s.persistOptions.GetPDServerConfig().ExternalTSGCTTL.Duration
 	if ttl <= 0 {
 		return nil
 	}
@@ -2234,10 +2234,10 @@ func (s *Server) setExternalTSServiceGCSafePoint(
 }
 
 // removeDisabledExternalTSServiceGCSafePoint removes an external ts service GC safepoint
-// left behind while external-ts-gc-safepoint-ttl is 0, e.g. by a leader that saved the
+// left behind while external-ts-gc-ttl is 0, e.g. by a leader that saved the
 // change but stopped before removing it.
 func (s *Server) removeDisabledExternalTSServiceGCSafePoint() {
-	if s.persistOptions.GetPDServerConfig().ExternalTSGCSafePointTTL.Duration > 0 {
+	if s.persistOptions.GetPDServerConfig().ExternalTSGCTTL.Duration > 0 {
 		return
 	}
 	s.externalTSMu.Lock()
