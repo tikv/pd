@@ -179,13 +179,14 @@ func TestHotRegionRevertAffinity(t *testing.T) {
 			// Loads from TestHotWriteRegionScheduleWithRevertRegionsDimFirst: Region 6 goes from
 			// store 2 to 5, and reverting Region 7, which the group covers, from 5 to 2 improves it.
 			rwTy, updateStats, checkTransfer := utils.Write, tc.UpdateStorageWrittenStats, operatorutil.CheckTransferPeer
-			regions := []testRegionInfo{
-				{6, []uint64{3, 2, 4}, 3 * units.MiB, 1.8 * units.MiB, 0},
-				{7, []uint64{1, 4, 5}, 0.1 * units.MiB, 2 * units.MiB, 0},
-			}
+			mainPeers, revertLeader, revertPeers := []uint64{3, 2, 4}, uint64(1), []uint64{1, 4, 5}
 			if testCase.resource == readLeader {
 				rwTy, updateStats, checkTransfer = utils.Read, tc.UpdateStorageReadStats, operatorutil.CheckTransferLeader
-				regions[0].peers, regions[1].peers = []uint64{2, 1, 5}, []uint64{5, 4, 2}
+				mainPeers, revertLeader, revertPeers = []uint64{2, 1, 5}, 5, []uint64{5, 4, 2}
+			}
+			regions := []testRegionInfo{
+				{6, mainPeers, 3 * units.MiB, 1.8 * units.MiB, 0},
+				{7, revertPeers, 0.1 * units.MiB, 2 * units.MiB, 0},
 			}
 			for id := uint64(1); id <= 5; id++ {
 				tc.AddRegionStore(id, 20)
@@ -209,7 +210,7 @@ func TestHotRegionRevertAffinity(t *testing.T) {
 			re.NoError(mgr.CreateAffinityGroups([]affinity.GroupKeyRanges{{
 				GroupID: "hot-revert", KeyRanges: []keyutil.KeyRange{{StartKey: revertRegion.GetStartKey(), EndKey: revertRegion.GetEndKey()}},
 			}}))
-			_, err := mgr.UpdateAffinityGroupPeers("hot-revert", regions[1].peers[0], regions[1].peers)
+			_, err := mgr.UpdateAffinityGroupPeers("hot-revert", revertLeader, revertPeers)
 			re.NoError(err)
 			if testCase.expired {
 				// An expired group allows regular scheduling, so the revert is kept.

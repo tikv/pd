@@ -734,8 +734,11 @@ func TestPlacementLoadScopePreservesExpectationGuards(t *testing.T) {
 	re.False(bs.checkSrcByPriorityAndTolerance(details[1].LoadPred.Min(), &scope.expect, 1.05))
 	re.False(bs.checkSrcHistoryLoadsByPriorityAndTolerance(&details[1].LoadPred.Current, &scope.expect, 1.05))
 
+	bs.placementV2Enabled = true
 	bs.cur = &solution{}
 	bs.curScope = scope
+	details[1].LoadPred.Stddev.Loads[utils.ByteDim] = 1
+	re.False(details[1].IsUniform(utils.ByteDim, stddevThreshold*0.5))
 	re.True(bs.isUniformFirstPriority(details[1]))
 	unconstrainedRule := &placement.Rule{}
 	re.Nil(bs.getPlacementLoadScope([]*placement.Rule{unconstrainedRule}, true))
