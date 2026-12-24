@@ -72,7 +72,6 @@ type HeartbeatStreams struct {
 	clusterID      uint64
 	streams        map[uint64]HeartbeatStream
 	msgCh          chan core.RegionHeartbeatResponse
-	hintCh         chan core.RegionHeartbeatResponse
 	streamCh       chan streamUpdate
 	storeInformer  core.StoreSetInformer
 	typ            string
@@ -104,13 +103,8 @@ func newHbStreams(ctx context.Context, typ string, storeInformer core.StoreSetIn
 		needRun:        needRun,
 	}
 	if needRun {
-		// An unbuffered handoff cannot build a backlog ahead of operators.
-		hs.hintCh = make(chan core.RegionHeartbeatResponse)
 		hs.wg.Add(1)
 		go hs.run()
-	} else {
-		// Tests without a writer capture both types of messages for inspection.
-		hs.hintCh = hs.msgCh
 	}
 	return hs
 }
@@ -144,9 +138,46 @@ func (s *HeartbeatStreams) run() {
 		case update := <-s.streamCh:
 			s.streams[update.storeID] = update.stream
 		case msg := <-s.msgCh:
-			s.send(msg)
-		case msg := <-s.hintCh:
-			s.send(msg)
+			storeID := msg.GetTargetPeer().GetStoreId()
+			storeLabel := strconv.FormatUint(storeID, 10)
+			store := s.storeInformer.GetStore(storeID)
+			if store == nil {
+				log.Warn("failed to get store",
+					zap.Uint64("region-id", msg.GetRegionId()),
+					zap.Uint64("store-id", storeID), errs.ZapError(errs.ErrGetSourceStore))
+				delete(s.streams, storeID)
+				continue
+			}
+			if store.IsRemoved() {
+				delete(s.streams, storeID)
+				continue
+			}
+			storeAddress := store.GetAddress()
+			if stream, ok := s.streams[storeID]; ok {
+				err := stream.Send(msg)
+				// Send can block; re-fetch the store so bury/removal that
+				// happened while it was blocked doesn't recreate a series
+				// DeleteStoreMetrics already deleted for this store.
+				if store = s.storeInformer.GetStore(storeID); store == nil || store.IsRemoved() {
+					if err != nil {
+						delete(s.streams, storeID)
+					}
+					continue
+				}
+				if err != nil {
+					log.Warn("send heartbeat message fail",
+						zap.Uint64("region-id", msg.GetRegionId()), errs.ZapError(errs.ErrGRPCSend, err))
+					delete(s.streams, storeID)
+					heartbeatStreamCounter.WithLabelValues(storeAddress, storeLabel, "push", "err").Inc()
+				} else {
+					heartbeatStreamCounter.WithLabelValues(storeAddress, storeLabel, "push", "ok").Inc()
+				}
+			} else {
+				log.Debug("heartbeat stream not found, skip send message",
+					zap.Uint64("region-id", msg.GetRegionId()),
+					zap.Uint64("store-id", storeID))
+				heartbeatStreamCounter.WithLabelValues(storeAddress, storeLabel, "push", "skip").Inc()
+			}
 		case <-keepAliveTicker.C:
 			for storeID, stream := range s.streams {
 				store := s.storeInformer.GetStore(storeID)
@@ -186,49 +217,6 @@ func (s *HeartbeatStreams) run() {
 	}
 }
 
-func (s *HeartbeatStreams) send(msg core.RegionHeartbeatResponse) {
-	storeID := msg.GetTargetPeer().GetStoreId()
-	storeLabel := strconv.FormatUint(storeID, 10)
-	store := s.storeInformer.GetStore(storeID)
-	if store == nil {
-		log.Warn("failed to get store",
-			zap.Uint64("region-id", msg.GetRegionId()),
-			zap.Uint64("store-id", storeID), errs.ZapError(errs.ErrGetSourceStore))
-		delete(s.streams, storeID)
-		return
-	}
-	if store.IsRemoved() {
-		delete(s.streams, storeID)
-		return
-	}
-	storeAddress := store.GetAddress()
-	if stream, ok := s.streams[storeID]; ok {
-		err := stream.Send(msg)
-		// Send can block; re-fetch the store so bury/removal that
-		// happened while it was blocked doesn't recreate a series
-		// DeleteStoreMetrics already deleted for this store.
-		if store = s.storeInformer.GetStore(storeID); store == nil || store.IsRemoved() {
-			if err != nil {
-				delete(s.streams, storeID)
-			}
-			return
-		}
-		if err != nil {
-			log.Warn("send heartbeat message fail",
-				zap.Uint64("region-id", msg.GetRegionId()), errs.ZapError(errs.ErrGRPCSend, err))
-			delete(s.streams, storeID)
-			heartbeatStreamCounter.WithLabelValues(storeAddress, storeLabel, "push", "err").Inc()
-		} else {
-			heartbeatStreamCounter.WithLabelValues(storeAddress, storeLabel, "push", "ok").Inc()
-		}
-	} else {
-		log.Debug("heartbeat stream not found, skip send message",
-			zap.Uint64("region-id", msg.GetRegionId()),
-			zap.Uint64("store-id", storeID))
-		heartbeatStreamCounter.WithLabelValues(storeAddress, storeLabel, "push", "skip").Inc()
-	}
-}
-
 // Close closes background running.
 func (s *HeartbeatStreams) Close() {
 	s.hbStreamCancel()
@@ -247,11 +235,18 @@ func (s *HeartbeatStreams) BindStream(storeID uint64, stream HeartbeatStream) {
 	}
 }
 
-func (s *HeartbeatStreams) response(region *core.RegionInfo, op *Operation) core.RegionHeartbeatResponse {
+// SendMsg sends a message to related store. ChangeSplit is best effort and may
+// be dropped when the queue is full.
+func (s *HeartbeatStreams) SendMsg(region *core.RegionInfo, op *Operation) {
+	if region.GetLeader() == nil {
+		return
+	}
+
 	// TODO: use generic
+	var resp core.RegionHeartbeatResponse
 	switch s.typ {
 	case constant.SchedulingServiceName:
-		return &schedulingpb.RegionHeartbeatResponse{
+		resp = &schedulingpb.RegionHeartbeatResponse{
 			Header:          &schedulingpb.ResponseHeader{ClusterId: s.clusterID},
 			RegionId:        region.GetID(),
 			RegionEpoch:     region.GetRegionEpoch(),
@@ -265,7 +260,7 @@ func (s *HeartbeatStreams) response(region *core.RegionInfo, op *Operation) core
 			ChangeSplit:     op.ChangeSplit,
 		}
 	default:
-		return &pdpb.RegionHeartbeatResponse{
+		resp = &pdpb.RegionHeartbeatResponse{
 			Header:          &pdpb.ResponseHeader{ClusterId: s.clusterID},
 			RegionId:        region.GetID(),
 			RegionEpoch:     region.GetRegionEpoch(),
@@ -279,29 +274,7 @@ func (s *HeartbeatStreams) response(region *core.RegionInfo, op *Operation) core
 			ChangeSplit:     op.ChangeSplit,
 		}
 	}
-}
 
-// TrySendHint hands an optional command directly to an idle heartbeat writer.
-// A busy writer leaves the caller free to reconsider the Region on a later patrol.
-func (s *HeartbeatStreams) TrySendHint(region *core.RegionInfo, op *Operation) bool {
-	if region.GetLeader() == nil || s.hbStreamCtx.Err() != nil {
-		return false
-	}
-	select {
-	case s.hintCh <- s.response(region, op):
-		return true
-	default:
-		return false
-	}
-}
-
-// SendMsg sends a message to the related store. ChangeSplit is best effort and may
-// be dropped when the queue is full.
-func (s *HeartbeatStreams) SendMsg(region *core.RegionInfo, op *Operation) {
-	if region.GetLeader() == nil {
-		return
-	}
-	resp := s.response(region, op)
 	if op.ChangeSplit != nil {
 		select {
 		case s.msgCh <- resp:

@@ -148,21 +148,6 @@ func (oc *Controller) GetHBStreams() *hbstream.HeartbeatStreams {
 	return oc.hbStreams
 }
 
-// TryTransferLeaderOnce hands a best-effort transfer to an idle heartbeat
-// writer. Reject obsolete snapshots and defer to active operators. No operator,
-// store tokens or retries are retained after handoff.
-func (oc *Controller) TryTransferLeaderOnce(region *core.RegionInfo, target uint64) bool {
-	if region.GetLeader() == nil || region.GetLeader().GetStoreId() == target || oc.hbStreams == nil {
-		return false
-	}
-	step := TransferLeader{FromStore: region.GetLeader().GetStoreId(), ToStore: target}
-	cmd := step.GetCmd(region, false)
-	if cmd == nil || oc.cluster.GetRegion(region.GetID()) != region || oc.GetOperator(region.GetID()) != nil {
-		return false
-	}
-	return oc.hbStreams.TrySendHint(region, cmd)
-}
-
 // AllowLeaderBalance protects IA and unreported Regions from ordinary leader
 // balancing. Explicit range schedulers and administrative transfers take priority.
 func (oc *Controller) AllowLeaderBalance(name string, region *core.RegionInfo) bool {
@@ -197,7 +182,11 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 			if source == DispatchFromHeartBeat && oc.checkStaleOperator(op, step, region) {
 				return
 			}
-			oc.SendScheduleCommand(region, step, source)
+			// IA returns send once at creation. Keep tracking completion and
+			// timeout without retrying a transfer approved for an earlier election.
+			if op.SchedulerKind() != OpIA {
+				oc.SendScheduleCommand(region, step, source)
+			}
 		case SUCCESS:
 			if op.ContainNonWitnessStep() {
 				recordOpStepWithTTL(op.RegionID())

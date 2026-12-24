@@ -404,14 +404,16 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 		return
 	}
 	id := region.GetID()
-	if c.opController.GetOperator(id) != nil {
+	// A voluntary IA return may be preempted by a higher-priority repair.
+	current := c.opController.GetOperator(id)
+	if current != nil && current.SchedulerKind() != operator.OpIA {
 		c.RemovePendingProcessedRegion(id)
 		return
 	}
 	ops := c.CheckRegion(region)
 	if len(ops) == 0 {
 		// Repairs take precedence over voluntary leader returns.
-		if c.conf.IsIAStickyLeaderEnabled() {
+		if current == nil && c.conf.IsIAStickyLeaderEnabled() {
 			measure(c.metrics.checkRegionHistograms[iaLeaderCheckerName], func() {
 				c.iaLeader.tryReturn(c, region, time.Now())
 			})

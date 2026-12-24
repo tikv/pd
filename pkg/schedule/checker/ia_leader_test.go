@@ -81,54 +81,84 @@ func iaEventCount(name string) float64 {
 	return promtestutil.ToFloat64(checkerCounter.WithLabelValues(iaLeaderCheckerName, name))
 }
 
-func TestIAReturnSendsOnceAndYieldsToRepair(t *testing.T) {
+func TestIAReturnSendsOnceAndTimesOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, stream := newIAReturnTest(t)
-		hb.ApproximateSize = 1 << 30
-		r := core.RegionFromHeartbeat(hb, 0)
-		tc.PutRegion(r)
-		tc.AddLeaderStore(4, 1)
-		tc.SetStoreLimit(2, storelimit.TransferLeaderIn, 1)
-		tc.ResetStoreLimit(2, storelimit.TransferLeaderIn, 1.0/60)
+		r := tc.GetRegion(hb.Region.Id)
 		oc := c.opController
 		observeIA(c, r)
 		checkIA(c, r)
-		require.Nil(t, oc.GetOperator(r.GetID()))
+		op := oc.GetOperator(r.GetID())
+		require.NotNil(t, op)
+		require.Equal(t, constant.Low, op.GetPriorityLevel())
+		require.Equal(t, operator.OpLeader|operator.OpIA, op.Kind())
+		require.Equal(t, []*operator.Operator{op}, oc.GetOperatorsOfKind(operator.OpLeader))
+		require.Equal(t, uint64(1), oc.OperatorCount(operator.OpIA))
 		require.Zero(t, oc.OperatorCount(operator.OpLeader))
-		require.True(t, tc.GetStore(2).IsAvailable(storelimit.TransferLeaderIn, constant.Low))
 		require.Equal(t, 1, stream.MsgLength())
 		cmd := stream.PopMsg().(*pdpb.RegionHeartbeatResponse).GetTransferLeader()
 		require.Equal(t, uint64(2), cmd.GetPeer().GetStoreId())
 		require.Empty(t, cmd.GetPeers())
 
-		// TiKV leaves the leader in place. Neither dispatch path should resend.
-		tc.SetStoreOffline(3)
+		// Both dispatch paths should only observe an outstanding return.
 		oc.Dispatch(r, operator.DispatchFromHeartBeat, nil)
 		oc.Dispatch(r, operator.DispatchFromNotifierQueue, nil)
-		oc.PushOperators(nil)
 		require.Zero(t, stream.MsgLength())
+
+		time.Sleep(2*time.Second - time.Nanosecond)
+		oc.Dispatch(r, operator.DispatchFromHeartBeat, nil)
+		require.Equal(t, operator.STARTED, op.Status())
+		require.Zero(t, stream.MsgLength())
+		time.Sleep(time.Nanosecond)
+		oc.PushOperators(nil)
+		require.Equal(t, operator.TIMEOUT, op.Status())
 		require.Nil(t, oc.GetOperator(r.GetID()))
-		require.Zero(t, oc.OperatorCount(operator.OpLeader))
-		c.tryAddOperators(r)
-		repair := oc.GetOperator(r.GetID())
-		require.NotNil(t, repair)
-		require.Equal(t, "replace-rule-offline-peer", repair.Desc())
+		require.Zero(t, oc.OperatorCount(operator.OpIA))
+		oc.Dispatch(r, operator.DispatchFromHeartBeat, nil)
+		checkIA(c, r)
+		require.Zero(t, stream.MsgLength())
 	})
 }
 
-func TestIAControllerRejectsStaleHints(t *testing.T) {
-	tc, c, hb, stream := newIAReturnTest(t)
-	r := tc.GetRegion(hb.Region.Id)
-	oc := c.opController
-	require.False(t, oc.TryTransferLeaderOnce(r.Clone(), 2))
-	require.False(t, oc.TryTransferLeaderOnce(r, 4))
-	require.Zero(t, stream.MsgLength())
-	op, err := operator.CreateTransferLeaderOperator("evict-leader", tc, r, 3, nil, operator.OpLeader)
-	require.NoError(t, err)
-	require.True(t, oc.AddOperator(op))
-	require.False(t, oc.TryTransferLeaderOnce(r, 2))
-	require.Equal(t, 1, stream.MsgLength())
-	require.Equal(t, uint64(3), stream.PopMsg().(*pdpb.RegionHeartbeatResponse).GetTransferLeader().GetPeer().GetStoreId())
+func TestIAReturnDoesNotRetryAfterNewElection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc, c, hb, stream := newIAReturnTest(t)
+		r := tc.GetRegion(hb.Region.Id)
+		observeIA(c, r)
+		checkIA(c, r)
+		require.Equal(t, 1, stream.MsgLength())
+		stream.PopMsg()
+
+		// A different voter wins before the return completes. Its first
+		// heartbeat must not inherit the previous leader's transfer.
+		time.Sleep(time.Second)
+		hb.Term++
+		hb.Leader = r.GetStorePeer(3)
+		next := core.RegionFromHeartbeat(hb, 0)
+		tc.PutRegion(next)
+		c.opController.Dispatch(next, operator.DispatchFromHeartBeat, nil)
+		require.Zero(t, stream.MsgLength())
+	})
+}
+
+func TestIAReturnYieldsToRepair(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc, c, hb, _ := newIAReturnTest(t)
+		tc.AddLeaderStore(4, 1)
+		r := tc.GetRegion(hb.Region.Id)
+		oc := c.opController
+		observeIA(c, r)
+		checkIA(c, r)
+		op := oc.GetOperator(r.GetID())
+		require.NotNil(t, op)
+		tc.SetStoreOffline(3)
+		checkIA(c, r)
+		repair := oc.GetOperator(r.GetID())
+		require.NotNil(t, repair)
+		require.Equal(t, "replace-rule-offline-peer", repair.Desc())
+		require.Equal(t, operator.REPLACED, op.Status())
+		require.Zero(t, oc.OperatorCount(operator.OpIA))
+	})
 }
 
 type iaAfterFit struct {
@@ -187,25 +217,41 @@ func TestIAReturnRespectsPlacement(t *testing.T) {
 }
 
 func TestIAReturnPreservesFollowerIsolation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		tc, c, hb, stream := newIAReturnTest(t)
-		r := tc.GetRegion(hb.Region.Id)
-		tc.AddLabelsStore(1, 30, map[string]string{"zone": "A"})
-		tc.AddLabelsStore(2, 100, map[string]string{"zone": "B"})
-		tc.AddLabelsStore(3, 10, map[string]string{"zone": "A"})
-		require.NoError(t, tc.GetRuleManager().SetRules([]*placement.Rule{
-			{GroupID: placement.DefaultGroupID, ID: "leader", Index: 1, Override: true, Role: placement.Leader, Count: 1},
-			{GroupID: placement.DefaultGroupID, ID: "followers", Index: 2, Role: placement.Follower, Count: 2,
-				LocationLabels: []string{"zone"}, IsolationLevel: "zone"},
-		}))
-		// Promoting Store 2 would leave both followers in A.
-		observeIA(c, r)
-		checkIA(c, r)
-		require.Zero(t, stream.MsgLength())
-		tc.AddLabelsStore(3, 10, map[string]string{"zone": "C"})
-		checkIA(c, r)
-		require.Equal(t, 1, stream.MsgLength())
-	})
+	for _, test := range []struct {
+		name, homeZone, thirdZone, isolation string
+		allowed                              bool
+	}{
+		// Store 4 offers a better peer layout, but changing leaders alone does not worsen it.
+		{"equal-soft", "A", "A", "", true},
+		{"worse-soft", "B", "A", "", false},
+		{"equal-hard-violation", "A", "A", "zone", false},
+		{"hard-violation", "B", "A", "zone", false},
+		{"hard-satisfied", "B", "C", "zone", true},
+		{"restores-hard-isolation", "B", "B", "zone", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tc, c, hb, stream := newIAReturnTest(t)
+				cfg := tc.GetScheduleConfig().Clone()
+				cfg.ReplicaScheduleLimit = 0
+				tc.SetScheduleConfig(cfg)
+				r := tc.GetRegion(hb.Region.Id)
+				tc.SetStoreLabel(1, map[string]string{"zone": "A"})
+				tc.SetStoreLabel(2, map[string]string{"zone": test.homeZone})
+				tc.SetStoreLabel(3, map[string]string{"zone": test.thirdZone})
+				tc.AddLabelsStore(4, 10, map[string]string{"zone": "B"})
+				require.NoError(t, tc.GetRuleManager().SetRules([]*placement.Rule{
+					{GroupID: placement.DefaultGroupID, ID: "leader", Index: 1, Override: true, Role: placement.Leader, Count: 1},
+					{GroupID: placement.DefaultGroupID, ID: "followers", Index: 2, Role: placement.Follower, Count: 2,
+						LocationLabels: []string{"zone"}, IsolationLevel: test.isolation},
+				}))
+				observeIA(c, r)
+				checkIA(c, r)
+				require.Equal(t, test.allowed, c.opController.GetOperator(r.GetID()) != nil)
+				require.Equal(t, test.allowed, stream.MsgLength() == 1)
+			})
+		})
+	}
 }
 
 func TestIAReturnWaitsForHealthyReplicas(t *testing.T) {
@@ -269,6 +315,8 @@ func TestIAStableLeaderChecksCurrentEligibility(t *testing.T) {
 		require.NoError(t, tc.PauseLeaderTransfer(1, constant.In))
 		check(time.Minute)
 		require.Equal(t, 1, stream.MsgLength())
+		time.Sleep(iaLeaderTimeout)
+		c.opController.PushOperators(nil)
 		require.Empty(t, c.opController.GetOperators())
 		check(time.Minute)
 		check(2*time.Minute - time.Nanosecond)
@@ -395,10 +443,11 @@ func TestIAReturnSurvivesSlowPatrol(t *testing.T) {
 		c.setPatrolRegionsDuration(round)
 		checkIA(c, r)
 		require.Zero(t, stream.MsgLength())
-		// Both the first observation and the cooldown after a hint must
+		// Both the first observation and the cooldown after admission must
 		// survive until the next visit if TiKV leaves the leader in place.
 		for i := 1; i <= 2; i++ {
 			time.Sleep(round)
+			c.opController.PushOperators(nil)
 			for _, peer := range hb.Region.Peers {
 				tc.SetStoreUp(peer.GetStoreId())
 			}
@@ -408,7 +457,7 @@ func TestIAReturnSurvivesSlowPatrol(t *testing.T) {
 	})
 }
 
-func TestIAHintBypassesOccupiedLeaderAndStoreBudgets(t *testing.T) {
+func TestIAReturnUsesSeparateLeaderQuotaAndSharedStoreLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, stream := newIAReturnTest(t)
 		tc.SetLeaderScheduleLimit(1)
@@ -425,9 +474,16 @@ func TestIAHintBypassesOccupiedLeaderAndStoreBudgets(t *testing.T) {
 		require.False(t, tc.GetStore(2).IsAvailable(storelimit.TransferLeaderIn, constant.Low))
 		observeIA(c, r)
 		checkIA(c, r)
+		require.Zero(t, stream.MsgLength())
+		require.Nil(t, oc.GetOperator(r.GetID()))
+		// Refill only the store budget. The ordinary leader slot is still taken.
+		tc.SetStoreLimit(2, storelimit.TransferLeaderIn, 1)
+		tc.ResetStoreLimit(2, storelimit.TransferLeaderIn, 1.0/60)
+		checkIA(c, r)
 		require.Equal(t, 1, stream.MsgLength())
 		require.Equal(t, r.GetID(), stream.PopMsg().GetRegionId())
-		require.Nil(t, oc.GetOperator(r.GetID()))
+		require.False(t, tc.GetStore(2).IsAvailable(storelimit.TransferLeaderIn, constant.Low))
+		require.Equal(t, uint64(1), oc.OperatorCount(operator.OpIA))
 		require.Equal(t, uint64(1), oc.OperatorCount(operator.OpLeader))
 		// Ordinary transfers still retry and keep their Region.
 		oc.Dispatch(other, operator.DispatchFromHeartBeat, nil)
@@ -540,60 +596,41 @@ func TestIAPatrolWaitsForPlacementOnShutdown(t *testing.T) {
 	})
 }
 
-type iaTestStream chan core.RegionHeartbeatResponse
-
-func (s iaTestStream) Send(msg core.RegionHeartbeatResponse) error {
-	s <- msg
-	return nil
-}
-
-func TestIAHintYieldsToOrdinaryTransfer(t *testing.T) {
+func TestIAReturnReservesSlotsUntilOperatorAdmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, _ := newIAReturnTest(t)
-		r := tc.GetRegion(hb.Region.Id)
-		other := r.Clone(core.WithNewRegionID(4), core.WithStartKey(r.GetEndKey()), core.WithEndKey(nil))
-		tc.PutRegion(other)
-		stream := hbstream.NewTestHeartbeatStreams(t.Context(), tc, true)
-		defer stream.Close()
-		c.opController = operator.NewController(t.Context(), tc.BasicCluster, c.conf, stream)
-		sink := make(iaTestStream)
-		stream.BindStream(1, sink)
-		synctest.Wait()
-
-		// The first hint holds the only stream writer. A second hint must
-		// neither block patrol nor get in front of a regular command.
-		observeIA(c, r)
-		observeIA(c, other)
-		dispatched, busy := iaEventCount("dispatched"), iaEventCount("writer-busy")
-		checkIA(c, r)
-		checkIA(c, other)
-		stream.SendMsg(other, &hbstream.Operation{TransferLeader: &pdpb.TransferLeader{Peer: other.GetStorePeer(2)}})
-		first := <-sink
-		second := <-sink
-		require.Equal(t, dispatched+1, iaEventCount("dispatched"))
-		require.Equal(t, busy+1, iaEventCount("writer-busy"))
-		synctest.Wait()
-		select {
-		case <-sink:
-			t.Fatal("busy writer retained an IA hint")
-		default:
+		seed := tc.GetRegion(hb.Region.Id)
+		release := blockIAHotCache(t, tc)
+		var last *core.RegionInfo
+		for i := range iaLeaderLimit + 1 {
+			r := seed.Clone(core.WithNewRegionID(uint64(i+1)), core.WithStartKey([]byte{byte(i)}), core.WithEndKey([]byte{byte(i + 1)}))
+			if r.PreferredIALeaderStore() == 1 {
+				r = r.Clone(core.WithLeader(r.GetStorePeer(2)))
+			}
+			tc.PutRegion(r)
+			observeIA(c, r)
+			c.iaLeader.tryReturn(c, r, time.Now())
+			last = r
 		}
-		require.Equal(t, r.GetID(), first.GetRegionId())
-		require.Equal(t, uint64(2), second.(*pdpb.RegionHeartbeatResponse).GetTransferLeader().GetPeer().GetStoreId())
-		// Only a handed-off hint starts the cooldown. Check the target again.
-		require.NoError(t, tc.PauseLeaderTransfer(3, constant.In))
-		blocked := iaEventCount("store-state")
-		checkIA(c, other)
-		require.Equal(t, blocked+1, iaEventCount("store-state"))
-		tc.ResumeLeaderTransfer(3, constant.In)
-		checkIA(c, other)
-		retry := <-sink
-		require.Equal(t, dispatched+2, iaEventCount("dispatched"))
-		require.Equal(t, uint64(3), retry.(*pdpb.RegionHeartbeatResponse).GetTransferLeader().GetPeer().GetStoreId())
+		synctest.Wait()
+		require.Len(t, c.iaLeader.checking, iaLeaderLimit)
+		release()
+		synctest.Wait()
+		oc := c.opController
+		require.Equal(t, uint64(iaLeaderLimit), oc.OperatorCount(operator.OpIA))
+		checkIA(c, last)
+		require.Nil(t, oc.GetOperator(last.GetID()))
+		// The last Region can proceed as soon as one running return completes.
+		first := tc.GetRegion(1)
+		oc.Dispatch(first.Clone(core.WithLeader(first.GetStorePeer(first.PreferredIALeaderStore()))), operator.DispatchFromHeartBeat, nil)
+		require.Nil(t, oc.GetOperator(first.GetID()))
+		checkIA(c, last)
+		require.NotNil(t, oc.GetOperator(last.GetID()))
+		require.Equal(t, uint64(iaLeaderLimit), oc.OperatorCount(operator.OpIA))
 	})
 }
 
-func TestIAHintConcurrentPatrol(t *testing.T) {
+func TestIAReturnConcurrentPatrol(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, stream := newIAReturnTest(t)
 		seed := tc.GetRegion(hb.Region.Id)
@@ -608,7 +645,7 @@ func TestIAHintConcurrentPatrol(t *testing.T) {
 			}
 		}
 		synctest.Wait()
-		require.Empty(t, c.opController.GetOperators())
+		require.Len(t, c.opController.GetOperators(), len(ids))
 		var sent []uint64
 		for stream.MsgLength() > 0 {
 			sent = append(sent, stream.PopMsg().GetRegionId())

@@ -21,7 +21,9 @@ import (
 
 	"github.com/tikv/pd/pkg/cache"
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/schedule/filter"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/utils/logutil"
 )
@@ -30,10 +32,12 @@ const (
 	iaLeaderQuietPeriod = time.Minute
 	iaObservationTTL    = time.Hour
 	iaHotQueryTimeout   = 50 * time.Millisecond
-	iaMaxHotQueries     = 128
+	iaLeaderLimit       = 128
+	iaLeaderTimeout     = 2 * time.Second
+	iaLeaderReturn      = "return-ia-leader"
 )
 
-var iaSpecialUseFilter = filter.NewSpecialUseFilter("return-ia-leader")
+var iaSpecialUseFilter = filter.NewSpecialUseFilter(iaLeaderReturn)
 
 type iaElection struct {
 	term, from, home, version, confVer uint64
@@ -87,7 +91,12 @@ func (s *iaLeaderChecker) tryReturn(c *Controller, r *core.RegionInfo, now time.
 		s.observations.PutWithTTL(id, iaObservation{election: election, since: now}, ttl)
 		return
 	}
-	if now.Sub(obs.since) < iaLeaderQuietPeriod || len(s.checking) >= iaMaxHotQueries {
+	if now.Sub(obs.since) < iaLeaderQuietPeriod {
+		return
+	}
+	// Reserve a slot until AddOperator publishes the running operator or rejects it.
+	if uint64(len(s.checking))+c.opController.OperatorCount(operator.OpIA) >= iaLeaderLimit {
+		operator.IncOperatorLimitCounter(iaLeaderCheckerName, operator.OpIA)
 		return
 	}
 	s.checking[id] = struct{}{}
@@ -98,13 +107,13 @@ func (s *iaLeaderChecker) tryReturn(c *Controller, r *core.RegionInfo, now time.
 			delete(s.checking, id)
 			s.mu.Unlock()
 		}()
-		if election.sendHint(c, r) {
+		if election.addOperator(c, r) {
 			s.observations.PutWithTTL(id, iaObservation{election: election, since: now}, ttl)
 		}
 	})
 }
 
-func (e iaElection) sendHint(c *Controller, r *core.RegionInfo) bool {
+func (e iaElection) addOperator(c *Controller, r *core.RegionInfo) bool {
 	if !filter.IsRegionHealthy(r) || core.IsInJointState(r.GetPeers()...) {
 		iaLeaderRegionStateCounter.Inc()
 		return false
@@ -139,6 +148,9 @@ func (e iaElection) sendHint(c *Controller, r *core.RegionInfo) bool {
 		iaLeaderPlacementCounter.Inc()
 		return false
 	}
+	// The full fit above has already checked both leader and follower rules.
+	op, err := operator.NewBuilder(iaLeaderReturn, c.cluster, r, operator.SkipPlacementRulesCheck).
+		SetLeader(e.home).Build(operator.OpIA)
 	if !e.canTransfer(ctx, c, r) {
 		return false
 	}
@@ -147,16 +159,23 @@ func (e iaElection) sendHint(c *Controller, r *core.RegionInfo) bool {
 		iaLeaderPlacementCounter.Inc()
 		return false
 	}
-	if !c.opController.TryTransferLeaderOnce(r, e.home) {
-		iaLeaderWriterBusyCounter.Inc()
+	if err != nil {
+		iaLeaderRejectedCounter.Inc()
 		return false
 	}
-	iaLeaderDispatchedCounter.Inc()
+	op.SetPriorityLevel(constant.Low)
+	op.SetStoreHealthCheck(true)
+	op.LimitTimeout(iaLeaderTimeout)
+	if !c.opController.AddOperator(op) {
+		iaLeaderRejectedCounter.Inc()
+		return false
+	}
+	iaLeaderAddedCounter.Inc()
 	return true
 }
 
 // Skip the hot lookup and placement fit for blocked Regions. Check again
-// before handoff because policy, stores and operators can change while we wait.
+// before admission because policy, stores and operators can change while we wait.
 func (e iaElection) canTransfer(ctx context.Context, c *Controller, r *core.RegionInfo) bool {
 	if !c.conf.IsIAStickyLeaderEnabled() || c.conf.GetLeaderScheduleLimit() == 0 || c.cluster.IsSchedulingHalted() ||
 		c.cluster.GetRegionLabeler().ScheduleDisabled(r) || !filter.NewAffinityFilter(c.cluster).Select(r).IsOK() ||
@@ -176,7 +195,7 @@ func (e iaElection) canTransfer(ctx context.Context, c *Controller, r *core.Regi
 }
 
 func (e iaElection) storesReady(c *Controller, r *core.RegionInfo) bool {
-	state := filter.StoreStateFilter{ActionScope: "return-ia-leader", TransferLeader: true, SkipTransferLeaderInLimit: true}
+	state := filter.StoreStateFilter{ActionScope: iaLeaderReturn, TransferLeader: true, OperatorLevel: constant.Low}
 	for _, peer := range r.GetPeers() {
 		store := c.cluster.GetStore(peer.GetStoreId())
 		// Store removal can precede a down-peer report.
@@ -205,11 +224,22 @@ func (e iaElection) placementAllowed(c *Controller, r *core.RegionInfo, manager 
 	// A role change can reassign multiple rules, including the followers'
 	// isolation domains. Voter-only layouts need no second fit.
 	for _, rule := range fit.GetRules() {
-		if rule.Role == placement.Leader || rule.Role == placement.Follower || rule.IsWitness {
-			proposed := r.Clone(core.WithLeader(r.GetStorePeer(e.home)))
-			next := manager.FitRegionWithRules(c.cluster, proposed, fit.GetRules())
-			return c.affinityChecker.checkRegionPlacement(proposed, next) == affinityPlacementReady
+		if rule.Role != placement.Leader && rule.Role != placement.Follower && !rule.IsWitness {
+			continue
 		}
+		proposed := r.Clone(core.WithLeader(r.GetStorePeer(e.home)))
+		next := manager.FitRegionWithRules(c.cluster, proposed, fit.GetRules())
+		if !next.IsSatisfied() || !rulesSatisfyIsolation(next.RuleFits) {
+			return false
+		}
+		// Both fits use the same rule order. A better peer layout elsewhere
+		// is irrelevant if changing the leader preserves each rule's isolation.
+		for i, rf := range next.RuleFits {
+			if rf.IsolationScore < fit.RuleFits[i].IsolationScore {
+				return false
+			}
+		}
+		return true
 	}
-	return true
+	return rulesSatisfyIsolation(fit.RuleFits)
 }

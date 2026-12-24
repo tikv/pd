@@ -152,11 +152,12 @@
 ## replica moves, hot scheduling and eviction still take priority.
 ## Returns pause for Regions overlapping a configured scatter-range or a
 ## running balance-range job, including jobs restored after a restart.
-## After a minute of stable leadership, patrol may send one best-effort transfer
-## to the preferred IA voter per minute. Hints respect placement, schedule=deny,
-## affinity, health, heat and store reservations. A zero leader-schedule-limit
-## stops them. Hints use no operator slots or transfer-leader-in tokens.
-## If the heartbeat writer is busy, patrol rechecks eligibility on a later pass.
+## After a minute of stable leadership, patrol may start one low-priority
+## return per Region per minute. Each operator sends the transfer once
+## and waits up to 2 seconds for confirmation without retrying.
+## IA checks and running returns share a separate limit of 128. Returns respect
+## transfer-leader-in limits, placement, schedule=deny, affinity, health and heat.
+## Setting leader-schedule-limit to zero also stops new IA returns.
 # enable-ia-sticky-leader = false
 ## The number of Region scheduling tasks performed at the same time.
 # region-schedule-limit = 2048

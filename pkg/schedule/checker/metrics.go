@@ -250,10 +250,9 @@ func splitScatterCheckerCounterWithEvent(event string) prometheus.Counter {
 
 // WithLabelValues is a heavy operation, define variable to avoid call it every time.
 var (
-	// Count one outcome per asynchronous IA check. Dispatched means the
-	// heartbeat writer accepted the hint. TiKV can still decline the transfer.
-	iaLeaderDispatchedCounter     = checkerCounter.WithLabelValues(iaLeaderCheckerName, "dispatched")
-	iaLeaderWriterBusyCounter     = checkerCounter.WithLabelValues(iaLeaderCheckerName, "writer-busy")
+	// Count one outcome per asynchronous IA check. Operator metrics track completion.
+	iaLeaderAddedCounter          = checkerCounter.WithLabelValues(iaLeaderCheckerName, "operator-added")
+	iaLeaderRejectedCounter       = checkerCounter.WithLabelValues(iaLeaderCheckerName, "operator-rejected")
 	iaLeaderRegionStateCounter    = checkerCounter.WithLabelValues(iaLeaderCheckerName, "region-state")
 	iaLeaderStoreStateCounter     = checkerCounter.WithLabelValues(iaLeaderCheckerName, "store-state")
 	iaLeaderHotCounter            = checkerCounter.WithLabelValues(iaLeaderCheckerName, "hot")
