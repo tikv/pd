@@ -17,6 +17,8 @@ package tso
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +30,7 @@ import (
 	"github.com/pingcap/failpoint"
 
 	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
@@ -58,13 +61,84 @@ func (s *initializationWindowStorage) SaveTimestamp(_ context.Context, _ uint32,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !window.After(s.window) {
-		return errors.New("timestamp window must increase")
+		return &endpoint.TimestampWindowNotIncreasingError{Proposed: window, Previous: s.window}
 	}
 	s.window = window
 	return nil
 }
 
 func (*initializationWindowStorage) DeleteTimestamp(context.Context, uint32) error { return nil }
+
+func TestInitializationRejectsAdvancedWindow(t *testing.T) {
+	for _, groupID := range []uint32{0, 1} {
+		t.Run(strconv.FormatUint(uint64(groupID), 10), func(t *testing.T) {
+			re := require.New(t)
+			loaded, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			storage := &initializationWindowStorage{
+				window: time.Now().Add(time.Hour), loadEntered: loaded, releaseLoad: resume,
+			}
+			allocator := NewAllocator(t.Context(), groupID, &mockElection{}, storage, &TestServiceConfig{
+				TSOUpdatePhysicalInterval: time.Hour, TSOSaveInterval: time.Second,
+			})
+			defer allocator.Close()
+			initialized := make(chan error, 1)
+			go func() { initialized <- allocator.Initialize() }()
+			defer release()
+			select {
+			case <-loaded:
+			case <-time.After(5 * time.Second):
+				re.FailNow("initialization did not load its timestamp window")
+			}
+			// The other mode's allocator can extend and serve this window while
+			// initialization is still using the older LoadTimestamp result.
+			storage.mu.Lock()
+			storage.window = storage.window.Add(time.Hour)
+			advanced := storage.window
+			storage.mu.Unlock()
+			release()
+			re.Error(<-initialized, "a newer stored window must invalidate the stale initialization")
+			re.False(allocator.IsInitialize())
+			re.Equal(typeutil.ZeroTime, allocator.timestampOracle.getLastSavedTime())
+			re.NoError(allocator.Initialize())
+			physical, _ := allocator.timestampOracle.getTSO()
+			re.True(physical.After(advanced), "retry must start beyond the newly loaded window")
+		})
+	}
+}
+
+func TestTimestampWindowRecoveryIsLimitedToNonDefaultUpdates(t *testing.T) {
+	for _, groupID := range []uint32{0, 1} {
+		for _, operation := range []string{"update", "reset"} {
+			t.Run(fmt.Sprintf("%d/%s", groupID, operation), func(t *testing.T) {
+				re := require.New(t)
+				now := time.Now()
+				persisted := now.Add(time.Hour)
+				allocator := NewAllocator(t.Context(), groupID, &mockElection{}, &initializationWindowStorage{window: persisted}, &TestServiceConfig{
+					TSOUpdatePhysicalInterval: time.Hour, TSOSaveInterval: time.Second,
+				})
+				defer allocator.Close()
+				oracle := allocator.timestampOracle
+				oracle.setTSOPhysical(now.Add(-time.Minute))
+				cached := now.Add(-30 * time.Second)
+				oracle.lastSavedTime.Store(cached)
+				var err error
+				if operation == "update" {
+					_, err = oracle.updateTimestamp(t.Context(), intervalUpdate)
+				} else {
+					err = allocator.SetTSO(t.Context(), tsoutil.ComposeTS(now.Add(time.Minute).UnixMilli(), 0), true, true)
+				}
+				if groupID == 0 {
+					re.Error(err)
+					re.Equal(cached, oracle.getLastSavedTime())
+				} else {
+					re.NoError(err)
+					re.Equal(persisted, oracle.getLastSavedTime())
+				}
+			})
+		}
+	}
+}
 
 func TestConcurrentFirstRequestsShareInitialization(t *testing.T) {
 	re := require.New(t)

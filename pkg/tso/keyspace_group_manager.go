@@ -1310,7 +1310,7 @@ func getMinTS(ctx context.Context, allocators []*Allocator, groups []*endpoint.K
 		}
 		kgAskedCount++
 		if ts.Physical == 0 {
-			ts, err = allocator.GenerateTSO(ctx, 1)
+			ts, err = allocator.getMinTS(ctx, nil)
 			if err != nil {
 				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
 			}
@@ -1330,7 +1330,7 @@ func getMinTS(ctx context.Context, allocators []*Allocator, groups []*endpoint.K
 			}
 			sourceTS := sourceSamples[int(sourceID)]
 			if sourceTS.Physical == 0 {
-				sourceTS, err = source.GenerateTSO(ctx, 1)
+				sourceTS, err = source.getMinTS(ctx, nil)
 				if err != nil {
 					return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
 				}
@@ -1338,10 +1338,7 @@ func getMinTS(ctx context.Context, allocators []*Allocator, groups []*endpoint.K
 				sourceSamples[int(sourceID)] = sourceTS
 			}
 			if tsoutil.CompareTimestamp(&sourceTS, &ts) > 0 {
-				if err := allocator.SetTSO(ctx, tsoutil.GenerateTS(&sourceTS), true, true); err != nil {
-					return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
-				}
-				ts, err = allocator.GenerateTSO(ctx, 1)
+				ts, err = allocator.getMinTS(ctx, &sourceTS)
 				if err != nil {
 					return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
 				}

@@ -39,6 +39,7 @@ import (
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/logutil"
+	"github.com/tikv/pd/pkg/utils/tsoutil"
 )
 
 const (
@@ -270,6 +271,47 @@ func (a *Allocator) GenerateTSO(ctx context.Context, count uint32) (pdpb.Timesta
 		return pdpb.Timestamp{}, a.notLeaderErr()
 	}
 	return ts, err
+}
+
+// getMinTS samples this allocator, optionally catching it up to lowerBound.
+// Collection must not wait behind another request's timestamp-window write.
+func (a *Allocator) getMinTS(ctx context.Context, lowerBound *pdpb.Timestamp) (pdpb.Timestamp, error) {
+	if err := ctx.Err(); err != nil {
+		return pdpb.Timestamp{}, err
+	}
+	if lowerBound != nil {
+		if !a.timestampStateMu.TryLock() {
+			return pdpb.Timestamp{}, errs.ErrGetMinTS.FastGenByArgs("timestamp state is busy")
+		}
+		defer a.timestampStateMu.Unlock()
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(a.ctx, cancel)
+		defer stop()
+		defer cancel()
+	}
+	t := a.timestampOracle
+	if !t.tsoMux.TryLock() {
+		return pdpb.Timestamp{}, errs.ErrGetMinTS.FastGenByArgs("timestamp allocation is busy")
+	}
+	defer t.tsoMux.Unlock()
+	if !a.isServing() || a.ctx.Err() != nil {
+		return pdpb.Timestamp{}, a.notLeaderErr()
+	}
+	if lowerBound != nil {
+		if err := t.resetUserTimestampLocked(ctx, tsoutil.GenerateTS(lowerBound), true, true); err != nil {
+			return pdpb.Timestamp{}, err
+		}
+	}
+	var ts pdpb.Timestamp
+	ts.Physical, ts.Logical = t.generateTSOLocked(1)
+	if ts.Physical == 0 || overflowedLogical(ts.Logical) {
+		return pdpb.Timestamp{}, errs.ErrGetMinTS.FastGenByArgs("timestamp allocation is not ready")
+	}
+	if !a.isServing() || a.ctx.Err() != nil {
+		return pdpb.Timestamp{}, a.notLeaderErr()
+	}
+	return ts, ctx.Err()
 }
 
 // notLeaderErr returns the leader-change error, which makes the clients look for the new primary.

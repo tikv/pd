@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/logutil"
@@ -89,15 +90,26 @@ func (t *timestampOracle) saveTimestamp(ctx context.Context, ts time.Time) error
 	ctx, cancel := context.WithTimeout(ctx, t.getStorageTimeout())
 	defer cancel()
 	err := t.storage.SaveTimestamp(ctx, t.keyspaceGroupID, ts, t.member.GetLeadership())
-	if windowErr, ok := errors.AsType[*endpoint.TimestampWindowNotIncreasingError](err); ok {
-		// A previous write may have committed despite returning a timeout. The
-		// stored window covers this request, so retain that confirmed upper bound.
-		ts = windowErr.Previous
-	} else if err != nil {
+	if err != nil {
 		return err
 	}
 	t.lastSavedTime.Store(ts)
 	return nil
+}
+
+func (t *timestampOracle) saveTimestampWithRecovery(ctx context.Context, ts time.Time) error {
+	err := t.saveTimestamp(ctx, ts)
+	if t.keyspaceGroupID == constant.DefaultKeyspaceGroupID {
+		return err
+	}
+	if windowErr, ok := errors.AsType[*endpoint.TimestampWindowNotIncreasingError](err); ok {
+		// A previous write may have committed despite returning a timeout. The
+		// stored window covers this update. Initialization and Group 0 cannot
+		// reuse it because another service may have issued timestamps within it.
+		t.lastSavedTime.Store(windowErr.Previous)
+		return nil
+	}
+	return err
 }
 
 // setTSOCondition is the condition for updating physical time.
@@ -155,6 +167,10 @@ func (t *timestampOracle) generateTSO(ctx context.Context, count int64) (physica
 	defer trace.StartRegion(ctx, "timestampOracle.generateTSO").End()
 	t.tsoMux.Lock()
 	defer t.tsoMux.Unlock()
+	return t.generateTSOLocked(count)
+}
+
+func (t *timestampOracle) generateTSOLocked(count int64) (physical int64, logical int64) {
 	if t.tsoMux.physical.Equal(typeutil.ZeroTime) {
 		return 0, 0
 	}
@@ -261,6 +277,10 @@ func (t *timestampOracle) isInitialized() bool {
 func (t *timestampOracle) resetUserTimestamp(ctx context.Context, tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
 	t.tsoMux.Lock()
 	defer t.tsoMux.Unlock()
+	return t.resetUserTimestampLocked(ctx, tso, ignoreSmaller, skipUpperBoundCheck)
+}
+
+func (t *timestampOracle) resetUserTimestampLocked(ctx context.Context, tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -302,7 +322,7 @@ func (t *timestampOracle) resetUserTimestamp(ctx context.Context, tso uint64, ig
 	if typeutil.SubRealTimeByWallClock(t.getLastSavedTime(), nextPhysical) <= updateTimestampGuard {
 		save := nextPhysical.Add(t.saveInterval)
 		start := time.Now()
-		if err := t.saveTimestamp(ctx, save); err != nil {
+		if err := t.saveTimestampWithRecovery(ctx, save); err != nil {
 			t.metrics.errSaveResetTSEvent.Inc()
 			return err
 		}
@@ -413,7 +433,7 @@ func (t *timestampOracle) updateTimestamp(ctx context.Context, purpose updatePur
 		}
 		save := next.Add(t.saveInterval)
 		start := time.Now()
-		if err := t.saveTimestamp(ctx, save); err != nil {
+		if err := t.saveTimestampWithRecovery(ctx, save); err != nil {
 			log.Warn("save timestamp failed",
 				logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
 				zap.Error(err))

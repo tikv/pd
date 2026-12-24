@@ -1595,6 +1595,68 @@ func (s *committedTSOStorage) SaveTimestamp(ctx context.Context, groupID uint32,
 	return nil
 }
 
+func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSDoesNotWaitForBusyTarget() {
+	for _, busy := range []string{"split save", "initialization"} {
+		suite.Run(busy, func() {
+			re := suite.Require()
+			cfg := suite.createConfig()
+			cfg.TSOUpdatePhysicalInterval = time.Hour
+			keypath.SetClusterID(rand.Uint64())
+			mgr := suite.newKeyspaceGroupManager(0, cfg)
+			defer mgr.Close()
+			mgr.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})}
+			members := []endpoint.KeyspaceGroupMember{
+				{Address: mgr.tsoServiceID.ServiceAddr}, {Address: mgr.tsoServiceID.ServiceAddr},
+			}
+			for _, id := range []uint32{1, 2} {
+				mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+					ID: id, Members: members, Keyspaces: []uint32{id + 100},
+					SplitState: &endpoint.SplitState{SplitSource: 1},
+				})
+				allocator, err := mgr.GetAllocator(id)
+				re.NoError(err)
+				testutil.Eventually(re, func() bool { return allocator.isServing() && allocator.IsInitialize() })
+			}
+			source, err := mgr.GetAllocator(1)
+			re.NoError(err)
+			target, err := mgr.GetAllocator(2)
+			re.NoError(err)
+			sourceTS := pdpb.Timestamp{Physical: time.Now().Add(time.Minute).UnixMilli()}
+			re.NoError(source.SetTSO(suite.ctx, tsoutil.GenerateTS(&sourceTS), false, true))
+			if busy == "split save" {
+				resume := make(chan struct{})
+				release := sync.OnceFunc(func() { close(resume) })
+				storage := &blockedTSOStorage{TSOStorage: target.timestampOracle.storage, entered: make(chan struct{}), release: resume}
+				target.timestampOracle.storage = storage
+				finished := make(chan error, 1)
+				go func() { finished <- mgr.checkTSOSplit(suite.ctx, 2) }()
+				defer func() { release(); re.NoError(<-finished) }()
+				select {
+				case <-storage.entered:
+				case <-time.After(5 * time.Second):
+					re.FailNow("split synchronization did not reach its timestamp save")
+				}
+			} else {
+				target.timestampStateMu.Lock()
+				defer target.timestampStateMu.Unlock()
+			}
+			ctx, cancel := context.WithTimeout(suite.ctx, time.Second)
+			defer cancel()
+			collected := make(chan error, 1)
+			go func() { _, _, _, err := mgr.GetMinTS(ctx); collected <- err }()
+			select {
+			case err := <-collected:
+				re.ErrorIs(err, errs.ErrGetMinTS)
+				re.NoError(ctx.Err(), "busy collection must return before its deadline")
+			case <-ctx.Done():
+				re.FailNow("GetMinTS waited for another request's allocator lock")
+			}
+		})
+	}
+}
+
 func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSRecoversCommittedWindowAfterCancellation() {
 	re := suite.Require()
 	cfg := suite.createConfig()
