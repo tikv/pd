@@ -27,7 +27,9 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -39,6 +41,7 @@ import (
 
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
+	"github.com/tikv/pd/client/pkg/deadline"
 	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 )
 
@@ -368,8 +371,10 @@ type testTSOStreamSuite struct {
 
 func (s *testTSOStreamSuite) SetupTest() {
 	s.re = require.New(s.T())
-	s.inner = newMockTSOStreamImpl(context.Background(), resultModeManual)
-	s.stream = newTSOStream(context.Background(), mockStreamURL, mockStreamURL, s.inner)
+	ctx, cancel := context.WithCancel(s.T().Context())
+	s.T().Cleanup(cancel)
+	s.inner = newMockTSOStreamImpl(ctx, resultModeManual)
+	s.stream = newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, s.inner)
 }
 
 func (s *testTSOStreamSuite) TearDownTest() {
@@ -416,7 +421,7 @@ func TestTSOStreamMetricLabelsRemovedOnClose(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			inner := newMockTSOStreamImpl(ctx, resultModeManual)
-			stream := newTSOStream(ctx, mockStreamURL, mockStreamURL, inner)
+			stream := newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, inner)
 			t.Cleanup(func() {
 				cancel()
 				stream.WaitForClosed()
@@ -458,6 +463,143 @@ func TestTSOStreamMetricLabelsRemovedOnClose(t *testing.T) {
 				require.Nil(t, findTSOStreamGauge(t, metrics.EstimateTSOLatencyGauge, stream.streamID))
 			}
 			require.Nil(t, findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID))
+		})
+	}
+}
+
+func TestTSOStreamResponseLogs(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		validBatches  int
+		wantFirstLogs int
+	}{
+		{name: "invalid first response"},
+		{name: "multiple valid responses", validBatches: 2, wantFirstLogs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zap.InfoLevel)
+			t.Cleanup(log.ReplaceGlobals(zap.New(core), nil))
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				ctx = grpcutil.BuildForwardContext(ctx, "http://primary:2379")
+				inner := newMockTSOStreamImpl(ctx, resultModeManual)
+				createdAt := time.Now()
+				stream := newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, inner)
+				defer func() {
+					cancel()
+					stream.WaitForClosed()
+				}()
+
+				results := make(chan error, 2)
+				onResponse := func(_ tsoRequestResult, _ uint32, err error) {
+					// The timestamps should describe receipt and closure, not callback completion.
+					time.Sleep(time.Millisecond)
+					results <- err
+				}
+				time.Sleep(time.Millisecond)
+				for i := range tc.validBatches {
+					require.NoError(t, stream.processRequests(1, 2, 3, 1, time.Now(), onResponse))
+					time.Sleep(2 * time.Millisecond)
+					inner.returnResult(10, int64(i+1), 1)
+					require.NoError(t, <-results)
+				}
+				for _, count := range []int64{2, 3} {
+					require.NoError(t, stream.processRequests(1, 2, 3, count, time.Now(), onResponse))
+				}
+				// A count mismatch must not be logged as a successful first response.
+				closedAt := time.Now()
+				inner.returnResult(10, 3, 1)
+				stream.WaitForClosed()
+				require.ErrorIs(t, <-results, errs.ErrTSOLength)
+				require.ErrorIs(t, <-results, errs.ErrTSOLength)
+
+				first := logs.FilterMessage("[tso] received first response on stream").All()
+				require.Len(t, first, tc.wantFirstLogs)
+				if tc.wantFirstLogs > 0 {
+					fields := first[0].ContextMap()
+					require.Equal(t, stream.streamID, fields["stream"])
+					require.Equal(t, mockStreamURL, fields["target-url"])
+					require.Equal(t, "http://primary:2379", fields["forwarded-to"])
+					require.Equal(t, createdAt, fields["stream-created-at"])
+					require.Equal(t, createdAt.Add(3*time.Millisecond), fields["first-response-at"])
+					require.Equal(t, 3*time.Millisecond, fields["time-to-first-response"])
+					require.Equal(t, 2*time.Millisecond, fields["rpc-duration"])
+				}
+				ended := logs.FilterMessage("tsoStream.recvLoop ended").All()
+				require.Len(t, ended, 1)
+				fields := ended[0].ContextMap()
+				require.Equal(t, stream.streamID, fields["stream"])
+				require.Equal(t, closedAt, fields["closed-at"])
+				require.Equal(t, tc.validBatches > 0, fields["received-response"])
+				require.NotContains(t, fields, "evicted")
+				require.Equal(t, "response_count_mismatch", fields["close-reason"])
+				require.NotContains(t, fields, "grpc-code")
+				require.Equal(t, int64(2), fields["failed-batches"])
+				require.Equal(t, int64(5), fields["failed-requests"])
+			})
+		})
+	}
+}
+
+func TestTSOStreamCloseReasons(t *testing.T) {
+	for _, tc := range []struct {
+		reason   string
+		recvErr  error
+		grpcCode string
+	}{
+		{reason: "evicted", recvErr: status.Error(codes.Canceled, "transport canceled"), grpcCode: "Canceled"},
+		{reason: "batch_timeout"},
+		{reason: "context_canceled"},
+		{reason: "eof", recvErr: io.EOF},
+		{reason: "callee_mismatch", recvErr: status.Error(codes.FailedPrecondition, errs.MismatchCalleeIDErr), grpcCode: "FailedPrecondition"},
+		{reason: "leader_changed", recvErr: status.Error(codes.Unknown, errs.NotLeaderErr), grpcCode: "Unknown"},
+		{reason: "recv_error", recvErr: status.Error(codes.Unavailable, "transport is closing"), grpcCode: "Unavailable"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			core, logs := observer.New(zap.InfoLevel)
+			t.Cleanup(log.ReplaceGlobals(zap.New(core), nil))
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			inner := newMockTSOStreamImpl(ctx, resultModeManual)
+			stream := newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, inner)
+			t.Cleanup(func() {
+				cancel()
+				stream.WaitForClosed()
+			})
+
+			results := make(chan error, 1)
+			onResponse := func(_ tsoRequestResult, _ uint32, err error) { results <- err }
+			require.NoError(t, stream.processRequests(1, 2, 3, 2, time.Now(), onResponse))
+			switch tc.reason {
+			case "evicted":
+				stream.markEvicted()
+				// The transport can report cancellation before the stream context is canceled.
+				inner.breakStream(tc.recvErr)
+			case "batch_timeout":
+				watcher := deadline.NewWatcher(ctx, 1, "tso")
+				require.NotNil(t, watcher.Start(ctx, time.Millisecond, stream.cancelOnBatchTimeout))
+			case "context_canceled":
+				cancel()
+			default:
+				inner.breakStream(tc.recvErr)
+			}
+			stream.WaitForClosed()
+			require.Error(t, <-results)
+
+			ended := logs.FilterMessage("tsoStream.recvLoop ended").All()
+			require.Len(t, ended, 1)
+			fields := ended[0].ContextMap()
+			require.Equal(t, tc.reason, fields["close-reason"])
+			if tc.grpcCode == "" {
+				require.NotContains(t, fields, "grpc-code")
+				// The text encoder renders a skipped field as an empty pair of brackets.
+				require.NotContains(t, ended[0].Context, zap.Skip())
+			} else {
+				require.Equal(t, tc.grpcCode, fields["grpc-code"])
+			}
+			require.Equal(t, int64(1), fields["failed-batches"])
+			require.Equal(t, int64(2), fields["failed-requests"])
 		})
 	}
 }
@@ -852,8 +994,10 @@ func TestRCFilter(t *testing.T) {
 func BenchmarkTSOStreamSendRecv(b *testing.B) {
 	log.SetLevel(zapcore.FatalLevel)
 
-	streamInner := newMockTSOStreamImpl(context.Background(), resultModeGenerated)
-	stream := newTSOStream(context.Background(), mockStreamURL, mockStreamURL, streamInner)
+	ctx, cancel := context.WithCancel(b.Context())
+	defer cancel()
+	streamInner := newMockTSOStreamImpl(ctx, resultModeGenerated)
+	stream := newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, streamInner)
 	defer func() {
 		streamInner.stop()
 		stream.WaitForClosed()
@@ -883,8 +1027,10 @@ func BenchmarkTSOStreamSendRecv(b *testing.B) {
 }
 
 func TestCleanupMetricInitializationRace(t *testing.T) {
-	inner := newMockTSOStreamImpl(t.Context(), resultModeManual)
-	stream := newTSOStream(t.Context(), mockStreamURL, mockStreamURL, inner)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	inner := newMockTSOStreamImpl(ctx, resultModeManual)
+	stream := newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, inner)
 	// Closing with a pending request records a failed TSO request duration.
 	require.NoError(t, stream.processRequests(1, 1, 1, 1, time.Now(),
 		func(tsoRequestResult, uint32, error) {}))

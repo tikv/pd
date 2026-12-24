@@ -196,7 +196,6 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 		err           error
 		connectionCtx *cctx.ConnectionCtx[*tsoStream]
 		streamCtx     context.Context
-		cancel        context.CancelFunc
 		streamURL     string
 		stream        *tsoStream
 	)
@@ -256,7 +255,7 @@ tsoBatchLoop:
 		for {
 			if current := conCtxMgr.RandomlyPick(); current != nil {
 				connectionCtx = current
-				streamCtx, cancel, streamURL, stream = connectionCtx.Ctx, connectionCtx.Cancel, connectionCtx.StreamURL, connectionCtx.Stream
+				streamCtx, streamURL, stream = connectionCtx.Ctx, connectionCtx.StreamURL, connectionCtx.Stream
 			}
 			// Check stream and retry if necessary.
 			if stream == nil {
@@ -394,7 +393,7 @@ tsoBatchLoop:
 			continue tsoBatchLoop
 		}
 
-		done := td.deadlineWatcher.Start(ctx, option.Timeout, cancel)
+		done := td.deadlineWatcher.Start(ctx, option.Timeout, stream.cancelOnBatchTimeout)
 		if done == nil {
 			// Finish the collected requests if the context is canceled.
 			td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(ctx.Err()))

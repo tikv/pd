@@ -52,13 +52,13 @@ func TestMain(m *testing.M) {
 
 type mockTSOServiceProvider struct {
 	option       *opt.Option
-	createStream func(ctx context.Context) *tsoStream
+	createStream func(ctx context.Context, cancel context.CancelFunc) *tsoStream
 	refresh      func(ctx context.Context) bool
 	conCtxMgr    *cctx.Manager[*tsoStream]
 	svcDiscovery sd.ServiceDiscovery
 }
 
-func newMockTSOServiceProvider(option *opt.Option, createStream func(ctx context.Context) *tsoStream) *mockTSOServiceProvider {
+func newMockTSOServiceProvider(option *opt.Option, createStream func(ctx context.Context, cancel context.CancelFunc) *tsoStream) *mockTSOServiceProvider {
 	return &mockTSOServiceProvider{
 		option:       option,
 		createStream: createStream,
@@ -91,9 +91,9 @@ func (m *mockTSOServiceProvider) updateConnectionCtxs(ctx context.Context) bool 
 	cctx, cancel := context.WithCancel(ctx)
 	var stream *tsoStream
 	if m.createStream == nil {
-		stream = newTSOStream(cctx, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+		stream = newTSOStream(cctx, cancel, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(cctx, resultModeGenerated))
 	} else {
-		stream = m.createStream(cctx)
+		stream = m.createStream(cctx, cancel)
 	}
 	if stream == nil {
 		cancel()
@@ -125,9 +125,9 @@ func (s *testTSODispatcherSuite) SetupTest() {
 	created := new(atomic.Bool)
 	streamCreated := make(chan struct{})
 	var streamCreatedOnce sync.Once
-	createStream := func(ctx context.Context) *tsoStream {
+	createStream := func(ctx context.Context, cancel context.CancelFunc) *tsoStream {
 		s.streamInner = newMockTSOStreamImpl(ctx, resultModeGenerateOnSignal)
-		s.stream = newTSOStream(ctx, mockStreamURL, mockStreamURL, s.streamInner)
+		s.stream = newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, s.streamInner)
 		created.Store(true)
 		streamCreatedOnce.Do(func() { close(streamCreated) })
 		return s.stream
@@ -209,7 +209,7 @@ func (s *testTSODispatcherSuite) TestEvictStreamWithBatchOnIt() {
 	defer oldCancel()
 	oldInner := newMockTSOStreamImpl(oldCtx, resultModeGenerateOnSignal)
 	defer oldInner.stop()
-	s.re.True(conCtxMgr.Store(oldCtx, oldCancel, mockStreamURL, newTSOStream(oldCtx, mockStreamURL, mockStreamURL, oldInner), true))
+	s.re.True(conCtxMgr.Store(oldCtx, oldCancel, mockStreamURL, newTSOStream(oldCtx, oldCancel, mockStreamURL, mockStreamURL, oldInner), true))
 	req := s.sendReq(context.Background())
 	s.reqMustNotReady(req)
 
@@ -220,7 +220,7 @@ func (s *testTSODispatcherSuite) TestEvictStreamWithBatchOnIt() {
 	// Keep the timestamps above those already returned by the stream created in SetupTest.
 	newInner.resGenPhysical += 10000
 	defer newInner.stop()
-	s.re.True(conCtxMgr.CleanAllAndStore(newCtx, newCancel, "new-url", newTSOStream(newCtx, "new-url", "new-url", newInner)))
+	s.re.True(conCtxMgr.CleanAllAndStore(newCtx, newCancel, "new-url", newTSOStream(newCtx, newCancel, "new-url", "new-url", newInner)))
 	s.re.Error(oldCtx.Err())
 	_, _, err := req.waitTimeout(time.Second)
 	s.re.True(errs.ErrClientTSOStreamClosed.Equal(err), "%v", err)
@@ -291,10 +291,10 @@ func TestTSOBatchFiltersRequestsBeforeSend(t *testing.T) {
 			requestCtx, cancelRequest := context.WithCancel(ctx)
 			defer cancelRequest()
 			var stream *tsoStream
-			provider := newMockTSOServiceProvider(opt.NewOption(), func(ctx context.Context) *tsoStream {
+			provider := newMockTSOServiceProvider(opt.NewOption(), func(ctx context.Context, cancel context.CancelFunc) *tsoStream {
 				// Cancel after collection, while the dispatcher is selecting its stream.
 				cancelRequest()
-				stream = newTSOStream(ctx, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+				stream = newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
 				return stream
 			})
 			td := newTSODispatcher(ctx, provider)
@@ -440,7 +440,7 @@ func (s *testTSODispatcherSuite) TestPublishedStreamWakesEmptyRecovery() {
 	provider.conCtxMgr.ReleaseAll()
 	attempted := make(chan struct{})
 	notifyAttempted := sync.OnceFunc(func() { close(attempted) })
-	provider.createStream = func(context.Context) *tsoStream {
+	provider.createStream = func(context.Context, context.CancelFunc) *tsoStream {
 		notifyAttempted()
 		return nil
 	}
@@ -451,7 +451,7 @@ func (s *testTSODispatcherSuite) TestPublishedStreamWakesEmptyRecovery() {
 		s.T().Fatal("stream recovery did not start")
 	}
 	ctx, cancel := context.WithCancel(s.dispatcher.ctx)
-	stream := newTSOStream(ctx, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+	stream := newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
 	stream.stream.(*mockTSOStreamImpl).resGenPhysical += 10000
 	defer func() {
 		cancel()
@@ -473,10 +473,10 @@ func TestPublishedStreamDuringFailedRecovery(t *testing.T) {
 			provider := newMockTSOServiceProvider(option, nil)
 			var attempts atomic.Int32
 			var published *tsoStream
-			provider.createStream = func(context.Context) *tsoStream {
+			provider.createStream = func(context.Context, context.CancelFunc) *tsoStream {
 				if attempts.Add(1) == 1 {
 					streamCtx, streamCancel := context.WithCancel(ctx)
-					published = newTSOStream(streamCtx, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(streamCtx, resultModeGenerated))
+					published = newTSOStream(streamCtx, streamCancel, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(streamCtx, resultModeGenerated))
 					provider.conCtxMgr.Store(streamCtx, streamCancel, mockStreamURL, published)
 					if remove {
 						provider.conCtxMgr.Release(mockStreamURL)
@@ -525,7 +525,7 @@ func TestUnusablePublicationPreservesRetryWait(t *testing.T) {
 				provider := newMockTSOServiceProvider(option, nil)
 				var attempts atomic.Int32
 				retried := make(chan time.Time, 1)
-				provider.createStream = func(ctx context.Context) *tsoStream {
+				provider.createStream = func(ctx context.Context, cancel context.CancelFunc) *tsoStream {
 					if attempts.Add(1) == 1 {
 						return nil
 					}
@@ -534,14 +534,14 @@ func TestUnusablePublicationPreservesRetryWait(t *testing.T) {
 						<-ctx.Done()
 						return nil
 					}
-					return newTSOStream(ctx, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+					return newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
 				}
 				dispatcher := newTSODispatcher(t.Context(), provider)
 				var published *tsoStream
 				publicationDone := make(chan struct{})
 				publish := sync.OnceFunc(func() {
 					ctx, cancel := context.WithCancel(dispatcher.ctx)
-					published = newTSOStream(ctx, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+					published = newTSOStream(ctx, cancel, mockStreamURL, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
 					provider.conCtxMgr.Store(ctx, cancel, mockStreamURL, published)
 					cancel()
 					if remove {
@@ -965,7 +965,7 @@ func TestCanceledStreamDiscovery(t *testing.T) {
 				streamCtx = grpcutil.BuildForwardContext(streamCtx, tc.forwarded)
 			}
 			cancelStream()
-			stream := newTSOStream(streamCtx, "http://follower", tc.streamLeader, newMockTSOStreamImpl(streamCtx, resultModeGenerated))
+			stream := newTSOStream(streamCtx, cancelStream, "http://follower", tc.streamLeader, newMockTSOStreamImpl(streamCtx, resultModeGenerated))
 			defer stream.WaitForClosed()
 			conCtxMgr := cctx.NewManager[*tsoStream]()
 			re.True(conCtxMgr.Store(streamCtx, cancelStream, "http://follower", stream))
@@ -1017,10 +1017,10 @@ func TestDispatcherCleanupPreservesReplacement(t *testing.T) {
 			manager := provider.conCtxMgr
 			oldCtx, oldCancel := context.WithCancel(t.Context())
 			oldInner := newMockTSOStreamImpl(oldCtx, resultModeGenerated)
-			oldStream := newTSOStream(oldCtx, mockStreamURL, mockStreamURL, oldInner)
+			oldStream := newTSOStream(oldCtx, oldCancel, mockStreamURL, mockStreamURL, oldInner)
 			newCtx, newCancel := context.WithCancel(t.Context())
 			newInner := newMockTSOStreamImpl(newCtx, resultModeGenerated)
-			newStream := newTSOStream(newCtx, mockStreamURL, mockStreamURL, newInner)
+			newStream := newTSOStream(newCtx, newCancel, mockStreamURL, mockStreamURL, newInner)
 			var replacement *cctx.ConnectionCtx[*tsoStream]
 			replace := sync.OnceFunc(func() {
 				manager.Store(newCtx, newCancel, mockStreamURL, newStream, true)

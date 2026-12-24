@@ -447,7 +447,7 @@ func (c *tsoServiceDiscovery) getSecondaryURLs() []string {
 	return c.keyspaceGroupSD.secondaryURLs
 }
 
-func (c *tsoServiceDiscovery) afterPrimarySwitched(oldPrimary, newPrimary string) error {
+func (c *tsoServiceDiscovery) afterPrimarySwitched(oldPrimary, newPrimary string, keyspaceGroupID uint32) error {
 	// Run callbacks
 	if c.tsoLeaderUpdatedCb != nil {
 		if err := c.tsoLeaderUpdatedCb(newPrimary); err != nil {
@@ -456,7 +456,8 @@ func (c *tsoServiceDiscovery) afterPrimarySwitched(oldPrimary, newPrimary string
 	}
 	log.Info("[tso] switch primary",
 		zap.String("new-primary", newPrimary),
-		zap.String("old-primary", oldPrimary))
+		zap.String("old-primary", oldPrimary),
+		zap.Uint32("keyspace-group-id", keyspaceGroupID))
 	return nil
 }
 
@@ -669,7 +670,7 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 			zap.Uint32("keyspace-id-in-request", keyspaceID),
 			zap.String("tso-server-url", tsoServerURL),
 			zap.String("keyspace-group-service", keyspaceGroup.String()))
-		if err := c.afterPrimarySwitched(oldPrimary, primaryURL); err != nil {
+		if err := c.afterPrimarySwitched(oldPrimary, primaryURL, keyspaceGroup.Id); err != nil {
 			return err
 		}
 	}
