@@ -1033,12 +1033,15 @@ func mustRequestSuccess(re *require.Assertions, s *server.Server) http.Header {
 func TestRemovingProgress(t *testing.T) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs", `return(true)`))
+	defer func() { re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs")) }()
 	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
 		conf.Replication.MaxReplicas = 1
 	})
 	re.NoError(err)
 	defer cluster.Destroy()
+	triggerCheckStores, resumeCheckStores := controlStoreChecks(t)
+	defer resumeCheckStores()
 
 	err = cluster.RunInitialServers()
 	re.NoError(err)
@@ -1110,6 +1113,9 @@ func TestRemovingProgress(t *testing.T) {
 	sendRequest(re, leader.GetAddr()+"/pd/api/v1/store/1", http.MethodDelete, http.StatusOK)
 	sendRequest(re, leader.GetAddr()+"/pd/api/v1/store/2", http.MethodDelete, http.StatusOK)
 
+	// Establish both stores' original sizes before changing either fixture.
+	leader.GetRaftCluster().UpdateAllStoreStatus()
+	triggerCheckStores()
 	testutil.Eventually(re, func() bool {
 		_, err := leader.GetRaftCluster().GetProgressByAction("removing")
 		return err == nil
@@ -1126,6 +1132,7 @@ func TestRemovingProgress(t *testing.T) {
 	// update size
 	tests.MustPutRegion(re, cluster, 1000, 1, []byte("a"), []byte("b"), core.SetApproximateSize(20))
 	tests.MustPutRegion(re, cluster, 1001, 2, []byte("c"), []byte("d"), core.SetApproximateSize(10))
+	leader.GetRaftCluster().UpdateAllStoreStatus()
 
 	if !leader.GetRaftCluster().IsPrepared() {
 		testutil.Eventually(re, func() bool {
@@ -1142,6 +1149,8 @@ func TestRemovingProgress(t *testing.T) {
 				return false
 			}
 			// is not prepared
+			output, err := io.ReadAll(resp.Body)
+			re.NoError(err)
 			re.NoError(json.Unmarshal(output, &p))
 			re.Equal("removing", p.Action)
 			re.Equal(0.0, p.Progress)
@@ -1152,6 +1161,7 @@ func TestRemovingProgress(t *testing.T) {
 	}
 
 	testutil.Eventually(re, func() bool {
+		defer triggerCheckStores()
 		// wait for cluster prepare
 		if leader.GetRaftCluster() == nil {
 			return false
@@ -1216,8 +1226,6 @@ func TestRemovingProgress(t *testing.T) {
 		}
 		return true
 	})
-
-	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs"))
 }
 
 type forwardTestSuite struct {
@@ -1437,6 +1445,7 @@ func TestSendApiWhenRestartRaftCluster(t *testing.T) {
 func TestPreparingProgress(t *testing.T) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs", `return(true)`))
+	defer func() { re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs")) }()
 	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
 		conf.Replication.MaxReplicas = 1
@@ -1447,6 +1456,8 @@ func TestPreparingProgress(t *testing.T) {
 	})
 	re.NoError(err)
 	defer cluster.Destroy()
+	triggerCheckStores, resumeCheckStores := controlStoreChecks(t)
+	defer resumeCheckStores()
 
 	err = cluster.RunInitialServers()
 	re.NoError(err)
@@ -1511,16 +1522,6 @@ func TestPreparingProgress(t *testing.T) {
 		}
 		return leader.GetRaftCluster().GetTotalRegionCount() == core.InitClusterRegionThreshold
 	})
-
-	ch := make(chan struct{})
-	defer close(ch)
-	re.NoError(failpoint.EnableCall("github.com/tikv/pd/server/cluster/blockCheckStores", func() {
-		<-ch
-	}))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/blockCheckStores"))
-	}()
-	triggerCheckStores := func() { ch <- struct{}{} }
 
 	// to avoid forcing the store to the `serving` state with too few regions
 	for _, store := range stores[2:] {
@@ -1640,8 +1641,49 @@ func TestPreparingProgress(t *testing.T) {
 
 		return true
 	})
+}
 
-	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs"))
+// controlStoreChecks pauses complete background passes between fixture changes.
+func controlStoreChecks(t *testing.T) (step, cleanup func()) {
+	t.Helper()
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	requests := make(chan chan struct{})
+	var completed chan struct{}
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/server/cluster/blockCheckStores", func() {
+		if completed != nil {
+			close(completed)
+			completed = nil
+		}
+		select {
+		case completed = <-requests:
+		case <-ctx.Done():
+		}
+	}))
+	step = func() {
+		done := make(chan struct{})
+		testutil.Eventually(re, func() bool {
+			select {
+			case requests <- done:
+				return true
+			default:
+				return false
+			}
+		})
+		testutil.Eventually(re, func() bool {
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
+		})
+	}
+	cleanup = func() {
+		cancel()
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/blockCheckStores"))
+	}
+	return step, cleanup
 }
 
 func sendRequest(re *require.Assertions, url string, method string, statusCode int) (output []byte) {

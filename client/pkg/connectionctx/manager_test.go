@@ -156,3 +156,31 @@ func TestEvictHook(t *testing.T) {
 	re.Error(ctx4.Err())
 	re.Equal([]int{1, 3, 2}, evicted)
 }
+
+func TestReleaseIfCurrent(t *testing.T) {
+	for _, state := range []string{"current", "removed", "replaced"} {
+		t.Run(state, func(t *testing.T) {
+			re := require.New(t)
+			manager := NewManagerWithEvictHook(func([]int) { t.Error("release must not evict") })
+			defer manager.ReleaseAll()
+			ctx, cancel := context.WithCancel(t.Context())
+			re.True(manager.Store(ctx, cancel, "url", []int{1}))
+			original := manager.GetConnectionCtx("url")
+			if state != "current" {
+				manager.Release("url")
+			}
+			if state == "replaced" {
+				ctx, cancel = context.WithCancel(t.Context())
+				re.True(manager.Store(ctx, cancel, "url", original.Stream))
+			}
+			manager.ReleaseIfCurrent(original)
+			if state == "replaced" {
+				re.NoError(ctx.Err())
+				re.NotNil(manager.GetConnectionCtx("url"))
+				manager.ReleaseIfCurrent(manager.GetConnectionCtx("url"))
+			}
+			re.ErrorIs(ctx.Err(), context.Canceled)
+			re.Zero(manager.Size())
+		})
+	}
+}

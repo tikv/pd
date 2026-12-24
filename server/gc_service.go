@@ -145,7 +145,10 @@ func (s *GrpcServer) GetGCSafePoint(ctx context.Context, request *pdpb.GetGCSafe
 		return &pdpb.GetGCSafePointResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	safePoint, err := s.gcStateManager.CompatibleLoadGCSafePoint(constant.NullKeyspaceID)
+	safePoint, err := s.gcStateManager.CompatibleLoadGCSafePoint(ctx, constant.NullKeyspaceID)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, status.FromContextError(ctxErr).Err()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -260,8 +263,10 @@ func (s *GrpcServer) GetGCSafePointV2(ctx context.Context, request *pdpb.GetGCSa
 		return &pdpb.GetGCSafePointV2Response{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	safePoint, err := s.gcStateManager.CompatibleLoadGCSafePoint(request.GetKeyspaceId())
-
+	safePoint, err := s.gcStateManager.CompatibleLoadGCSafePoint(ctx, request.GetKeyspaceId())
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, status.FromContextError(ctxErr).Err()
+	}
 	if err != nil {
 		return &pdpb.GetGCSafePointV2Response{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
@@ -446,6 +451,9 @@ func (s *GrpcServer) GetAllGCSafePointV2(ctx context.Context, request *pdpb.GetA
 	}
 
 	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx, true)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, status.FromContextError(ctxErr).Err()
+	}
 	if err != nil {
 		if errors.Is(err, errs.ErrNotLeader) {
 			return nil, errs.ErrNotLeader
@@ -457,6 +465,9 @@ func (s *GrpcServer) GetAllGCSafePointV2(ctx context.Context, request *pdpb.GetA
 
 	gcSafePoints := make([]*pdpb.GCSafePointV2, 0, len(gcStates))
 	for _, gcState := range gcStates {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.FromContextError(ctxErr).Err()
+		}
 		if gcState.KeyspaceID == constant.NullKeyspaceID {
 			// The original GetAllGCSafePointV2 API doesn't return the null keyspace. To keep the behavior, we
 			// still exclude it.
@@ -946,6 +957,9 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 	}
 
 	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx, request.GetExcludeGcBarriers())
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, status.FromContextError(ctxErr).Err()
+	}
 	if err != nil {
 		if errors.Is(err, errs.ErrNotLeader) {
 			return nil, errs.ErrNotLeader
@@ -958,11 +972,17 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 	gcStatesPb := make([]*pdpb.GCState, 0, len(gcStates))
 	for _, gcState := range gcStates {
 		gcStatesPb = append(gcStatesPb, gcStateToProto(gcState, now))
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.FromContextError(ctxErr).Err()
+		}
 	}
 
 	var gcBarriersPb []*pdpb.GlobalGCBarrierInfo
 	if !request.GetExcludeGlobalGcBarriers() {
-		globalBarriers, err := s.gcStateManager.LoadAllGlobalGCBarriers()
+		globalBarriers, err := s.gcStateManager.LoadAllGlobalGCBarriers(ctx)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.FromContextError(ctxErr).Err()
+		}
 		if err != nil {
 			return &pdpb.GetAllKeyspacesGCStatesResponse{
 				Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
@@ -970,6 +990,9 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 		}
 		gcBarriersPb = make([]*pdpb.GlobalGCBarrierInfo, 0, len(globalBarriers))
 		for _, barrier := range globalBarriers {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, status.FromContextError(ctxErr).Err()
+			}
 			gcBarriersPb = append(gcBarriersPb, globalGCBarrierToProto(barrier, now))
 		}
 	}

@@ -32,6 +32,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+      - name: Run native JSON unit tests
+        run: python3 -m unittest discover -s scripts -p test_ci_shard_native_json.py
       - name: Find previous successful duration history
         id: history
         uses: actions/github-script@v8

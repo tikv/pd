@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
@@ -341,5 +342,82 @@ func TestMaxPerSecCostTracker(t *testing.T) {
 			re.Equal(tracker.rruSum, expectedSum[period])
 			re.Equal(tracker.rruSum, expectedSum[period])
 		}
+	}
+}
+
+func TestMetricsResetAll(t *testing.T) {
+	const groupName = "reset-group"
+	for _, kind := range []string{"consumption", "keyspace-id-reused", "gauge-only", "tracker-only", "service-limit-only"} {
+		t.Run(kind, func(t *testing.T) {
+			re := require.New(t)
+			keyspaceName := "reset-" + kind
+			oldKeyspaceName := keyspaceName + "-old"
+			m := newMetrics()
+			t.Cleanup(m.resetAll)
+			if kind == "keyspace-id-reused" {
+				// A gauge can retain the previous name while consumption uses the new name.
+				m.getGaugeMetrics(505, oldKeyspaceName, groupName).availableRUCounter.Set(1)
+				t.Cleanup(func() { deleteGroupLabelValues(oldKeyspaceName, groupName) })
+			}
+			switch kind {
+			case "consumption", "keyspace-id-reused":
+				for _, ruType := range []string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel} {
+					m.recordConsumption(&consumptionItem{
+						keyspaceID: 505, keyspaceName: keyspaceName, resourceGroupName: groupName,
+						isBackground: ruType == backgroundTypeLabel,
+						isTiFlash:    ruType == tiflashTypeLabel,
+						Consumption:  &rmpb.Consumption{RRU: 10, WRU: 5, ReadCrossAzTrafficBytes: 12},
+					}, &ControllerConfig{}, time.Now())
+				}
+				m.getGaugeMetrics(505, keyspaceName, groupName).availableRUCounter.Set(1)
+				m.setServiceLimitMetric(keyspaceName, 100)
+			case "gauge-only":
+				m.getGaugeMetrics(505, keyspaceName, groupName).availableRUCounter.Set(1)
+			case "tracker-only":
+				m.getMaxPerSecTracker(505, keyspaceName, groupName).rruMaxMetrics.Set(1)
+			case "service-limit-only":
+				m.setServiceLimitMetric(keyspaceName, 100)
+			}
+
+			other := newMetrics()
+			t.Cleanup(other.resetAll)
+			otherCounter := other.getCounterMetrics(506, "keep-keyspace", groupName, defaultTypeLabel).RRUMetrics
+			otherCounter.Add(2)
+			otherGauge := other.getGaugeMetrics(506, "keep-keyspace", groupName).priorityResourceGroupConfigGauge
+			otherGauge.Set(3)
+			registry := prometheus.NewRegistry()
+			registry.MustRegister(readRequestUnitCost, writeRequestUnitCost, activeRequestUnitCost, requestUnitV2Cost,
+				tikvRequestUnitV2Cost, tidbRequestUnitV2Cost, tiflashRequestUnitV2Cost, sqlLayerRequestUnitCost,
+				readByteCost, writeByteCost, crossAZTrafficCost, kvCPUCost, sqlCPUCost, requestCount,
+				availableRUCounter, resourceGroupConfigGauge, sampledRequestUnitPerSec, overrideSettings,
+				readRequestUnitMaxPerSecCost, writeRequestUnitMaxPerSecCost, serviceLimit)
+			hasSeries := func() bool {
+				families, err := registry.Gather()
+				re.NoError(err)
+				for _, family := range families {
+					for _, metric := range family.GetMetric() {
+						for _, label := range metric.GetLabel() {
+							if label.GetName() == keyspaceNameLabel && (label.GetValue() == keyspaceName || label.GetValue() == oldKeyspaceName) {
+								return true
+							}
+						}
+					}
+				}
+				return false
+			}
+			re.True(hasSeries())
+
+			m.resetAll()
+
+			re.Empty(m.consumptionRecordMap)
+			re.Empty(m.counterMetricsMap)
+			re.Empty(m.gaugeMetricsMap)
+			re.Empty(m.maxPerSecTrackerMap)
+			re.Empty(m.serviceLimitNameSet)
+			re.False(hasSeries())
+			re.Equal(2.0, testutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, "keep-keyspace")))
+			re.Equal(3.0, testutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(groupName, priorityLabel, "keep-keyspace")))
+			re.Zero(testutil.ToFloat64(m.getCounterMetrics(505, keyspaceName, groupName, defaultTypeLabel).RRUMetrics))
+		})
 	}
 }

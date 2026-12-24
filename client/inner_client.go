@@ -80,6 +80,8 @@ func (c *innerClient) init(updateKeyspaceIDCb sd.UpdateKeyspaceIDFunc) error {
 	}
 	c.msDiscovery = sd.NewRouterServiceDiscovery(c.ctx, c, c.serviceDiscovery,
 		c.tlsCfg, c.option)
+	c.serviceDiscovery.AddMembersChangedCallback(c.onRouterMembersChanged)
+	c.msDiscovery.AddMembersChangedCallback(c.onRouterMembersChanged)
 
 	// Check if the router client has been enabled.
 	if c.option.GetEnableRouterClient() {
@@ -113,53 +115,101 @@ func (c *innerClient) routerClientInitializer() {
 
 func (c *innerClient) enableRouterClient() {
 	// Check if the router client has been enabled.
-	c.RLock()
-	if c.routerClient != nil {
-		c.RUnlock()
+	if c.routerClient.Load() != nil {
 		return
 	}
-	c.RUnlock()
 	// Create a new router client first before acquiring the lock.
-	routerClient := router.NewClient(c.ctx, c.serviceDiscovery, c.msDiscovery, c.option)
+	routerClient := router.NewClientWithoutCallbacks(c.ctx, c.serviceDiscovery, c.msDiscovery, c.option)
 	c.Lock()
 	// Double check if the router client has been enabled.
-	if c.routerClient != nil {
+	if c.routerClient.Load() != nil {
 		// Release the lock and close the router client.
 		c.Unlock()
 		routerClient.Close()
 		return
 	}
-	c.routerClient = routerClient
+	c.routerClient.Store(routerClient)
 	c.Unlock()
+	// Trigger a refresh after publishing routerClient in case a leader switch
+	// or member change raced with NewClientWithoutCallbacks before callbacks saw it.
+	routerClient.ScheduleUpdateConnection()
 }
 
 func (c *innerClient) disableRouterClient() {
 	c.Lock()
-	if c.routerClient == nil {
-		c.Unlock()
+	routerClient := c.routerClient.Swap(nil)
+	c.Unlock()
+	if routerClient == nil {
 		return
 	}
-	routerClient := c.routerClient
-	c.routerClient = nil
-	c.Unlock()
 	// Close the router client after the lock is released.
 	routerClient.Close()
 }
 
 func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
-	c.Lock()
-	defer c.Unlock()
+	c.serviceModeMu.Lock()
+	defer c.serviceModeMu.Unlock()
 	if newMode == c.serviceMode {
 		return
 	}
-	c.resetTSOClientLocked(newMode)
+	if newMode != pdpb.ServiceMode_PD_SVC_MODE && newMode != pdpb.ServiceMode_API_SVC_MODE {
+		log.Warn("[pd] intend to switch to unknown service mode, just return")
+		return
+	}
+	c.resetTSOClient(newMode)
+	if c.ctx.Err() != nil {
+		return
+	}
+	// Stop old callbacks before changing the RM route. RM discovery follows the
+	// advertised mode even when the TSO provider could not be replaced.
+	if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
+		rmDiscovery.Close()
+	}
+	c.Lock()
 	c.resetResourceManagerDiscoveryLocked(newMode)
 	c.serviceMode = newMode
+	c.Unlock()
 	log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 }
 
-// Reset a new TSO client.
-func (c *innerClient) resetTSOClientLocked(mode pdpb.ServiceMode) {
+// resetTSOClient requires serviceModeMu. Discovery, setup and teardown run
+// outside the foreground lock; only publication holds the write lock.
+func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode) {
+	if c.ctx.Err() != nil {
+		return
+	}
+	newTSOCli, newTSOSvcDiscovery, err := c.prepareTSOClient(mode)
+	if err != nil {
+		return
+	}
+	c.Lock()
+	if c.ctx.Err() != nil {
+		c.Unlock()
+		newTSOCli.Close()
+		if newTSOSvcDiscovery != nil {
+			newTSOSvcDiscovery.Close()
+		}
+		return
+	}
+	oldTSOClient, oldTSOSvcDiscovery := c.tsoClient, c.tsoSvcDiscovery
+	c.tsoClient, c.tsoSvcDiscovery = newTSOCli, newTSOSvcDiscovery
+	c.Unlock()
+	if newTSOSvcDiscovery == nil {
+		log.Info("[pd] tso provider changed to pd")
+	} else {
+		log.Info("[pd] tso provider changed to tso server")
+	}
+	// Stop connection updates before closing the old discovery's connections.
+	oldTSOClient.Close()
+	if oldTSOSvcDiscovery != nil {
+		oldTSOSvcDiscovery.Close()
+	}
+}
+
+func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceDiscovery, error) {
+	if mode != pdpb.ServiceMode_PD_SVC_MODE && mode != pdpb.ServiceMode_API_SVC_MODE {
+		return nil, nil, errs.ErrClientGetTSO.FastGenByArgs("unknown service mode")
+	}
 	// `UseTSOServerProxy` is intended to force using PD as the TSO provider,
 	// but should not block other components (e.g. RM) from switching service mode.
 	if c.option.UseTSOServerProxy {
@@ -174,7 +224,6 @@ func (c *innerClient) resetTSOClientLocked(mode pdpb.ServiceMode) {
 	case pdpb.ServiceMode_PD_SVC_MODE:
 		newTSOCli = tso.NewClient(c.ctx, c.option,
 			c.serviceDiscovery, &tso.PDStreamBuilderFactory{})
-		log.Info("[pd] tso provider changed to pd")
 	case pdpb.ServiceMode_API_SVC_MODE:
 		newTSOSvcDiscovery = sd.NewTSOServiceDiscovery(
 			c.ctx, c, c.serviceDiscovery,
@@ -187,45 +236,24 @@ func (c *innerClient) resetTSOClientLocked(mode pdpb.ServiceMode) {
 			log.Error("[pd] failed to initialize tso service discovery",
 				zap.Strings("svr-urls", c.svrUrls),
 				zap.Error(err))
-			return
+			newTSOCli.Close()
+			newTSOSvcDiscovery.Close()
+			return nil, nil, err
 		}
-		log.Info("[pd] tso provider changed to tso server")
-	case pdpb.ServiceMode_UNKNOWN_SVC_MODE:
-		log.Warn("[pd] intend to switch to unknown service mode, just return")
-		return
 	}
 	newTSOCli.Setup()
-	// Replace the old TSO client.
-	oldTSOClient := c.tsoClient
-	c.tsoClient = newTSOCli
-	oldTSOClient.Close()
-	// Replace the old TSO service discovery if needed.
-	oldTSOSvcDiscovery := c.tsoSvcDiscovery
-	// If newTSOSvcDiscovery is nil, that's expected, as it means we are switching to non-microservice env and
-	// no tso microservice discovery is needed.
-	c.tsoSvcDiscovery = newTSOSvcDiscovery
-	// Close the old TSO service discovery safely after both the old client and service discovery are replaced.
-	if oldTSOSvcDiscovery != nil {
-		// We are switching from microservice env to non-microservice env, so delete the old tso microservice discovery.
-		oldTSOSvcDiscovery.Close()
-	}
+	return newTSOCli, newTSOSvcDiscovery, nil
 }
 
 func (c *innerClient) resetResourceManagerDiscoveryLocked(mode pdpb.ServiceMode) {
 	switch mode {
 	case pdpb.ServiceMode_PD_SVC_MODE:
-		if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
-			rmDiscovery.Close()
-		}
 		c.resourceManagerDiscovery.Store(nil)
 	case pdpb.ServiceMode_API_SVC_MODE:
 		rmDiscovery := sd.NewResourceManagerDiscovery(
 			c.ctx, c.serviceDiscovery.GetClusterID(), c, c.tlsCfg, c.option, c.scheduleUpdateTokenConnection)
 		c.resourceManagerDiscovery.Store(rmDiscovery)
 		rmDiscovery.Init()
-	case pdpb.ServiceMode_UNKNOWN_SVC_MODE:
-		log.Warn("[pd] intend to switch to unknown service mode, just return")
-		return
 	}
 }
 
@@ -248,16 +276,19 @@ func (c *innerClient) scheduleUpdateTokenConnection(string) error {
 	return nil
 }
 
-// onPDLeaderChanged is the PD service-discovery leader callback. It decides
-// whether a token-connection update is needed after a PD leader switch:
+// onPDLeaderChanged is the PD service-discovery leader callback. It notifies
+// the active router client first (before any resource-manager early return) and
+// decides whether a token-connection update is needed after a PD leader switch:
 // while the client serves token streams from the PD-provided resource
 // manager the target has moved, so the in-flight stream is canceled and a
 // reconnect is scheduled. When a standalone resource-manager connection is
-// in use the token target is unchanged, so neither is done. It reads the
-// lock-free RM discovery pointer so it is safe to run while the caller
-// holds the service-mode write lock (setServiceMode -> TSO Setup ->
-// CheckMemberChanged -> switchLeader).
+// in use the token target is unchanged, so neither is done. The atomic pointers
+// also let synchronous discovery callbacks read the published router client and
+// RM route without taking the keeper lock.
 func (c *innerClient) onPDLeaderChanged(string) error {
+	if rc := c.getRouterClient(); rc != nil {
+		rc.ScheduleUpdateConnection()
+	}
 	rmDiscovery := c.resourceManagerDiscovery.Load()
 	if rmDiscovery != nil && rmDiscovery.GetConn() != nil {
 		return nil
@@ -268,6 +299,16 @@ func (c *innerClient) onPDLeaderChanged(string) error {
 	default:
 	}
 	return nil
+}
+
+func (c *innerClient) onRouterMembersChanged() {
+	if rc := c.getRouterClient(); rc != nil {
+		rc.ScheduleUpdateConnection()
+	}
+}
+
+func (c *innerClient) getRouterClient() *router.Cli {
+	return c.routerClient.Load()
 }
 
 func (c *innerClient) cancelTokenConnection() {
@@ -467,7 +508,7 @@ func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func(
 	if err := c.ctx.Err(); err != nil {
 		return 0, 0, false, errors.WithStack(err)
 	}
-	// Mode switching holds the write lock during discovery and setup. Do not wait for it here.
+	// Do not wait for a provider publication or shutdown here.
 	if !c.TryRLock() {
 		return 0, 0, true, nil
 	}

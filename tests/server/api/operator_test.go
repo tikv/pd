@@ -548,6 +548,24 @@ func (suite *operatorTestSuite) checkTransferRegionWithPlacementRule(cluster *te
 			ruleURL := fmt.Sprintf("%s/config/placement-rule", urlPrefix)
 			err = testutil.CheckPostJSON(tests.TestDialClient, ruleURL, data, testutil.StatusOK(re))
 			re.NoError(err)
+			if sche := cluster.GetSchedulingPrimaryServer(); sche != nil {
+				// The operator runs on scheduling, whose rule watcher updates independently
+				// of the placement-rules enable flag and the PD API response.
+				testutil.Eventually(re, func() bool {
+					actual := sche.GetCluster().GetRuleManager().GetGroupBundle(bundles.ID)
+					if len(actual.Rules) != len(bundles.Rules) {
+						return false
+					}
+					for i, expected := range bundles.Rules {
+						rule := actual.Rules[i].Clone()
+						rule.Version, rule.CreateTimestamp = 0, 0
+						if rule.String() != expected.String() {
+							return false
+						}
+					}
+					return actual.Index == bundles.Index && actual.Override == bundles.Override
+				})
+			}
 		}
 		if testCase.expectedError == nil {
 			err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), testCase.input, testutil.StatusOK(re))

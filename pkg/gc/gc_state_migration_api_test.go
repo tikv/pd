@@ -158,12 +158,14 @@ func TestGCMigrationFailedScanPreservesCache(t *testing.T) {
 	re.True(ok)
 
 	// The scan reaches the failing keyspace before it visits the cached one.
-	states, err := m.GetAllKeyspacesGCStates(t.Context(), true)
-	re.ErrorContains(err, "invalid transaction safe point")
-	re.NotContains(states, healthy)
-	after, ok := m.gcStateCache.load(healthy)
-	re.True(ok)
-	re.Equal(before, after)
+	for _, exclude := range []bool{false, true} {
+		states, err := m.GetAllKeyspacesGCStates(t.Context(), exclude)
+		re.ErrorContains(err, "invalid transaction safe point")
+		re.Nil(states)
+		after, ok := m.gcStateCache.load(healthy)
+		re.True(ok)
+		re.Equal(before, after)
+	}
 }
 
 func TestGCMigrationRejectsInvalidBarrierID(t *testing.T) {
