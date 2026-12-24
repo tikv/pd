@@ -17,7 +17,6 @@ package pd
 import (
 	"context"
 	"crypto/tls"
-	goerrors "errors"
 	"sync"
 	"time"
 
@@ -149,38 +148,68 @@ func (c *innerClient) disableRouterClient() {
 func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 	c.serviceModeMu.Lock()
 	defer c.serviceModeMu.Unlock()
-	if newMode == c.serviceMode {
+	useTSOServer := newMode == pdpb.ServiceMode_API_SVC_MODE && !c.option.UseTSOServerProxy
+	providerMatches := c.tsoClient != nil && (c.tsoSvcDiscovery != nil) == useTSOServer
+	if newMode == c.serviceMode && providerMatches {
 		return
 	}
 	if newMode != pdpb.ServiceMode_PD_SVC_MODE && newMode != pdpb.ServiceMode_API_SVC_MODE {
 		log.Warn("[pd] intend to switch to unknown service mode, just return")
 		return
 	}
-	c.resetTSOClient(newMode)
+	if !providerMatches {
+		maxRetryTimes := c.option.MaxRetryTimes
+		if c.serviceMode != pdpb.ServiceMode_UNKNOWN_SVC_MODE {
+			// The mode polling loop owns runtime retries. Return after one attempt
+			// so it can observe a newer mode before trying the same provider again.
+			maxRetryTimes = 1
+		}
+		c.resetTSOClient(newMode, maxRetryTimes)
+	}
 	if c.ctx.Err() != nil {
 		return
 	}
-	// Stop old callbacks before changing the RM route. RM discovery follows the
-	// advertised mode even when the TSO provider could not be replaced.
-	if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
-		rmDiscovery.Close()
+	if newMode != c.serviceMode {
+		// Stop old callbacks before changing the RM route. RM discovery follows
+		// the advertised mode independently of TSO initialization.
+		if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
+			rmDiscovery.Close()
+		}
+		c.Lock()
+		c.resetResourceManagerDiscoveryLocked(newMode)
+		c.serviceMode = newMode
+		c.Unlock()
+		log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 	}
-	c.Lock()
-	c.resetResourceManagerDiscoveryLocked(newMode)
-	c.serviceMode = newMode
-	c.Unlock()
-	log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 }
 
 // resetTSOClient requires serviceModeMu. Discovery, setup and teardown run
 // outside the foreground lock; only publication holds the write lock.
-func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode) {
+func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) {
 	if c.ctx.Err() != nil {
 		return
 	}
-	newTSOCli, newTSOSvcDiscovery, err := c.prepareTSOClient(mode)
+	newTSOCli, newTSOSvcDiscovery, err := c.prepareTSOClient(mode, maxRetryTimes)
 	if err != nil {
 		return
+	}
+	if c.tsoClient != nil && newTSOSvcDiscovery != nil {
+		// Membership can be learned from a secondary while its primary is
+		// unreachable. Keep the active provider until the replacement serves TSO.
+		ctx, cancel := context.WithTimeout(c.ctx, c.option.Timeout)
+		req, _, dispatchErr := dispatchTSOAttempt(ctx, newTSOCli, nil)
+		if dispatchErr != nil {
+			req.TryDone(dispatchErr)
+		}
+		_, _, err := req.Wait()
+		cancel()
+		if err != nil {
+			// Stop discovery retries before waiting for the candidate dispatcher.
+			newTSOSvcDiscovery.Cancel()
+			newTSOCli.Close()
+			newTSOSvcDiscovery.Close()
+			return
+		}
 	}
 	c.Lock()
 	if c.ctx.Err() != nil {
@@ -200,13 +229,13 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode) {
 		log.Info("[pd] tso provider changed to tso server")
 	}
 	// Stop connection updates before closing the old discovery's connections.
-	oldTSOClient.Close()
+	oldTSOClient.Retire()
 	if oldTSOSvcDiscovery != nil {
 		oldTSOSvcDiscovery.Close()
 	}
 }
 
-func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceDiscovery, error) {
+func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) (*tso.Cli, sd.TSOServiceDiscovery, error) {
 	if mode != pdpb.ServiceMode_PD_SVC_MODE && mode != pdpb.ServiceMode_API_SVC_MODE {
 		return nil, nil, errs.ErrClientGetTSO.FastGenByArgs("unknown service mode")
 	}
@@ -218,16 +247,16 @@ func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.Serv
 	// Re-create a new TSO client.
 	var (
 		newTSOCli          *tso.Cli
-		newTSOSvcDiscovery sd.ServiceDiscovery
+		newTSOSvcDiscovery sd.TSOServiceDiscovery
 	)
 	switch mode {
 	case pdpb.ServiceMode_PD_SVC_MODE:
 		newTSOCli = tso.NewClient(c.ctx, c.option,
 			c.serviceDiscovery, &tso.PDStreamBuilderFactory{})
 	case pdpb.ServiceMode_API_SVC_MODE:
-		newTSOSvcDiscovery = sd.NewTSOServiceDiscovery(
+		newTSOSvcDiscovery = sd.NewTSOServiceDiscoveryWithInitRetry(
 			c.ctx, c, c.serviceDiscovery,
-			c.keyspaceID, c.keyspaceMeta, c.tlsCfg, c.option)
+			c.keyspaceID, c.keyspaceMeta, c.tlsCfg, c.option, maxRetryTimes)
 		// At this point, the keyspace group isn't known yet. Starts from the default keyspace group,
 		// and will be updated later.
 		newTSOCli = tso.NewClient(c.ctx, c.option,
@@ -241,7 +270,11 @@ func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.Serv
 			return nil, nil, err
 		}
 	}
-	newTSOCli.Setup()
+	if newTSOSvcDiscovery != nil {
+		newTSOCli.SetupWithInitializedDiscovery()
+	} else {
+		newTSOCli.Setup()
+	}
 	return newTSOCli, newTSOSvcDiscovery, nil
 }
 
@@ -528,9 +561,9 @@ func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func(
 	if err == nil {
 		return physical, logical, false, nil
 	}
-	// The attempt can be canceled by replacing this TSO client, before or after
-	// enqueueing. A cancellation from a still-active client is a terminal error.
-	replaced := cli.IsClosed() && (goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled)
+	// Retirement carries its own retryable cause. A cancellation completed
+	// before retirement must remain terminal.
+	replaced := cli.IsClosed() && errs.ErrClientTSOStreamClosed.Equal(err)
 	if closeErr := c.ctx.Err(); closeErr != nil {
 		return 0, 0, false, errors.WithStack(closeErr)
 	}

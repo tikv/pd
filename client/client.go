@@ -160,6 +160,10 @@ type Client interface {
 var _ Client = (*client)(nil)
 
 // serviceModeKeeper is for service mode switching.
+// serviceMode tracks the mode advertised by PD and followed by RM discovery.
+// The installed TSO provider may lag this mode while a switch is retried.
+// A non-nil tsoClient with nil tsoSvcDiscovery uses PD; standalone TSO has
+// its own non-nil tsoSvcDiscovery.
 // serviceModeMu serializes provider replacement and shutdown without blocking
 // foreground readers. The RWMutex protects published providers and mode.
 // routerClient and resourceManagerDiscovery are also read lock-free from
@@ -448,7 +452,7 @@ func (c *client) Close() {
 func (c *client) ResetTSOClient() {
 	c.inner.serviceModeMu.Lock()
 	defer c.inner.serviceModeMu.Unlock()
-	c.inner.resetTSOClient(c.inner.serviceMode)
+	c.inner.resetTSOClient(c.inner.serviceMode, c.inner.option.MaxRetryTimes)
 }
 
 // GetClusterID returns the ClusterID.

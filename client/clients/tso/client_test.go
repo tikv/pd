@@ -16,6 +16,7 @@ package tso
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -163,7 +164,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				var cli *Cli
 				factory := publicationStreamBuilderFactory(func(cc *grpc.ClientConn) tsoStreamBuilder {
 					url := endpoints[cc]
-					return publicationStreamBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
+					return publicationStreamBuilder(func(ctx context.Context, cancel context.CancelFunc, _ time.Duration) (*tsoStream, error) {
 						if failDirect.Load() && (url == "old" || withoutStream && path != "mixed-generation-failure" && url == "new") {
 							directAttempts++
 							if backupSelection && transition != "during-backup-lookup" && directAttempts == constants.MaxRetryTimes {
@@ -188,7 +189,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 							<-releaseBuild
 							return nil, status.Error(codes.Unavailable, "transient new leader failure")
 						}
-						stream := newTSOStream(ctx, url, url, newMockTSOStreamImpl(ctx, resultModeGenerated))
+						stream := newTSOStream(ctx, cancel, url, url, newMockTSOStreamImpl(ctx, resultModeGenerated))
 						built := builtStream{ctx: ctx, stream: stream}
 						streamsMu.Lock()
 						streams = append(streams, built)
@@ -225,7 +226,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				}
 				if transition == "new-leader-with-old-stream" {
 					staleCtx, staleCancel := context.WithCancel(ctx)
-					stale := newTSOStream(staleCtx, "previous", "previous", newMockTSOStreamImpl(staleCtx, resultModeGenerated))
+					stale := newTSOStream(staleCtx, staleCancel, "previous", "previous", newMockTSOStreamImpl(staleCtx, resultModeGenerated))
 					re.True(cli.conCtxMgr.Store(staleCtx, staleCancel, "previous", stale))
 					streams = append(streams, builtStream{ctx: staleCtx, stream: stale})
 				}
@@ -236,7 +237,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 				if path == "recovery" {
 					forwardCtx, cancelForward := context.WithCancel(ctx)
 					forwardCancel = cancelForward
-					forwardStream = newTSOStream(forwardCtx, "backup", "backup", newMockTSOStreamImpl(forwardCtx, resultModeManual))
+					forwardStream = newTSOStream(forwardCtx, forwardCancel, "backup", "backup", newMockTSOStreamImpl(forwardCtx, resultModeManual))
 					streams = append(streams, builtStream{ctx: forwardCtx, stream: forwardStream})
 					re.True(cli.conCtxMgr.CleanAllAndStore(forwardCtx, forwardCancel, "backup", forwardStream))
 					re.NoError(forwardStream.processRequests(0, 0, 0, 1, time.Now(), func(_ tsoRequestResult, _ uint32, err error) {
@@ -282,7 +283,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 						oldURL = "backup"
 						oldCtx = grpcutil.BuildForwardContext(oldCtx, "old")
 					}
-					concurrentOld := newTSOStream(oldCtx, oldURL, oldURL, newMockTSOStreamImpl(oldCtx, resultModeGenerated))
+					concurrentOld := newTSOStream(oldCtx, oldCancel, oldURL, oldURL, newMockTSOStreamImpl(oldCtx, resultModeGenerated))
 					concurrentOldCtx = oldCtx
 					re.True(cli.updateStreamsForLeader(leaderSwitched, func() {
 						re.True(cli.conCtxMgr.CleanAllAndStore(oldCtx, oldCancel, oldURL, concurrentOld))
@@ -326,7 +327,7 @@ func TestTSOStreamPublicationAfterLeaderChange(t *testing.T) {
 						for _, url := range []string{"proxy-1", "proxy-2"} {
 							routeCtx, routeCancel := context.WithCancel(ctx)
 							routeCtx = grpcutil.BuildForwardContext(routeCtx, cli.getLeaderURL())
-							route := newTSOStream(routeCtx, url, url, newMockTSOStreamImpl(routeCtx, resultModeGenerated))
+							route := newTSOStream(routeCtx, routeCancel, url, url, newMockTSOStreamImpl(routeCtx, resultModeGenerated))
 							route.leaderGeneration = generation
 							// Cancel whichever route is checked first, leaving another
 							// usable route regardless of map iteration or random selection.
@@ -455,7 +456,7 @@ func TestCheckLeaderCancellation(t *testing.T) {
 			const backupURL = "http://backup"
 			forwardCtx, forwardCancel := context.WithCancel(ctx)
 			transport := newMockTSOStreamImpl(forwardCtx, resultModeManual)
-			stream := newTSOStream(forwardCtx, backupURL, backupURL, transport)
+			stream := newTSOStream(forwardCtx, forwardCancel, backupURL, backupURL, transport)
 			var replacement *tsoStream
 			t.Cleanup(func() {
 				cancel()
@@ -486,7 +487,7 @@ func TestCheckLeaderCancellation(t *testing.T) {
 				}
 				if transition == "replacement-forward" {
 					replacementCtx, replacementCancel := context.WithCancel(ctx)
-					replacement = newTSOStream(replacementCtx, backupURL, backupURL, newMockTSOStreamImpl(replacementCtx, resultModeManual))
+					replacement = newTSOStream(replacementCtx, replacementCancel, backupURL, backupURL, newMockTSOStreamImpl(replacementCtx, resultModeManual))
 					re.True(cli.conCtxMgr.Store(replacementCtx, replacementCancel, backupURL, replacement, true))
 				}
 			}
@@ -537,7 +538,7 @@ func TestTSODispatcherDeadlineAfterLeaderChange(t *testing.T) {
 		var candidate *tsoStream
 		builds := 0
 		factory := publicationStreamBuilderFactory(func(*grpc.ClientConn) tsoStreamBuilder {
-			return publicationStreamBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
+			return publicationStreamBuilder(func(ctx context.Context, cancel context.CancelFunc, _ time.Duration) (*tsoStream, error) {
 				builds++
 				if builds != constants.MaxRetryTimes {
 					return nil, status.Error(codes.Unavailable, "direct connection unavailable")
@@ -546,7 +547,7 @@ func TestTSODispatcherDeadlineAfterLeaderChange(t *testing.T) {
 				if err := cli.updateTSOLeaderURL("new"); err != nil {
 					return nil, err
 				}
-				candidate = newTSOStream(ctx, "old", "old", newMockTSOStreamImpl(ctx, resultModeManual))
+				candidate = newTSOStream(ctx, cancel, "old", "old", newMockTSOStreamImpl(ctx, resultModeManual))
 				return candidate, nil
 			})
 		})
@@ -577,14 +578,98 @@ func TestTSODispatcherDeadlineAfterLeaderChange(t *testing.T) {
 	})
 }
 
+func TestTSOFollowerProxyProviderPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		factory tsoStreamBuilderFactory
+		pd      bool
+	}{
+		{"PD", &PDStreamBuilderFactory{}, true},
+		{"standalone", &MSStreamBuilderFactory{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			option := opt.NewOption()
+			option.SetTSOClientRPCConcurrency(2)
+			cli := NewClient(t.Context(), option, sd.NewMockServiceDiscovery(nil, nil), tc.factory)
+			t.Cleanup(cli.Close)
+			dispatcher := newTSODispatcher(t.Context(), cli)
+			t.Cleanup(dispatcher.close)
+			now := time.Now()
+			for _, enabled := range []bool{true, false} {
+				option.SetEnableTSOFollowerProxy(enabled)
+				now = now.Add(dispatcherCheckRPCConcurrencyInterval)
+				require.NoError(t, dispatcher.checkTSORPCConcurrency(t.Context(), 0, now))
+				concurrency := 2
+				if tc.pd && enabled {
+					concurrency = 1
+				}
+				require.Equal(t, concurrency, dispatcher.rpcConcurrency)
+				require.Equal(t, enabled, option.GetEnableTSOFollowerProxy(), "provider policy must preserve the shared option")
+			}
+		})
+	}
+}
+
 func TestUpdateConnectionCtxsEmptyProxy(t *testing.T) {
 	re := require.New(t)
 	option := opt.NewOption()
 	option.SetEnableTSOFollowerProxy(true)
 	discovery := sd.NewMockServiceDiscovery(nil, nil)
-	cli := NewClient(t.Context(), option, discovery, nil)
+	cli := NewClient(t.Context(), option, discovery, &PDStreamBuilderFactory{})
 	cli.dispatcher.Store(&tsoDispatcher{})
-	defer cli.cancel()
+	defer cli.cancel(nil)
 	re.NoError(cli.updateTSOLeaderURL("old"))
 	re.False(cli.updateConnectionCtxs(t.Context()), "an empty proxy refresh must wait for publication or the retry interval")
+}
+
+type failingTSODialDiscovery struct {
+	sd.ServiceDiscovery
+	err      error
+	attempts int
+}
+
+func (d *failingTSODialDiscovery) GetOrCreateGRPCConn(string) (*grpc.ClientConn, error) {
+	d.attempts++
+	return nil, d.err
+}
+
+func TestTryConnectToTSODialFailure(t *testing.T) {
+	dialErr := errors.New("leader dial failed")
+	for _, tc := range []struct {
+		name         string
+		cancelRetry  bool
+		wantErr      error
+		wantAttempts int
+	}{
+		{name: "exhausted without fallback", wantErr: dialErr, wantAttempts: constants.MaxRetryTimes},
+		{name: "canceled between attempts", cancelRetry: true, wantErr: context.Canceled, wantAttempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				discovery := &failingTSODialDiscovery{
+					ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+					err:              dialErr,
+				}
+				option := opt.NewOption()
+				option.EnableForwarding = true
+				client := NewClient(ctx, option, discovery, nil)
+				defer client.cancel(nil)
+				client.leaderURL.Store(mockStreamURL)
+
+				result := make(chan error, 1)
+				go func() {
+					result <- client.tryConnectToTSO(ctx)
+				}()
+				if tc.cancelRetry {
+					// Wait for the first failed attempt to reach the retry wait.
+					synctest.Wait()
+					cancel()
+				}
+				require.ErrorIs(t, <-result, tc.wantErr)
+				require.Equal(t, tc.wantAttempts, discovery.attempts)
+			})
+		})
+	}
 }

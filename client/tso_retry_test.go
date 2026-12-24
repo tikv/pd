@@ -17,7 +17,6 @@ package pd
 import (
 	"context"
 	"net"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -95,6 +94,57 @@ func requireTSORetrySample(t *testing.T, before *dto.Histogram, retries int) {
 	after := readTSORetryHistogram(t)
 	require.Equal(t, uint64(1), after.GetSampleCount()-before.GetSampleCount())
 	require.Equal(t, float64(retries), after.GetSampleSum()-before.GetSampleSum())
+}
+
+func TestAsyncTSOPreservesCancellationBeforeReplacement(t *testing.T) {
+	for _, attempt := range []string{"first request", "redispatch"} {
+		for _, closeFirst := range []bool{false, true} {
+			name := "replacement"
+			if closeFirst {
+				name = "ordinary close before replacement"
+			}
+			t.Run(attempt+"/"+name, func(t *testing.T) {
+				core, logs := observer.New(zap.InfoLevel)
+				t.Cleanup(log.ReplaceGlobals(zap.New(core), nil))
+				c, server := newServiceModeTestClient(t, false)
+				server.pd.received = make(chan struct{})
+				wantErr := status.Error(codes.Canceled, "original provider canceled request")
+				server.pd.firstErr = wantErr
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				replace := func() {
+					require.Eventually(t, func() bool {
+						for _, entry := range logs.FilterMessage("tsoStream.recvLoop ended").All() {
+							if entry.ContextMap()["error"] == wantErr.Error() {
+								return true
+							}
+						}
+						return false
+					}, 3*time.Second, time.Millisecond, "the cancellation must complete before replacement")
+					if closeFirst {
+						c.inner.getTSOClient().Close()
+					}
+					c.ResetTSOClient()
+				}
+				var err error
+				if attempt == "first request" {
+					future := c.GetTSAsync(ctx)
+					replace()
+					_, _, err = future.Wait()
+				} else {
+					const hook = "github.com/tikv/pd/client/afterDispatchTSORequest"
+					require.NoError(t, failpoint.EnableCall(hook, func(context.Context) { replace() }))
+					t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+					var tryAgain bool
+					_, _, tryAgain, err = c.inner.redispatchTSORequest(ctx, func() {})
+					require.False(t, tryAgain, "a later replacement must not reclassify a completed cancellation")
+				}
+				require.Equal(t, codes.Canceled, status.Code(err))
+				require.ErrorContains(t, err, "original provider canceled request")
+				require.Equal(t, int32(1), server.pd.requests.Load(), "a completed cancellation must not be retried")
+			})
+		}
+	}
 }
 
 func TestAsyncTSORetryBackoff(t *testing.T) {
@@ -236,6 +286,7 @@ type tsoRetryTestServer struct {
 	firstErr       error
 	received       chan struct{}
 	blockAfterFail bool
+	blockFirst     bool
 	requests       atomic.Int32
 }
 
@@ -247,6 +298,10 @@ func (s *tsoRetryTestServer) Tso(stream pdpb.PD_TsoServer) error {
 		}
 		if s.requests.Add(1) == 1 && s.received != nil {
 			close(s.received)
+			if s.blockFirst {
+				<-stream.Context().Done()
+				return stream.Context().Err()
+			}
 			return s.firstErr
 		}
 		if s.blockAfterFail {
@@ -262,7 +317,7 @@ func (s *tsoRetryTestServer) Tso(stream pdpb.PD_TsoServer) error {
 	}
 }
 
-func newTSORetryTestClient(t *testing.T, ctx context.Context, server *tsoRetryTestServer) (*tso.Cli, func()) {
+func newTSORetryTestClient(t *testing.T, ctx context.Context, server *tsoRetryTestServer) *tso.Cli {
 	t.Helper()
 	grpcServer := grpc.NewServer()
 	pdpb.RegisterPDServer(grpcServer, server)
@@ -280,9 +335,8 @@ func newTSORetryTestClient(t *testing.T, ctx context.Context, server *tsoRetryTe
 	discovery := &tsoRetryTestDiscovery{ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil), conn: conn}
 	cli := tso.NewClient(ctx, opt.NewOption(), discovery, &tso.PDStreamBuilderFactory{})
 	cli.Setup()
-	closeClient := sync.OnceFunc(cli.Close)
-	t.Cleanup(closeClient)
-	return cli, closeClient
+	t.Cleanup(cli.Close)
+	return cli
 }
 
 func TestGetTSAsyncRetriesFailedStream(t *testing.T) {
@@ -297,7 +351,7 @@ func TestGetTSAsyncRetriesFailedStream(t *testing.T) {
 			server := &tsoRetryTestServer{firstErr: tc.err, received: make(chan struct{})}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			cli, _ := newTSORetryTestClient(t, ctx, server)
+			cli := newTSORetryTestClient(t, ctx, server)
 			inner := &innerClient{ctx: ctx}
 			inner.tsoClient = cli
 			c := &client{inner: inner}
@@ -342,8 +396,8 @@ func TestGetTSAsyncRetriesReplacedClient(t *testing.T) {
 				blockAfterFail: true,
 			}
 			newServer := &tsoRetryTestServer{}
-			oldClient, closeOldClient := newTSORetryTestClient(t, clientCtx, oldServer)
-			newClient, _ := newTSORetryTestClient(t, clientCtx, newServer)
+			oldClient := newTSORetryTestClient(t, clientCtx, oldServer)
+			newClient := newTSORetryTestClient(t, clientCtx, newServer)
 			inner := &innerClient{ctx: clientCtx}
 			inner.tsoClient = oldClient
 			c := &client{inner: inner}
@@ -365,7 +419,7 @@ func TestGetTSAsyncRetriesReplacedClient(t *testing.T) {
 				}
 				inner.Lock()
 				inner.tsoClient = newClient
-				closeOldClient()
+				oldClient.Retire()
 				inner.Unlock()
 			}))
 			t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
