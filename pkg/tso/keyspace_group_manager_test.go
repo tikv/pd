@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"reflect"
@@ -122,6 +123,19 @@ func TestDeletedGroupCleanerPreservesTimestamp(t *testing.T) {
 	re.Equal(window.UnixNano(), persisted.UnixNano())
 }
 
+func TestCleanKeyspaceGroupPreservesRecreatedGroupRequest(t *testing.T) {
+	const groupID uint32 = 1
+	var s state
+	s.initialize()
+	s.kgs[groupID] = &endpoint.KeyspaceGroup{ID: groupID, CreateRevision: 2}
+	s.requestedGroups[groupID] = struct{}{}
+	for _, allocator := range []*Allocator{{}, nil} {
+		s.allocators[groupID].Store(allocator)
+		require.False(t, s.cleanKeyspaceGroup(groupID))
+		require.Contains(t, s.requestedGroups, groupID)
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -147,8 +161,10 @@ func TestFinishSplitKeyspaceGroupDoesNotBlockStateReads(t *testing.T) {
 	newerSplitGroup.SplitState = &endpoint.SplitState{SplitSource: groupID + 1}
 
 	var kgm *KeyspaceGroupManager
+	requests := 0
 	client := &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			requests++
 			re.Equal(http.MethodDelete, req.Method)
 			re.Equal("/pd/api/v2/tso/keyspace-groups/1/split", req.URL.Path)
 
@@ -176,16 +192,18 @@ func TestFinishSplitKeyspaceGroupDoesNotBlockStateReads(t *testing.T) {
 	}
 	kgm.initialize()
 	kgm.kgs[groupID] = splitGroup
-	kgm.allocators[groupID] = &Allocator{}
+	kgm.allocators[groupID].Store(&Allocator{})
 	kgm.keyspaceLookupTable[keyspaceID] = groupID
 
-	re.NoError(kgm.finishSplitKeyspaceGroup(groupID))
+	re.NoError(kgm.finishSplitKeyspaceGroup(groupID, splitGroup))
 
 	kgm.RLock()
 	currentGroup := kgm.kgs[groupID]
 	kgm.RUnlock()
 	re.Same(&newerSplitGroup, currentGroup)
 	re.Equal(groupID+1, currentGroup.SplitSource())
+	re.NoError(kgm.finishSplitKeyspaceGroup(groupID, splitGroup))
+	re.Equal(1, requests)
 }
 
 func (suite *keyspaceGroupManagerTestSuite) SetupSuite() {
@@ -248,7 +266,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeletedGroupCleanup() {
 		mgr.RLock()
 		defer mgr.RUnlock()
 		_, pending := mgr.deletedGroups[1]
-		return mgr.kgs[1] == nil && mgr.allocators[1] == nil && !pending
+		return mgr.kgs[1] == nil && mgr.allocators[1].Load() == nil && !pending
 	})
 	currentWindow, err := mgr.storage.LoadTimestamp(1)
 	re.NoError(err)
@@ -257,7 +275,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeletedGroupCleanup() {
 	suite.applyEtcdEvents(re, []*etcdEvent{generateKeyspaceGroupDeleteEvent(constant.DefaultKeyspaceGroupID)})
 	// Default keyspace group should NOT be deleted.
 	mgr.RLock()
-	re.NotNil(mgr.allocators[constant.DefaultKeyspaceGroupID])
+	re.NotNil(mgr.allocators[constant.DefaultKeyspaceGroupID].Load())
 	re.NotNil(mgr.kgs[constant.DefaultKeyspaceGroupID])
 	re.NotContains(mgr.deletedGroups, constant.DefaultKeyspaceGroupID)
 	mgr.RUnlock()
@@ -508,6 +526,17 @@ func (suite *keyspaceGroupManagerTestSuite) TestInitDefaultKeyspaceGroup() {
 	expectedGroupIDs = []uint32{0}
 	assignedGroupIDs := collectAssignedKeyspaceGroupIDs(re, mgr)
 	re.Equal(expectedGroupIDs, assignedGroupIDs)
+	bootstrapAllocator, bootstrapGroup := mgr.getKeyspaceGroupMeta(0)
+	re.NotNil(bootstrapAllocator)
+	re.Zero(bootstrapGroup.CreateRevision)
+
+	// Persisting the default group keeps the bootstrap allocator.
+	event = generateKeyspaceGroupPutEvent(0, []uint32{0}, []string{svcAddr})
+	re.NoError(putKeyspaceGroupToEtcd(suite.ctx, suite.etcdClient, event.ksg))
+	testutil.Eventually(re, func() bool {
+		allocator, group := mgr.getKeyspaceGroupMeta(0)
+		return allocator == bootstrapAllocator && group.CreateRevision > 0
+	})
 
 	// Config keyspace group 0 in the storage but assigned to no one.
 	// final result: []
@@ -549,6 +578,146 @@ func (suite *keyspaceGroupManagerTestSuite) TestInitDefaultKeyspaceGroup() {
 		assignedGroupIDs := collectAssignedKeyspaceGroupIDs(re, mgr)
 		return reflect.DeepEqual(expectedGroupIDs, assignedGroupIDs)
 	})
+}
+
+func (suite *keyspaceGroupManagerTestSuite) TestKeyspaceGroupGenerationLifecycle() {
+	re, ctx, client := suite.Require(), suite.ctx, suite.etcdClient
+	mgr := suite.newUniqueKeyspaceGroupManager(0)
+	defer mgr.Close()
+	requests := recordGroupDelete(mgr, "/2/split")
+	const sourceID, targetID uint32 = 1, 2
+	other := endpoint.KeyspaceGroupMember{Address: "http://other-tso:1234"}
+	members := []endpoint.KeyspaceGroupMember{{Address: mgr.tsoServiceID.ServiceAddr}, other}
+	source := &endpoint.KeyspaceGroup{ID: sourceID, Members: members, Keyspaces: []uint32{1, 2}}
+	put := func(group *endpoint.KeyspaceGroup) { putGroupWithCreateRevision(ctx, re, client, group) }
+	put(source)
+	re.NoError(mgr.Initialize())
+	oldAllocator, initial := mgr.getKeyspaceGroupMeta(sourceID)
+	re.Equal(source.CreateRevision, initial.CreateRevision)
+	testutil.Eventually(re, oldAllocator.isServing)
+
+	source.Keyspaces = []uint32{1, 2, 4}
+	put(source)
+	testutil.Eventually(re, func() bool {
+		allocator, group := mgr.getKeyspaceGroupMeta(sourceID)
+		return allocator == oldAllocator && group.CreateRevision == source.CreateRevision && len(group.Keyspaces) == 3
+	})
+	// Hold back the target's first campaign until the original source is gone.
+	expectedKey := keypath.ExpectedPrimaryPath(&keypath.MsParam{ServiceName: mcs.TSOServiceName, GroupID: targetID})
+	re.NoError(mgr.storage.Save(expectedKey, other.Address))
+	target := &endpoint.KeyspaceGroup{ID: targetID, Members: members, Keyspaces: []uint32{2}, SplitState: &endpoint.SplitState{SplitSource: sourceID}}
+	put(target)
+	testutil.Eventually(re, func() bool { return mgr.allocators[targetID].Load() != nil })
+	splitAllocator := mgr.allocators[targetID].Load()
+	re.NoError(deleteKeyspaceGroupInEtcd(ctx, client, sourceID))
+	testutil.Eventually(re, func() bool { return mgr.getDeletedGroupNum() == 1 })
+	window, err := mgr.storage.LoadTimestamp(sourceID)
+	re.NoError(err)
+	re.False(window.IsZero())
+
+	next := &endpoint.KeyspaceGroup{ID: sourceID, Members: []endpoint.KeyspaceGroupMember{other}, Keyspaces: []uint32{3}}
+	put(next)
+	re.Greater(next.CreateRevision, initial.CreateRevision)
+	testutil.Eventually(re, func() bool { return mgr.getDeletedGroupNum() == 0 })
+	allocator, group := mgr.getKeyspaceGroupMeta(sourceID)
+	re.Nil(allocator)
+	re.Equal(next.CreateRevision, group.CreateRevision)
+	persisted, err := mgr.storage.LoadTimestamp(sourceID)
+	re.NoError(err)
+	re.Equal(window, persisted)
+	re.NoError(mgr.storage.Remove(expectedKey))
+	re.Never(splitAllocator.isServing, 250*time.Millisecond, 10*time.Millisecond)
+	next.Members = members
+	put(next)
+	testutil.Eventually(re, func() bool {
+		allocator, group := mgr.getKeyspaceGroupMeta(sourceID)
+		return allocator.isServing() && allocator != oldAllocator && group.CreateRevision == next.CreateRevision && splitAllocator.isServing()
+	})
+	re.ErrorIs(oldAllocator.ctx.Err(), context.Canceled)
+	mgr.RLock()
+	assignments := maps.Clone(mgr.keyspaceLookupTable)
+	mgr.RUnlock()
+	re.NotContains(assignments, uint32(1))
+	re.Equal(targetID, assignments[2])
+	re.Equal(sourceID, assignments[3])
+
+	target.Keyspaces = []uint32{3}
+	put(target)
+	testutil.Eventually(re, func() bool {
+		return slices.Equal(mgr.GetKeyspaceGroupByID(targetID).Keyspaces, target.Keyspaces)
+	})
+	ts, groupID, err := mgr.HandleTSORequest(ctx, 3, targetID, 1)
+	re.NoError(err)
+	re.Equal(targetID, groupID)
+	re.Positive(ts.Physical)
+	re.EqualValues(1, requests.Load())
+	re.False(mgr.GetKeyspaceGroupByID(targetID).IsSplitting())
+	re.Empty(mgr.getSplittingGroups())
+	re.NoError(deleteKeyspaceGroupInEtcd(ctx, client, sourceID))
+	testutil.Eventually(re, func() bool { return mgr.getDeletedGroupNum() == 1 })
+	later, groupID, err := mgr.HandleTSORequest(ctx, 3, targetID, 1)
+	re.NoError(err)
+	re.Equal(targetID, groupID)
+	re.Positive(tsoutil.CompareTimestamp(&later, &ts))
+
+	// Deliver only a real recreated C2's PUT (without invoking C1's DELETE callback)
+	// on an uninitialized manager so both local teardown and C2 election/serving recovery are verified.
+	const replaceID uint32 = 3
+	replaceMgr := suite.newUniqueKeyspaceGroupManager(0)
+	defer replaceMgr.Close()
+	replaceMembers := []endpoint.KeyspaceGroupMember{{Address: replaceMgr.tsoServiceID.ServiceAddr}, other}
+	c1 := &endpoint.KeyspaceGroup{ID: replaceID, Members: replaceMembers, Keyspaces: []uint32{10}}
+	put(c1)
+	replaceMgr.updateKeyspaceGroup(c1)
+	c1Allocator, _ := replaceMgr.getKeyspaceGroupMeta(replaceID)
+	re.NotNil(c1Allocator)
+	testutil.Eventually(re, c1Allocator.isServing)
+	_, _, err = replaceMgr.HandleTSORequest(ctx, 10, replaceID, 1)
+	re.NoError(err)
+	re.NoError(deleteKeyspaceGroupInEtcd(ctx, client, replaceID))
+	c2 := &endpoint.KeyspaceGroup{ID: replaceID, Members: replaceMembers, Keyspaces: []uint32{20}}
+	put(c2)
+	re.Greater(c2.CreateRevision, c1.CreateRevision)
+	replaceMgr.updateKeyspaceGroup(c2)
+	re.ErrorIs(c1Allocator.ctx.Err(), context.Canceled)
+	c2Allocator, group := replaceMgr.getKeyspaceGroupMeta(replaceID)
+	re.NotNil(c2Allocator)
+	re.NotSame(c1Allocator, c2Allocator)
+	re.Equal(c2.CreateRevision, group.CreateRevision)
+	replaceMgr.RLock()
+	re.NotContains(replaceMgr.keyspaceLookupTable, uint32(10))
+	re.Equal(replaceID, replaceMgr.keyspaceLookupTable[20])
+	re.NotContains(replaceMgr.requestedGroups, replaceID)
+	re.NotContains(replaceMgr.deletedGroups, replaceID)
+	replaceMgr.RUnlock()
+	testutil.Eventually(re, c2Allocator.isServing)
+	c2TS, groupID, err := replaceMgr.HandleTSORequest(ctx, 20, replaceID, 1)
+	re.NoError(err)
+	re.Equal(replaceID, groupID)
+	re.Positive(c2TS.Physical)
+}
+
+func recordGroupDelete(mgr *KeyspaceGroupManager, suffix string) *atomic.Int32 {
+	var requests atomic.Int32
+	mgr.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodDelete || req.URL.Path != keyspaceGroupsAPIPrefix+suffix {
+			return nil, fmt.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+		}
+		requests.Add(1)
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	return &requests
+}
+
+func putGroupWithCreateRevision(ctx context.Context, re *require.Assertions, client *clientv3.Client, group *endpoint.KeyspaceGroup) {
+	value, err := json.Marshal(group)
+	re.NoError(err)
+	resp, err := client.Put(ctx, keypath.KeyspaceGroupIDPath(group.ID), string(value), clientv3.WithPrevKV())
+	re.NoError(err)
+	group.CreateRevision = uint64(resp.Header.Revision)
+	if previous := resp.PrevKv; previous != nil {
+		group.CreateRevision = uint64(previous.CreateRevision)
+	}
 }
 
 func (suite *keyspaceGroupManagerTestSuite) TestGetKeyspaceGroupMetaWithCheck() {
@@ -881,7 +1050,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestHandleTSORequestWithWrongMembers
 	testutil.Eventually(re, func() bool {
 		mgr.RLock()
 		defer mgr.RUnlock()
-		allocator := mgr.allocators[group]
+		allocator := mgr.allocators[group].Load()
 		return mgr.modRevision >= uint64(metaRev) && allocator != nil && allocator.GetMember().IsServing()
 	})
 	for _, id := range []uint32{106, 107} {
@@ -1129,9 +1298,9 @@ func collectAssignedKeyspaceGroupIDs(re *require.Assertions, kgm *KeyspaceGroupM
 	for i := range kgm.kgs {
 		kg := kgm.kgs[i]
 		if kg == nil {
-			re.Nilf(kgm.allocators[i], "ksg is nil but allocator is not nil for id %d", i)
+			re.Nilf(kgm.allocators[i].Load(), "ksg is nil but allocator is not nil for id %d", i)
 		} else {
-			allocator := kgm.allocators[i]
+			allocator := kgm.allocators[i].Load()
 			if allocator == nil {
 				continue
 			}
@@ -1635,7 +1804,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoint
 				}, nil
 			},
 			run: func(re *require.Assertions, kgm *KeyspaceGroupManager) {
-				re.NoError(kgm.finishSplitKeyspaceGroup(2))
+				re.NoError(kgm.finishSplitKeyspaceGroup(2, kgm.kgs[2]))
 			},
 			assert: func(re *require.Assertions, kgm *KeyspaceGroupManager) {
 				re.NotNil(kgm.kgs[2])
@@ -1682,7 +1851,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoint
 				}
 			},
 			run: func(re *require.Assertions, kgm *KeyspaceGroupManager) {
-				re.NoError(kgm.finishSplitKeyspaceGroup(2))
+				re.NoError(kgm.finishSplitKeyspaceGroup(2, kgm.kgs[2]))
 			},
 			assert: func(re *require.Assertions, kgm *KeyspaceGroupManager) {
 				re.NotNil(kgm.kgs[2])
