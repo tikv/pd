@@ -76,7 +76,7 @@ type Client interface {
 // Cli is the implementation of the TSO client.
 type Cli struct {
 	ctx    context.Context
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 	wg     sync.WaitGroup
 	option *opt.Option
 
@@ -102,7 +102,7 @@ func NewClient(
 	ctx context.Context, option *opt.Option,
 	svcDiscovery sd.ServiceDiscovery, factory tsoStreamBuilderFactory,
 ) *Cli {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	c := &Cli{
 		ctx:                     ctx,
 		cancel:                  cancel,
@@ -178,12 +178,21 @@ func (c *Cli) start(discoveryInitialized bool) {
 
 // Close closes the TSO client
 func (c *Cli) Close() {
+	c.shutdown(nil)
+}
+
+// Retire closes a replaced TSO provider and lets pending requests retry on its successor.
+func (c *Cli) Retire() {
+	c.shutdown(errs.ErrClientTSOStreamClosed)
+}
+
+func (c *Cli) shutdown(cause error) {
 	if c == nil {
 		return
 	}
 	log.Info("[tso] closing tso client")
 
-	c.cancel()
+	c.cancel(cause)
 	c.wg.Wait()
 
 	log.Info("[tso] close tso client")
@@ -773,11 +782,11 @@ func (c *Cli) DispatchRequest(request *Request) (bool, error) {
 		// Caller cancelled the request, no need to retry.
 		return false, request.requestCtx.Err()
 	case <-request.clientCtx.Done():
-		// Client is closed, no need to retry.
-		return false, request.clientCtx.Err()
+		err := clientContextError(request.clientCtx)
+		return errs.ErrClientTSOStreamClosed.Equal(err), err
 	case <-c.ctx.Done():
 		// tsoClient is closed due to the service mode switch, which is retryable.
-		return true, c.ctx.Err()
+		return true, clientContextError(c.ctx)
 	default:
 		// This failpoint will increase the possibility that the request is sent to a closed dispatcher.
 		failpoint.Inject("delayDispatchTSORequest", func() {

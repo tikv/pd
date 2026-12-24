@@ -617,7 +617,7 @@ func TestUpdateConnectionCtxsEmptyProxy(t *testing.T) {
 	discovery := sd.NewMockServiceDiscovery(nil, nil)
 	cli := NewClient(t.Context(), option, discovery, &PDStreamBuilderFactory{})
 	cli.dispatcher.Store(&tsoDispatcher{})
-	defer cli.cancel()
+	defer cli.cancel(nil)
 	re.NoError(cli.updateTSOLeaderURL("old"))
 	re.False(cli.updateConnectionCtxs(t.Context()), "an empty proxy refresh must wait for publication or the retry interval")
 }
@@ -655,7 +655,7 @@ func TestTryConnectToTSODialFailure(t *testing.T) {
 				option := opt.NewOption()
 				option.EnableForwarding = true
 				client := NewClient(ctx, option, discovery, nil)
-				defer client.cancel()
+				defer client.cancel(nil)
 				client.leaderURL.Store(mockStreamURL)
 
 				result := make(chan error, 1)

@@ -16,6 +16,7 @@ package pd
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net"
 	"os"
@@ -637,6 +638,78 @@ func TestServiceModeSwitchCompatibility(t *testing.T) {
 func TestCloseUninitializedTSOClient(t *testing.T) {
 	cli := tso.NewClient(t.Context(), opt.NewOption(), sd.NewMockServiceDiscovery(nil, nil), &tso.MSStreamBuilderFactory{})
 	require.NotPanics(t, cli.Close)
+}
+
+func TestTSOProviderReplacementPreservesRequests(t *testing.T) {
+	for _, api := range []string{"async", "sync"} {
+		for _, stop := range []string{"replace", "caller cancellation", "deadline", "client cancellation", "provider close"} {
+			t.Run(api+"/"+stop, func(t *testing.T) {
+				c, server := newServiceModeTestClient(t, false)
+				server.pd.received = make(chan struct{})
+				server.pd.blockFirst = true
+				timeout := 5 * time.Second
+				if stop == "deadline" {
+					timeout = 100 * time.Millisecond
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				type result struct {
+					physical, logical int64
+					err               error
+				}
+				completed := make(chan result, 1)
+				var future tso.TSFuture
+				if api == "async" {
+					future = c.GetTSAsync(ctx)
+				} else {
+					go func() {
+						p, l, err := c.GetTS(ctx)
+						completed <- result{p, l, err}
+					}()
+				}
+				select {
+				case <-server.pd.received:
+				case <-ctx.Done():
+					t.Fatal("the first request did not reach the old provider")
+				}
+				switch stop {
+				case "caller cancellation":
+					cancel()
+				case "deadline":
+					<-ctx.Done()
+				case "client cancellation":
+					c.inner.cancel()
+				case "provider close":
+					c.inner.getTSOClient().Close()
+				}
+				if stop != "client cancellation" && stop != "provider close" {
+					c.ResetTSOClient()
+				}
+				if api == "async" {
+					p, l, err := future.Wait()
+					completed <- result{p, l, err}
+				}
+				select {
+				case got := <-completed:
+					switch stop {
+					case "replace":
+						require.NoError(t, got.err)
+						require.Equal(t, int64(100), got.physical)
+						require.Equal(t, int64(1), got.logical)
+						require.Equal(t, int32(2), server.pd.requests.Load())
+					case "deadline":
+						require.ErrorIs(t, got.err, context.DeadlineExceeded)
+						require.Equal(t, int32(1), server.pd.requests.Load())
+					default:
+						require.True(t, errors.Is(got.err, context.Canceled) || status.Code(got.err) == codes.Canceled, "%v", got.err)
+						require.Equal(t, int32(1), server.pd.requests.Load())
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the timestamp request did not complete")
+				}
+			})
+		}
+	}
 }
 
 func TestServiceModePreparationKeepsForegroundAvailable(t *testing.T) {
