@@ -224,10 +224,10 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) e
 	oldTSOClient, oldTSOSvcDiscovery := c.tsoClient, c.tsoSvcDiscovery
 	c.tsoClient, c.tsoSvcDiscovery = newTSOCli, newTSOSvcDiscovery
 	c.Unlock()
-	if newTSOSvcDiscovery != nil {
-		log.Info("[pd] tso provider changed to tso server")
-	} else {
+	if newTSOSvcDiscovery == nil {
 		log.Info("[pd] tso provider changed to pd")
+	} else {
+		log.Info("[pd] tso provider changed to tso server")
 	}
 	// Stop connection updates before closing the old discovery's connections.
 	oldTSOClient.Close()
