@@ -156,9 +156,7 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 		log.Warn("[pd] intend to switch to unknown service mode, just return")
 		return
 	}
-	if err := c.resetTSOClient(newMode); err != nil {
-		log.Error("[pd] failed to switch tso provider", zap.String("new-mode", newMode.String()), zap.Error(err))
-	}
+	c.resetTSOClient(newMode)
 	if c.ctx.Err() != nil {
 		return
 	}
@@ -176,22 +174,22 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 
 // resetTSOClient requires serviceModeMu. Discovery, setup and teardown run
 // outside the foreground lock; only publication holds the write lock.
-func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode) error {
-	if err := c.ctx.Err(); err != nil {
-		return err
+func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode) {
+	if c.ctx.Err() != nil {
+		return
 	}
 	newTSOCli, newTSOSvcDiscovery, err := c.prepareTSOClient(mode)
 	if err != nil {
-		return err
+		return
 	}
 	c.Lock()
-	if err := c.ctx.Err(); err != nil {
+	if c.ctx.Err() != nil {
 		c.Unlock()
 		newTSOCli.Close()
 		if newTSOSvcDiscovery != nil {
 			newTSOSvcDiscovery.Close()
 		}
-		return err
+		return
 	}
 	oldTSOClient, oldTSOSvcDiscovery := c.tsoClient, c.tsoSvcDiscovery
 	c.tsoClient, c.tsoSvcDiscovery = newTSOCli, newTSOSvcDiscovery
@@ -206,7 +204,6 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode) error {
 	if oldTSOSvcDiscovery != nil {
 		oldTSOSvcDiscovery.Close()
 	}
-	return nil
 }
 
 func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceDiscovery, error) {
@@ -236,6 +233,9 @@ func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.Serv
 		newTSOCli = tso.NewClient(c.ctx, c.option,
 			newTSOSvcDiscovery, &tso.MSStreamBuilderFactory{})
 		if err := newTSOSvcDiscovery.Init(); err != nil {
+			log.Error("[pd] failed to initialize tso service discovery",
+				zap.Strings("svr-urls", c.svrUrls),
+				zap.Error(err))
 			newTSOCli.Close()
 			newTSOSvcDiscovery.Close()
 			return nil, nil, err

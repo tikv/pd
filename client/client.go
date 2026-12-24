@@ -448,9 +448,7 @@ func (c *client) Close() {
 func (c *client) ResetTSOClient() {
 	c.inner.serviceModeMu.Lock()
 	defer c.inner.serviceModeMu.Unlock()
-	if err := c.inner.resetTSOClient(c.inner.serviceMode); err != nil {
-		log.Error("[pd] failed to reset tso client", zap.Error(err))
-	}
+	c.inner.resetTSOClient(c.inner.serviceMode)
 }
 
 // GetClusterID returns the ClusterID.
