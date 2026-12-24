@@ -486,6 +486,10 @@ func (s *storeTestSuite) checkStore(cluster *pdTests.TestCluster) {
 	output, err = tests.ExecuteCommand(cmd, args...)
 	re.NoError(err)
 	re.Contains(string(output), "\"id\": 2,")
+	// Refresh store 3 heartbeat so earlier CLI steps taking >20s on slow CI runners do not mark it Disconnected.
+	store3 := leaderServer.GetRaftCluster().GetStore(3).Clone().GetMeta()
+	store3.LastHeartbeat = time.Now().UnixNano()
+	pdTests.MustPutStore(re, cluster, store3)
 	args = []string{"-u", pdAddr, "store", "check", "Up"}
 	output, err = tests.ExecuteCommand(cmd, args...)
 	re.NoError(err)

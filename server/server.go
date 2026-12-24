@@ -1500,6 +1500,7 @@ func (s *Server) SetReplicationConfig(cfg sc.ReplicationConfig) error {
 	if err := s.persistOptions.Persist(s.storage); err != nil {
 		s.persistOptions.SetReplicationConfig(old)
 		if rule != nil {
+			rule = rule.Clone()
 			rule.Count = int(old.MaxReplicas)
 			rc := s.GetRaftCluster()
 			if rc == nil {
