@@ -205,7 +205,8 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) {
 		_, _, err := req.Wait()
 		cancel()
 		if err != nil {
-			log.Error("[pd] failed to switch tso provider", zap.String("new-mode", mode.String()), zap.Error(err))
+			// Stop discovery retries before waiting for the candidate dispatcher.
+			newTSOSvcDiscovery.Cancel()
 			newTSOCli.Close()
 			newTSOSvcDiscovery.Close()
 			return
@@ -235,7 +236,7 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) {
 	}
 }
 
-func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) (*tso.Cli, sd.ServiceDiscovery, error) {
+func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) (*tso.Cli, sd.TSOServiceDiscovery, error) {
 	if mode != pdpb.ServiceMode_PD_SVC_MODE && mode != pdpb.ServiceMode_API_SVC_MODE {
 		return nil, nil, errs.ErrClientGetTSO.FastGenByArgs("unknown service mode")
 	}
@@ -247,7 +248,7 @@ func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int)
 	// Re-create a new TSO client.
 	var (
 		newTSOCli          *tso.Cli
-		newTSOSvcDiscovery sd.ServiceDiscovery
+		newTSOSvcDiscovery sd.TSOServiceDiscovery
 	)
 	switch mode {
 	case pdpb.ServiceMode_PD_SVC_MODE:

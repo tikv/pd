@@ -281,6 +281,120 @@ func TestServiceModeSwitchPreservesProviderUntilTSOReady(t *testing.T) {
 	}
 }
 
+type serviceModeRejectedTSOStream struct {
+	grpc.ClientStream
+	sent chan struct{}
+}
+
+func (s *serviceModeRejectedTSOStream) SendMsg(any) error {
+	select {
+	case s.sent <- struct{}{}:
+		return nil
+	case <-s.Context().Done():
+		return s.Context().Err()
+	}
+}
+
+func (s *serviceModeRejectedTSOStream) RecvMsg(any) error {
+	select {
+	case <-s.sent:
+		return status.Error(codes.FailedPrecondition, "not leader")
+	case <-s.Context().Done():
+		return s.Context().Err()
+	}
+}
+
+func TestServiceModeFailedProbeCancelsMembershipRefresh(t *testing.T) {
+	var finds atomic.Int32
+	var candidateConnections sync.Map
+	refreshes := make(chan struct{}, 2)
+	c, _ := newServiceModeTestClient(t, false, opt.WithCustomTimeoutOption(100*time.Millisecond),
+		opt.WithGRPCDialOptions(
+			grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if method == "/tsopb.TSO/FindGroupByKeyspaceID" {
+					candidateConnections.Store(cc, struct{}{})
+					if finds.Add(1) > 1 {
+						select {
+						case refreshes <- struct{}{}:
+						default:
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					}
+				}
+				return invoke(ctx, method, req, reply, cc, opts...)
+			}),
+			grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, stream grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+				clientStream, err := stream(ctx, desc, cc, method, opts...)
+				if err == nil && method == "/tsopb.TSO/Tso" {
+					candidateConnections.Store(cc, struct{}{})
+					return &serviceModeRejectedTSOStream{ClientStream: clientStream, sent: make(chan struct{}, 1)}, nil
+				}
+				return clientStream, err
+			})))
+	oldClient := c.inner.getTSOClient()
+	candidate, discovery, err := c.inner.prepareTSOClient(pdpb.ServiceMode_API_SVC_MODE, 1)
+	require.NoError(t, err)
+	closed := make(chan struct{})
+	closeStarted := false
+	t.Cleanup(func() {
+		c.inner.cancel()
+		if !closeStarted {
+			candidate.Close()
+			discovery.Close()
+			return
+		}
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Error("failed candidate did not stop after root cancellation")
+		}
+	})
+	// Leave a stream with a known leader error before probing the candidate.
+	// The probe then enters the synchronous refresh before completing.
+	request, _, err := dispatchTSOAttempt(t.Context(), candidate, nil)
+	require.NoError(t, err)
+	_, _, err = request.Wait()
+	require.ErrorContains(t, err, "not leader")
+	probeCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	request, _, err = dispatchTSOAttempt(probeCtx, candidate, nil)
+	require.NoError(t, err)
+	// The background discovery loop and dispatcher must both be in a query
+	// before its one-second timeout can expire and start another retry.
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+	for range 2 {
+		select {
+		case <-refreshes:
+		case <-timer.C:
+			t.Fatal("candidate dispatcher did not enter membership refresh")
+		}
+	}
+	_, _, err = request.Wait()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	closeStarted = true
+	go func() {
+		discovery.Cancel()
+		candidate.Close()
+		discovery.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("failed candidate cleanup waited for membership retries")
+	}
+	require.Same(t, oldClient, c.inner.getTSOClient())
+	require.False(t, oldClient.IsClosed())
+	candidateConnections.Range(func(cc, _ any) bool {
+		require.Equal(t, connectivity.Shutdown, cc.(*grpc.ClientConn).GetState())
+		return true
+	})
+	_, _, err = c.GetTS(t.Context())
+	require.NoError(t, err, "candidate cleanup must preserve the active provider")
+}
+
 func TestServiceModeRollbackReusesRetainedPDProvider(t *testing.T) {
 	c, server := newServiceModeTestClient(t, false)
 	oldClient := c.inner.getTSOClient()

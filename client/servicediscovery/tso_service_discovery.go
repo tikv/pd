@@ -168,6 +168,14 @@ type tsoServiceDiscovery struct {
 	initRetryTimes int
 }
 
+// TSOServiceDiscovery supports cancelling discovery work before connection teardown.
+type TSOServiceDiscovery interface {
+	ServiceDiscovery
+	// Cancel stops discovery work without closing its connections.
+	// Call Close after clients using the discovery have stopped.
+	Cancel()
+}
+
 // NewTSOServiceDiscovery returns a new client-side service discovery for the independent TSO service.
 func NewTSOServiceDiscovery(
 	ctx context.Context, metacli metastorage.Client, serviceDiscovery ServiceDiscovery,
@@ -183,7 +191,7 @@ func NewTSOServiceDiscoveryWithInitRetry(
 	ctx context.Context, metacli metastorage.Client, serviceDiscovery ServiceDiscovery,
 	keyspaceID uint32, keyspaceMeta *keyspacepb.KeyspaceMeta, tlsCfg *tls.Config, option *opt.Option,
 	initRetryTimes int,
-) ServiceDiscovery {
+) TSOServiceDiscovery {
 	ctx, cancel := context.WithCancel(ctx)
 	c := &tsoServiceDiscovery{
 		ctx:               ctx,
@@ -237,6 +245,11 @@ func (c *tsoServiceDiscovery) Init() error {
 	c.wg.Add(1)
 	go c.startCheckMemberLoop()
 	return nil
+}
+
+// Cancel stops discovery work without closing its connections.
+func (c *tsoServiceDiscovery) Cancel() {
+	c.cancel()
 }
 
 // Close releases all resources
