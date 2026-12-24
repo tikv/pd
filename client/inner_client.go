@@ -224,6 +224,11 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) e
 	oldTSOClient, oldTSOSvcDiscovery := c.tsoClient, c.tsoSvcDiscovery
 	c.tsoClient, c.tsoSvcDiscovery = newTSOCli, newTSOSvcDiscovery
 	c.Unlock()
+	if newTSOSvcDiscovery != nil {
+		log.Info("[pd] tso provider changed to tso server")
+	} else {
+		log.Info("[pd] tso provider changed to pd")
+	}
 	// Stop connection updates before closing the old discovery's connections.
 	oldTSOClient.Close()
 	if oldTSOSvcDiscovery != nil {
@@ -250,7 +255,6 @@ func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int)
 	case pdpb.ServiceMode_PD_SVC_MODE:
 		newTSOCli = tso.NewClient(c.ctx, c.option,
 			c.serviceDiscovery, &tso.PDStreamBuilderFactory{})
-		log.Info("[pd] tso provider changed to pd")
 	case pdpb.ServiceMode_API_SVC_MODE:
 		newTSOSvcDiscovery = sd.NewTSOServiceDiscoveryWithInitRetry(
 			c.ctx, c, c.serviceDiscovery,
@@ -264,7 +268,6 @@ func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int)
 			newTSOSvcDiscovery.Close()
 			return nil, nil, err
 		}
-		log.Info("[pd] tso provider changed to tso server")
 	}
 	newTSOCli.Setup()
 	return newTSOCli, newTSOSvcDiscovery, nil
