@@ -80,6 +80,8 @@ func (c *innerClient) init(updateKeyspaceIDCb sd.UpdateKeyspaceIDFunc) error {
 	}
 	c.msDiscovery = sd.NewRouterServiceDiscovery(c.ctx, c, c.serviceDiscovery,
 		c.tlsCfg, c.option)
+	c.serviceDiscovery.AddMembersChangedCallback(c.onRouterMembersChanged)
+	c.msDiscovery.AddMembersChangedCallback(c.onRouterMembersChanged)
 
 	// Check if the router client has been enabled.
 	if c.option.GetEnableRouterClient() {
@@ -113,35 +115,33 @@ func (c *innerClient) routerClientInitializer() {
 
 func (c *innerClient) enableRouterClient() {
 	// Check if the router client has been enabled.
-	c.RLock()
-	if c.routerClient != nil {
-		c.RUnlock()
+	if c.routerClient.Load() != nil {
 		return
 	}
-	c.RUnlock()
 	// Create a new router client first before acquiring the lock.
-	routerClient := router.NewClient(c.ctx, c.serviceDiscovery, c.msDiscovery, c.option)
+	routerClient := router.NewClientWithoutCallbacks(c.ctx, c.serviceDiscovery, c.msDiscovery, c.option)
 	c.Lock()
 	// Double check if the router client has been enabled.
-	if c.routerClient != nil {
+	if c.routerClient.Load() != nil {
 		// Release the lock and close the router client.
 		c.Unlock()
 		routerClient.Close()
 		return
 	}
-	c.routerClient = routerClient
+	c.routerClient.Store(routerClient)
 	c.Unlock()
+	// Trigger a refresh after publishing routerClient in case a leader switch
+	// or member change raced with NewClientWithoutCallbacks before callbacks saw it.
+	routerClient.ScheduleUpdateConnection()
 }
 
 func (c *innerClient) disableRouterClient() {
 	c.Lock()
-	if c.routerClient == nil {
-		c.Unlock()
+	routerClient := c.routerClient.Swap(nil)
+	c.Unlock()
+	if routerClient == nil {
 		return
 	}
-	routerClient := c.routerClient
-	c.routerClient = nil
-	c.Unlock()
 	// Close the router client after the lock is released.
 	routerClient.Close()
 }
@@ -309,14 +309,19 @@ func (c *innerClient) scheduleUpdateTokenConnection(string) error {
 	return nil
 }
 
-// onPDLeaderChanged is the PD service-discovery leader callback. It decides
-// whether a token-connection update is needed after a PD leader switch:
+// onPDLeaderChanged is the PD service-discovery leader callback. It notifies
+// the active router client first (before any resource-manager early return) and
+// decides whether a token-connection update is needed after a PD leader switch:
 // while the client serves token streams from the PD-provided resource
 // manager the target has moved, so the in-flight stream is canceled and a
 // reconnect is scheduled. When a standalone resource-manager connection is
-// in use the token target is unchanged, so neither is done. The atomic pointer
-// also lets synchronous discovery callbacks read the published RM route.
+// in use the token target is unchanged, so neither is done. The atomic pointers
+// also let synchronous discovery callbacks read the published router client and
+// RM route without taking the keeper lock.
 func (c *innerClient) onPDLeaderChanged(string) error {
+	if rc := c.getRouterClient(); rc != nil {
+		rc.ScheduleUpdateConnection()
+	}
 	rmDiscovery := c.resourceManagerDiscovery.Load()
 	if rmDiscovery != nil && rmDiscovery.GetConn() != nil {
 		return nil
@@ -327,6 +332,16 @@ func (c *innerClient) onPDLeaderChanged(string) error {
 	default:
 	}
 	return nil
+}
+
+func (c *innerClient) onRouterMembersChanged() {
+	if rc := c.getRouterClient(); rc != nil {
+		rc.ScheduleUpdateConnection()
+	}
+}
+
+func (c *innerClient) getRouterClient() *router.Cli {
+	return c.routerClient.Load()
 }
 
 func (c *innerClient) cancelTokenConnection() {

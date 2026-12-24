@@ -465,13 +465,12 @@ func TestDispatcherIsolatesLeaderRetryBatch(t *testing.T) {
 		ctx:             ctx,
 		cancel:          cancel,
 		option:          option,
-		svcDiscovery:    sd.NewMockServiceDiscovery(nil, nil),
+		svcDiscovery:    newMockLeaderDiscovery(queryRegionTestLeaderURL),
 		conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
 		msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
 		requestCh:       make(chan *Request, 3),
 		batchController: batch.NewController[*Request](3, requestFinisher(nil, nil), nil),
 	}
-	client.leaderURL.Store(queryRegionTestLeaderURL)
 
 	followerStream := &queryRegionTestStream{
 		response: &pdpb.QueryRegionResponse{
@@ -618,8 +617,9 @@ func TestUnsupportedCooldownLifecycleAndPruning(t *testing.T) {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/router/fastUnsupportedCooldown"))
 	})
 
-	client := &Cli{}
-	client.leaderURL.Store("leaderA")
+	client := &Cli{
+		svcDiscovery: newMockLeaderDiscovery("leaderA"),
+	}
 
 	// Empty URL is a no-op.
 	re.True(client.supportsQueryRegion(""))
@@ -660,9 +660,9 @@ func TestDispatcherCooldownDrainAndRouterServiceEligibility(t *testing.T) {
 		req.id = 9
 		client := newQueryRegionTestClient(t, []*Request{req})
 		client.ctx = ctx
+		client.svcDiscovery = newMockLeaderDiscovery(queryRegionTestLeaderURL)
 		client.conCtxMgr = cctx.NewManager[pdpb.PD_QueryRegionClient]()
 		client.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-		client.leaderURL.Store(queryRegionTestLeaderURL)
 		re.True(client.markUnsupported(queryRegionTestLeaderURL))
 		re.False(client.available())
 
@@ -689,14 +689,13 @@ func TestDispatcherCooldownDrainAndRouterServiceEligibility(t *testing.T) {
 			ctx:             ctx,
 			cancel:          cancel,
 			option:          opt.NewOption(),
-			svcDiscovery:    sd.NewMockServiceDiscovery(nil, nil),
+			svcDiscovery:    newMockLeaderDiscovery(queryRegionTestLeaderURL),
 			conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
 			msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
 			reqPool:         &sync.Pool{New: func() any { return &Request{done: make(chan error, 1)} }},
 			requestCh:       make(chan *Request, 8),
 			batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
 		}
-		client.leaderURL.Store(queryRegionTestLeaderURL)
 		re.True(client.markUnsupported(queryRegionTestLeaderURL))
 
 		_, err := client.GetRegionWithOp(ctx, []byte("b"), opt.GetRegionOp{AllowRouterServiceHandle: true})
@@ -768,12 +767,27 @@ func TestDispatcherCooldownDrainAndRouterServiceEligibility(t *testing.T) {
 	})
 }
 
-type mockClientConnsDiscovery struct {
+type mockLeaderDiscovery struct {
 	sd.ServiceDiscovery
-	conns *sync.Map
+	leaderURL string
+	conns     *sync.Map
 }
 
-func (m *mockClientConnsDiscovery) GetClientConns() *sync.Map { return m.conns }
+func newMockLeaderDiscovery(leaderURL string) *mockLeaderDiscovery {
+	return &mockLeaderDiscovery{
+		ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+		leaderURL:        leaderURL,
+	}
+}
+
+func (m *mockLeaderDiscovery) GetServingURL() string { return m.leaderURL }
+
+func (m *mockLeaderDiscovery) GetClientConns() *sync.Map {
+	if m.conns != nil {
+		return m.conns
+	}
+	return m.ServiceDiscovery.GetClientConns()
+}
 
 func TestUpdateConnectionGCsNonLeaderStreamsDuringLeaderCooldown(t *testing.T) {
 	t.Run("non-leader stream is canceled when leader rolls back to URL in cooldown", func(t *testing.T) {
@@ -781,11 +795,11 @@ func TestUpdateConnectionGCsNonLeaderStreamsDuringLeaderCooldown(t *testing.T) {
 		ctx := t.Context()
 
 		client := &Cli{
-			ctx:       ctx,
-			option:    opt.NewOption(),
-			conCtxMgr: cctx.NewManager[pdpb.PD_QueryRegionClient](),
+			ctx:          ctx,
+			option:       opt.NewOption(),
+			svcDiscovery: newMockLeaderDiscovery("http://legacy-b"),
+			conCtxMgr:    cctx.NewManager[pdpb.PD_QueryRegionClient](),
 		}
-		client.leaderURL.Store("http://legacy-b")
 		re.True(client.markUnsupported("http://legacy-b"))
 
 		streamCtx, streamCancel := context.WithCancel(ctx)
@@ -809,12 +823,15 @@ func TestUpdateConnectionGCsNonLeaderStreamsDuringLeaderCooldown(t *testing.T) {
 		option := opt.NewOption()
 		option.SetEnableFollowerHandle(true)
 		client := &Cli{
-			ctx:          ctx,
-			option:       option,
-			svcDiscovery: &mockClientConnsDiscovery{ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil), conns: &conns},
-			conCtxMgr:    cctx.NewManager[pdpb.PD_QueryRegionClient](),
+			ctx:    ctx,
+			option: option,
+			svcDiscovery: &mockLeaderDiscovery{
+				ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+				leaderURL:        "http://legacy-b",
+				conns:            &conns,
+			},
+			conCtxMgr: cctx.NewManager[pdpb.PD_QueryRegionClient](),
 		}
-		client.leaderURL.Store("http://legacy-b")
 		re.True(client.markUnsupported("http://legacy-b"))
 		re.True(client.markUnsupported("http://legacy-follower"))
 
@@ -840,10 +857,10 @@ func TestUpdateConnectionGCsNonLeaderStreamsDuringLeaderCooldown(t *testing.T) {
 		req.id = 7
 		client := newQueryRegionTestClient(t, []*Request{req})
 		client.ctx = ctx
+		client.svcDiscovery = newMockLeaderDiscovery(queryRegionTestLeaderURL)
 		client.option = opt.NewOption()
 		client.option.SetEnableFollowerHandle(true)
 		client.conCtxMgr = cctx.NewManager[pdpb.PD_QueryRegionClient]()
-		client.leaderURL.Store(queryRegionTestLeaderURL)
 
 		const followerURL = "follower"
 		followerCtx, followerCancel := context.WithCancel(ctx)
@@ -879,13 +896,12 @@ func TestRouterDropsCanceledRequestsBeforeDispatch(t *testing.T) {
 		ctx:             ctx,
 		cancel:          cancel,
 		option:          opt.NewOption(),
-		svcDiscovery:    sd.NewMockServiceDiscovery(nil, nil),
+		svcDiscovery:    newMockLeaderDiscovery(queryRegionTestLeaderURL),
 		conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
 		msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
 		requestCh:       make(chan *Request, 8),
 		batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
 	}
-	cli.leaderURL.Store(queryRegionTestLeaderURL)
 	re.True(cli.conCtxMgr.Store(streamCtx, streamCancel, queryRegionTestLeaderURL, stream))
 
 	canceledCtx, cancelReq := context.WithCancel(t.Context())
@@ -982,13 +998,12 @@ func TestRouterAllExpiredLeaderRetryBatchDoesNotDeadlock(t *testing.T) {
 		ctx:             ctx,
 		cancel:          cancel,
 		option:          o,
-		svcDiscovery:    sd.NewMockServiceDiscovery(nil, nil),
+		svcDiscovery:    newMockLeaderDiscovery(queryRegionTestLeaderURL),
 		conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
 		msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
 		requestCh:       make(chan *Request, 8),
 		batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
 	}
-	cli.leaderURL.Store(queryRegionTestLeaderURL)
 	re.True(cli.conCtxMgr.Store(followerCtx, followerCancel, "follower", followerStream))
 	re.True(cli.conCtxMgr.Store(leaderCtx, leaderCancel, queryRegionTestLeaderURL, leaderStream))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/router/forceUseFollower", `return("follower")`))
@@ -1071,7 +1086,7 @@ func TestRouterDropsCanceledRequestsDuringConnectionSelection(t *testing.T) {
 		var once sync.Once
 		var cli *Cli
 		svc := &hookServiceDiscovery{
-			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+			ServiceDiscovery: newMockLeaderDiscovery(queryRegionTestLeaderURL),
 			onGetClientConns: func() {
 				once.Do(func() {
 					// Cancel the collected request while Step 2 is retrying connection selection.
@@ -1091,7 +1106,6 @@ func TestRouterDropsCanceledRequestsDuringConnectionSelection(t *testing.T) {
 			requestCh:       make(chan *Request, 8),
 			batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
 		}
-		cli.leaderURL.Store(queryRegionTestLeaderURL)
 
 		expiredReq := newTestRequest(reqCtx)
 		expiredReq.key = []byte("expired-in-step2")
@@ -1140,7 +1154,7 @@ func TestRouterDropsCanceledRequestsDuringConnectionSelection(t *testing.T) {
 		var cli *Cli
 		stored := make(chan bool, 1)
 		svc := &hookServiceDiscovery{
-			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+			ServiceDiscovery: newMockLeaderDiscovery(queryRegionTestLeaderURL),
 			onGetClientConns: func() {
 				once.Do(func() {
 					// Cancel one request in the batch and publish the stream for the next retry.
@@ -1163,7 +1177,6 @@ func TestRouterDropsCanceledRequestsDuringConnectionSelection(t *testing.T) {
 			requestCh:       make(chan *Request, 8),
 			batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
 		}
-		cli.leaderURL.Store(queryRegionTestLeaderURL)
 
 		canceledKeyReq := newTestRequest(reqCtx)
 		canceledKeyReq.key = []byte("canceled-in-step2")
@@ -1197,7 +1210,7 @@ func TestRouterDropsCanceledRequestsDuringConnectionSelection(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		var once sync.Once
 		svc := &hookServiceDiscovery{
-			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+			ServiceDiscovery: newMockLeaderDiscovery(queryRegionTestLeaderURL),
 			onGetClientConns: func() {
 				once.Do(func() {
 					// Cancel the dispatcher context while it holds a collected batch in Step 2.
@@ -1215,7 +1228,6 @@ func TestRouterDropsCanceledRequestsDuringConnectionSelection(t *testing.T) {
 			requestCh:       make(chan *Request, 8),
 			batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
 		}
-		cli.leaderURL.Store(queryRegionTestLeaderURL)
 
 		req1 := newTestRequest(t.Context())
 		req1.key = []byte("in-flight-1")
@@ -1235,5 +1247,83 @@ func TestRouterDropsCanceledRequestsDuringConnectionSelection(t *testing.T) {
 		re.ErrorIs(waitDone(t, "req1", req1), context.Canceled)
 		re.ErrorIs(waitDone(t, "req2", req2), context.Canceled)
 		cli.wg.Wait()
+	})
+}
+
+type callbackRecordingDiscovery struct {
+	sd.ServiceDiscovery
+	conns             sync.Map
+	mu                sync.Mutex
+	leaderSwitchedCbs []sd.LeaderSwitchedCallbackFunc
+	membersChangedCbs []func()
+}
+
+func newCallbackRecordingDiscovery() *callbackRecordingDiscovery {
+	return &callbackRecordingDiscovery{
+		ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+	}
+}
+
+func (d *callbackRecordingDiscovery) GetClientConns() *sync.Map { return &d.conns }
+
+func (d *callbackRecordingDiscovery) AddLeaderSwitchedCallback(cb sd.LeaderSwitchedCallbackFunc) {
+	d.mu.Lock()
+	d.leaderSwitchedCbs = append(d.leaderSwitchedCbs, cb)
+	d.mu.Unlock()
+}
+
+func (d *callbackRecordingDiscovery) AddMembersChangedCallback(cb func()) {
+	d.mu.Lock()
+	d.membersChangedCbs = append(d.membersChangedCbs, cb)
+	d.mu.Unlock()
+}
+
+func TestNewClientCallbackRegistration(t *testing.T) {
+	drain := func(ch chan struct{}) {
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
+		}
+	}
+
+	t.Run("NewClient registers discovery callbacks that schedule connection updates", func(t *testing.T) {
+		re := require.New(t)
+		svc := newCallbackRecordingDiscovery()
+		ms := newCallbackRecordingDiscovery()
+
+		cli := NewClient(t.Context(), svc, ms, opt.NewOption())
+		cli.Close()
+		drain(cli.updateConnectionCh)
+
+		re.Len(svc.leaderSwitchedCbs, 1)
+		re.Len(svc.membersChangedCbs, 1)
+		re.Len(ms.membersChangedCbs, 1)
+
+		re.NoError(svc.leaderSwitchedCbs[0]("http://pd-new"))
+		re.Len(cli.updateConnectionCh, 1)
+		drain(cli.updateConnectionCh)
+
+		svc.membersChangedCbs[0]()
+		re.Len(cli.updateConnectionCh, 1)
+		drain(cli.updateConnectionCh)
+
+		ms.membersChangedCbs[0]()
+		re.Len(cli.updateConnectionCh, 1)
+	})
+
+	t.Run("NewClientWithoutCallbacks registers no discovery callbacks", func(t *testing.T) {
+		re := require.New(t)
+		svc := newCallbackRecordingDiscovery()
+		ms := newCallbackRecordingDiscovery()
+
+		cli := NewClientWithoutCallbacks(t.Context(), svc, ms, opt.NewOption())
+		cli.Close()
+
+		re.Empty(svc.leaderSwitchedCbs)
+		re.Empty(svc.membersChangedCbs)
+		re.Empty(ms.membersChangedCbs)
 	})
 }
