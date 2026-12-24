@@ -16,6 +16,7 @@ package filter
 
 import (
 	"strconv"
+	"strings"
 
 	"go.uber.org/zap"
 
@@ -1032,13 +1033,13 @@ func (*isolationFilter) Source(config.SharedConfigProvider, *core.StoreInfo) *pl
 func (f *isolationFilter) Target(_ config.SharedConfigProvider, store *core.StoreInfo) *plan.Status {
 	// No isolation constraint to fit
 	if len(f.constraintSet) == 0 {
-		return statusStoreNotMatchIsolation
+		return statusOK
 	}
 	for _, constrainList := range f.constraintSet {
 		match := true
 		for idx, constraint := range constrainList {
 			// Check every constraint in constrainList
-			match = store.GetLabelValue(f.locationLabels[idx]) == constraint && match
+			match = strings.EqualFold(store.GetLabelValue(f.locationLabels[idx]), constraint) && match
 		}
 		if len(constrainList) > 0 && match {
 			return statusStoreNotMatchIsolation

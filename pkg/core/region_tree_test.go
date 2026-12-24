@@ -231,6 +231,39 @@ func TestRegionTree(t *testing.T) {
 	re.Equal(regionE, tree.search([]byte("e")))
 }
 
+func TestRegionTreeOverlapsInvalidBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		start, end   string
+		queryStart   string
+		queryEnd     string
+		wantOverlaps bool
+	}{
+		{"gap", "a", "b", "c", "e", false},
+		{"adjacent", "a", "c", "c", "e", false},
+		{"interior", "a", "d", "c", "e", true},
+		{"unbounded", "a", "", "c", "", true},
+		{"same start empty", "c", "c", "c", "e", true},
+		{"same start reversed", "c", "b", "c", "e", true},
+		{"later empty", "d", "d", "c", "e", true},
+		{"later reversed", "d", "b", "c", "e", true},
+		{"at query end", "e", "b", "c", "e", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			tree := newRegionTree()
+			region := NewTestRegionInfo(1, 1, []byte(tc.start), []byte(tc.end))
+			updateNewItem(tree, region)
+			overlaps := tree.overlaps(newRegionItem([]byte(tc.queryStart), []byte(tc.queryEnd)))
+			if tc.wantOverlaps {
+				re.Equal([]*RegionInfo{region}, overlaps)
+			} else {
+				re.Empty(overlaps)
+			}
+		})
+	}
+}
+
 func updateRegions(re *require.Assertions, tree *regionTree, regions []*RegionInfo) {
 	for _, region := range regions {
 		updateNewItem(tree, region)
@@ -446,7 +479,7 @@ func (m *mockRegionTreeData) clearTree() *mockRegionTreeData {
 }
 
 func (m *mockRegionTreeData) shuffleItems() *mockRegionTreeData {
-	for i := 0; i < len(m.items); i++ {
+	for i := range m.items {
 		j := rand.IntN(i + 1)
 		m.items[i], m.items[j] = m.items[j], m.items[i]
 	}
@@ -456,7 +489,7 @@ func (m *mockRegionTreeData) shuffleItems() *mockRegionTreeData {
 func mock1MRegionTree() *mockRegionTreeData {
 	data := &mockRegionTreeData{newRegionTree(), make([]*RegionInfo, 1000000)}
 	for i := range 1_000_000 {
-		region := &RegionInfo{meta: &metapb.Region{Id: uint64(i), StartKey: []byte(fmt.Sprintf("%20d", i)), EndKey: []byte(fmt.Sprintf("%20d", i+1))}}
+		region := &RegionInfo{meta: &metapb.Region{Id: uint64(i), StartKey: fmt.Appendf(nil, "%20d", i), EndKey: fmt.Appendf(nil, "%20d", i+1)}}
 		updateNewItem(data.tree, region)
 		data.items[i] = region
 	}
@@ -468,7 +501,7 @@ const MaxCount = 1_000_000
 func BenchmarkRegionTreeSequentialInsert(b *testing.B) {
 	tree := newRegionTree()
 	for i := range b.N {
-		item := &RegionInfo{meta: &metapb.Region{StartKey: []byte(fmt.Sprintf("%20d", i)), EndKey: []byte(fmt.Sprintf("%20d", i+1))}}
+		item := &RegionInfo{meta: &metapb.Region{StartKey: fmt.Appendf(nil, "%20d", i), EndKey: fmt.Appendf(nil, "%20d", i+1)}}
 		updateNewItem(tree, item)
 	}
 }
@@ -496,7 +529,7 @@ func BenchmarkRegionTreeRandomOverlapsInsert(b *testing.B) {
 			startKey = key2
 			endKey = key1
 		}
-		items = append(items, &RegionInfo{meta: &metapb.Region{StartKey: []byte(fmt.Sprintf("%20d", startKey)), EndKey: []byte(fmt.Sprintf("%20d", endKey))}})
+		items = append(items, &RegionInfo{meta: &metapb.Region{StartKey: fmt.Appendf(nil, "%20d", startKey), EndKey: fmt.Appendf(nil, "%20d", endKey)}})
 	}
 	b.ResetTimer()
 	for i := range b.N {
@@ -534,8 +567,8 @@ func BenchmarkRegionTreeRandomLookUpRegion(b *testing.B) {
 
 func BenchmarkRegionTreeScan(b *testing.B) {
 	data := mock1MRegionTree().shuffleItems()
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		data.tree.scanRanges()
 	}
 }

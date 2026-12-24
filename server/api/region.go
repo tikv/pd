@@ -22,7 +22,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/unrolled/render"
@@ -179,10 +178,7 @@ func newRegionsHandler(svr *server.Server, rd *render.Render) *regionsHandler {
 func (h *regionsHandler) GetRegions(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	regions := rc.GetRegions()
-	failpoint.Inject("slowRequest", func() {
-		// Simulate a slow request.
-		<-time.After(5 * time.Second)
-	})
+	failpoint.InjectCall("slowRequest", r.Context())
 
 	b, err := response.MarshalRegionsInfoJSON(r.Context(), regions)
 	if err != nil {
@@ -304,7 +300,7 @@ func (h *regionsHandler) GetKeyspaceRegions(w http.ResponseWriter, r *http.Reque
 	}
 	keyspaceID := uint32(keyspaceID64)
 	keyspaceManager := h.svr.GetKeyspaceManager()
-	if _, err := keyspaceManager.LoadKeyspaceByID(keyspaceID); err != nil {
+	if _, err := keyspaceManager.LoadKeyspaceByID(r.Context(), keyspaceID); err != nil {
 		h.rd.JSON(w, http.StatusBadRequest, err.Error())
 		return
 	}

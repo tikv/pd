@@ -16,9 +16,11 @@ package tso
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +28,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -37,6 +42,7 @@ import (
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/pkg/utils/grpcutil"
+	"github.com/tikv/pd/client/pkg/utils/tlsutil"
 )
 
 // TSO Stream Builder Factory
@@ -71,13 +77,13 @@ type pdStreamBuilder struct {
 }
 
 func (b *pdStreamBuilder) build(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) (*tsoStream, error) {
-	done := make(chan struct{})
-	// TODO: we need to handle a corner case that this goroutine is timeout while the stream is successfully created.
-	go checkStreamTimeout(ctx, cancel, done, timeout)
-	stream, err := b.client.Tso(ctx)
-	done <- struct{}{}
+	stream, err := buildStreamWithTimeout(ctx, cancel, timeout, b.client.Tso)
 	if err == nil {
-		return newTSOStream(ctx, b.serverURL, pdTSOStreamAdapter{stream}), nil
+		leaderURL := grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext)
+		if leaderURL == "" {
+			leaderURL = b.serverURL
+		}
+		return newTSOStream(ctx, b.serverURL, leaderURL, pdTSOStreamAdapter{stream}), nil
 	}
 	return nil, err
 }
@@ -90,13 +96,10 @@ type msStreamBuilder struct {
 func (b *msStreamBuilder) build(
 	ctx context.Context, cancel context.CancelFunc, timeout time.Duration,
 ) (*tsoStream, error) {
-	done := make(chan struct{})
-	// TODO: we need to handle a corner case that this goroutine is timeout while the stream is successfully created.
-	go checkStreamTimeout(ctx, cancel, done, timeout)
-	stream, err := b.client.Tso(ctx)
-	done <- struct{}{}
+	stream, err := buildStreamWithTimeout(ctx, cancel, timeout, b.client.Tso)
 	if err == nil {
-		return newTSOStream(ctx, b.serverURL, tsoTSOStreamAdapter{
+		// The TSO microservice handles requests locally, regardless of forwarding metadata.
+		return newTSOStream(ctx, b.serverURL, b.serverURL, tsoTSOStreamAdapter{
 			stream:   stream,
 			calleeID: grpcutil.GetCalleeID(b.serverURL),
 		}), nil
@@ -104,17 +107,20 @@ func (b *msStreamBuilder) build(
 	return nil, err
 }
 
-func checkStreamTimeout(ctx context.Context, cancel context.CancelFunc, done chan struct{}, timeout time.Duration) {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return
-	case <-timer.C:
+func buildStreamWithTimeout[T any](ctx context.Context, cancel context.CancelFunc, timeout time.Duration,
+	build func(context.Context, ...grpc.CallOption) (T, error),
+) (T, error) {
+	buildCtx, cancelBuild := context.WithTimeout(ctx, timeout)
+	defer cancelBuild()
+	// Only construction has a deadline. A published stream keeps the caller's context.
+	stopCancel := context.AfterFunc(buildCtx, cancel)
+	stream, err := build(ctx)
+	stopCancel()
+	if ctxErr := buildCtx.Err(); ctxErr != nil {
 		cancel()
-	case <-ctx.Done():
+		return stream, status.FromContextError(ctxErr).Err()
 	}
-	<-done
+	return stream, err
 }
 
 type tsoRequestResult struct {
@@ -208,6 +214,13 @@ type batchedRequests struct {
 // type.
 type tsoStream struct {
 	serverURL string
+	// leaderURL is the logical target, which differs from serverURL for PD forwarding.
+	leaderURL string
+	// forwardedHost records the primary known when a proxy stream was built.
+	// A microservice stream handles requests locally, so its receiver can differ.
+	forwardedHost string
+	// leaderGeneration is set before publication and read under Cli.leaderSwitchedMu.
+	leaderGeneration <-chan struct{}
 	// The internal gRPC stream.
 	//   - `pdpb.PD_TsoClient` for a leader/follower in the PD cluster.
 	//   - `tsopb.TSO_TsoClient` for a primary/secondary in the TSO cluster.
@@ -223,11 +236,13 @@ type tsoStream struct {
 	// For syncing between sender and receiver to guarantee all requests are finished when closing.
 	state          atomic.Int32
 	stoppedWithErr atomic.Pointer[error]
+	// evicted is set before the connection manager cancels the stream for evicting it, so
+	// that its pending requests fail with a retryable error instead of context.Canceled.
+	evicted atomic.Bool
 
 	estimatedLatencyMicros atomic.Uint64
 
 	ongoingRequestCountGauge prometheus.Gauge
-	ongoingRequests          atomic.Int32
 }
 
 const (
@@ -243,15 +258,17 @@ const (
 	maxPendingRequestsInTSOStream = 64
 )
 
-func newTSOStream(ctx context.Context, serverURL string, stream grpcTSOStreamAdapter) *tsoStream {
+func newTSOStream(ctx context.Context, serverURL, leaderURL string, stream grpcTSOStreamAdapter) *tsoStream {
 	streamID := fmt.Sprintf("%s-%d", serverURL, streamIDAlloc.Add(1))
 	// To make error handling in `tsoDispatcher` work, the internal `cancel` and external `cancel` is better to be
 	// distinguished.
 	ctx, cancel := context.WithCancel(ctx)
 	s := &tsoStream{
-		serverURL: serverURL,
-		stream:    stream,
-		streamID:  streamID,
+		serverURL:     serverURL,
+		leaderURL:     leaderURL,
+		forwardedHost: grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext),
+		stream:        stream,
+		streamID:      streamID,
 
 		pendingRequests: make(chan batchedRequests, maxPendingRequestsInTSOStream),
 
@@ -266,6 +283,23 @@ func newTSOStream(ctx context.Context, serverURL string, stream grpcTSOStreamAda
 
 func (s *tsoStream) getServerURL() string {
 	return s.serverURL
+}
+
+func (s *tsoStream) hasNewLeader(leaderURL string) bool {
+	// A secondary's receiver can differ from the cached primary without a discovery update.
+	return leaderURL != "" && !sameTSOEndpoint(s.leaderURL, leaderURL) &&
+		(s.forwardedHost == "" || !sameTSOEndpoint(s.forwardedHost, leaderURL))
+}
+
+func sameTSOEndpoint(left, right string) bool {
+	// Discovery and forwarding use URLs, while direct gRPC targets use host:port.
+	current, next := grpcutil.GetCalleeID(left), grpcutil.GetCalleeID(right)
+	if current == "" || next == "" {
+		// GetCalleeID does not recognize scheme-less hosts without a port.
+		current = strings.TrimRight(tlsutil.TrimHTTPPrefix(left), "/")
+		next = strings.TrimRight(tlsutil.TrimHTTPPrefix(right), "/")
+	}
+	return strings.EqualFold(current, next)
 }
 
 // processRequests starts an RPC to get a batch of timestamps without waiting for the result. When the result is ready,
@@ -307,6 +341,7 @@ func (s *tsoStream) processRequests(
 		reqKeyspaceGroupID: keyspaceGroupID,
 		callback:           callback,
 	}:
+		s.ongoingRequestCountGauge.Inc()
 	default:
 		s.state.Store(prevState)
 		return errors.New("unexpected channel full")
@@ -325,7 +360,6 @@ func (s *tsoStream) processRequests(
 		return nil
 	}
 	metrics.TSOBatchSendLatency.Observe(time.Since(batchStartTime).Seconds())
-	s.ongoingRequestCountGauge.Set(float64(s.ongoingRequests.Add(1)))
 	return nil
 }
 
@@ -345,11 +379,7 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 			log.Fatal("tsoStream.recvLoop exited without error info", zap.String("stream", s.streamID))
 		}
 
-		if hasReq {
-			// There's an unfinished request, cancel it, otherwise it will be blocked forever.
-			currentReq.callback(tsoRequestResult{}, currentReq.reqKeyspaceGroupID, finishWithErr)
-		}
-
+		// A failed request can trigger another send, so close the stream before notifying its caller.
 		s.stoppedWithErr.Store(&finishWithErr)
 		s.cancel()
 		for !s.state.CompareAndSwap(streamStateIdle, streamStateClosing) {
@@ -365,6 +395,11 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 			}
 		}
 
+		if hasReq {
+			// There's an unfinished request, cancel it, otherwise it will be blocked forever.
+			currentReq.callback(tsoRequestResult{}, currentReq.reqKeyspaceGroupID, finishWithErr)
+		}
+
 		log.Info("tsoStream.recvLoop ended", zap.String("stream", s.streamID), zap.Error(finishWithErr))
 
 		close(s.pendingRequests)
@@ -374,9 +409,10 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 			req.callback(tsoRequestResult{}, req.reqKeyspaceGroupID, errors.WithStack(finishWithErr))
 		}
 
-		s.wg.Done()
-		s.ongoingRequests.Store(0)
 		s.ongoingRequestCountGauge.Set(0)
+		metrics.OngoingRequestCountGauge.DeleteLabelValues(s.streamID)
+		metrics.EstimateTSOLatencyGauge.DeleteLabelValues(s.streamID)
+		s.wg.Done()
 	}()
 
 	// For calculating the estimated RPC latency.
@@ -404,7 +440,7 @@ recvLoop:
 	for {
 		select {
 		case <-ctx.Done():
-			finishWithErr = context.Canceled
+			finishWithErr = s.canceledErr()
 			break recvLoop
 		default:
 		}
@@ -430,7 +466,9 @@ recvLoop:
 			if hasReq {
 				metrics.RequestFailedDurationTSO.Observe(latencySeconds)
 			}
-			if err == io.EOF {
+			// `evicted` is set before the stream is canceled, but the transport may report the cancellation
+			// before `ctx` is canceled, so a cancellation error of an evicted stream also counts as closed.
+			if err == io.EOF || (s.evicted.Load() && (ctx.Err() != nil || isCanceledErr(err))) {
 				finishWithErr = errors.WithStack(errs.ErrClientTSOStreamClosed)
 			} else {
 				finishWithErr = errors.WithStack(err)
@@ -450,13 +488,30 @@ recvLoop:
 			break recvLoop
 		}
 
+		s.ongoingRequestCountGauge.Dec()
 		currentReq.callback(res, currentReq.reqKeyspaceGroupID, nil)
 		// After finishing the requests, unset these variables which will be checked in the defer block.
 		currentReq = batchedRequests{}
 		hasReq = false
-
-		s.ongoingRequestCountGauge.Set(float64(s.ongoingRequests.Add(-1)))
 	}
+}
+
+func isCanceledErr(err error) bool {
+	return goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
+}
+
+// markEvicted marks the stream as evicted by the connection manager. Call it before canceling the stream.
+func (s *tsoStream) markEvicted() {
+	s.evicted.Store(true)
+}
+
+// canceledErr returns the error to finish the pending requests with after the stream is canceled.
+// An evicted stream fails them with ErrClientTSOStreamClosed, which callers retry as a leader change.
+func (s *tsoStream) canceledErr() error {
+	if s.evicted.Load() {
+		return errors.WithStack(errs.ErrClientTSOStreamClosed)
+	}
+	return context.Canceled
 }
 
 // EstimatedRPCLatency returns an estimation of the duration of each TSO RPC. If the stream has never handled any RPC,
@@ -473,11 +528,7 @@ func (s *tsoStream) EstimatedRPCLatency() time.Duration {
 			panic("invalid failpoint value for `tsoStreamSimulateEstimatedRPCLatency`: expected string")
 		}
 	})
-	latencyUs := s.estimatedLatencyMicros.Load()
-	// Limit it at least 100us
-	if latencyUs < 100 {
-		latencyUs = 100
-	}
+	latencyUs := max(s.estimatedLatencyMicros.Load(), 100)
 	return time.Microsecond * time.Duration(latencyUs)
 }
 

@@ -22,8 +22,10 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -50,6 +52,8 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Deadlock detection stays enabled; its timers must not cross synctest bubbles.
+	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
@@ -275,19 +279,33 @@ func scatterSpecial(re *require.Assertions, numOrdinaryStores, numSpecialStores,
 	}
 }
 
-func TestStoreLimit(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+// Keep stores connected during slow test runs without heartbeats.
+const keepTestStoresConnected = -10 * time.Minute
+
+func newScatterTestEnv(t *testing.T, storeCount uint64, heartbeatInterval time.Duration, locationLabels ...string) (*mockcluster.Cluster, *operator.Controller) {
+	t.Helper()
+	ctx := t.Context()
 	opt := mockconfig.NewTestOptions()
+	if len(locationLabels) > 0 {
+		opt.SetLocationLabels(locationLabels)
+	}
 	tc := mockcluster.NewCluster(ctx, opt)
 	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
+	t.Cleanup(stream.Close)
 	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-
-	// Add stores 1~6.
-	for i := uint64(1); i <= 5; i++ {
-		tc.AddRegionStore(i, 0)
+	for id := uint64(1); id <= storeCount; id++ {
+		tc.AddRegionStore(id, 0)
+		if heartbeatInterval != 0 {
+			tc.SetStoreLastHeartbeatInterval(id, heartbeatInterval)
+		}
 	}
+	return tc, oc
+}
+
+func TestStoreLimit(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 5, 0)
 
 	// Add regions 1~4.
 	seq := newSequencer(3)
@@ -310,16 +328,8 @@ func TestStoreLimit(t *testing.T) {
 
 func TestScatterCheck(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	// Add 5 stores.
-	for i := uint64(1); i <= 5; i++ {
-		tc.AddRegionStore(i, 0)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 5, 0)
 	testCases := []struct {
 		name        string
 		checkRegion *core.RegionInfo
@@ -359,18 +369,8 @@ func TestScatterCheck(t *testing.T) {
 // TestSomeStoresFilteredScatterGroupInConcurrency is used to test #5317 panic and won't test scatter result
 func TestSomeStoresFilteredScatterGroupInConcurrency(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	// Add 5 connected stores.
-	for i := uint64(1); i <= 5; i++ {
-		tc.AddRegionStore(i, 0)
-		// prevent store from being disconnected
-		tc.SetStoreLastHeartbeatInterval(i, -10*time.Minute)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 5, keepTestStoresConnected)
 	// Add 10 disconnected stores.
 	for i := uint64(6); i <= 15; i++ {
 		tc.AddRegionStore(i, 0)
@@ -387,11 +387,9 @@ func TestSomeStoresFilteredScatterGroupInConcurrency(t *testing.T) {
 	scatterer := NewRegionScatterer(ctx, tc, oc, tc.AddPendingProcessedRegions)
 	var wg sync.WaitGroup
 	for j := range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			scatterOnce(re, tc, scatterer, fmt.Sprintf("group-%v", j))
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -407,18 +405,8 @@ func scatterOnce(re *require.Assertions, tc *mockcluster.Cluster, scatter *Regio
 
 func TestScatterGroupInConcurrency(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	// Add 5 stores.
-	for i := uint64(1); i <= 5; i++ {
-		tc.AddRegionStore(i, 0)
-		// prevent store from being disconnected
-		tc.SetStoreLastHeartbeatInterval(i, -10*time.Minute)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 5, keepTestStoresConnected)
 
 	testCases := []struct {
 		name       string
@@ -480,18 +468,8 @@ func TestScatterGroupInConcurrency(t *testing.T) {
 
 func TestScatterForManyRegion(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	// Add 60 stores.
-	for i := uint64(1); i <= 60; i++ {
-		tc.AddRegionStore(i, 0)
-		// prevent store from being disconnected
-		tc.SetStoreLastHeartbeatInterval(i, -10*time.Minute)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 60, keepTestStoresConnected)
 
 	scatterer := NewRegionScatterer(ctx, tc, oc, tc.AddPendingProcessedRegions)
 	regions := make(map[uint64]*core.RegionInfo)
@@ -585,40 +563,38 @@ func TestScattersGroup(t *testing.T) {
 }
 
 func TestSelectedStoreGC(t *testing.T) {
-	re := require.New(t)
-	originalGCInterval := gcInterval
-	originalGCTTL := gcTTL
-	gcInterval = time.Second
-	gcTTL = time.Second * 3
-	defer func() {
-		gcInterval = originalGCInterval
-		gcTTL = originalGCTTL
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		originalGCInterval := gcInterval
+		originalGCTTL := gcTTL
+		gcInterval = time.Second
+		gcTTL = time.Second * 3
+		defer func() {
+			gcInterval = originalGCInterval
+			gcTTL = originalGCTTL
+		}()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stores := newSelectedStores(ctx)
-	stores.Put(1, "testgroup")
-	_, ok := stores.GetGroupDistribution("testgroup")
-	re.True(ok)
-	_, ok = stores.GetGroupDistribution("testgroup")
-	re.True(ok)
-	time.Sleep(gcTTL)
-	_, ok = stores.GetGroupDistribution("testgroup")
-	re.False(ok)
-	_, ok = stores.GetGroupDistribution("testgroup")
-	re.False(ok)
+		ctx := t.Context()
+		stores := newSelectedStores(ctx)
+		stores.Put(1, "testgroup")
+		_, ok := stores.GetGroupDistribution("testgroup")
+		re.True(ok)
+		_, ok = stores.GetGroupDistribution("testgroup")
+		re.True(ok)
+		// A TTL entry expires strictly after its deadline.
+		synctest.Sleep(gcTTL + time.Nanosecond)
+		_, ok = stores.GetGroupDistribution("testgroup")
+		re.False(ok)
+		_, ok = stores.GetGroupDistribution("testgroup")
+		re.False(ok)
+	})
 }
 
 func TestRegionHasLearner(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	group := "group"
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+	tc, oc := newScatterTestEnv(t, 0, 0)
 	// Add 8 stores.
 	voterCount := uint64(6)
 	storeCount := uint64(8)
@@ -703,18 +679,8 @@ func TestRegionHasLearner(t *testing.T) {
 // Ref https://github.com/tikv/pd/issues/4565
 func TestSelectedStoresTooFewPeers(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	// Add 4 stores.
-	for i := uint64(1); i <= 4; i++ {
-		tc.AddRegionStore(i, 0)
-		// prevent store from being disconnected
-		tc.SetStoreLastHeartbeatInterval(i, -10*time.Minute)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 4, keepTestStoresConnected)
 	group := "group"
 	scatterer := NewRegionScatterer(ctx, tc, oc, tc.AddPendingProcessedRegions)
 
@@ -744,16 +710,8 @@ func TestSelectedStoresTooFewPeers(t *testing.T) {
 
 func TestSeedGroupDistributionByRange(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	for i := uint64(1); i <= 4; i++ {
-		tc.AddRegionStore(i, 0)
-		tc.SetStoreLastHeartbeatInterval(i, -10*time.Minute)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 4, keepTestStoresConnected)
 
 	tc.AddLeaderRegionWithRange(1, "a", "j", 1, 2, 3)
 	tc.AddLeaderRegionWithRange(2, "j", "t", 1, 2, 3)
@@ -865,16 +823,8 @@ func TestInternalScatterBalancedReadCPUDoesNotBlockSameLeader(t *testing.T) {
 
 func TestSeedGroupDistributionByRangeAppliesNetChange(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	for i := uint64(1); i <= 4; i++ {
-		tc.AddRegionStore(i, 0)
-		tc.SetStoreLastHeartbeatInterval(i, -10*time.Minute)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 4, keepTestStoresConnected)
 
 	tc.AddLeaderRegionWithRange(1, "a", "j", 1, 2, 3)
 	tc.AddLeaderRegionWithRange(2, "j", "t", 2, 1, 3)
@@ -929,16 +879,8 @@ func TestSeedGroupDistributionByRangeAppliesNetChange(t *testing.T) {
 
 func TestSeededDistributionSkipsUpdateWhenAddOperatorRejected(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	for i := uint64(1); i <= 4; i++ {
-		tc.AddRegionStore(i, 0)
-		tc.SetStoreLastHeartbeatInterval(i, -10*time.Minute)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 4, keepTestStoresConnected)
 
 	tc.AddLeaderRegionWithRange(1, "a", "j", 1, 2, 3)
 	tc.AddLeaderRegionWithRange(2, "j", "t", 1, 2, 3)
@@ -981,16 +923,8 @@ func TestSeededDistributionSkipsUpdateWhenAddOperatorRejected(t *testing.T) {
 
 func TestCreateScatterRegionOperatorFailureAccountsCurrentPlacement(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	for i := uint64(1); i <= 4; i++ {
-		tc.AddRegionStore(i, 0)
-		tc.SetStoreLastHeartbeatInterval(i, -10*time.Minute)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 4, keepTestStoresConnected)
 
 	tc.AddLeaderRegionWithRange(1, "a", "j", 1, 2, 3)
 	region := tc.GetRegion(1)
@@ -1046,18 +980,8 @@ func removeZeroCountEntries(distribution map[uint64]uint64) {
 // Ref https://github.com/tikv/pd/issues/5909
 func TestSelectedStoresTooManyPeers(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	// Add 4 stores.
-	for i := uint64(1); i <= 5; i++ {
-		tc.AddRegionStore(i, 0)
-		// prevent store from being disconnected
-		tc.SetStoreLastHeartbeatInterval(i, -10*time.Minute)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 5, keepTestStoresConnected)
 	group := "group"
 	scatterer := NewRegionScatterer(ctx, tc, oc, tc.AddPendingProcessedRegions)
 	// priority 4 > 1 > 5 > 2 == 3
@@ -1083,12 +1007,8 @@ func TestSelectedStoresTooManyPeers(t *testing.T) {
 // TestBalanceLeader only tests whether region leaders are balanced after scatter.
 func TestBalanceLeader(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 0, 0)
 	// Add 3 stores
 	for i := uint64(2); i <= 4; i++ {
 		tc.AddLabelsStore(i, 0, nil)
@@ -1113,13 +1033,8 @@ func TestBalanceLeader(t *testing.T) {
 // ref https://github.com/tikv/pd/issues/6017
 func TestBalanceRegion(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	opt.SetLocationLabels([]string{"host"})
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 0, 0, "host")
 	// Add 6 stores in 3 hosts.
 	for i := uint64(2); i <= 7; i++ {
 		tc.AddLabelsStore(i, 0, map[string]string{"host": strconv.FormatUint(i/2, 10)})
@@ -1164,12 +1079,8 @@ func isPeerCountChanged(op *operator.Operator) bool {
 
 func TestRemoveStoreLimit(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 0, 0)
 
 	// Add stores 1~6.
 	for i := uint64(1); i <= 5; i++ {
@@ -1199,17 +1110,8 @@ func TestRemoveStoreLimit(t *testing.T) {
 
 func TestScatterReplace(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-
-	// Add stores 1~5.
-	for i := uint64(1); i <= 5; i++ {
-		tc.AddRegionStore(i, 0)
-	}
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 5, 0)
 	// Add regions 1~5.
 	tc.AddLeaderRegion(1, 1, 2, 3)
 	for i := uint64(2); i <= 5; i++ {
@@ -1264,8 +1166,7 @@ func TestScatterReplace(t *testing.T) {
 
 func TestScatterWithAffinity(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	opt := mockconfig.NewTestOptions()
 	tc := mockcluster.NewCluster(ctx, opt)
 	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
@@ -1277,7 +1178,10 @@ func TestScatterWithAffinity(t *testing.T) {
 	}
 
 	// Add region 1 with leader on store 1
-	tc.AddLeaderRegion(1, 1, 2, 3)
+	region := tc.AddLeaderRegion(1, 1, 2, 3)
+	keyRange := testutil.TxnKeyspaceRange(region.GetStartKey(), region.GetEndKey())
+	region = region.Clone(core.WithStartKey(keyRange.StartKey), core.WithEndKey(keyRange.EndKey))
+	tc.PutRegion(region)
 	scatterer := NewRegionScatterer(ctx, tc, oc, tc.AddPendingProcessedRegions)
 
 	// Create affinity manager and group
@@ -1294,11 +1198,8 @@ func TestScatterWithAffinity(t *testing.T) {
 	}
 
 	keyRanges := []affinity.GroupKeyRanges{{
-		GroupID: group.ID,
-		KeyRanges: []keyutil.KeyRange{{
-			StartKey: []byte(""),
-			EndKey:   []byte(""),
-		}},
+		GroupID:   group.ID,
+		KeyRanges: []keyutil.KeyRange{keyRange},
 	}}
 	err := affinityManager.CreateAffinityGroups(keyRanges)
 	re.NoError(err)
@@ -1307,7 +1208,6 @@ func TestScatterWithAffinity(t *testing.T) {
 
 	// Test scatter with affinity (RegularSchedulingAllowed=false)
 	// Should return (nil, nil) to prevent client from retrying
-	region := tc.GetRegion(1)
 	op, err := scatterer.Scatter(region, "", true)
 	re.NoError(err)
 	re.Nil(op)
@@ -1315,18 +1215,9 @@ func TestScatterWithAffinity(t *testing.T) {
 
 func TestScatterSkipsHotRegion(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
+	ctx := t.Context()
+	tc, oc := newScatterTestEnv(t, 5, 0)
 	tc.SetHotRegionCacheHitsThreshold(0)
-	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
-	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-
-	for i := uint64(1); i <= 5; i++ {
-		tc.AddRegionStore(i, 0)
-	}
 
 	tc.AddRegionWithReadInfo(
 		1,
@@ -2102,9 +1993,7 @@ func TestScatterConcurrentPlacementViews(t *testing.T) {
 	results := make(chan error, len(regions))
 	var workers sync.WaitGroup
 	for worker := range 8 {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			for i := worker; i < len(regions); i += 8 {
 				region := regions[i]
 				original := region.Clone()
@@ -2136,7 +2025,7 @@ func TestScatterConcurrentPlacementViews(t *testing.T) {
 				}
 				results <- nil
 			}
-		}()
+		})
 	}
 	workers.Wait()
 	close(results)

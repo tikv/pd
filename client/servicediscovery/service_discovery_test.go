@@ -21,8 +21,10 @@ import (
 	"log"
 	"net"
 	"net/url"
+	"runtime"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -142,13 +144,73 @@ func TestServiceClientClientTestSuite(t *testing.T) {
 func TestServiceClientGetClientConnReturnsNilAfterClose(t *testing.T) {
 	re := require.New(t)
 
-	conn, err := grpc.Dial("localhost:0", grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
+	conn, err := grpc.Dial("127.0.0.1:0", grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
 	re.NoError(err)
 
 	client := &serviceClient{conn: conn}
 	re.NotNil(client.GetClientConn())
 	re.NoError(conn.Close())
 	re.Nil(client.GetClientConn())
+}
+
+func TestServiceAPIClientConcurrentCooldown(t *testing.T) {
+	conn, err := grpc.NewClient("passthrough:///follower", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+
+	follower := newPDServiceClient("http://follower:2379", "http://leader:2379", conn, false)
+	pdErr := &pdpb.Error{Type: pdpb.ErrorType_REGION_NOT_FOUND}
+	for range 1000 {
+		client := newPDServiceAPIClient(follower, regionAPIErrorFn).(*serviceAPIClient)
+		ready := make(chan struct{})
+		start := make(chan struct{})
+		retryDone := make(chan struct{})
+		checkDone := make(chan struct{})
+		var retry bool
+		go func() {
+			ready <- struct{}{}
+			<-start
+			retry = client.NeedRetry(pdErr, nil)
+			close(retryDone)
+		}()
+		go func() {
+			defer close(checkDone)
+			ready <- struct{}{}
+			<-start
+			for {
+				client.markAsAvailable()
+				client.Available()
+				select {
+				case <-retryDone:
+					return
+				default:
+					runtime.Gosched()
+				}
+			}
+		}()
+		<-ready
+		<-ready
+		close(start)
+		<-checkDone
+		require.True(t, retry)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		client := newPDServiceAPIClient(follower, regionAPIErrorFn).(*serviceAPIClient)
+		re.True(client.Available())
+		re.True(client.NeedRetry(pdErr, nil))
+		re.False(client.Available())
+
+		synctest.Sleep(10 * time.Second)
+		re.True(client.NeedRetry(pdErr, nil))
+		client.markAsAvailable()
+		re.False(client.Available())
+
+		synctest.Sleep(time.Nanosecond)
+		client.markAsAvailable()
+		re.True(client.Available())
+	})
 }
 
 func (suite *serviceClientTestSuite) SetupSuite() {
@@ -158,25 +220,21 @@ func (suite *serviceClientTestSuite) SetupSuite() {
 	suite.followerServer = newTestServer(false)
 	go suite.leaderServer.run()
 	go suite.followerServer.run()
-	for range 10 {
-		leaderConn, err1 := grpc.Dial(suite.leaderServer.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))     //nolint:staticcheck
-		followerConn, err2 := grpc.Dial(suite.followerServer.addr, grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
-		if err1 == nil && err2 == nil {
-			suite.followerClient = newPDServiceClient(
-				tlsutil.ModifyURLScheme(suite.followerServer.addr, nil),
-				tlsutil.ModifyURLScheme(suite.leaderServer.addr, nil),
-				followerConn, false)
-			suite.leaderClient = newPDServiceClient(
-				tlsutil.ModifyURLScheme(suite.leaderServer.addr, nil),
-				tlsutil.ModifyURLScheme(suite.leaderServer.addr, nil),
-				leaderConn, true)
-			suite.followerServer.server.leaderConn = suite.leaderClient.GetClientConn()
-			suite.followerServer.server.leaderAddr = suite.leaderClient.GetURL()
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	suite.Require().NotNil(suite.leaderClient)
+	re := suite.Require()
+	leaderConn, err := grpc.Dial(suite.leaderServer.addr, grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
+	re.NoError(err)
+	followerConn, err := grpc.Dial(suite.followerServer.addr, grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
+	re.NoError(err)
+	suite.followerClient = newPDServiceClient(
+		tlsutil.ModifyURLScheme(suite.followerServer.addr, nil),
+		tlsutil.ModifyURLScheme(suite.leaderServer.addr, nil),
+		followerConn, false)
+	suite.leaderClient = newPDServiceClient(
+		tlsutil.ModifyURLScheme(suite.leaderServer.addr, nil),
+		tlsutil.ModifyURLScheme(suite.leaderServer.addr, nil),
+		leaderConn, true)
+	suite.followerServer.server.leaderConn = suite.leaderClient.GetClientConn()
+	suite.followerServer.server.leaderAddr = suite.leaderClient.GetURL()
 }
 
 func (suite *serviceClientTestSuite) TearDownTest() {
@@ -253,42 +311,45 @@ func (suite *serviceClientTestSuite) TestServiceClient() {
 	re.False(grpcutil.IsFollowerHandleEnabled(ctx4, metadata.FromOutgoingContext))
 	re.Empty(grpcutil.GetForwardedHost(ctx4, metadata.FromOutgoingContext))
 
-	followerAPIClient := newPDServiceAPIClient(follower, regionAPIErrorFn)
-	leaderAPIClient := newPDServiceAPIClient(leader, regionAPIErrorFn)
+	synctest.Test(suite.T(), func(t *testing.T) {
+		re := require.New(t)
+		followerAPIClient := newPDServiceAPIClient(follower, regionAPIErrorFn)
+		leaderAPIClient := newPDServiceAPIClient(leader, regionAPIErrorFn)
 
-	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/fastCheckAvailable", "return(true)"))
+		re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/fastCheckAvailable", "return(true)"))
 
-	re.True(followerAPIClient.Available())
-	re.True(leaderAPIClient.Available())
-	pdErr1 := &pdpb.Error{
-		Type: pdpb.ErrorType_UNKNOWN,
-	}
-	pdErr2 := &pdpb.Error{
-		Type: pdpb.ErrorType_REGION_NOT_FOUND,
-	}
-	err = errors.New("error")
-	re.True(followerAPIClient.NeedRetry(pdErr1, nil))
-	re.False(leaderAPIClient.NeedRetry(pdErr1, nil))
-	re.True(followerAPIClient.Available())
-	re.True(leaderAPIClient.Available())
+		re.True(followerAPIClient.Available())
+		re.True(leaderAPIClient.Available())
+		pdErr1 := &pdpb.Error{
+			Type: pdpb.ErrorType_UNKNOWN,
+		}
+		pdErr2 := &pdpb.Error{
+			Type: pdpb.ErrorType_REGION_NOT_FOUND,
+		}
+		err := errors.New("error")
+		re.True(followerAPIClient.NeedRetry(pdErr1, nil))
+		re.False(leaderAPIClient.NeedRetry(pdErr1, nil))
+		re.True(followerAPIClient.Available())
+		re.True(leaderAPIClient.Available())
 
-	re.True(followerAPIClient.NeedRetry(pdErr2, nil))
-	re.False(leaderAPIClient.NeedRetry(pdErr2, nil))
-	re.False(followerAPIClient.Available())
-	re.True(leaderAPIClient.Available())
-	followerAPIClient.(*serviceAPIClient).markAsAvailable()
-	leaderAPIClient.(*serviceAPIClient).markAsAvailable()
-	re.False(followerAPIClient.Available())
-	time.Sleep(time.Millisecond * 100)
-	followerAPIClient.(*serviceAPIClient).markAsAvailable()
-	re.True(followerAPIClient.Available())
+		re.True(followerAPIClient.NeedRetry(pdErr2, nil))
+		re.False(leaderAPIClient.NeedRetry(pdErr2, nil))
+		re.False(followerAPIClient.Available())
+		re.True(leaderAPIClient.Available())
+		followerAPIClient.(*serviceAPIClient).markAsAvailable()
+		leaderAPIClient.(*serviceAPIClient).markAsAvailable()
+		re.False(followerAPIClient.Available())
+		synctest.Sleep(100*time.Millisecond + time.Nanosecond)
+		followerAPIClient.(*serviceAPIClient).markAsAvailable()
+		re.True(followerAPIClient.Available())
 
-	re.True(followerAPIClient.NeedRetry(nil, err))
-	re.False(leaderAPIClient.NeedRetry(nil, err))
-	re.True(followerAPIClient.Available())
-	re.True(leaderAPIClient.Available())
+		re.True(followerAPIClient.NeedRetry(nil, err))
+		re.False(leaderAPIClient.NeedRetry(nil, err))
+		re.True(followerAPIClient.Available())
+		re.True(leaderAPIClient.Available())
 
-	re.NoError(failpoint.Disable("github.com/tikv/pd/client/servicediscovery/fastCheckAvailable"))
+		re.NoError(failpoint.Disable("github.com/tikv/pd/client/servicediscovery/fastCheckAvailable"))
+	})
 }
 
 func (suite *serviceClientTestSuite) TestServiceClientBalancer() {
@@ -433,6 +494,83 @@ func TestUpdateURLs(t *testing.T) {
 	re.Equal(getURLs([]*pdpb.Member{members[3]}), cli.GetServiceURLs())
 }
 
+func TestUpdateServiceClientRefreshesFollowerForwarding(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	discovery := NewDefaultServiceDiscovery(ctx, cancel, nil, nil).(*serviceDiscovery)
+	discovery.option.EnableForwarding = true
+	t.Cleanup(cancel)
+	t.Cleanup(discovery.Close)
+
+	const (
+		leaderAURL  = "http://pd-a:2379"
+		leaderBURL  = "http://pd-b:2379"
+		followerURL = "http://pd-c:2379"
+	)
+	members := []*pdpb.Member{
+		{MemberId: 1, ClientUrls: []string{leaderAURL}},
+		{MemberId: 2, ClientUrls: []string{leaderBURL}},
+		{MemberId: 3, ClientUrls: []string{followerURL}},
+	}
+	var missingClient *serviceClient
+	re.Same(ctx, missingClient.BuildGRPCTargetContext(ctx, true))
+	re.Same(ctx, newServiceClient(followerURL, nil, nil, false).BuildGRPCTargetContext(ctx, true))
+	re.Same(ctx, newServiceClient(followerURL, discovery.getLeaderURL, nil, false).BuildGRPCTargetContext(ctx, true))
+
+	checkHealth := func(_ context.Context, method string, _, reply any, conn *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+		re.Equal(healthpb.Health_Check_FullMethodName, method)
+		resp := reply.(*healthpb.HealthCheckResponse)
+		resp.Status = healthpb.HealthCheckResponse_NOT_SERVING
+		if conn.Target() == followerURL {
+			resp.Status = healthpb.HealthCheckResponse_SERVING
+		}
+		return nil
+	}
+	for _, member := range members {
+		addr := member.GetClientUrls()[0]
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(checkHealth))
+		re.NoError(err)
+		discovery.clientConns.Store(addr, conn)
+	}
+
+	re.NoError(discovery.updateServiceClient(members, members[0]))
+	old, ok := discovery.followers.Load(followerURL)
+	re.True(ok)
+	oldFollower := old.(*serviceClient)
+	followerConn := oldFollower.GetClientConn()
+	re.NotNil(followerConn)
+	assertForwardedHost := func(client ServiceClient, want string) {
+		t.Helper()
+		re.NotNil(client)
+		re.Same(followerConn, client.GetClientConn())
+		forwardCtx := client.BuildGRPCTargetContext(ctx, true)
+		re.Equal(want, grpcutil.GetForwardedHost(forwardCtx, metadata.FromOutgoingContext))
+	}
+	assertForwardedHost(oldFollower, leaderAURL)
+	oldFollower.networkFailure.Store(true)
+
+	re.NoError(discovery.updateServiceClient(members, members[1]))
+	re.Equal(leaderBURL, discovery.GetServingURL())
+	current, ok := discovery.followers.Load(followerURL)
+	re.True(ok)
+	re.Same(oldFollower, current)
+	re.False(oldFollower.Available())
+
+	discovery.checkLeaderHealth(ctx)
+	discovery.checkFollowerHealth(ctx)
+	for _, client := range discovery.GetAllServiceClients() {
+		re.Equal(client.GetURL() == followerURL, client.Available(), client.GetURL())
+	}
+	assertForwardedHost(oldFollower, leaderBURL)
+	for _, client := range []ServiceClient{discovery.GetServiceClientByKind(UniversalAPIKind), discovery.GetServiceClient()} {
+		assertForwardedHost(client, leaderBURL)
+		re.Same(oldFollower, client.(*serviceBalancerNode).ServiceClient)
+	}
+
+	re.False(discovery.updateFollowers(members, members[1].GetMemberId()))
+}
+
 func TestGRPCDialOption(t *testing.T) {
 	re := require.New(t)
 	start := time.Now()
@@ -446,9 +584,23 @@ func TestGRPCDialOption(t *testing.T) {
 		tlsCfg:            nil,
 		option:            opt.NewOption(),
 	}
-	cli.urls.Store([]string{"tmp://test.url:5255"})
+	// A numeric loopback address keeps this timeout test independent of DNS.
+	cli.urls.Store([]string{"http://127.0.0.1:0"})
 	cli.option.GRPCDialOptions = []grpc.DialOption{grpc.WithBlock()} //nolint:staticcheck
 	err := cli.updateMember()
 	re.Error(err)
 	re.Greater(time.Since(start), 500*time.Millisecond)
+}
+
+func TestExecWithBackoffLimitsCalls(t *testing.T) {
+	re := require.New(t)
+	for _, maxRetryTimes := range []int{0, 1, 3} {
+		calls := 0
+		err := execWithBackoff(context.Background(), time.Millisecond, maxRetryTimes, func() error {
+			calls++
+			return errors.New("mock error")
+		})
+		re.Error(err)
+		re.Equal(max(maxRetryTimes, 1), calls)
+	}
 }

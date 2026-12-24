@@ -16,35 +16,51 @@ package scheduling
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/docker/go-units"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
+	"github.com/tikv/pd/pkg/core"
+	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/mcs/discovery"
 	scheduling "github.com/tikv/pd/pkg/mcs/scheduling/server"
+	mcsutils "github.com/tikv/pd/pkg/mcs/utils"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
+	statutils "github.com/tikv/pd/pkg/statistics/utils"
+	"github.com/tikv/pd/pkg/utils/keypath"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
+	"github.com/tikv/pd/server/cluster"
 	"github.com/tikv/pd/tests"
 )
 
@@ -138,7 +154,6 @@ func (suite *serverTestSuite) TestAllocIDAfterLeaderChange() {
 	re.NotEmpty(leaderName)
 	suite.pdLeader = suite.cluster.GetServer(leaderName)
 	suite.backendEndpoints = suite.pdLeader.GetAddr()
-	time.Sleep(time.Second)
 	id1 := retryAllocID(re, cluster)
 	re.Greater(id1, id)
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/mcs/scheduling/server/fastUpdateMember"))
@@ -211,6 +226,18 @@ func (suite *serverTestSuite) TestForwardStoreHeartbeat() {
 	re.NoError(err)
 	re.Empty(resp.GetHeader().GetError())
 
+	const regionID uint64 = 10088
+	// Seed the hot peer on the test's scheduling primary so it stays out of the shared PD cluster.
+	cluster := tc.GetPrimaryServer().GetCluster()
+	leader := &metapb.Peer{Id: 10089, StoreId: 1}
+	re.NoError(cluster.HandleRegionHeartbeat(core.NewRegionInfo(&metapb.Region{
+		Id:          regionID,
+		StartKey:    []byte("~hot-read-a"),
+		EndKey:      []byte("~hot-read-z"),
+		Peers:       []*metapb.Peer{leader},
+		RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+	}, leader, core.SetSource(core.Heartbeat))))
+
 	testutil.Eventually(re, func() bool {
 		resp1, err := s.StoreHeartbeat(
 			context.Background(), &pdpb.StoreHeartbeatRequest{
@@ -224,19 +251,31 @@ func (suite *serverTestSuite) TestForwardStoreHeartbeat() {
 					BytesWritten: 199,
 					KeysRead:     10000,
 					BytesRead:    99,
+					Interval:     &pdpb.TimeInterval{EndTimestamp: 10},
+					CpuUsages:    []*pdpb.RecordPair{{Key: "unified-read-pool-0", Value: 200}},
+					PeerStats: []*pdpb.PeerStat{{
+						RegionId:   regionID,
+						ReadBytes:  64 * units.KiB,
+						ReadKeys:   256,
+						QueryStats: &pdpb.QueryStats{Get: 256},
+						CpuStats:   &pdpb.CPUStats{UnifiedRead: 80},
+					}},
 				},
 			},
 		)
 		re.NoError(err)
 		re.Empty(resp1.GetHeader().GetError())
-		store := tc.GetPrimaryServer().GetCluster().GetStore(1)
+		store := cluster.GetStore(1)
+		hotPeer := cluster.GetHotPeerStat(statutils.Read, regionID, 1)
+		storeLoads := cluster.GetStoresLoads()[1]
 		return store.GetStoreStats().GetCapacity() == uint64(1798985089024) &&
 			store.GetStoreStats().GetAvailable() == uint64(1709868695552) &&
 			store.GetStoreStats().GetUsedSize() == uint64(85150956358) &&
 			store.GetStoreStats().GetKeysWritten() == uint64(20000) &&
 			store.GetStoreStats().GetBytesWritten() == uint64(199) &&
 			store.GetStoreStats().GetKeysRead() == uint64(10000) &&
-			store.GetStoreStats().GetBytesRead() == uint64(99)
+			store.GetStoreStats().GetBytesRead() == uint64(99) &&
+			hotPeer != nil && hotPeer.GetLoad(statutils.CPUDim) == 80 && storeLoads[statutils.StoreReadCPU] == 200
 	})
 }
 
@@ -273,10 +312,50 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 		}
 		return cluster.IsBackgroundJobsRunning()
 	})
-	tc.GetPrimaryServer().Close()
-	// Stop scheduling server. PD will execute scheduling jobs again.
+	// The recovered snapshot should still publish an unknown boundary for an unreadable value.
+	const id = 7009
+	path := keypath.KeyspaceMetaPath(id)
+	client := leaderServer.GetClient()
+	_, err = client.Put(suite.ctx, path, "\xff")
+	re.NoError(err)
+	defer func() {
+		_, err := client.Delete(suite.ctx, path)
+		re.NoError(err)
+	}()
+	pdCluster := leaderServer.GetRaftCluster()
+	idRange := &keyspace.IDRange{Start: id, End: id}
+	func() {
+		const failSnapshot = "github.com/tikv/pd/pkg/keyspace/failBoundarySnapshotLoad"
+		re.NoError(failpoint.Enable(failSnapshot, "return(true)"))
+		defer func() { re.NoError(failpoint.Disable(failSnapshot)) }()
+
+		tc.GetPrimaryServer().Close()
+		testutil.Eventually(re, func() bool {
+			return pdCluster.IsSchedulingControllerRunning()
+		})
+		_, _, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
+		re.False(ready)
+	}()
 	testutil.Eventually(re, func() bool {
-		return suite.pdLeader.GetServer().GetRaftCluster().IsSchedulingControllerRunning()
+		rawIDs, txnIDs, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
+		return ready && slices.Equal(rawIDs, []uint32{id}) && slices.Equal(txnIDs, []uint32{id})
+	})
+	rawIDs, txnIDs, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, false)
+	re.True(ready)
+	re.Empty(rawIDs)
+	re.Empty(txnIDs)
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+		Name:     "fallback-metadata",
+		Config:   map[string]string{keyspace.RegionBoundType: "raw"},
+	}
+	value, err := meta.Marshal()
+	re.NoError(err)
+	_, err = client.Put(suite.ctx, path, string(value))
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		rawIDs, txnIDs, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
+		return ready && slices.Equal(rawIDs, []uint32{id}) && len(txnIDs) == 0
 	})
 	tc1, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
@@ -284,8 +363,11 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 	tc1.WaitForPrimaryServing(re)
 	// After scheduling server is started, PD will not execute scheduling jobs.
 	testutil.Eventually(re, func() bool {
-		return !suite.pdLeader.GetServer().GetRaftCluster().IsSchedulingControllerRunning()
+		return !pdCluster.IsSchedulingControllerRunning()
 	})
+	rawIDs, _, ready = pdCluster.GetKeyspaceBoundaryIDs(idRange, nil, 1, true)
+	re.False(ready)
+	re.Empty(rawIDs)
 	// Scheduling server is responsible for executing scheduling jobs again.
 	testutil.Eventually(re, func() bool {
 		primaryServer := tc1.GetPrimaryServer()
@@ -352,7 +434,6 @@ func (suite *serverTestSuite) TestDisableSchedulingServiceFallback() {
 	err = leaderServer.SetMicroserviceConfig(*conf)
 	re.NoError(err)
 	tc.GetPrimaryServer().Close()
-	time.Sleep(time.Second)
 	testutil.Eventually(re, func() bool {
 		return !suite.pdLeader.GetServer().GetRaftCluster().IsSchedulingControllerRunning()
 	})
@@ -531,12 +612,73 @@ func (suite *serverTestSuite) TestRemoveScheduler() {
 	checkSchedulerExist(types.EvictSlowStoreScheduler.String(), true)
 }
 
-func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
+func (suite *serverTestSuite) TestDeleteLastStoreAfterRaftClusterRestart() {
 	re := suite.Require()
 	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
 	defer tc.Destroy()
 	tc.WaitForPrimaryServing(re)
+	// Skip the prepare checker to avoid waiting for region collection.
+	tc.GetPrimaryServer().GetCluster().SetPrepared()
+	schedulersController := tc.GetPrimaryServer().GetCluster().GetCoordinator().GetSchedulersController()
+
+	for _, typ := range []types.CheckerSchedulerType{types.EvictLeaderScheduler, types.GrantLeaderScheduler} {
+		name := typ.String()
+		checkExist := func(exist bool) {
+			testutil.Eventually(re, func() bool {
+				return (schedulersController.GetScheduler(name) != nil) == exist
+			})
+		}
+		tests.MustAddScheduler(re, suite.backendEndpoints, name, map[string]any{"store_id": 1})
+		checkExist(true)
+
+		// A PD restart or leader change creates a new RaftCluster, whose
+		// coordinator loads the persisted scheduler as a handler only.
+		rc := suite.pdLeader.GetServer().GetRaftCluster()
+		rc.Stop()
+		re.NoError(rc.Start(suite.pdLeader.GetServer(), false))
+		testutil.Eventually(re, func() bool {
+			rc := suite.pdLeader.GetServer().GetRaftCluster()
+			if rc == nil {
+				return false
+			}
+			_, ok := rc.GetSchedulerHandlers()[name]
+			return ok
+		})
+
+		// Removing the last store removes the whole scheduler.
+		tests.MustDeleteScheduler(re, suite.backendEndpoints, fmt.Sprintf("%s-%d", name, 1))
+		rc = suite.pdLeader.GetServer().GetRaftCluster()
+		_, ok := rc.GetSchedulerHandlers()[name]
+		re.False(ok, name)
+		for _, cfg := range rc.GetScheduleConfig().Schedulers {
+			re.NotEqual(types.SchedulerTypeCompatibleMap[typ], cfg.Type)
+		}
+		checkExist(false)
+	}
+}
+
+func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
+	re := suite.Require()
+	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
+	re.NoError(err)
+	defer tc.Destroy()
+	primary := tc.WaitForPrimaryServing(re)
+	schedulingCluster := primary.GetCluster()
+
+	etcdClient := suite.pdLeader.GetEtcdClient()
+	registryKey := keypath.RegistryPath(constant.SchedulingServiceName, primary.GetAdvertiseListenAddr())
+	resp, err := etcdClient.Get(suite.ctx, registryKey)
+	re.NoError(err)
+	re.Len(resp.Kvs, 1)
+	var entry discovery.ServiceRegistryEntry
+	re.NoError(entry.Deserialize(resp.Kvs[0].Value))
+	re.Equal(mcsutils.DefaultGRPCMaxRecvMsgSize, entry.MaxRecvMsgSize)
+	entry.MaxRecvMsgSize = 0
+	legacyEntry, err := entry.Serialize()
+	re.NoError(err)
+	_, err = etcdClient.Put(suite.ctx, registryKey, legacyEntry, clientv3.WithIgnoreLease())
+	re.NoError(err)
 
 	s := &server.GrpcServer{Server: suite.pdLeader.GetServer()}
 	for i := uint64(1); i <= 3; i++ {
@@ -555,7 +697,7 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 		re.Empty(resp.GetHeader().GetError())
 	}
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -567,10 +709,10 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 		{Id: 22, StoreId: 2},
 		{Id: 33, StoreId: 3},
 	}
-	if len(peers) == 0 {
-		re.FailNow("peer list should not be empty")
-	}
 	leaderPeer := peers[0]
+	testutil.Eventually(re, func() bool {
+		return schedulingCluster.GetStore(leaderPeer.GetStoreId()) != nil
+	})
 	queryStats := &pdpb.QueryStats{
 		Get:                    5,
 		Coprocessor:            6,
@@ -588,7 +730,7 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	pendingPeers := []*metapb.Peer{peers[2]}
 	regionReq := &pdpb.RegionHeartbeatRequest{
 		Header:          testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
-		Region:          &metapb.Region{Id: 10, Peers: peers, StartKey: []byte("a"), EndKey: []byte("b")},
+		Region:          &metapb.Region{Id: 10080, Peers: peers, StartKey: []byte("~heartbeat-a"), EndKey: []byte("~heartbeat-z")},
 		Leader:          leaderPeer,
 		DownPeers:       downPeers,
 		PendingPeers:    pendingPeers,
@@ -602,18 +744,79 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 		QueryStats:      queryStats,
 		Term:            1,
 		CpuUsage:        100,
+		CpuStats:        &pdpb.CPUStats{UnifiedRead: 80},
 	}
+	bucketKeys := make([][]byte, 1025+2)
+	bucketKeys[0], bucketKeys[len(bucketKeys)-1] = regionReq.Region.StartKey, regionReq.Region.EndKey
+	for i := 1; i < len(bucketKeys)-1; i++ {
+		key := make([]byte, 4*units.KiB)
+		n := copy(key, "~heartbeat-m")
+		binary.BigEndian.PutUint32(key[n:], uint32(i))
+		bucketKeys[i] = key
+	}
+	regionReq.BucketMeta = &metapb.BucketMeta{Version: 1, Keys: bucketKeys}
+	re.Greater(regionReq.BucketMeta.Size(), 4*units.MiB)
+	stripCount := func() float64 {
+		recorder := httptest.NewRecorder()
+		promhttp.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		re.Equal(http.StatusOK, recorder.Code)
+		_, sample, _ := strings.Cut(recorder.Body.String(), `pd_scheduler_region_heartbeat{address="mock://tikv-1:1",status="strip-bucket-meta",store="1",type="forward"} `)
+		var count float64
+		_, _ = fmt.Fscan(strings.NewReader(sample), &count)
+		return count
+	}
+	before := stripCount()
 	err = stream.Send(regionReq)
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
-		region := tc.GetPrimaryServer().GetCluster().GetRegion(10)
+		region := schedulingCluster.GetRegion(regionReq.Region.Id)
 		return region != nil && region.GetBytesRead() == 20 && region.GetBytesWritten() == 10 &&
 			region.GetKeysRead() == 200 && region.GetKeysWritten() == 100 && region.GetTerm() == 1 &&
 			region.GetApproximateKeys() == 300 && region.GetApproximateSize() == 30 &&
-			reflect.DeepEqual(region.GetLeader(), leaderPeer) &&
+			reflect.DeepEqual(region.GetPeers(), peers) && reflect.DeepEqual(region.GetLeader(), leaderPeer) &&
 			reflect.DeepEqual(region.GetInterval(), interval) && region.GetReadQueryNum() == 18 && region.GetWriteQueryNum() == 77 &&
-			reflect.DeepEqual(region.GetDownPeers(), downPeers) && reflect.DeepEqual(region.GetPendingPeers(), pendingPeers)
+			reflect.DeepEqual(region.GetDownPeers(), downPeers) && reflect.DeepEqual(region.GetPendingPeers(), pendingPeers) &&
+			region.GetBuckets() == nil && region.GetReadCPUUsage() == 80
 	})
+	re.Equal(before+1, stripCount())
+
+	// Even if etcd later advertises a larger limit before the connected forwarding
+	// stream is replaced, the existing stream stays bound to the legacy 4 MiB limit.
+	_, err = etcdClient.Put(suite.ctx, registryKey, string(resp.Kvs[0].Value), clientv3.WithIgnoreLease())
+	re.NoError(err)
+	followup := *regionReq
+	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 90}
+	re.NoError(stream.Send(&followup))
+	testutil.Eventually(re, func() bool {
+		region := schedulingCluster.GetRegion(regionReq.Region.Id)
+		return region != nil && region.GetBytesRead() == 20 && region.GetReadCPUUsage() == 90 && region.GetBuckets() == nil
+	})
+
+	// Replace the scheduling instance in place at the same address while keeping
+	// the TiKV-to-PD stream open; PD reconnects its forwarding stream and sends full BucketMeta.
+	primaryAddr := primary.GetAdvertiseListenAddr()
+	tc.DestroyServer(primaryAddr)
+	re.NoError(tc.AddServer(primaryAddr))
+	primary = tc.WaitForPrimaryServing(re)
+	schedulingCluster = primary.GetCluster()
+	testutil.Eventually(re, func() bool {
+		return schedulingCluster.GetStore(leaderPeer.GetStoreId()) != nil
+	})
+	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 95}
+	re.EventuallyWithT(func(c *assert.CollectT) {
+		if !assert.NoError(c, stream.Send(&followup)) {
+			return
+		}
+		region := schedulingCluster.GetRegion(regionReq.Region.Id)
+		if !assert.NotNil(c, region) || !assert.Equal(c, uint64(95), region.GetReadCPUUsage()) {
+			return
+		}
+		buckets := region.GetBuckets()
+		if assert.Equal(c, uint64(1), buckets.GetVersion()) {
+			assert.Equal(c, regionReq.Region.Id, buckets.GetRegionId())
+			assert.Equal(c, bucketKeys, buckets.GetKeys())
+		}
+	}, 20*time.Second, 500*time.Millisecond)
 }
 
 func (suite *serverTestSuite) TestForwardReportBuckets() {
@@ -640,7 +843,7 @@ func (suite *serverTestSuite) TestForwardReportBuckets() {
 		re.Empty(resp.GetHeader().GetError())
 	}
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 
 	// First create a region via region heartbeat
@@ -716,8 +919,10 @@ func (suite *serverTestSuite) TestForwardReportBuckets() {
 		err = bucketStream.Send(bucketReq)
 		re.NoError(err)
 
-		// Wait a bit between requests to simulate real streaming
-		time.Sleep(100 * time.Millisecond)
+		testutil.Eventually(re, func() bool {
+			region := tc.GetPrimaryServer().GetCluster().GetRegion(10)
+			return region != nil && region.GetBuckets() != nil && region.GetBuckets().GetVersion() == version
+		})
 	}
 
 	// Close the stream (ReportBuckets is fire-and-forget)
@@ -766,7 +971,7 @@ func (suite *serverTestSuite) TestStoreLimit() {
 	conf.MaxReplicas = 1
 	err = leaderServer.SetReplicationConfig(*conf)
 	re.NoError(err)
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	for i := uint64(1); i <= 2; i++ {
 		resp, err := grpcPDClient.PutStore(
@@ -800,8 +1005,8 @@ func (suite *serverTestSuite) TestStoreLimit() {
 			Region: &metapb.Region{
 				Id:       i,
 				Peers:    peers,
-				StartKey: []byte(fmt.Sprintf("t%d", i)),
-				EndKey:   []byte(fmt.Sprintf("t%d", i+1)),
+				StartKey: fmt.Appendf(nil, "t%d", i),
+				EndKey:   fmt.Appendf(nil, "t%d", i+1),
 			},
 			Leader:          leaderPeer,
 			ApproximateSize: 10 * units.MiB,
@@ -892,6 +1097,77 @@ func (suite *serverTestSuite) TestStoreLimit() {
 		op = operator.NewTestOperator(2, &metapb.RegionEpoch{}, operator.OpLeader,
 			operator.TransferLeader{FromStore: 1, ToStore: 2})
 		checkOperatorSuccess(re, oc, op)
+	}
+
+	// Exhaust an existing limiter, then verify that a scheduling config update
+	// refreshes it before the next admission check.
+	const exhaustedRate = 0.00006
+	err = leaderServer.GetRaftCluster().SetStoreLimit(2, storelimit.AddPeer, exhaustedRate)
+	re.NoError(err)
+	waitSyncFinish(re, tc, storelimit.AddPeer, exhaustedRate)
+	testutil.Eventually(re, func() bool {
+		store := tc.GetPrimaryServer().GetCluster().GetStore(2)
+		limit, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit)
+		return ok && limit.Rate(storelimit.AddPeer) == exhaustedRate/60
+	})
+	store := tc.GetPrimaryServer().GetCluster().GetStore(2)
+	re.True(store.GetStoreLimit().Take(storelimit.RegionInfluence[storelimit.AddPeer], storelimit.AddPeer, coreconstant.Medium))
+	re.False(store.IsAvailable(storelimit.AddPeer, coreconstant.Medium))
+	err = leaderServer.GetRaftCluster().SetStoreLimit(2, storelimit.AddPeer, 120)
+	re.NoError(err)
+	waitSyncFinish(re, tc, storelimit.AddPeer, 120)
+	testutil.Eventually(re, func() bool {
+		store := tc.GetPrimaryServer().GetCluster().GetStore(2)
+		limit, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit)
+		return ok && limit.Rate(storelimit.AddPeer) == 2.0 && store.IsAvailable(storelimit.AddPeer, coreconstant.Medium)
+	})
+}
+
+func (suite *serverTestSuite) TestStoreLimitInitialLoad() {
+	re := suite.Require()
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.T().Context(), re, suite.pdLeader.GetAddr())
+	defer conn.Close()
+	resp, err := grpcPDClient.PutStore(suite.ctx, &pdpb.PutStoreRequest{
+		Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
+		Store: &metapb.Store{
+			Id:      2,
+			Address: "mock://tikv-2:2",
+			State:   metapb.StoreState_Up,
+			Version: "7.0.0",
+		},
+	})
+	re.NoError(err)
+	re.Empty(resp.GetHeader().GetError())
+	limits := []struct {
+		typ  storelimit.Type
+		rate float64
+	}{
+		{storelimit.AddPeer, 120},
+		{storelimit.RemovePeer, 180},
+		{storelimit.TransferLeaderIn, 240},
+	}
+	for _, limit := range limits {
+		re.NoError(suite.pdLeader.GetRaftCluster().SetStoreLimit(2, limit.typ, limit.rate))
+	}
+
+	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
+	re.NoError(err)
+	defer tc.Destroy()
+	// WaitForPrimaryServing sends Region heartbeats that can trigger admission
+	// and lazily refresh limiters, masking a missing initial watcher refresh.
+	testutil.Eventually(re, func() bool { return tc.GetPrimaryServer() != nil }, testutil.WithWaitFor(10*time.Second))
+	store := tc.GetPrimaryServer().GetCluster().GetStore(2)
+	re.NotNil(store)
+	limiter, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit)
+	re.True(ok)
+	for _, limit := range limits {
+		re.Equal(limit.rate/60, limiter.Rate(limit.typ), limit.typ.String())
+	}
+
+	for _, limit := range limits {
+		rate := limit.rate + 180
+		re.NoError(suite.pdLeader.GetRaftCluster().SetStoreLimit(2, limit.typ, rate))
+		testutil.Eventually(re, func() bool { return limiter.Rate(limit.typ) == rate/60 })
 	}
 }
 
@@ -1046,7 +1322,7 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 	}
 
 	// Send enough regions to satisfy the prepare checker in the initial cluster
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -1071,8 +1347,8 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 			Region: &metapb.Region{
 				Id:       i,
 				Peers:    peers,
-				StartKey: []byte(fmt.Sprintf("k%d", i)),
-				EndKey:   []byte(fmt.Sprintf("k%d", i+1)),
+				StartKey: fmt.Appendf(nil, "k%03d", i),
+				EndKey:   fmt.Appendf(nil, "k%03d", i+1),
 			},
 			Leader:          leaderPeer,
 			ApproximateSize: 10 * units.MiB,
@@ -1106,6 +1382,10 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 	// Get the new primary server
 	primary2 := tc.GetPrimaryServer()
 	re.NotNil(primary2)
+	testutil.Eventually(re, func() bool {
+		addr, exists := suite.pdLeader.GetServer().GetServicePrimaryAddr(suite.ctx, constant.SchedulingServiceName)
+		return exists && addr == primary2.GetAddr()
+	})
 
 	// Get the current cluster components
 	cluster2 := primary2.GetCluster()
@@ -1117,15 +1397,15 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 	re.False(prepareChecker2.IsPrepared())
 	re.False(coordinator2.ShouldRun())
 
-	// Send only a small number of region heartbeats (insufficient for prepare checker)
-	for i := uint64(1); i <= 50; i++ {
+	// Collecting 99% of regions must not prepare the new primary.
+	for i := uint64(1); i <= 99; i++ {
 		regionReq := &pdpb.RegionHeartbeatRequest{
 			Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
 			Region: &metapb.Region{
 				Id:       i,
 				Peers:    peers,
-				StartKey: []byte(fmt.Sprintf("k%d", i)),
-				EndKey:   []byte(fmt.Sprintf("k%d", i+1)),
+				StartKey: fmt.Appendf(nil, "k%03d", i),
+				EndKey:   fmt.Appendf(nil, "k%03d", i+1),
 			},
 			Leader:          leaderPeer,
 			ApproximateSize: 10 * units.MiB,
@@ -1135,8 +1415,9 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 		re.NoError(err)
 	}
 
-	// Wait a bit to ensure the prepare checker has time to process the incoming heartbeats
-	time.Sleep(2 * time.Second)
+	testutil.Eventually(re, func() bool {
+		return cluster2.GetNotFromStorageRegionsCnt() == 99
+	})
 
 	// The prepare checker should still be checking and potentially not satisfied
 	shouldRun := coordinator2.ShouldRun()
@@ -1146,23 +1427,21 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 	re.False(isPrepared)
 	re.False(shouldRun)
 
-	// Send enough regions to eventually satisfy the prepare checker
-	for i := uint64(51); i <= 100; i++ {
-		regionReq := &pdpb.RegionHeartbeatRequest{
-			Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
-			Region: &metapb.Region{
-				Id:       i,
-				Peers:    peers,
-				StartKey: []byte(fmt.Sprintf("k%d", i)),
-				EndKey:   []byte(fmt.Sprintf("k%d", i+1)),
-			},
-			Leader:          leaderPeer,
-			ApproximateSize: 10 * units.MiB,
-			ApproximateKeys: 100,
-		}
-		err = stream.Send(regionReq)
-		re.NoError(err)
+	// Collect the last region to satisfy the prepare checker.
+	regionReq := &pdpb.RegionHeartbeatRequest{
+		Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
+		Region: &metapb.Region{
+			Id:       100,
+			Peers:    peers,
+			StartKey: []byte("k100"),
+			EndKey:   []byte("k101"),
+		},
+		Leader:          leaderPeer,
+		ApproximateSize: 10 * units.MiB,
+		ApproximateKeys: 100,
 	}
+	err = stream.Send(regionReq)
+	re.NoError(err)
 
 	// Finally verify that once prepared, the coordinator should be ready to run
 	testutil.Eventually(re, func() bool {
@@ -1203,7 +1482,21 @@ func (suite *serverTestSuite) TestOnlineProgress() {
 		err = rc.HandleRegionHeartbeat(region)
 		re.NoError(err)
 	}
-	time.Sleep(2 * time.Second)
+
+	statsUpdated := make(chan struct{})
+	notifyStatsUpdated := sync.OnceFunc(func() { close(statsUpdated) })
+	const statsHook = "github.com/tikv/pd/server/cluster/afterUpdateStoreStats"
+	re.NoError(failpoint.EnableCall(statsHook, func(updated *cluster.RaftCluster) {
+		if updated == rc {
+			notifyStatsUpdated()
+		}
+	}))
+	defer func() { re.NoError(failpoint.Disable(statsHook)) }()
+	select {
+	case <-statsUpdated:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("store statistics were not updated after the region heartbeats")
+	}
 
 	// add a new store
 	resp, err := s.PutStore(
@@ -1220,9 +1513,13 @@ func (suite *serverTestSuite) TestOnlineProgress() {
 	re.NoError(err)
 	re.Empty(resp.GetHeader().GetError())
 
-	time.Sleep(2 * time.Second)
+	testutil.Eventually(re, func() bool {
+		_, err := rc.GetProgressByID(4)
+		return err == nil
+	})
 	for i, r := range regions {
 		if i < 50 {
+			r = r.Clone()
 			r.GetMeta().Peers[2].StoreId = 4
 			r.GetMeta().RegionEpoch.ConfVer = 2
 			r.GetMeta().RegionEpoch.Version = 2
@@ -1230,7 +1527,10 @@ func (suite *serverTestSuite) TestOnlineProgress() {
 			re.NoError(err)
 		}
 	}
-	time.Sleep(2 * time.Second)
+	testutil.Eventually(re, func() bool {
+		p, err := rc.GetProgressByID(4)
+		return err == nil && p.ProgressPercent != 0 && p.CurrentSpeed != 0 && p.LeftSecond != 0
+	})
 	p, err := rc.GetProgressByID(4)
 	re.Equal("preparing", string(p.Action))
 	re.NotEmpty(p.ProgressPercent)
@@ -1267,7 +1567,7 @@ func (suite *serverTestSuite) TestBatchSplit() {
 		re.NoError(err)
 		re.Empty(resp.GetHeader().GetError())
 	}
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -1322,6 +1622,95 @@ func (suite *serverTestSuite) TestBatchSplit() {
 	suite.SetupSuite()
 }
 
+// TestAffinitySplitNotifications delivers denial and recovery through PD.
+func (suite *serverTestSuite) TestAffinitySplitNotifications() {
+	re := suite.Require()
+	defer func() {
+		suite.TearDownSuite()
+		suite.SetupSuite()
+	}()
+	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
+	re.NoError(err)
+	defer tc.Destroy()
+	cluster := tc.WaitForPrimaryServing(re).GetCluster()
+	suite.pdLeader.GetPersistOptions().SetAffinityScheduleLimit(4)
+	persistConfig(re, suite.pdLeader)
+
+	s := &server.GrpcServer{Server: suite.pdLeader.GetServer()}
+	header := testutil.NewRequestHeader(suite.pdLeader.GetClusterID())
+	for id := uint64(1); id <= 3; id++ {
+		resp, err := s.PutStore(suite.ctx, &pdpb.PutStoreRequest{Header: header, Store: &metapb.Store{
+			Id: id, Address: fmt.Sprintf("mock://tikv-%d:%d", id, id), Version: "7.0.0",
+			NodeState: metapb.NodeState_Serving, LastHeartbeat: time.Now().UnixNano(),
+		}})
+		re.NoError(err)
+		re.Empty(resp.GetHeader().GetError())
+	}
+	manager := suite.pdLeader.GetRaftCluster().GetAffinityManager()
+	const groupID = "split-notifications"
+	re.NoError(manager.CreateAffinityGroups([]affinity.GroupKeyRanges{{
+		GroupID: groupID, KeyRanges: []keyutil.KeyRange{testutil.TxnKeyspaceRange([]byte("a"), []byte("c"))},
+	}}))
+	_, err = manager.UpdateAffinityGroupPeers(groupID, 1, []uint64{1, 2, 3})
+	re.NoError(err)
+
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.T().Context(), re, suite.pdLeader.GetAddr())
+	defer conn.Close()
+	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
+	re.NoError(err)
+	defer func() {
+		_ = stream.CloseSend()
+	}()
+	notifications := make(chan *pdpb.RegionHeartbeatResponse, 4)
+	go func() {
+		for {
+			resp, err := stream.Recv()
+			if err != nil {
+				return
+			}
+			if split := resp.GetChangeSplit(); split != nil {
+				select {
+				case notifications <- resp:
+				default:
+				}
+			}
+		}
+	}()
+	peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 22, StoreId: 2}, {Id: 33, StoreId: 3}}
+	regionReq := &pdpb.RegionHeartbeatRequest{
+		Header: header, Region: &metapb.Region{Id: 10, Peers: peers, StartKey: testutil.TxnKeyspaceKey([]byte("a")), EndKey: testutil.TxnKeyspaceKey([]byte("b"))},
+		Leader: peers[0], ApproximateSize: 5 * units.MiB, ApproximateKeys: 500,
+	}
+	testutil.Eventually(re, func() bool {
+		re.NoError(stream.Send(regionReq))
+		region := cluster.GetRegion(10)
+		return region != nil && !cluster.GetAffinityManager().AllowSplit(region, pdpb.SplitReason_SIZE)
+	})
+	splitResp, err := grpcPDClient.AskBatchSplit(suite.ctx, &pdpb.AskBatchSplitRequest{
+		Header: header, Region: regionReq.GetRegion(), SplitCount: 1, Reason: pdpb.SplitReason_SIZE,
+	})
+	re.NoError(err)
+	re.Contains(splitResp.GetHeader().GetError().GetMessage(), "cannot split affinity region")
+	// Resend unchanged metadata so recovery is exercised without a cache update.
+	expectSplit := func(enabled bool) {
+		testutil.Eventually(re, func() bool {
+			re.NoError(stream.Send(regionReq))
+			select {
+			case resp := <-notifications:
+				re.Equal(uint64(10), resp.GetRegionId())
+				re.Equal(peers[0], resp.GetTargetPeer())
+				re.Equal(enabled, resp.GetChangeSplit().GetAutoSplitEnabled())
+				return true
+			default:
+				return false
+			}
+		})
+	}
+	expectSplit(false)
+	re.NoError(manager.DeleteAffinityGroups([]string{groupID}, true))
+	expectSplit(true)
+}
+
 func (suite *serverTestSuite) TestBatchSplitCompatibility() {
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/mcs/scheduling/server/fastUpdateMember", `return(true)`))
@@ -1348,7 +1737,7 @@ func (suite *serverTestSuite) TestBatchSplitCompatibility() {
 		re.NoError(err)
 		re.Empty(resp.GetHeader().GetError())
 	}
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -1495,7 +1884,7 @@ func (suite *serverTestSuite) TestConcurrentBatchSplit() {
 		re.NoError(err)
 		re.Empty(resp.GetHeader().GetError())
 	}
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -1571,11 +1960,13 @@ func (suite *serverTestSuite) checkConcurrentAllocatedID(re *require.Assertions,
 	var wg sync.WaitGroup
 	var allocatedIDs sync.Map
 	for range 100 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			resp, err := grpcPDClient.AskBatchSplit(suite.ctx, req)
-			if !as.NoError(err) || !as.Empty(resp.GetHeader().GetError()) {
+			if err != nil {
+				suite.T().Errorf("ask batch split: %v", err)
+				return
+			}
+			if !as.Empty(resp.GetHeader().GetError()) {
 				return
 			}
 			for _, id := range resp.GetIds() {
@@ -1592,7 +1983,7 @@ func (suite *serverTestSuite) checkConcurrentAllocatedID(re *require.Assertions,
 					allocatedIDs.Store(peer, struct{}{})
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	var len int
@@ -1606,7 +1997,15 @@ func (suite *serverTestSuite) checkConcurrentAllocatedID(re *require.Assertions,
 func (suite *serverTestSuite) TestForwardSplitRegion() {
 	as := assert.New(suite.T())
 	re := suite.Require()
+	// Recreate the shared cluster so the split regions and their epochs do not affect later tests.
+	defer func() {
+		suite.TearDownSuite()
+		suite.SetupSuite()
+	}()
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker"))
+	defer func() {
+		re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker", `return(true)`))
+	}()
 	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
 	defer tc.Destroy()
@@ -1632,7 +2031,7 @@ func (suite *serverTestSuite) TestForwardSplitRegion() {
 	}
 
 	// Create a region via region heartbeat
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetServer().GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, suite.pdLeader.GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
 	re.NoError(err)
@@ -1677,8 +2076,16 @@ func (suite *serverTestSuite) TestForwardSplitRegion() {
 	}
 
 	go func() {
-		// make sure the region heartbeat is sent after the SplitRegions request
-		time.Sleep(time.Second)
+		// Wait for the split operator to reach the heartbeat stream.
+		for {
+			resp, err := stream.Recv()
+			if !as.NoError(err) {
+				return
+			}
+			if resp.GetSplitRegion() != nil {
+				break
+			}
+		}
 
 		regionReq = &pdpb.RegionHeartbeatRequest{
 			Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
@@ -1725,7 +2132,6 @@ func (suite *serverTestSuite) TestForwardSplitRegion() {
 	re.Equal(uint64(100), splitResp.GetFinishedPercentage())
 	// Should have regions IDs for the split operation
 	re.Equal([]uint64{101}, splitResp.GetRegionsId())
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker", `return(true)`))
 }
 
 func (suite *serverTestSuite) TestRegionBucketsStoreNotFound() {

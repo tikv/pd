@@ -16,6 +16,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	errorspkg "errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"math"
 	"net/http"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +44,7 @@ import (
 	"github.com/tikv/pd/pkg/cluster"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/gc"
 	"github.com/tikv/pd/pkg/gctuner"
@@ -68,6 +71,7 @@ import (
 	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/syncer"
 	"github.com/tikv/pd/pkg/tso"
 	"github.com/tikv/pd/pkg/unsaferecovery"
@@ -179,6 +183,9 @@ type RaftCluster struct {
 	minResolvedTS            atomic.Value // Store as uint64
 	externalTS               atomic.Value // Store as uint64
 
+	// Boundary lookups must bypass both the cluster and scheduling controller locks during shutdown.
+	boundaryWatcher atomic.Pointer[embeddedBoundaryWatcher]
+
 	// Keep the previous store limit settings when removing a store.
 	prevStoreLimit sync.Map // map[uint64]map[storelimit.Type]float64
 
@@ -199,6 +206,7 @@ type RaftCluster struct {
 	independentServices      sync.Map
 	hbstreams                *hbstream.HeartbeatStreams
 	tsoAllocator             *tso.Allocator
+	onTSOReady               func(*election.Lease)
 
 	// heartbeatRunner is used to process the subtree update task asynchronously.
 	heartbeatRunner ratelimit.Runner
@@ -225,12 +233,19 @@ func (c *RaftCluster) SetOnStoreBuried(fn func(storeID string)) {
 	c.onStoreBuried.Store(&fn)
 }
 
+// SetTSOReadyCallback installs the embedded TSO readiness callback before the
+// cluster starts. It receives the lease captured before initialization on success,
+// and nil before reset.
+func (c *RaftCluster) SetTSOReadyCallback(fn func(*election.Lease)) {
+	c.onTSOReady = fn
+}
+
 // Status saves some state information.
 // NOTE:
 // - This type is exported by HTTP API. Please pay more attention when modifying it.
 // - Need to sync with client/http/types.go#ClusterStatus
 type Status struct {
-	RaftBootstrapTime time.Time `json:"raft_bootstrap_time,omitempty"`
+	RaftBootstrapTime time.Time `json:"raft_bootstrap_time"`
 	IsInitialized     bool      `json:"is_initialized"`
 	ReplicationStatus string    `json:"replication_status"`
 }
@@ -287,6 +302,15 @@ func (c *RaftCluster) GetSharedConfig() sc.SharedConfigProvider {
 	return c.GetOpts()
 }
 
+// GetKeyspaceBoundaryIDs looks up watched keyspace boundaries for embedded scheduling.
+func (c *RaftCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
+	if watch := c.boundaryWatcher.Load(); watch != nil {
+		return watch.watcher.Lookup(raw, txn, limit, watch.options.GetKeyType(), includeUnknown)
+	}
+	// A merge request can reach PD before its watcher starts or after it stops.
+	return nil, nil, false
+}
+
 // LoadClusterStatus loads the cluster status.
 func (c *RaftCluster) LoadClusterStatus() (*Status, error) {
 	bootstrapTime, err := c.loadBootstrapTime()
@@ -338,6 +362,16 @@ func (c *RaftCluster) InitCluster(
 	opt sc.ConfProvider,
 	hbstreams *hbstream.HeartbeatStreams,
 	keyspaceGroupManager *keyspace.GroupManager) error {
+	return c.initClusterWithStorage(id, opt, hbstreams, keyspaceGroupManager, c.storage)
+}
+
+func (c *RaftCluster) initClusterWithStorage(
+	id id.Allocator,
+	opt sc.ConfProvider,
+	hbstreams *hbstream.HeartbeatStreams,
+	keyspaceGroupManager *keyspace.GroupManager,
+	metadataStorage leaderMetadataStorage,
+) error {
 	c.opt, c.id = opt.(*config.PersistOptions), id
 	c.ctx, c.cancel = context.WithCancel(c.serverCtx)
 	c.changedRegions = make(chan *core.RegionInfo, defaultChangedRegionsLimit)
@@ -347,7 +381,7 @@ func (c *RaftCluster) InitCluster(
 	c.unsafeRecoveryController = unsaferecovery.NewController(c)
 	c.keyspaceGroupManager = keyspaceGroupManager
 	c.hbstreams = hbstreams
-	c.ruleManager = placement.NewRuleManager(c.ctx, c.storage, c, c.GetOpts())
+	c.ruleManager = placement.NewRuleManager(c.ctx, metadataStorage, c, c.GetOpts())
 	c.keyRangeManager = keyrange.NewManager()
 	c.schedulingController = newSchedulingController(c.ctx, c.BasicCluster, c.opt, c.ruleManager)
 	return nil
@@ -371,29 +405,63 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		log.Warn("raft cluster has already been started")
 		return nil
 	}
+	lease := c.member.GetLeadership().GetLease()
+	term, ok := c.member.GetLeadership().CaptureTerm()
+	if !ok || !c.member.IsLeaseValid(lease) || term.LeaseID() != lease.GetID() {
+		return errs.ErrNotLeader
+	}
+	metadataStorage, err := newLeaderStorage(c.storage, c.member, lease, term)
+	if err != nil {
+		return err
+	}
 	c.isKeyspaceGroupEnabled = s.IsKeyspaceGroupEnabled()
 	initClusterStart := time.Now()
-	err = c.InitCluster(s.GetAllocator(), s.GetPersistOptions(), s.GetHBStreams(), s.GetKeyspaceGroupManager())
+	err = c.initClusterWithStorage(s.GetAllocator(), s.GetPersistOptions(), s.GetHBStreams(), s.GetKeyspaceGroupManager(), metadataStorage)
 	if err != nil {
 		log.Warn("failed to initialize cluster", errs.ZapError(err), zap.Duration("cost", time.Since(initClusterStart)))
 		return err
 	}
 	initClusterDuration := time.Since(initClusterStart)
+	if !c.member.SetLeadershipCancel(lease, c.cancel) {
+		return errs.ErrNotLeader
+	}
 	log.Info("initialize cluster completed", zap.Duration("cost", initClusterDuration))
 	// We should not manage tso service when bootstrap try to start raft cluster.
 	// It only is controlled by leader election.
 	// Ref: https://github.com/tikv/pd/issues/8836
 	if !bootstrap {
+		failpoint.InjectCall("beforeTSOInitialized", c.member.ID())
 		checkTSOStart := time.Now()
 		c.checkTSOService()
 		checkTSODuration := time.Since(checkTSOStart)
 		log.Info("check TSO service completed", zap.Duration("cost", checkTSODuration))
 	}
+	resignOnFailure := sync.OnceFunc(func() {
+		if !bootstrap {
+			// Classify lease loss before Resign clears the captured lease.
+			if errorspkg.Is(err, errs.ErrEtcdTxnConflict) && !c.member.IsLeaseValid(lease) {
+				err = errs.ErrNotLeader
+			}
+			// Bootstrap does not own the leadership, but an election may already
+			// be serving embedded TSO. Resign before any failure log or cleanup.
+			c.member.Resign()
+		}
+	})
 	defer func() {
+		if err != nil {
+			c.cancel()
+		}
 		if !bootstrap && err != nil {
+			resignOnFailure()
 			c.stopTSOJobsIfNeeded()
 		}
 	}()
+	if !bootstrap && c.tsoAllocator.IsInitialize() {
+		failpoint.InjectCall("afterTSOInitialized", c.member.ID())
+	}
+	if !c.member.IsLeaseValid(lease) {
+		return errs.ErrNotLeader
+	}
 	failpoint.Inject("raftClusterReturn", func(val failpoint.Value) {
 		if val, ok := val.(bool); (ok && val) || !ok {
 			err = errors.New("raftClusterReturn")
@@ -403,8 +471,9 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		failpoint.Return(err)
 	})
 	loadClusterInfoStart := time.Now()
-	cluster, err := c.LoadClusterInfo()
+	cluster, err := c.loadClusterInfoWithConditions(term.Comparisons())
 	if err != nil {
+		resignOnFailure()
 		log.Warn("failed to load cluster info", errs.ZapError(err), zap.Duration("cost", time.Since(loadClusterInfoStart)))
 		return err
 	}
@@ -413,10 +482,14 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		log.Warn("cluster is not bootstrapped", zap.Duration("cost", loadClusterInfoDuration))
 		return nil
 	}
+	if !c.member.IsLeaseValid(lease) {
+		return errs.ErrNotLeader
+	}
 	if c.opt.IsPlacementRulesEnabled() {
 		ruleInitStart := time.Now()
-		err := c.ruleManager.Initialize(c.opt.GetMaxReplicas(), c.opt.GetLocationLabels(), c.opt.GetIsolationLevel(), false)
+		err = c.ruleManager.Initialize(c.opt.GetMaxReplicas(), c.opt.GetLocationLabels(), c.opt.GetIsolationLevel(), false)
 		if err != nil {
+			resignOnFailure()
 			log.Warn("failed to initialize placement rules", errs.ZapError(err), zap.Duration("cost", time.Since(ruleInitStart)))
 			return err
 		}
@@ -425,16 +498,17 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	loadClusterInfoDuration := time.Since(loadClusterInfoStart)
 	log.Info("load cluster info completed", zap.Duration("cost", loadClusterInfoDuration))
 	labelerStart := time.Now()
-	c.regionLabeler, err = labeler.NewRegionLabeler(c.ctx, c.storage, regionLabelGCInterval)
+	c.regionLabeler, err = labeler.NewRegionLabeler(c.ctx, metadataStorage, regionLabelGCInterval)
 	labelerDuration := time.Since(labelerStart)
 	if err != nil {
+		resignOnFailure()
 		log.Warn("region labeler creation failed", zap.Error(err), zap.Duration("cost", labelerDuration))
 		return err
 	}
 	log.Info("region labeler created", zap.Duration("cost", labelerDuration))
 
 	// create affinity manager with region labeler for key range validation and rebuild
-	c.affinityManager, err = affinity.NewManager(c.ctx, c.storage, c, c.GetOpts(), c.regionLabeler)
+	c.affinityManager, err = affinity.NewManager(c.ctx, metadataStorage, c, c.GetOpts(), c.regionLabeler)
 	if err != nil {
 		return err
 	}
@@ -448,8 +522,9 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		log.Info("observe slow store status completed", zap.Duration("cost", time.Since(observeSlowStoreStart)))
 	}
 	replicationModeStart := time.Now()
-	c.replicationMode, err = replication.NewReplicationModeManager(s.GetConfig().ReplicationMode, c.storage, cluster, s)
+	c.replicationMode, err = replication.NewReplicationModeManager(s.GetConfig().ReplicationMode, metadataStorage, cluster, s)
 	if err != nil {
+		resignOnFailure()
 		log.Warn("failed to create replication mode manager", errs.ZapError(err), zap.Duration("cost", time.Since(replicationModeStart)))
 		return err
 	}
@@ -467,12 +542,16 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		// This order avoids a stuck goroutine in keyspaceGroupManager when it fails to create raftcluster.
 		log.Info("start to bootstrap keyspace group manager")
 		bootstrapKeyspaceStart := time.Now()
-		err = c.keyspaceGroupManager.Bootstrap(c.ctx)
+		err = c.keyspaceGroupManager.BootstrapWithLeadership(c.ctx, term)
 		if err != nil {
+			resignOnFailure()
 			log.Warn("failed to bootstrap keyspace group manager", errs.ZapError(err), zap.Duration("cost", time.Since(bootstrapKeyspaceStart)))
 			return err
 		}
 		log.Info("bootstrap keyspace group manager completed", zap.Duration("cost", time.Since(bootstrapKeyspaceStart)))
+	}
+	if !c.member.IsLeaseValid(lease) {
+		return errs.ErrNotLeader
 	}
 	checkSchedulingStart := time.Now()
 	c.checkSchedulingService()
@@ -490,10 +569,15 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	go c.runUpdateStoreStats()
 	go c.startGCTuner()
 	go c.startProgressGC()
-	go c.runStorageSizeCollector(s.GetMeteringWriter(), c.regionLabeler, s.GetKeyspaceManager())
+	keyspaceManager := s.GetKeyspaceManager()
+	go c.runStorageSizeCollector(s.GetMeteringWriter(), c.regionLabeler, keyspaceManager)
+	if c.isKeyspaceGroupEnabled && keyspaceManager != nil {
+		keyspaceManager.ResetKeyspaceAssignmentPatrol()
+		c.wg.Add(1)
+		go c.runKeyspaceAssignmentPatrol(keyspaceManager)
+	}
 
-	s.GetGCStateManager().OnNodeBecomesLeader()
-	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesFollower
+	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesLeader()
 
 	log.Info("start background jobs completed", zap.Duration("cost", time.Since(backgroundJobsStart)))
 	runnersStart := time.Now()
@@ -504,6 +588,26 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	c.syncRegionRunner.Start(c.ctx)
 	log.Info("start runners completed", zap.Duration("cost", time.Since(runnersStart)))
 	return nil
+}
+
+func (c *RaftCluster) runKeyspaceAssignmentPatrol(manager *keyspace.Manager) {
+	defer logutil.LogPanic()
+	defer c.wg.Done()
+	for delay := 200 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		err := manager.EnsureKeyspaceAssignmentPatrolled(c.ctx)
+		if err == nil || errorspkg.Is(err, context.Canceled) {
+			return
+		}
+		if !errorspkg.Is(err, errs.ErrKeyspaceGroupInSplit) && !errorspkg.Is(err, errs.ErrKeyspaceGroupInMerging) {
+			log.Warn("failed to patrol keyspace assignments", zap.Error(err))
+			return
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
 }
 
 func (c *RaftCluster) checkSchedulingService() {
@@ -587,6 +691,7 @@ func (c *RaftCluster) runServiceCheckJob() {
 	for {
 		select {
 		case <-c.ctx.Done():
+			failpoint.InjectCall("afterServiceCheckJobCanceled", c.member.ID())
 			log.Info("service check job is stopped")
 			return
 		case <-schedulingTicker.C:
@@ -604,6 +709,7 @@ func (c *RaftCluster) runServiceCheckJob() {
 			c.RLock()
 			if c.running {
 				c.checkTSOService()
+				failpoint.InjectCall("afterTSOServiceCheck", c.member.ID())
 			}
 			c.RUnlock()
 		}
@@ -612,10 +718,20 @@ func (c *RaftCluster) runServiceCheckJob() {
 
 func (c *RaftCluster) startTSOJobsIfNeeded() error {
 	if !c.tsoAllocator.IsInitialize() {
+		lease := c.member.GetLeadership().GetLease()
+		if !c.member.IsLeaseValid(lease) {
+			return errs.ErrNotLeader
+		}
 		log.Info("initializing the TSO allocator")
 		if err := c.tsoAllocator.Initialize(); err != nil {
 			log.Error("failed to initialize the TSO allocator", errs.ZapError(err))
 			return err
+		}
+		failpoint.InjectCall("afterTSOInitializationBeforeReady", c.member.ID())
+		// Publish readiness only for a newly initialized timestamp state. A
+		// periodic check must not restore a term that Resign has withdrawn.
+		if c.onTSOReady != nil {
+			c.onTSOReady(lease)
 		}
 	} else if !c.running {
 		// If the TSO allocator is already initialized, but the running flag is false,
@@ -626,6 +742,9 @@ func (c *RaftCluster) startTSOJobsIfNeeded() error {
 }
 
 func (c *RaftCluster) stopTSOJobsIfNeeded() {
+	if c.onTSOReady != nil {
+		c.onTSOReady(nil)
+	}
 	if c.tsoAllocator == nil || !c.tsoAllocator.IsInitialize() {
 		return
 	}
@@ -765,7 +884,7 @@ func (c *RaftCluster) runStoreConfigSync() {
 //   - `switchRaftV2` is true if the config of tikv engine is change to raft-kv2.
 func (c *RaftCluster) syncStoreConfig(stores []*core.StoreInfo) (synced bool, switchRaftV2 bool, needPersist bool) {
 	var err error
-	for index := 0; index < len(stores); index++ {
+	for _, store := range stores {
 		select {
 		case <-c.ctx.Done():
 			log.Info("stop sync store config job due to server shutdown")
@@ -773,7 +892,6 @@ func (c *RaftCluster) syncStoreConfig(stores []*core.StoreInfo) (synced bool, sw
 		default:
 		}
 		// filter out the stores that are tiflash
-		store := stores[index]
 		if !store.IsTiKV() {
 			continue
 		}
@@ -783,12 +901,10 @@ func (c *RaftCluster) syncStoreConfig(stores []*core.StoreInfo) (synced bool, sw
 			continue
 		}
 		// it will try next store if the current store is failed.
-		address := netutil.ResolveLoopBackAddr(stores[index].GetStatusAddress(), stores[index].GetAddress())
+		address := netutil.ResolveLoopBackAddr(store.GetStatusAddress(), store.GetAddress())
 		switchRaftV2, needPersist, err = c.observeStoreConfig(c.ctx, address)
 		if err != nil {
-			// delete the store if it is failed and retry next store.
-			stores = append(stores[:index], stores[index+1:]...)
-			index--
+			// Keep the caller's cached store list intact while trying the next store.
 			storeSyncConfigEvent.WithLabelValues(address, "fail").Inc()
 			log.Debug("sync store config failed, it will try next store", zap.Error(err))
 			continue
@@ -872,6 +988,10 @@ func (c *RaftCluster) fetchStoreConfigFromTiKV(ctx context.Context, statusAddres
 
 // LoadClusterInfo loads cluster related info.
 func (c *RaftCluster) LoadClusterInfo() (*RaftCluster, error) {
+	return c.loadClusterInfoWithConditions(nil)
+}
+
+func (c *RaftCluster) loadClusterInfoWithConditions(conditions []clientv3.Cmp) (*RaftCluster, error) {
 	c.meta = &metapb.Cluster{}
 	ok, err := c.storage.LoadMeta(c.meta)
 	if err != nil {
@@ -894,7 +1014,12 @@ func (c *RaftCluster) LoadClusterInfo() (*RaftCluster, error) {
 	start = time.Now()
 
 	// used to load region from kv storage to cache storage.
-	if err = storage.TryLoadRegionsOnce(c.ctx, c.storage, c.CheckAndPutRegion); err != nil {
+	if len(conditions) > 0 && !c.opt.IsUseRegionStorage() {
+		// Followers do not synchronize this backend. Rebuild from storage on
+		// each term, including cache mutations left by an interrupted load.
+		c.ResetRegionCache()
+	}
+	if err = storage.TryLoadRegionsOnceWithConditions(c.ctx, c.storage, c.CheckAndPutRegion, conditions...); err != nil {
 		return nil, err
 	}
 	log.Info("load regions",
@@ -936,6 +1061,9 @@ func (c *RaftCluster) runNodeStateCheckJob() {
 	failpoint.Inject("highFrequencyClusterJobs", func() {
 		ticker.Reset(100 * time.Millisecond)
 	})
+	failpoint.Inject("highFrequencyNodeStateCheck", func() {
+		ticker.Reset(100 * time.Millisecond)
+	})
 	defer ticker.Stop()
 
 	for {
@@ -966,6 +1094,7 @@ func (c *RaftCluster) runUpdateStoreStats() {
 			// Update related stores.
 			start := time.Now()
 			c.UpdateAllStoreStatus()
+			failpoint.InjectCall("afterUpdateStoreStats", c)
 			updateStoreStatsGauge.Set(time.Since(start).Seconds())
 		}
 	}
@@ -1161,19 +1290,12 @@ func (c *RaftCluster) GetUnsafeRecoveryController() *unsaferecovery.Controller {
 func (c *RaftCluster) HandleStoreHeartbeat(heartbeat *pdpb.StoreHeartbeatRequest, resp *pdpb.StoreHeartbeatResponse) error {
 	stats := heartbeat.GetStats()
 	storeID := stats.GetStoreId()
-	// storeStateLock only needs to cover this initial read: it makes the
-	// IsRemoved() check atomic with checkStore/BuryStore's own state
-	// transitions for this store, and putStoreLocked (below, via PutStore)
-	// tolerates a store that's since been fully removed by skipping the
-	// write instead of dereferencing a missing entry -- so there's no need
-	// to hold the lock through the rest of this handler (in particular,
-	// SaveStoreMeta's etcd round trip, which would otherwise make
-	// checkStore/BuryStore for this store wait out a write this path
-	// already paid for before the lock existed). The tradeoff: a
-	// concurrent full removal landing after this unlock and before
-	// SaveStoreMeta runs can still let a stale heartbeat re-persist this
-	// store's metadata, with nothing left to clean it up afterward -- a
-	// narrow, known residual of the same shape as SetStoreLimit's.
+	// Hold storeStateLock from the removed-store check through cache publication
+	// to serialize that update with registration and state changes. Release it
+	// before etcd I/O so resolved-TS reports and store scans do not wait on
+	// heartbeat persistence. persistStoreHeartbeat conditionally patches the
+	// stored record and skips missing/tombstoned stores, preventing this heartbeat
+	// from restoring deleted metadata or an outdated protocol range.
 	c.storeStateLock.Lock(uint32(storeID))
 	store := c.GetStore(storeID)
 	if store == nil {
@@ -1195,8 +1317,6 @@ func (c *RaftCluster) HandleStoreHeartbeat(heartbeat *pdpb.StoreHeartbeatRequest
 		}
 		return nil
 	}
-	c.storeStateLock.Unlock(uint32(storeID))
-
 	limit := store.GetStoreLimit()
 	version := c.opt.GetStoreLimitVersion()
 	opts := make([]core.StoreCreateOption, 0)
@@ -1230,18 +1350,16 @@ func (c *RaftCluster) HandleStoreHeartbeat(heartbeat *pdpb.StoreHeartbeatRequest
 			zap.Uint64("capacity", newStore.GetCapacity()),
 			zap.Uint64("available", newStore.GetAvailable()))
 	}
-	if newStore.NeedPersist() && c.storage != nil {
-		if err := c.storage.SaveStoreMeta(newStore.GetMeta()); err != nil {
-			log.Error("failed to persist store", zap.Uint64("store-id", storeID), errs.ZapError(err))
-		} else {
-			opts = append(opts, core.SetLastPersistTime(nowTime))
-		}
-	}
+	persist := newStore.NeedPersist() && c.storage != nil
 	// Supply NodeState in the response to help the store handle special cases
 	// more conveniently, such as avoiding calling `remove_peer` redundantly under
 	// NodeState_Removing.
 	resp.State = store.GetNodeState()
 	c.PutStore(newStore, opts...)
+	c.storeStateLock.Unlock(uint32(storeID))
+	if persist {
+		c.persistStoreHeartbeat(storeID, nowTime)
+	}
 	var (
 		reportedRegions map[uint64]struct{}
 		interval        uint64
@@ -1289,10 +1407,7 @@ func (c *RaftCluster) HandleStoreHeartbeat(heartbeat *pdpb.StoreHeartbeatRequest
 	for _, stat := range stats.GetSnapshotStats() {
 		// the duration of snapshot is the sum between to send and generate snapshot.
 		// notice: to enlarge the limit in time, we reset the executing duration when it less than the minSnapshotDurationSec.
-		dur := stat.GetSendDurationSec() + stat.GetGenerateDurationSec()
-		if dur < minSnapshotDurationSec {
-			dur = minSnapshotDurationSec
-		}
+		dur := max(stat.GetSendDurationSec()+stat.GetGenerateDurationSec(), minSnapshotDurationSec)
 		// This error is the diff between the executing duration and the waiting duration.
 		// The waiting duration is the total duration minus the executing duration.
 		// so e=executing_duration-waiting_duration=executing_duration-(total_duration-executing_duration)=2*executing_duration-total_duration
@@ -1310,6 +1425,58 @@ func (c *RaftCluster) HandleStoreHeartbeat(heartbeat *pdpb.StoreHeartbeatRequest
 	}
 	c.adjustNetworkSlowStore(storeID)
 	return nil
+}
+
+func (c *RaftCluster) persistStoreHeartbeat(storeID uint64, heartbeatTime time.Time) {
+	ctx, cancel := context.WithTimeout(c.ctx, etcdutil.DefaultRequestTimeout)
+	defer cancel()
+	persisted := false
+	err := c.storage.RunInTxn(ctx, func(txn kv.Txn) error {
+		key := keypath.StorePath(storeID)
+		value, _, err := kv.LoadWithRevision(txn, key)
+		if err != nil || value == "" {
+			return err
+		}
+		store := &metapb.Store{}
+		if err := store.Unmarshal([]byte(value)); err != nil {
+			return errs.ErrProtoUnmarshal.Wrap(err).GenWithStackByCause()
+		}
+		if store.GetState() == metapb.StoreState_Tombstone || store.GetNodeState() == metapb.NodeState_Removed {
+			return nil
+		}
+		// Patch the persisted record, keeping registrations and state changes
+		// intact. The transaction rejects a concurrent write or deletion.
+		store.LastHeartbeat = max(store.GetLastHeartbeat(), heartbeatTime.UnixNano())
+		data, err := store.Marshal()
+		if err != nil {
+			return errs.ErrProtoMarshal.Wrap(err).GenWithStackByCause()
+		}
+		if err := txn.Save(key, string(data)); err != nil {
+			return err
+		}
+		persisted = true
+		failpoint.InjectCall("beforePersistStoreHeartbeat")
+		return nil
+	})
+	if err != nil {
+		if !errorspkg.Is(err, errs.ErrEtcdTxnConflict) {
+			log.Error("failed to persist store heartbeat", zap.Uint64("store-id", storeID), errs.ZapError(err))
+		}
+		return
+	}
+	if !persisted {
+		return
+	}
+
+	c.storeStateLock.Lock(uint32(storeID))
+	defer c.storeStateLock.Unlock(uint32(storeID))
+	store := c.GetStore(storeID)
+	if store == nil || store.IsRemoved() {
+		return
+	}
+	// Record successful persistence even if a newer heartbeat has arrived.
+	// SetLastPersistTime prevents out-of-order completions from moving it backwards.
+	c.PutStore(store, core.SetLastPersistTime(heartbeatTime))
 }
 
 // processRegionBuckets updates the bucket information. The first return value
@@ -1354,7 +1521,7 @@ func (c *RaftCluster) processRegionHeartbeat(ctx *core.MetaProcessContext, regio
 	region.Inherit(origin, c.GetStoreConfig().IsEnableRegionBucket())
 
 	if !c.IsServiceIndependent(constant.SchedulingServiceName) {
-		cluster.HandleStatsAsync(c, region)
+		cluster.HandleStatsWithOriginAsync(c, region, origin)
 	}
 	tracer.OnAsyncHotStatsFinished()
 	hasRegionStats := c.regionStats != nil
@@ -1391,9 +1558,7 @@ func (c *RaftCluster) processRegionHeartbeat(ctx *core.MetaProcessContext, regio
 		}
 		return nil
 	}
-	failpoint.Inject("concurrentRegionHeartbeat", func() {
-		time.Sleep(500 * time.Millisecond)
-	})
+	failpoint.InjectCall("concurrentRegionHeartbeat")
 	tracer.OnSaveCacheBegin()
 	var overlaps []*core.RegionInfo
 	if saveCache {
@@ -1509,6 +1674,7 @@ func (c *RaftCluster) GetBasicCluster() *core.BasicCluster {
 // UpdateStoreLabels updates a store's location labels
 // If 'force' is true, the origin labels will be overwritten with the new one forcibly.
 func (c *RaftCluster) UpdateStoreLabels(storeID uint64, labels []*metapb.StoreLabel, force bool) error {
+	failpoint.InjectCall("beforeStoreLabelsUpdate")
 	c.storeStateLock.Lock(uint32(storeID))
 	defer c.storeStateLock.Unlock(uint32(storeID))
 
@@ -1526,6 +1692,7 @@ func (c *RaftCluster) UpdateStoreLabels(storeID uint64, labels []*metapb.StoreLa
 
 // DeleteStoreLabel updates a store's location labels
 func (c *RaftCluster) DeleteStoreLabel(storeID uint64, labelKey string) error {
+	failpoint.InjectCall("beforeStoreLabelsUpdate")
 	c.storeStateLock.Lock(uint32(storeID))
 	defer c.storeStateLock.Unlock(uint32(storeID))
 
@@ -1556,6 +1723,7 @@ func (c *RaftCluster) DeleteStoreLabel(storeID uint64, labelKey string) error {
 
 // PutMetaStore puts a store.
 func (c *RaftCluster) PutMetaStore(store *metapb.Store) error {
+	failpoint.InjectCall("beforePutStore")
 	storeID := store.GetId()
 	// wasKnown alone isn't enough to decide whether to guard
 	// addStoreLimitInternal against resurrecting a removed entry: a plain
@@ -1600,6 +1768,7 @@ func (c *RaftCluster) PutMetaStore(store *metapb.Store) error {
 // putStoreImpl puts a store.
 // If 'force' is true, the store's labels will overwrite those labels which already existed in the store.
 // If 'force' is false, the store's labels will merge into those labels which already existed in the store.
+// The caller must hold storeStateLock through the metadata read, persistence and cache update.
 func (c *RaftCluster) putStoreImpl(store *metapb.Store, force bool) error {
 	if store.GetId() == 0 {
 		return errors.Errorf("invalid put store %v", store)
@@ -1633,7 +1802,7 @@ func (c *RaftCluster) putStoreImpl(store *metapb.Store, force bool) error {
 		}
 	}
 
-	opts := make([]core.StoreCreateOption, 0)
+	var opts []core.StoreCreateOption
 	s := c.GetStore(store.GetId())
 	if s == nil {
 		// Add a new store.
@@ -1647,6 +1816,7 @@ func (c *RaftCluster) putStoreImpl(store *metapb.Store, force bool) error {
 		opts = append(opts,
 			core.SetStoreAddress(store.Address, store.StatusAddress, store.PeerAddress),
 			core.SetStoreVersion(store.GitHash, store.Version),
+			core.SetStoreTxnProtocolVersionRange(store.GetTxnProtocolVersionRange()),
 			core.SetStoreLabels(labels),
 			core.SetStoreStartTime(store.StartTimestamp),
 			core.SetStoreDeployPath(store.DeployPath))
@@ -1656,6 +1826,7 @@ func (c *RaftCluster) putStoreImpl(store *metapb.Store, force bool) error {
 	if err := c.checkStoreLabels(s); err != nil {
 		return err
 	}
+	failpoint.InjectCall("beforePersistStore")
 	return c.setStore(s, opts...)
 }
 
@@ -2041,12 +2212,14 @@ type regionSizeCacheKey struct {
 type regionSizeCache struct {
 	loader func(startKey, endKey []byte) int64
 	sizes  map[regionSizeCacheKey]int64
+	round  *regionSizeRound
 }
 
 func newRegionSizeCache(loader func(startKey, endKey []byte) int64) regionSizeCache {
 	return regionSizeCache{
 		loader: loader,
 		sizes:  make(map[regionSizeCacheKey]int64),
+		round:  &regionSizeRound{},
 	}
 }
 
@@ -2060,8 +2233,111 @@ func (c regionSizeCache) getRegionSize(startKey, endKey []byte) int64 {
 	}
 
 	size := c.loader(startKey, endKey)
-	c.sizes[key] = size
+	if c.sizes != nil {
+		c.sizes[key] = size
+	}
 	return size
+}
+
+type regionSizeRound struct {
+	activeStores map[uint64]*core.StoreInfo
+	matchStores  map[string][]*core.StoreInfo
+}
+
+func (r *regionSizeRound) ensureActiveStores(stores []*core.StoreInfo) *regionSizeRound {
+	if r == nil {
+		r = &regionSizeRound{}
+	}
+	count, changed := 0, false
+	for _, store := range stores {
+		if store.IsRemoving() || store.IsRemoved() {
+			continue
+		}
+		count++
+		previous := r.activeStores[store.GetID()]
+		// StoreInfo metadata is copy-on-write. Label lookup uses the first matching key.
+		if previous != store && (previous == nil || previous.IsUp() != store.IsUp() ||
+			!slices.EqualFunc(previous.GetLabels(), store.GetLabels(), func(a, b *metapb.StoreLabel) bool {
+				return a.GetKey() == b.GetKey() && a.GetValue() == b.GetValue()
+			})) {
+			changed = true
+			break
+		}
+	}
+	if changed || count != len(r.activeStores) {
+		r.activeStores = make(map[uint64]*core.StoreInfo, len(stores))
+		for _, store := range stores {
+			if !store.IsRemoving() && !store.IsRemoved() {
+				r.activeStores[store.GetID()] = store
+			}
+		}
+		clear(r.matchStores)
+	}
+	if r.matchStores == nil {
+		r.matchStores = make(map[string][]*core.StoreInfo)
+	}
+	return r
+}
+
+func (r *regionSizeRound) storesMatching(key string, constraints []placement.LabelConstraint) []*core.StoreInfo {
+	if stores, ok := r.matchStores[key]; ok {
+		return stores
+	}
+	var stores []*core.StoreInfo
+	for _, store := range r.activeStores {
+		if placement.MatchLabelConstraints(store, constraints) {
+			stores = append(stores, store)
+		}
+	}
+	r.matchStores[key] = stores
+	return stores
+}
+
+func appendCacheString(key []byte, value string) []byte {
+	return append(binary.AppendUvarint(key, uint64(len(value))), value...)
+}
+
+func appendCacheStrings(key []byte, values []string) []byte {
+	key = binary.AppendUvarint(key, uint64(len(values)))
+	for _, value := range values {
+		key = appendCacheString(key, value)
+	}
+	return key
+}
+
+func constraintCacheKey(constraints []placement.LabelConstraint) string {
+	key := binary.AppendUvarint(nil, uint64(len(constraints)))
+	for _, constraint := range constraints {
+		key = appendCacheString(key, constraint.Key)
+		key = appendCacheString(key, string(constraint.Op))
+		key = appendCacheStrings(key, constraint.Values)
+	}
+	return string(key)
+}
+
+func (r *regionSizeRound) weightsFor(store *core.StoreInfo) func(*placement.Rule) float64 {
+	byRule := make(map[*placement.Rule]float64)
+	byPolicy := make(map[string]float64)
+	return func(rule *placement.Rule) float64 {
+		if weight, ok := byRule[rule]; ok {
+			return weight
+		}
+		weight := -1.0
+		if placement.MatchLabelConstraints(store, rule.LabelConstraints) {
+			constraints := constraintCacheKey(rule.LabelConstraints)
+			key := appendCacheStrings(binary.AppendVarint(nil, int64(rule.Count)), rule.LocationLabels)
+			policy := string(append(key, constraints...))
+			if cached, ok := byPolicy[policy]; ok {
+				weight = cached
+			} else {
+				stores := r.storesMatching(constraints, rule.LabelConstraints)
+				weight = core.GetStoreTopoWeight(store, stores, rule.LocationLabels, rule.Count)
+				byPolicy[policy] = weight
+			}
+		}
+		byRule[rule] = weight
+		return weight
+	}
 }
 
 func (c *RaftCluster) checkStores() {
@@ -2109,7 +2385,7 @@ func (c *RaftCluster) checkStore(storeID uint64, regionSizes regionSizeCache) (i
 	case metapb.NodeState_Preparing:
 		readyToServe := store.GetUptime() >= c.opt.GetMaxStorePreparingTime() ||
 			c.GetTotalRegionCount() < core.InitClusterRegionThreshold
-		if !readyToServe && (c.IsPrepared() || (c.IsServiceIndependent(constant.SchedulingServiceName) && c.isStorePrepared())) {
+		if !readyToServe && (c.areStoresPrepared() || (c.IsServiceIndependent(constant.SchedulingServiceName) && c.isStorePrepared())) {
 			kr := keyutil.NewKeyRange("", "")
 			threshold = c.getThreshold(c.GetStores(), store, &kr, regionSizes)
 			log.Debug("store preparing threshold", zap.Uint64("store-id", storeID),
@@ -2127,8 +2403,10 @@ func (c *RaftCluster) checkStore(storeID uint64, regionSizes regionSizeCache) (i
 		}
 	case metapb.NodeState_Serving:
 	case metapb.NodeState_Removing:
-		// If the store is empty, it can be buried.
-		needBury := regionSize == 0
+		// Region sizes may be zero after loading from storage or syncing from another PD.
+		// Only bury the store after all its Region peers have been removed.
+		// Wait for cached statistics to catch up so Tombstone stores report no Regions.
+		needBury := store.GetRegionCount() == 0 && regionSize == 0 && c.GetStoreRegionCount(storeID) == 0
 		failpoint.Inject("doNotBuryStore", func(_ failpoint.Value) {
 			needBury = false
 		})
@@ -2182,15 +2460,14 @@ func (c *RaftCluster) getThreshold(
 		return c.calculateRange(stores, store, kr.StartKey, kr.EndKey, regionSizes) * 0.9
 	}
 
+	weightForRule := regionSizes.round.ensureActiveStores(stores).weightsFor(store)
 	storeSize := 0.0
 	startKey := kr.StartKey
-	for _, key := range keys {
-		endKey := key
-		storeSize += c.calculateRange(stores, store, startKey, endKey, regionSizes)
+	for _, endKey := range keys {
+		storeSize += c.calculateRangeWithWeights(store, startKey, endKey, regionSizes, weightForRule)
 		startKey = endKey
 	}
-	// the range from the last split key to the last key
-	storeSize += c.calculateRange(stores, store, startKey, kr.EndKey, regionSizes)
+	storeSize += c.calculateRangeWithWeights(store, startKey, kr.EndKey, regionSizes, weightForRule)
 	log.Debug("threshold calculation time", zap.Duration("cost", time.Since(start)))
 	return storeSize * 0.9
 }
@@ -2201,6 +2478,16 @@ func (c *RaftCluster) calculateRange(
 	startKey, endKey []byte,
 	regionSizes regionSizeCache,
 ) float64 {
+	weightForRule := regionSizes.round.ensureActiveStores(stores).weightsFor(store)
+	return c.calculateRangeWithWeights(store, startKey, endKey, regionSizes, weightForRule)
+}
+
+func (c *RaftCluster) calculateRangeWithWeights(
+	store *core.StoreInfo,
+	startKey, endKey []byte,
+	regionSizes regionSizeCache,
+	weightForRule func(*placement.Rule) float64,
+) float64 {
 	rules := c.ruleManager.GetRulesForApplyRange(startKey, endKey)
 	var (
 		regionSize       int64
@@ -2208,7 +2495,8 @@ func (c *RaftCluster) calculateRange(
 		storeSize        float64
 	)
 	for _, rule := range rules {
-		if !placement.MatchLabelConstraints(store, rule.LabelConstraints) {
+		weight := weightForRule(rule)
+		if weight == -1 {
 			continue
 		}
 		if !regionSizeLoaded {
@@ -2216,27 +2504,19 @@ func (c *RaftCluster) calculateRange(
 			regionSizeLoaded = true
 		}
 
-		var matchStores []*core.StoreInfo
-		for _, s := range stores {
-			if s.IsRemoving() || s.IsRemoved() {
-				continue
-			}
-			if placement.MatchLabelConstraints(s, rule.LabelConstraints) {
-				matchStores = append(matchStores, s)
-			}
-		}
 		ruleRegionSize := regionSize * int64(rule.Count)
-		weight := core.GetStoreTopoWeight(store, matchStores, rule.LocationLabels, rule.Count)
 		storeSize += float64(ruleRegionSize) * weight
-		log.Debug("calculate range result",
-			logutil.ZapRedactString("start-key", string(core.HexRegionKey(startKey))),
-			logutil.ZapRedactString("end-key", string(core.HexRegionKey(endKey))),
-			zap.Uint64("store-id", store.GetID()),
-			zap.String("rule", rule.String()),
-			zap.Int64("region-size", ruleRegionSize),
-			zap.Float64("weight", weight),
-			zap.Float64("store-size", storeSize),
-		)
+		if log.GetLevel() <= zap.DebugLevel {
+			log.Debug("calculate range result",
+				logutil.ZapRedactString("start-key", string(core.HexRegionKey(startKey))),
+				logutil.ZapRedactString("end-key", string(core.HexRegionKey(endKey))),
+				zap.Uint64("store-id", store.GetID()),
+				logutil.ZapRedactString("rule", rule.String()),
+				zap.Int64("region-size", ruleRegionSize),
+				zap.Float64("weight", weight),
+				zap.Float64("store-size", storeSize),
+			)
+		}
 	}
 	return storeSize
 }
@@ -2375,9 +2655,7 @@ func (c *RaftCluster) OnStoreVersionChange() {
 	clusterVersion := c.opt.GetClusterVersion()
 	// If the cluster version of PD is less than the minimum version of all stores,
 	// it will update the cluster version.
-	failpoint.Inject("versionChangeConcurrency", func() {
-		time.Sleep(500 * time.Millisecond)
-	})
+	failpoint.InjectCall("versionChangeConcurrency")
 	if minVersion == nil || clusterVersion.Equal(*minVersion) {
 		return
 	}
@@ -2849,10 +3127,11 @@ func (c *RaftCluster) refreshStoreRateLimit(storeID uint64, limitType storelimit
 	// deleted but that hasn't been finally removed from StoresInfo yet (tombstone
 	// is not deletion). Get's create-on-miss side effect would resurrect that
 	// entry here.
-	ratePerSec := c.opt.PeekStoreLimitByType(storeID, limitType) / storeBalanceBaseTime
-	if limit.Rate(limitType) != ratePerSec {
-		c.ResetStoreLimit(storeID, limitType, ratePerSec)
-	}
+	limit.Refresh(limitType, func() float64 {
+		ratePerSec := c.opt.PeekStoreLimitByType(storeID, limitType) / storeBalanceBaseTime
+		failpoint.InjectCall("storeLimitRateRead", storeID, limitType, ratePerSec)
+		return ratePerSec
+	})
 }
 
 // GetClusterVersion returns the current cluster version.
@@ -2950,10 +3229,8 @@ func IsClientURL(addr string, etcdClient *clientv3.Client) bool {
 		return false
 	}
 	for _, member := range members {
-		for _, u := range member.GetClientUrls() {
-			if u == addr {
-				return true
-			}
+		if slices.Contains(member.GetClientUrls(), addr) {
+			return true
 		}
 	}
 	return false

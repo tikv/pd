@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -84,8 +85,7 @@ func (s *GrpcServer) forwardToTSOService(stream pdpb.PD_TsoServer) error {
 		if err != nil {
 			return errors.WithStack(err)
 		}
-		if request.GetCount() == 0 {
-			err = errs.ErrGenerateTimestamp.FastGenByArgs("tso count should be positive")
+		if err := tsoutil.ValidateTSOCount(uint64(request.GetCount())); err != nil {
 			return errs.ErrUnknown(err)
 		}
 		tsoStreamErr, err = s.handleTSOForwarding(stream.Context(), forwarder, request, tsDeadlineCh)
@@ -298,16 +298,15 @@ func createRegionBucketsSchedulingStream(ctx context.Context, client *grpc.Clien
 	return forwardStream, forwardCtx, cancelForward, err
 }
 
-func forwardRegionHeartbeatToScheduling(rc *cluster.RaftCluster, forwardStream schedulingpb.Scheduling_RegionHeartbeatClient, server *heartbeatServer, errCh chan error) {
+func forwardRegionHeartbeatToScheduling(rc *cluster.RaftCluster, forwardStream schedulingpb.Scheduling_RegionHeartbeatClient, server *heartbeatServer, errCh chan error, onRecvErr func(error)) {
 	defer logutil.LogPanic()
 	defer close(errCh)
 	for {
 		resp, err := forwardStream.Recv()
-		if err == io.EOF {
-			errCh <- errors.WithStack(err)
-			return
-		}
 		if err != nil {
+			if onRecvErr != nil {
+				onRecvErr(err)
+			}
 			errCh <- errors.WithStack(err)
 			return
 		}
@@ -346,6 +345,7 @@ func forwardRegionHeartbeatToScheduling(rc *cluster.RaftCluster, forwardStream s
 			SplitRegion:     resp.GetSplitRegion(),
 			ChangePeerV2:    resp.GetChangePeerV2(),
 			SwitchWitnesses: resp.GetSwitchWitnesses(),
+			ChangeSplit:     resp.GetChangeSplit(),
 		}
 
 		if err := server.Send(response); err != nil {
@@ -459,7 +459,10 @@ func (s *GrpcServer) getDelegateClient(ctx context.Context, forwardedHost string
 // metadata belongs to the current PD leader. The metadata is controlled by the
 // caller, so it must be validated before both local handling and dialing.
 func (s *GrpcServer) validatePDForwardedHost(forwardedHost string) error {
-	leader := s.GetLeader()
+	return validateForwardedHost(forwardedHost, s.GetLeader())
+}
+
+func validateForwardedHost(forwardedHost string, leader *pdpb.Member) error {
 	if leader == nil || len(leader.GetClientUrls()) == 0 {
 		return errs.ErrNotLeader
 	}
@@ -482,6 +485,23 @@ func (s *GrpcServer) closeDelegateClient(forwardedHost string) {
 	client.(*grpc.ClientConn).Close()
 	log.Debug("close delegate client connection", zap.String("forwarded-host", forwardedHost))
 }
+func (s *GrpcServer) closeDelegateClientConn(forwardedHost string, target *grpc.ClientConn) {
+	if target != nil && s.clientConns.CompareAndDelete(forwardedHost, target) {
+		_ = target.Close()
+		log.Debug("close delegate client connection", zap.String("forwarded-host", forwardedHost))
+	}
+}
+
+func needRebuildSchedulingConn(ctx context.Context, err error) bool {
+	if err == nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	code := status.Code(errors.Cause(err))
+	if code == codes.Unknown {
+		code = status.Code(err)
+	}
+	return code == codes.ResourceExhausted || code == codes.Unavailable
+}
 
 func (s *GrpcServer) isLocalRequest(host string) bool {
 	failpoint.Inject("useForwardRequest", func() {
@@ -491,12 +511,9 @@ func (s *GrpcServer) isLocalRequest(host string) bool {
 		return true
 	}
 	memberAddrs := s.GetMember().Member().GetClientUrls()
-	for _, addr := range memberAddrs {
-		if isSamePDClientURL(addr, host) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(memberAddrs, func(addr string) bool {
+		return isSamePDClientURL(addr, host)
+	})
 }
 
 // isSamePDClientURL checks whether two HTTP(S) client URLs differ only in
@@ -627,4 +644,125 @@ func (s *GrpcServer) getTSOForwardStream(forwardedHost string) (*streamWrapper, 
 	}
 	s.tsoClientPool.clients[forwardedHost] = forwardStream
 	return forwardStream, nil
+}
+
+// forwardWatchGCStates keeps one subscription to the requested leader. A failed
+// stream is returned to the caller, which must rediscover the leader and reload
+// initial state when reconnecting.
+func (s *GrpcServer) forwardWatchGCStates(request *pdpb.WatchGCStatesRequest, stream pdpb.PD_WatchGCStatesServer, forwardedHost string) error {
+	ctx, cancel := context.WithCancel(grpcutil.ResetForwardContext(stream.Context()))
+	defer cancel()
+	// Close cancels the server loop before tearing down transports. The root
+	// server context can outlive Close, so it is not sufficient here.
+	stop := context.AfterFunc(s.serverLoopCtx, cancel)
+	defer stop()
+
+	client, err := s.getDelegateClient(ctx, forwardedHost)
+	if err != nil {
+		return err
+	}
+	upstream, err := pdpb.NewPDClient(client).WatchGCStates(ctx, request)
+	if err != nil {
+		return err
+	}
+
+	// Absorb short bursts, then propagate backpressure to the leader. Initial
+	// loading is finite and must not fail just because the downstream is slower.
+	const maxPendingResponses = 64
+	responses := make(chan *pdpb.WatchGCStatesResponse, maxPendingResponses)
+	recvResult := make(chan error, 1)
+	go func() {
+		defer logutil.LogPanic()
+		defer close(responses)
+		for {
+			response, err := upstream.Recv()
+			if err != nil {
+				recvResult <- err
+				return
+			}
+			select {
+			case <-ctx.Done():
+				recvResult <- status.FromContextError(ctx.Err()).Err()
+				return
+			case responses <- response:
+			default:
+				failpoint.InjectCall("watchGCStatesForwardQueueFull")
+				select {
+				case <-ctx.Done():
+					recvResult <- status.FromContextError(ctx.Err()).Err()
+					return
+				case responses <- response:
+				}
+			}
+		}
+	}()
+
+	sendState := make(chan bool)
+	sendResult := make(chan error, 1)
+	go func() {
+		defer logutil.LogPanic()
+		for response := range responses {
+			select {
+			case <-ctx.Done():
+				return
+			case sendState <- true:
+			}
+			if err := stream.Send(response); err != nil {
+				sendResult <- err
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case sendState <- false:
+			}
+		}
+		sendResult <- nil
+	}()
+
+	// Do not join the sender: returning from the handler lets gRPC tear down
+	// the downstream transport and unblock Send. cancel releases the upstream
+	// subscription and the receiver on every exit path.
+	// When the queue is full, Recv cannot discover upstream termination until
+	// sending progresses. Bound each blocked Send, including after a clean EOF,
+	// without imposing a deadline on initial loading or a healthy idle watch.
+	sendTimeout := 30 * time.Second
+	failpoint.InjectCall("watchGCStatesForwardSendTimeout", &sendTimeout)
+	sendTimer := time.NewTimer(sendTimeout)
+	sendTimer.Stop()
+	defer sendTimer.Stop()
+	var sendTimeoutCh <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case sending := <-sendState:
+			if sending {
+				sendTimer.Reset(sendTimeout)
+				sendTimeoutCh = sendTimer.C
+			} else {
+				sendTimer.Stop()
+				sendTimeoutCh = nil
+			}
+		case <-sendTimeoutCh:
+			return status.Error(codes.ResourceExhausted, errs.ErrGCStateWatcherSlowConsumer.Error())
+		case err := <-recvResult:
+			if err != io.EOF {
+				return err
+			}
+			// On a clean EOF, finish forwarding all responses before returning.
+			recvResult = nil
+		case err := <-sendResult:
+			if err != nil {
+				return err
+			}
+			// The receiver closes responses after publishing its terminal result.
+			if recvResult != nil {
+				if err := <-recvResult; err != io.EOF {
+					return err
+				}
+			}
+			return nil
+		}
+	}
 }

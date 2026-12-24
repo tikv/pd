@@ -15,7 +15,6 @@
 package filter
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -71,8 +70,7 @@ func TestDistinctScoreFilter(t *testing.T) {
 
 func TestLabelConstraintsFilter(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opt := mockconfig.NewTestOptions()
 	testCluster := mockcluster.NewCluster(ctx, opt)
@@ -102,8 +100,7 @@ func TestLabelConstraintsFilter(t *testing.T) {
 
 func TestRuleFitFilter(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opt := mockconfig.NewTestOptions()
 	opt.SetPlacementRuleEnabled(false)
@@ -155,8 +152,7 @@ func TestRuleFitFilter(t *testing.T) {
 
 func TestRuleFitFilterWithPlacementRule(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opt := mockconfig.NewTestOptions()
 	testCluster := mockcluster.NewCluster(ctx, opt)
@@ -362,7 +358,7 @@ func TestStoreStateFilterReason(t *testing.T) {
 		for _, testCase := range testCases {
 			filters[testCase.filterIdx].Source(opt, store)
 			re.Equal(testCase.sourceReason, filters[testCase.filterIdx].(*StoreStateFilter).Reason.String())
-			filters[testCase.filterIdx].Source(opt, store)
+			filters[testCase.filterIdx].Target(opt, store)
 			re.Equal(testCase.targetReason, filters[testCase.filterIdx].(*StoreStateFilter).Reason.String())
 		}
 	}
@@ -378,7 +374,7 @@ func TestStoreStateFilterReason(t *testing.T) {
 	store = store.Clone(core.SetLastHeartbeatTS(time.Now().Add(-5 * time.Minute)))
 	testCases = []testCase{
 		{0, "store-state-disconnect-filter", "store-state-disconnect-filter"},
-		{1, "store-state-ok-filter", "store-state-ok-filter"},
+		{1, "store-state-ok-filter", "store-state-disconnect-filter"},
 		{2, "store-state-disconnect-filter", "store-state-disconnect-filter"},
 		{3, "store-state-ok-filter", "store-state-ok-filter"},
 	}
@@ -388,7 +384,7 @@ func TestStoreStateFilterReason(t *testing.T) {
 	store = store.Clone(core.SetLastHeartbeatTS(time.Now())).
 		Clone(core.SetStoreStats(&pdpb.StoreStats{IsBusy: true}))
 	testCases = []testCase{
-		{0, "store-state-ok-filter", "store-state-ok-filter"},
+		{0, "store-state-ok-filter", "store-state-busy-filter"},
 		{1, "store-state-busy-filter", "store-state-busy-filter"},
 		{2, "store-state-busy-filter", "store-state-busy-filter"},
 		{3, "store-state-ok-filter", "store-state-ok-filter"},
@@ -398,8 +394,7 @@ func TestStoreStateFilterReason(t *testing.T) {
 
 func TestIsolationFilter(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opt := mockconfig.NewTestOptions()
 	testCluster := mockcluster.NewCluster(ctx, opt)
@@ -427,6 +422,12 @@ func TestIsolationFilter(t *testing.T) {
 		sourceRes      []plan.StatusCode
 		targetRes      []plan.StatusCode
 	}{
+		{
+			core.NewRegionInfo(&metapb.Region{}, nil),
+			"zone",
+			[]plan.StatusCode{plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK},
+			[]plan.StatusCode{plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK},
+		},
 		{
 			core.NewRegionInfo(&metapb.Region{Peers: []*metapb.Peer{
 				{Id: 1, StoreId: 1},
@@ -467,10 +468,34 @@ func TestIsolationFilter(t *testing.T) {
 	}
 }
 
+func TestIsolationFilterCaseInsensitive(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	opt := mockconfig.NewTestOptions()
+	testCluster := mockcluster.NewCluster(ctx, opt)
+	testCluster.SetLocationLabels([]string{"zone", "host"})
+	testCluster.AddLabelsStore(1, 1, map[string]string{"zone": "Z1", "host": "h1"})
+	testCluster.AddLabelsStore(2, 1, map[string]string{"zone": "z1", "host": "h2"})
+	testCluster.AddLabelsStore(3, 1, map[string]string{"zone": "z2", "host": "H1"})
+	testCluster.AddLabelsStore(4, 1, map[string]string{"zone": "z2", "host": "h2"})
+	testCluster.AddLabelsStore(5, 1, map[string]string{"zone": "Z2", "host": "h1"})
+
+	regionStores := []*core.StoreInfo{testCluster.GetStore(1)}
+	conf := testCluster.GetSharedConfig()
+	zoneFilter := NewIsolationFilter("", "zone", testCluster.GetLocationLabels(), regionStores)
+	re.False(zoneFilter.Target(conf, testCluster.GetStore(2)).IsOK())
+	re.True(zoneFilter.Target(conf, testCluster.GetStore(3)).IsOK())
+
+	regionStores = []*core.StoreInfo{testCluster.GetStore(3)}
+	hostFilter := NewIsolationFilter("", "host", testCluster.GetLocationLabels(), regionStores)
+	re.False(hostFilter.Target(conf, testCluster.GetStore(5)).IsOK())
+	re.True(hostFilter.Target(conf, testCluster.GetStore(4)).IsOK())
+}
+
 func TestPlacementGuard(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opt := mockconfig.NewTestOptions()
 	opt.SetPlacementRuleEnabled(false)
@@ -497,8 +522,7 @@ func TestPlacementGuard(t *testing.T) {
 
 func TestSpecialUseFilter(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opt := mockconfig.NewTestOptions()
 	testCluster := mockcluster.NewCluster(ctx, opt)
@@ -554,8 +578,8 @@ func BenchmarkCloneRegionTest(b *testing.B) {
 		core.SetApproximateSize(50),
 		core.SetApproximateKeys(20),
 	)
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		_ = createRegionForRuleFit(region.GetStartKey(), region.GetEndKey(), region.GetPeers(), region.GetLeader())
 	}
 }

@@ -95,7 +95,7 @@ func (h *serviceMiddlewareHandler) SetServiceMiddlewareConfig(w http.ResponseWri
 			}
 			continue
 		}
-		key := reflectutil.FindJSONFullTagByChildTag(reflect.TypeOf(config.ServiceMiddlewareConfig{}), k)
+		key := reflectutil.FindJSONFullTagByChildTag(reflect.TypeFor[config.ServiceMiddlewareConfig](), k)
 		if key == "" {
 			h.rd.Text(w, http.StatusBadRequest, fmt.Sprintf("config item %s not found", k))
 			return
@@ -190,48 +190,7 @@ func (h *serviceMiddlewareHandler) SetRateLimitConfig(w http.ResponseWriter, r *
 		h.rd.Text(w, http.StatusBadRequest, "This service is in allow list whose config can not be changed.")
 		return
 	}
-	oldCfg := h.svr.GetRateLimitConfig().Clone()
-	cfg := oldCfg.LimiterConfig[serviceLabel]
-	// update concurrency limiter
-	concurrencyFloat, okc := input["concurrency"].(float64)
-	if okc {
-		cfg.ConcurrencyLimit = uint64(concurrencyFloat)
-	}
-	// update qps rate limiter
-	qps, okq := input["qps"].(float64)
-	if okq {
-		burst := 0
-		if int(qps) > 1 {
-			burst = int(qps)
-		} else if qps > 0 {
-			burst = 1
-		}
-		cfg.QPS = qps
-		cfg.QPSBurst = burst
-	}
-	if !okc && !okq {
-		h.rd.Text(w, http.StatusOK, "Rate limiter is not changed.")
-	} else {
-		status := h.svr.UpdateServiceRateLimiter(serviceLabel, ratelimit.UpdateDimensionConfig(&cfg))
-		if status&ratelimit.LimiterDeleted != 0 {
-			cfg := h.svr.GetServiceMiddlewareConfig()
-			delete(cfg.RateLimitConfig.LimiterConfig, serviceLabel)
-			if err := h.svr.SetRateLimitConfig(cfg.RateLimitConfig); err != nil {
-				old := oldCfg.LimiterConfig[serviceLabel]
-				h.svr.UpdateServiceRateLimiter(serviceLabel, ratelimit.UpdateDimensionConfig(&old))
-				h.rd.Text(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			h.rd.Text(w, http.StatusOK, "Rate limiter is deleted.")
-			return
-		}
-		err := h.svr.UpdateRateLimitConfig("limiter-config", serviceLabel, cfg)
-		if err != nil {
-			h.rd.Text(w, http.StatusInternalServerError, err.Error())
-		} else {
-			h.rd.Text(w, http.StatusOK, "Rate limiter is updated.")
-		}
-	}
+	h.setRateLimiter(w, input, serviceLabel, false)
 }
 
 // SetGRPCRateLimitConfig updates the gRPC rate limit config.
@@ -260,8 +219,53 @@ func (h *serviceMiddlewareHandler) SetGRPCRateLimitConfig(w http.ResponseWriter,
 		return
 	}
 
-	oldCfg := h.svr.GetGRPCRateLimitConfig().Clone()
-	cfg := oldCfg.LimiterConfig[serviceLabel]
+	h.setRateLimiter(w, input, serviceLabel, true)
+}
+
+func (h *serviceMiddlewareHandler) setRateLimiter(w http.ResponseWriter, input map[string]any, label string, grpc bool) {
+	var old ratelimit.DimensionConfig
+	update := h.svr.UpdateServiceRateLimiter
+	persist := h.svr.UpdateRateLimitConfig
+	key, name := "limiter-config", "Rate limiter"
+	remove := func() error {
+		cfg := h.svr.GetServiceMiddlewareConfig()
+		delete(cfg.RateLimitConfig.LimiterConfig, label)
+		return h.svr.SetRateLimitConfig(cfg.RateLimitConfig)
+	}
+	if grpc {
+		old = h.svr.GetGRPCRateLimitConfig().Clone().LimiterConfig[label]
+		update, persist = h.svr.UpdateGRPCServiceRateLimiter, h.svr.UpdateGRPCRateLimitConfig
+		key, name = "grpc-limiter-config", "gRPC limiter"
+		remove = func() error {
+			cfg := h.svr.GetServiceMiddlewareConfig()
+			delete(cfg.GRPCRateLimitConfig.LimiterConfig, label)
+			return h.svr.SetGRPCRateLimitConfig(cfg.GRPCRateLimitConfig)
+		}
+	} else {
+		old = h.svr.GetRateLimitConfig().Clone().LimiterConfig[label]
+	}
+	cfg := old
+	if !updateLimiterConfig(&cfg, input) {
+		h.rd.Text(w, http.StatusOK, name+" is not changed.")
+		return
+	}
+	if update(label, ratelimit.UpdateDimensionConfig(&cfg))&ratelimit.LimiterDeleted != 0 {
+		if err := remove(); err != nil {
+			update(label, ratelimit.UpdateDimensionConfig(&old))
+			h.rd.Text(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		h.rd.Text(w, http.StatusOK, name+" is deleted.")
+		return
+	}
+	if err := persist(key, label, cfg); err != nil {
+		h.rd.Text(w, http.StatusInternalServerError, err.Error())
+	} else {
+		h.rd.Text(w, http.StatusOK, name+" is updated.")
+	}
+}
+
+func updateLimiterConfig(cfg *ratelimit.DimensionConfig, input map[string]any) bool {
 	// update concurrency limiter
 	concurrencyFloat, okc := input["concurrency"].(float64)
 	if okc {
@@ -279,27 +283,5 @@ func (h *serviceMiddlewareHandler) SetGRPCRateLimitConfig(w http.ResponseWriter,
 		cfg.QPS = qps
 		cfg.QPSBurst = burst
 	}
-	if !okc && !okq {
-		h.rd.Text(w, http.StatusOK, "gRPC limiter is not changed.")
-	} else {
-		status := h.svr.UpdateGRPCServiceRateLimiter(serviceLabel, ratelimit.UpdateDimensionConfig(&cfg))
-		if status&ratelimit.LimiterDeleted != 0 {
-			cfg := h.svr.GetServiceMiddlewareConfig()
-			delete(cfg.GRPCRateLimitConfig.LimiterConfig, serviceLabel)
-			if err := h.svr.SetGRPCRateLimitConfig(cfg.GRPCRateLimitConfig); err != nil {
-				old := oldCfg.LimiterConfig[serviceLabel]
-				h.svr.UpdateGRPCServiceRateLimiter(serviceLabel, ratelimit.UpdateDimensionConfig(&old))
-				h.rd.Text(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			h.rd.Text(w, http.StatusOK, "gRPC limiter is deleted.")
-			return
-		}
-		err := h.svr.UpdateGRPCRateLimitConfig("grpc-limiter-config", serviceLabel, cfg)
-		if err != nil {
-			h.rd.Text(w, http.StatusInternalServerError, err.Error())
-		} else {
-			h.rd.Text(w, http.StatusOK, "gRPC limiter is updated.")
-		}
-	}
+	return okc || okq
 }

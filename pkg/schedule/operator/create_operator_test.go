@@ -17,6 +17,8 @@ package operator
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -28,6 +30,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
@@ -92,35 +95,23 @@ func (suite *createOperatorTestSuite) TestCreateSplitRegionOperator() {
 	}
 	testCases := []testCase{
 		{
-			startKey: []byte("a"),
-			endKey:   []byte("b"),
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			startKey:      []byte("a"),
+			endKey:        []byte("b"),
+			originPeers:   testVoterPeers(1, 2, 3),
 			policy:        pdpb.CheckPolicy_APPROXIMATE,
 			expectedError: false,
 		},
 		{
-			startKey: []byte("c"),
-			endKey:   []byte("d"),
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			startKey:      []byte("c"),
+			endKey:        []byte("d"),
+			originPeers:   testVoterPeers(1, 2, 3),
 			policy:        pdpb.CheckPolicy_SCAN,
 			expectedError: false,
 		},
 		{
-			startKey: []byte("e"),
-			endKey:   []byte("h"),
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			startKey:      []byte("e"),
+			endKey:        []byte("h"),
+			originPeers:   testVoterPeers(1, 2, 3),
 			policy:        pdpb.CheckPolicy_USEKEY,
 			keys:          [][]byte{[]byte("f"), []byte("g")},
 			expectedError: false,
@@ -407,29 +398,17 @@ func (suite *createOperatorTestSuite) TestCreateTransferLeaderOperator() {
 	}
 	testCases := []testCase{
 		{
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			originPeers:         testVoterPeers(1, 2, 3),
 			targetLeaderStoreID: 3,
 			isErr:               false,
 		},
 		{
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			originPeers:         testVoterPeers(1, 2, 3),
 			targetLeaderStoreID: 1,
 			isErr:               true,
 		},
 		{
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			originPeers:         testVoterPeers(1, 2, 3),
 			targetLeaderStoreID: 4,
 			isErr:               true,
 		},
@@ -736,12 +715,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 	}
 	testCases := []testCase{
 		{
-			name: "move region partially with incoming voter, demote existed voter",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming voter, demote existed voter",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Leader,
 				3: placement.Learner,
@@ -769,12 +744,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with incoming leader",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming leader",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Voter,
 				3: placement.Voter,
@@ -796,12 +767,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with incoming voter",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming voter",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Voter,
 				3: placement.Voter,
@@ -856,12 +823,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move entirely with incoming voter",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move entirely with incoming voter",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				4: placement.Leader,
 				5: placement.Voter,
@@ -903,12 +866,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with incoming and old voter, leader step down",
-			originPeers: []*metapb.Peer{
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming and old voter, leader step down",
+			originPeers: testVoterPeers(4, 3, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Voter,
 				3: placement.Voter,
@@ -938,12 +897,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with incoming voter and follower, leader step down",
-			originPeers: []*metapb.Peer{
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming voter and follower, leader step down",
+			originPeers: testVoterPeers(4, 3, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				1: placement.Follower,
 				2: placement.Voter,
@@ -979,12 +934,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with all incoming follower, leader step down",
-			originPeers: []*metapb.Peer{
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with all incoming follower, leader step down",
+			originPeers: testVoterPeers(4, 3, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				1: placement.Follower,
 				2: placement.Follower,
@@ -1081,6 +1032,58 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 	}
 }
 
+func (suite *createOperatorTestSuite) TestCreateMoveRegionOperatorPreservesWitness() {
+	suite.cluster.SetEnablePlacementRules(false)
+	for _, joint := range []bool{false, true} {
+		suite.cluster.SetEnableUseJointConsensus(joint)
+		for _, tt := range []struct {
+			name   string
+			voters []uint64
+		}{
+			{"retained", []uint64{4, 2, 5}},
+			{"removed", []uint64{4, 3, 5}},
+		} {
+			suite.Run(fmt.Sprintf("%s/joint=%t", tt.name, joint), func() {
+				re := suite.Require()
+				peers := []*metapb.Peer{
+					{Id: 1, StoreId: 1},
+					{Id: 2, StoreId: 2, IsWitness: true},
+					{Id: 3, StoreId: 3},
+					{Id: 10, StoreId: 10, Role: metapb.PeerRole_Learner},
+				}
+				region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[0])
+				roles := map[uint64]placement.PeerRoleType{10: placement.Learner}
+				for _, storeID := range tt.voters {
+					roles[storeID] = placement.Voter
+				}
+				roles[4] = placement.Leader
+				// Repeated builds expose witness assignment based on map iteration order.
+				for range 50 {
+					op, err := CreateMoveRegionOperator("test", suite.cluster, region, OpAdmin, roles)
+					re.NoError(err)
+					re.NotNil(op)
+					for i := range op.Len() {
+						switch step := op.Step(i).(type) {
+						case BecomeWitness, BecomeNonWitness, BatchSwitchWitness:
+							suite.T().Fatalf("unexpected witness change: %s", step)
+						case AddLearner:
+							re.False(step.IsWitness, "new peer on store %d", step.ToStore)
+						case PromoteLearner:
+							re.False(step.IsWitness, "new voter on store %d", step.ToStore)
+						case ChangePeerV2Enter:
+							for _, peer := range step.PromoteLearners {
+								re.False(peer.IsWitness, "new voter on store %d", peer.ToStore)
+							}
+						case RemovePeer:
+							re.NotContains(roles, step.FromStore, "retained peers must stay on their stores")
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
 func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 	re := suite.Require()
 	type testCase struct {
@@ -1092,12 +1095,8 @@ func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 	}
 	testCases := []testCase{
 		{
-			name: "move region partially with incoming voter, demote existed voter",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming voter, demote existed voter",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Leader,
 				3: placement.Learner,
@@ -1113,12 +1112,8 @@ func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 			},
 		},
 		{
-			name: "move region partially with incoming leader",
-			originPeers: []*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming leader",
+			originPeers: testVoterPeers(1, 2, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Voter,
 				3: placement.Voter,
@@ -1153,12 +1148,8 @@ func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 			},
 		},
 		{
-			name: "move region partially with all incoming follower, leader step down",
-			originPeers: []*metapb.Peer{
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with all incoming follower, leader step down",
+			originPeers: testVoterPeers(4, 3, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				1: placement.Follower,
 				2: placement.Follower,
@@ -1274,8 +1265,7 @@ func (suite *createOperatorTestSuite) TestNonAdminScatterDoesNotForceTargetLeade
 // Ref https://github.com/tikv/pd/issues/5401
 func TestCreateLeaveJointStateOperatorWithoutFitRules(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1327,6 +1317,88 @@ func TestCreateLeaveJointStateOperatorWithoutFitRules(t *testing.T) {
 	re.Len(step1.DemoteVoters, 1)
 	re.Equal(uint64(4), step1.PromoteLearners[0].ToStore)
 	re.Equal(uint64(3), step1.DemoteVoters[0].ToStore)
+}
+
+func (suite *createOperatorTestSuite) TestCreateMergeRegionIAData() {
+	peer := &metapb.Peer{Id: 1, StoreId: 1}
+	encode := func(prefix, key []byte) []byte {
+		return codec.EncodeBytes(slices.Concat(prefix, key))
+	}
+	for _, layout := range []struct {
+		name   string
+		prefix []byte
+	}{
+		{"classic", nil},
+		{"keyspace-zero", codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, 0)},
+		{"keyspace", codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, 42)},
+	} {
+		row := func(tableID, handle int64) []byte {
+			return encode(layout.prefix, codec.GenerateRowKey(tableID, handle))
+		}
+		boundary := func(tableID int64) []byte {
+			return encode(layout.prefix, codec.GenerateTableKey(tableID))
+		}
+		for _, keys := range []struct {
+			name               string
+			start, middle, end []byte
+			allowIA            bool
+		}{
+			{"same-table", row(100, 1), row(100, 2), row(100, 3), true},
+			{"exclusive-table-end", row(100, 1), row(100, 2), boundary(101), true},
+			{"different-tables", row(100, 1), boundary(101), row(101, 1), false},
+			{"spans-tables", row(100, 1), row(100, 2), boundary(102), false},
+			{"unknown-table", encode(layout.prefix, []byte("a")), encode(layout.prefix, []byte("b")), encode(layout.prefix, []byte("c")), false},
+			{"table-zero", row(0, 1), row(0, 2), row(0, 3), false},
+			{"unbounded-end", row(100, 1), row(100, 2), nil, false},
+			{"largest-table", row(math.MaxInt64, 1), row(math.MaxInt64, 2), encode(layout.prefix, []byte("u")), true},
+			{"largest-table-spans-past-end", row(math.MaxInt64, 1), row(math.MaxInt64, 2), encode(layout.prefix, []byte{'u', 0}), false},
+			{"different-keyspaces", row(100, 1), encode(codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, 43), codec.GenerateTableKey(100)),
+				encode(codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, 43), codec.GenerateRowKey(100, 1)), false},
+		} {
+			for _, tc := range []struct {
+				sourceIA uint64
+				targetIA uint64
+				allowed  bool
+			}{
+				{0, 0, true},
+				{0, 1, false},
+				{1, 0, false},
+				{1, 1, true},
+				{1, 1024 * 1024, true},
+			} {
+				suite.Run(fmt.Sprintf("%s/%s/%d/%d", layout.name, keys.name, tc.sourceIA, tc.targetIA), func() {
+					re := suite.Require()
+					source := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+						Region: &metapb.Region{Id: 1, StartKey: keys.start, EndKey: keys.middle, Peers: []*metapb.Peer{peer}}, Leader: peer,
+						ApproximateSize:     10 * 1024 * 1024,
+						ApproximateIaKvSize: tc.sourceIA,
+					}, 1)
+					target := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+						Region: &metapb.Region{Id: 2, StartKey: keys.middle, EndKey: keys.end, Peers: []*metapb.Peer{peer}}, Leader: peer,
+						ApproximateSize:     10 * 1024 * 1024,
+						ApproximateIaKvSize: tc.targetIA,
+					}, 1)
+					// A new leader may report uninitialized statistics in its first heartbeat.
+					inheritedSource := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: source.GetMeta(), Leader: peer}, 1)
+					inheritedTarget := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: target.GetMeta(), Leader: peer}, 1)
+					inheritedSource.Inherit(source, false)
+					inheritedTarget.Inherit(target, false)
+					for _, regions := range [][2]*core.RegionInfo{{source, target}, {inheritedSource, target}, {source, inheritedTarget}, {inheritedSource, inheritedTarget}} {
+						for _, kind := range []OpKind{OpMerge, OpAffinity, OpAdmin} {
+							ops, err := CreateMergeRegionOperator("merge-region", suite.cluster, regions[0], regions[1], kind)
+							if tc.allowed && (tc.sourceIA == 0 || keys.allowIA) {
+								re.NoError(err)
+								re.Len(ops, 2)
+							} else {
+								re.Error(err)
+								re.Empty(ops)
+							}
+						}
+					}
+				})
+			}
+		}
+	}
 }
 
 func (suite *createOperatorTestSuite) TestCreateNonWitnessPeerOperator() {
@@ -1389,4 +1461,12 @@ func (suite *createOperatorTestSuite) TestCreateNonWitnessPeerOperator() {
 			}
 		}
 	}
+}
+
+func testVoterPeers(ids ...uint64) []*metapb.Peer {
+	peers := make([]*metapb.Peer, 0, len(ids))
+	for _, id := range ids {
+		peers = append(peers, &metapb.Peer{Id: id, StoreId: id, Role: metapb.PeerRole_Voter})
+	}
+	return peers
 }

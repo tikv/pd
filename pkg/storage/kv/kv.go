@@ -35,6 +35,7 @@ const (
 	RawTxnCmpGreater
 	RawTxnCmpExists
 	RawTxnCmpNotExists
+	RawTxnCmpModRevisionEqual
 )
 
 // nolint:revive
@@ -49,8 +50,10 @@ const (
 type RawTxnCondition struct {
 	Key     string
 	CmpType RawTxnCmpType
-	// The value to compare with. It's not used when CmpType is RawTxnCmpExists or RawTxnCmpNotExists.
+	// The value to compare with for value comparisons.
 	Value string
+	// The key modification revision to compare with when CmpType is RawTxnCmpModRevisionEqual.
+	ModRevision int64
 }
 
 // RawTxnOp represents an operation in a RawTxn's `Then` or `Else` branch and will be executed according to
@@ -67,8 +70,9 @@ type RawTxnOp struct {
 
 // KeyValuePair represents a pair of key and value.
 type KeyValuePair struct {
-	Key   string
-	Value string
+	Key         string
+	Value       string
+	ModRevision int64
 }
 
 // RawTxnResponseItem represents a single result of a read operation in a RawTxn.
@@ -106,6 +110,19 @@ type RawTxnCapable interface {
 	CreateRawTxn() RawTxn
 }
 
+// RawTxnWithContextCapable is implemented by KV backends that support creating
+// raw transactions bound to a caller's context.
+type RawTxnWithContextCapable interface {
+	CreateRawTxnWithContext(context.Context) RawTxn
+}
+
+// ReadWithContextCapable is implemented by KV backends that support binding
+// point and range reads to the caller's context.
+type ReadWithContextCapable interface {
+	LoadWithContext(ctx context.Context, key string) (string, error)
+	LoadRangeWithContext(ctx context.Context, key, endKey string, limit int) (keys, values []string, err error)
+}
+
 // BaseReadWrite is the API set, shared by Base and Txn interfaces, that provides basic KV read and write operations.
 type BaseReadWrite interface {
 	Save(key, value string) error
@@ -120,12 +137,50 @@ type Txn interface {
 	BaseReadWrite
 }
 
+// Prefetch batches point reads when the transaction supports it. Later loads
+// use the same values and retain their commit comparisons.
+func Prefetch(txn Txn, keys []string) error {
+	if batch, ok := txn.(interface{ Prefetch([]string) error }); ok && len(keys) > 0 {
+		return batch.Prefetch(keys)
+	}
+	return nil
+}
+
 // RevisionTxn is a transaction that can guard a point read by the key's mod revision
 // instead of its value. It avoids copying a large value into the commit request and
 // detects same-value rewrites as conflicts.
 type RevisionTxn interface {
 	Txn
-	LoadWithRevision(key string) (string, error)
+	// LoadWithRevision returns the value and its mod revision, or revision zero if absent.
+	LoadWithRevision(key string) (string, int64, error)
+}
+
+// LoadWithRevision loads a value and its modification revision when supported by txn.
+// Transactions without revision support return revision zero.
+func LoadWithRevision(txn Txn, key string) (string, int64, error) {
+	if revisionTxn, ok := txn.(RevisionTxn); ok {
+		return revisionTxn.LoadWithRevision(key)
+	}
+	value, err := txn.Load(key)
+	return value, 0, err
+}
+
+// LoadWithRevisions loads the value, modification revision, and creation revision
+// from the same read. Transactions without creation revisions return zero for it.
+func LoadWithRevisions(txn Txn, key string) (value string, modRevision, createRevision int64, err error) {
+	if versioned, ok := txn.(interface {
+		LoadWithRevisions(string) (string, int64, int64, error)
+	}); ok {
+		return versioned.LoadWithRevisions(key)
+	}
+	value, modRevision, err = LoadWithRevision(txn, key)
+	return value, modRevision, 0, err
+}
+
+// RevisionTxnRunner returns the storage revision at which a transaction
+// succeeded. For keys written by the transaction this is their ModRevision.
+type RevisionTxnRunner interface {
+	RunInTxnWithRevision(ctx context.Context, f func(txn Txn) error) (int64, error)
 }
 
 // ConditionalTxnRunner runs a transaction with additional etcd comparisons.

@@ -152,6 +152,18 @@ func TestRecordConsumptionUsesActualRequestUnitCounters(t *testing.T) {
 		groupName:  groupName,
 		ruType:     defaultTypeLabel,
 	})
+
+	// Client RU timelines are merged without changing counter accounting.
+	now := time.Now()
+	report := timelineReport(1, now.Unix(), [][2]float64{{12, 8}})
+	report.keyspaceID, report.keyspaceName = keyspaceID, keyspaceName
+	report.resourceGroupName = groupName
+	m.recordConsumption(report, &ControllerConfig{}, now.Add(time.Second))
+	source := m.ruTimeline.groups[trackerKey{keyspaceID, groupName}].sources[1]
+	bucket := source.buckets[now.Unix()%int64(len(source.buckets))]
+	re.Equal(float64(20), bucket.ru)
+	re.Equal(float64(12), testutil.ToFloat64(counter.RRUMetrics))
+	re.Equal(float64(8), testutil.ToFloat64(counter.WRUMetrics))
 }
 
 func TestRecordConsumptionKeepsRecordForEmptyConsumption(t *testing.T) {
@@ -334,101 +346,79 @@ func TestMaxPerSecCostTracker(t *testing.T) {
 	}
 }
 
-func TestMetricsCleanupUsesCreationTimeKeyspaceName(t *testing.T) {
-	testCases := []struct {
-		name                 string
-		keyspaceID           uint32
-		creationKeyspaceName string
-		cleanupKeyspaceName  string
-		groupName            string
-	}{
-		{
-			name:                 "fallback name at creation",
-			keyspaceID:           123,
-			creationKeyspaceName: "keyspace-123",
-			cleanupKeyspaceName:  "tenant-a",
-			groupName:            "cleanup-fallback-name-group",
-		},
-		{
-			name:                 "same name at creation and cleanup",
-			keyspaceID:           124,
-			creationKeyspaceName: "tenant-b",
-			cleanupKeyspaceName:  "tenant-b",
-			groupName:            "cleanup-same-name-group",
-		},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
+func TestMetricsResetAll(t *testing.T) {
+	const groupName = "reset-group"
+	for _, kind := range []string{"consumption", "keyspace-id-reused", "gauge-only", "tracker-only", "service-limit-only"} {
+		t.Run(kind, func(t *testing.T) {
 			re := require.New(t)
-			cleanup := func(keyspaceName string) {
-				deleteLabelValues(keyspaceName, testCase.groupName, defaultTypeLabel)
-				readRequestUnitMaxPerSecCost.DeleteLabelValues(testCase.groupName, keyspaceName)
-				writeRequestUnitMaxPerSecCost.DeleteLabelValues(testCase.groupName, keyspaceName)
-			}
-			cleanup(testCase.creationKeyspaceName)
-			cleanup(testCase.cleanupKeyspaceName)
-			t.Cleanup(func() {
-				cleanup(testCase.creationKeyspaceName)
-				cleanup(testCase.cleanupKeyspaceName)
-			})
-
+			keyspaceName := "reset-" + kind
+			oldKeyspaceName := keyspaceName + "-old"
 			m := newMetrics()
-			m.getCounterMetrics(
-				testCase.keyspaceID,
-				testCase.creationKeyspaceName,
-				testCase.groupName,
-				defaultTypeLabel,
-			).add(&rmpb.Consumption{
-				RRU: 1,
-				WRU: 1,
-			}, nil, testCase.keyspaceID)
-
-			tracker := m.getMaxPerSecTracker(
-				testCase.keyspaceID,
-				testCase.creationKeyspaceName,
-				testCase.groupName,
-			)
-			for range defaultCollectIntervalSec + 1 {
-				tracker.collect(&rmpb.Consumption{RRU: 1, WRU: 1})
-				tracker.flushMetrics()
+			t.Cleanup(m.resetAll)
+			if kind == "keyspace-id-reused" {
+				// A gauge can retain the previous name while consumption uses the new name.
+				m.getGaugeMetrics(505, oldKeyspaceName, groupName).availableRUCounter.Set(1)
+				t.Cleanup(func() { deleteGroupLabelValues(oldKeyspaceName, groupName) })
+			}
+			switch kind {
+			case "consumption", "keyspace-id-reused":
+				for _, ruType := range []string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel} {
+					m.recordConsumption(&consumptionItem{
+						keyspaceID: 505, keyspaceName: keyspaceName, resourceGroupName: groupName,
+						isBackground: ruType == backgroundTypeLabel,
+						isTiFlash:    ruType == tiflashTypeLabel,
+						Consumption:  &rmpb.Consumption{RRU: 10, WRU: 5, ReadCrossAzTrafficBytes: 12},
+					}, &ControllerConfig{}, time.Now())
+				}
+				m.getGaugeMetrics(505, keyspaceName, groupName).availableRUCounter.Set(1)
+				m.setServiceLimitMetric(keyspaceName, 100)
+			case "gauge-only":
+				m.getGaugeMetrics(505, keyspaceName, groupName).availableRUCounter.Set(1)
+			case "tracker-only":
+				m.getMaxPerSecTracker(505, keyspaceName, groupName).rruMaxMetrics.Set(1)
+			case "service-limit-only":
+				m.setServiceLimitMetric(keyspaceName, 100)
 			}
 
-			m.getGaugeMetrics(
-				testCase.keyspaceID,
-				testCase.creationKeyspaceName,
-				testCase.groupName,
-			)
-
-			counterLabels := map[string]string{
-				resourceGroupNameLabel:    testCase.groupName,
-				newResourceGroupNameLabel: testCase.groupName,
-				typeLabel:                 defaultTypeLabel,
-				keyspaceNameLabel:         testCase.creationKeyspaceName,
+			other := newMetrics()
+			t.Cleanup(other.resetAll)
+			otherCounter := other.getCounterMetrics(506, "keep-keyspace", groupName, defaultTypeLabel).RRUMetrics
+			otherCounter.Add(2)
+			otherGauge := other.getGaugeMetrics(506, "keep-keyspace", groupName).priorityResourceGroupConfigGauge
+			otherGauge.Set(3)
+			registry := prometheus.NewRegistry()
+			registry.MustRegister(readRequestUnitCost, writeRequestUnitCost, activeRequestUnitCost, requestUnitV2Cost,
+				tikvRequestUnitV2Cost, tidbRequestUnitV2Cost, tiflashRequestUnitV2Cost, sqlLayerRequestUnitCost,
+				readByteCost, writeByteCost, crossAZTrafficCost, kvCPUCost, sqlCPUCost, requestCount,
+				availableRUCounter, resourceGroupConfigGauge, sampledRequestUnitPerSec, overrideSettings,
+				readRequestUnitMaxPerSecCost, writeRequestUnitMaxPerSecCost, serviceLimit)
+			hasSeries := func() bool {
+				families, err := registry.Gather()
+				re.NoError(err)
+				for _, family := range families {
+					for _, metric := range family.GetMetric() {
+						for _, label := range metric.GetLabel() {
+							if label.GetName() == keyspaceNameLabel && (label.GetValue() == keyspaceName || label.GetValue() == oldKeyspaceName) {
+								return true
+							}
+						}
+					}
+				}
+				return false
 			}
-			maxPerSecLabels := map[string]string{
-				newResourceGroupNameLabel: testCase.groupName,
-				keyspaceNameLabel:         testCase.creationKeyspaceName,
-			}
-			gaugeLabels := map[string]string{
-				resourceGroupNameLabel:    testCase.groupName,
-				newResourceGroupNameLabel: testCase.groupName,
-				keyspaceNameLabel:         testCase.creationKeyspaceName,
-			}
+			re.True(hasSeries())
 
-			re.Positive(testutil.CollectAndCount(collectorWithLabels(readRequestUnitCost, counterLabels)))
-			re.Positive(testutil.CollectAndCount(collectorWithLabels(readRequestUnitMaxPerSecCost, maxPerSecLabels)))
-			re.Positive(testutil.CollectAndCount(collectorWithLabels(availableRUCounter, gaugeLabels)))
+			m.resetAll()
 
-			m.cleanupAllMetrics(consumptionRecordKey{
-				keyspaceID: testCase.keyspaceID,
-				groupName:  testCase.groupName,
-				ruType:     defaultTypeLabel,
-			}, testCase.cleanupKeyspaceName)
-
-			re.Zero(testutil.CollectAndCount(collectorWithLabels(readRequestUnitCost, counterLabels)))
-			re.Zero(testutil.CollectAndCount(collectorWithLabels(readRequestUnitMaxPerSecCost, maxPerSecLabels)))
-			re.Zero(testutil.CollectAndCount(collectorWithLabels(availableRUCounter, gaugeLabels)))
+			re.Empty(m.consumptionRecordMap)
+			re.Empty(m.counterMetricsMap)
+			re.Empty(m.gaugeMetricsMap)
+			re.Empty(m.maxPerSecTrackerMap)
+			re.Empty(m.serviceLimitNameSet)
+			re.False(hasSeries())
+			re.Equal(2.0, testutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, "keep-keyspace")))
+			re.Equal(3.0, testutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(groupName, priorityLabel, "keep-keyspace")))
+			re.Zero(testutil.ToFloat64(m.getCounterMetrics(505, keyspaceName, groupName, defaultTypeLabel).RRUMetrics))
 		})
 	}
 }
@@ -457,8 +447,10 @@ func TestSetGroupReacquiresOverrideGaugesAfterDelete(t *testing.T) {
 	re.Equal(float64(50), testutil.ToFloat64(fillRate))
 	re.Equal(float64(80), testutil.ToFloat64(burstLimit))
 
+	// The delete uses the keyspace name the gauges were created with, even if
+	// the caller resolves a different name later.
 	group.overrideFillRateAndBurstLimit(-1, -1)
-	m.setGroup(group, keyspaceName)
+	m.setGroup(group, "renamed-"+keyspaceName)
 	re.Zero(testutil.CollectAndCount(fillRate))
 	re.Zero(testutil.CollectAndCount(burstLimit))
 

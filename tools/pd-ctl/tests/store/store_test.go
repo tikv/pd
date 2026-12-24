@@ -15,7 +15,6 @@
 package store_test
 
 import (
-	"context"
 	"encoding/json"
 	"os/exec"
 	"path/filepath"
@@ -487,6 +486,10 @@ func (s *storeTestSuite) checkStore(cluster *pdTests.TestCluster) {
 	output, err = tests.ExecuteCommand(cmd, args...)
 	re.NoError(err)
 	re.Contains(string(output), "\"id\": 2,")
+	// Refresh store 3 heartbeat so earlier CLI steps taking >20s on slow CI runners do not mark it Disconnected.
+	store3 := leaderServer.GetRaftCluster().GetStore(3).Clone().GetMeta()
+	store3.LastHeartbeat = time.Now().UnixNano()
+	pdTests.MustPutStore(re, cluster, store3)
 	args = []string{"-u", pdAddr, "store", "check", "Up"}
 	output, err = tests.ExecuteCommand(cmd, args...)
 	re.NoError(err)
@@ -686,8 +689,7 @@ func (s *storeTestSuite) checkTombstoneStore(cluster *pdTests.TestCluster) {
 // So we need another cluster to run this test.
 func TestStoreTLS(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	certPath := t.TempDir()
 	certScript := filepath.Join("..", "cert_opt.sh")
 	if err := exec.Command(certScript, "generate", certPath).Run(); err != nil {

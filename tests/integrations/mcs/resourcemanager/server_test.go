@@ -17,27 +17,108 @@ package resourcemanager_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
 	bs "github.com/tikv/pd/pkg/basicserver"
+	rmserver "github.com/tikv/pd/pkg/mcs/resourcemanager/server"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/versioninfo"
 	"github.com/tikv/pd/tests"
 )
 
+func TestResourceManagerCampaignCancelsInitializationOnLeaseExpiry(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	t.Cleanup(cluster.Destroy)
+	re.NoError(cluster.RunInitialServers())
+	leader := cluster.WaitLeader()
+	re.NotEmpty(leader)
+
+	cfg := rmserver.NewConfig()
+	cfg.BackendEndpoints = cluster.GetServer(leader).GetAddr()
+	cfg.ListenAddr = tempurl.Alloc()
+	cfg, err = rmserver.GenerateConfig(cfg)
+	re.NoError(err)
+	s := rmserver.CreateServer(ctx, cfg)
+
+	const keepAliveFailure = "github.com/tikv/pd/pkg/election/keepAliveFailed"
+	re.NoError(failpoint.Enable(keepAliveFailure, fmt.Sprintf(`return("%s primary election@%s")`, constant.ResourceManagerServiceName, cfg.GetAdvertiseListenAddr())))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(keepAliveFailure)) })
+
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	var ranCanceledCallback atomic.Bool
+	firstCampaign := true
+	s.AddServiceReadyCallback(func(campaignCtx context.Context) error {
+		if firstCampaign {
+			firstCampaign = false
+			started <- campaignCtx
+			<-campaignCtx.Done()
+			// Hold cleanup open after cancellation to check that campaigning stays serialized.
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+		return nil
+	}, func(campaignCtx context.Context) error {
+		if campaignCtx.Err() != nil {
+			ranCanceledCallback.Store(true)
+		}
+		return nil
+	})
+	re.NoError(s.Run())
+	t.Cleanup(s.Close)
+
+	var campaignCtx context.Context
+	select {
+	case campaignCtx = <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("resource manager did not start its primary callback")
+	}
+	leadership := s.GetParticipant().GetLeadership()
+	lease := leadership.GetLease()
+	re.NotNil(lease)
+	re.Eventually(func() bool {
+		return lease.IsExpired() || campaignCtx.Err() != nil
+	}, 10*time.Second, constant.LeaderTickInterval)
+	select {
+	case <-campaignCtx.Done():
+		re.True(lease.IsExpired(), "campaign context was canceled before the local lease expired")
+	case <-time.After(2 * time.Second):
+		t.Fatal("campaign context stayed live after the local lease expired")
+	}
+	re.Never(func() bool {
+		return leadership.GetLease() != lease || len(s.GetServingUrls()) != 0
+	}, 5*constant.LeaderTickInterval, constant.LeaderTickInterval,
+		"resource manager advanced the election while the canceled callback was still running")
+
+	re.NoError(failpoint.Disable(keepAliveFailure))
+	close(release)
+	tests.WaitForPrimaryServing(re, map[string]bs.Server{s.GetAddr(): s})
+	re.NotSame(lease, leadership.GetLease())
+	re.False(ranCanceledCallback.Load(), "the expired campaign invoked another primary callback")
+}
+
 func TestResourceManagerServer(t *testing.T) {
 	re := require.New(t)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	defer cluster.Destroy()
 	re.NoError(err)

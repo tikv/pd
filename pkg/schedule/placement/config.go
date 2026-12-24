@@ -17,6 +17,7 @@ package placement
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"time"
 
 	"github.com/tikv/pd/pkg/core"
@@ -197,6 +198,10 @@ func (p *RuleConfigPatch) trim() {
 	}
 }
 
+func (p *RuleConfigPatch) hasChanges() bool {
+	return len(p.mut.rules) != 0 || len(p.mut.groups) != 0
+}
+
 // merge all mutations to ruleConfig.
 func (p *RuleConfigPatch) commit() {
 	for key, rule := range p.mut.rules {
@@ -217,9 +222,7 @@ func (p *RuleConfigPatch) commit() {
 			p.c.rules[key] = rule
 		}
 	}
-	for id, group := range p.mut.groups {
-		p.c.groups[id] = group
-	}
+	maps.Copy(p.c.groups, p.mut.groups)
 	p.c.adjust()
 }
 

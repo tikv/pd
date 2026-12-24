@@ -22,9 +22,9 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -35,12 +35,112 @@ import (
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	schedulerpkg "github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
-	"github.com/tikv/pd/pkg/slice"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/tests"
 )
+
+func TestLegacyHotRegionConfigRemainsEditableThroughAPI(t *testing.T) {
+	re := require.New(t)
+	env := tests.NewSchedulingTestEnvironment(t)
+	env.SkipBootstrap = true
+	defer env.Cleanup()
+	env.RunTestInNonMicroserviceEnv(func(cluster *tests.TestCluster) {
+		leader := cluster.GetLeaderServer()
+		store := leader.GetServer().GetStorage()
+		name := types.BalanceHotRegionScheduler.String()
+		legacy := []byte(`{"max-peer-number":0,"min-hot-byte-rate":321,"read-priorities":["key","byte"],"history-sample-duration":"1h","history-sample-interval":"1s"}`)
+		re.NoError(store.SaveSchedulerConfig(name, legacy))
+		re.NoError(leader.BootstrapCluster())
+		rc := leader.GetRaftCluster()
+		re.NotNil(rc)
+		rc.SetPrepared()
+		co := rc.GetCoordinator()
+		testutil.Eventually(re, co.AreSchedulersInitialized)
+		re.NotNil(co.GetSchedulersController().GetScheduler(name))
+
+		configURL := leader.GetAddr() + server.SchedulerConfigHandlerPath + "/" + name
+		var listed map[string]any
+		re.NoError(testutil.CheckGetJSON(tests.TestDialClient, configURL+"/list", nil,
+			testutil.StatusOK(re), testutil.ExtractJSON(re, &listed)))
+		re.Equal(float64(321), listed["min-hot-byte-rate"])
+		re.Equal(float64(0), listed["max-peer-number"])
+		re.Equal("1h0m0s", listed["history-sample-duration"])
+		re.Equal("1s", listed["history-sample-interval"])
+		// New invalid updates must preserve the existing configuration.
+		before, err := store.LoadSchedulerConfig(name)
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL+"/config",
+			[]byte(`{"history-sample-interval":"-1s"}`), testutil.Status(re, http.StatusBadRequest)))
+		saved, err := store.LoadSchedulerConfig(name)
+		re.NoError(err)
+		re.JSONEq(before, saved)
+		re.NotNil(co.GetSchedulersController().GetScheduler(name))
+
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL+"/config",
+			[]byte(`{"history-sample-interval":"30s"}`), testutil.StatusOK(re)))
+		saved, err = store.LoadSchedulerConfig(name)
+		re.NoError(err)
+		var restored struct {
+			MaxPeerNum            int      `json:"max-peer-number"`
+			MinHotByteRate        float64  `json:"min-hot-byte-rate"`
+			ReadPriorities        []string `json:"read-priorities"`
+			HistorySampleDuration string   `json:"history-sample-duration"`
+			HistorySampleInterval string   `json:"history-sample-interval"`
+		}
+		re.NoError(json.Unmarshal([]byte(saved), &restored))
+		re.Equal(0, restored.MaxPeerNum)
+		re.Equal(float64(321), restored.MinHotByteRate)
+		re.Equal([]string{"key", "byte"}, restored.ReadPriorities)
+		re.Equal("1h0m0s", restored.HistorySampleDuration)
+		re.Equal("30s", restored.HistorySampleInterval)
+		// Partial updates must retain the remaining scheduler tuning.
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL+"/config",
+			[]byte(`{"max-peer-number":123}`), testutil.StatusOK(re)))
+		re.NoError(testutil.CheckGetJSON(tests.TestDialClient, configURL+"/list", nil,
+			testutil.StatusOK(re), testutil.ExtractJSON(re, &listed)))
+		re.Equal(float64(123), listed["max-peer-number"])
+		re.Contains(co.GetSchedulersController().GetSchedulerHandlers(), types.BalanceRegionScheduler.String())
+	})
+}
+
+func TestInvalidIndependentSchedulerConfigFallsBackThroughAPI(t *testing.T) {
+	re := require.New(t)
+	env := tests.NewSchedulingTestEnvironment(t)
+	env.SkipBootstrap = true
+	defer env.Cleanup()
+	env.RunTestInNonMicroserviceEnv(func(cluster *tests.TestCluster) {
+		leader := cluster.GetLeaderServer()
+		store := leader.GetServer().GetStorage()
+		name := types.BalanceLeaderScheduler.String()
+		re.NoError(store.SaveSchedulerConfig(name, []byte(`{"batch":"invalid"}`)))
+		re.NoError(leader.BootstrapCluster())
+		rc := leader.GetRaftCluster()
+		re.NotNil(rc)
+		rc.SetPrepared()
+		co := rc.GetCoordinator()
+		testutil.Eventually(re, co.AreSchedulersInitialized)
+		re.NotNil(co.GetSchedulersController().GetScheduler(name))
+
+		configURL := leader.GetAddr() + server.SchedulerConfigHandlerPath + "/" + name
+		var config struct {
+			Batch int `json:"batch"`
+		}
+		re.NoError(testutil.CheckGetJSON(tests.TestDialClient, configURL+"/list", nil,
+			testutil.StatusOK(re), testutil.ExtractJSON(re, &config)))
+		re.Equal(schedulerpkg.BalanceLeaderBatchSize, config.Batch)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL+"/config",
+			[]byte(`{"batch":7}`), testutil.StatusOK(re)))
+		re.NoError(testutil.CheckGetJSON(tests.TestDialClient, configURL+"/list", nil,
+			testutil.StatusOK(re), testutil.ExtractJSON(re, &config)))
+		re.Equal(7, config.Batch)
+		saved, err := store.LoadSchedulerConfig(name)
+		re.NoError(err)
+		re.NoError(json.Unmarshal([]byte(saved), &config))
+		re.Equal(7, config.Batch)
+	})
+}
 
 type scheduleTestSuite struct {
 	suite.Suite
@@ -203,9 +303,9 @@ func (suite *scheduleTestSuite) checkEvictLeaderSchedulerMultiStore(cluster *tes
 	re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
 	re.Len(resp["store-id-ranges"], 2)
 
-	// the config endpoint (used to batch-add the remaining stores) rejects
-	// mixing store_id and store_ids too, and validates the batch size without
-	// touching the existing store-id-ranges on failure.
+	// the config endpoint (used to add more stores to an existing scheduler)
+	// rejects mixing store_id and store_ids too, and validates the batch
+	// size without touching the existing store-id-ranges on failure.
 	configURL := fmt.Sprintf("%s%s/%s/config", leaderAddr, server.SchedulerConfigHandlerPath, "evict-leader-scheduler")
 	input = map[string]any{"name": "evict-leader-scheduler", "store_id": 3, "store_ids": []int{4}}
 	body, err = json.Marshal(input)
@@ -256,39 +356,67 @@ func (suite *scheduleTestSuite) TestEvictLeaderSchedulerMultiStoreAtomicCreate()
 }
 
 // checkEvictLeaderSchedulerMultiStoreAtomicCreate verifies that creating
-// evict-leader-scheduler with multiple store ids is all-or-nothing: if the
-// batched step that adds the stores beyond the first one fails, the
-// just-created scheduler is rolled back entirely rather than left evicting
-// only part of the requested stores.
+// evict-leader-scheduler with multiple store ids in one call is all-or-nothing:
+// every requested store is encoded into a single persisted creation arg (see
+// schedulers.EvictLeaderMultiStoreArgs), so if any requested store can't
+// actually be evicted (e.g. it doesn't exist), the whole create request
+// fails and no scheduler is left behind evicting only some of the requested
+// stores. It also covers persisting the config itself failing: Controller.
+// AddScheduler/AddSchedulerHandler must roll back any already-applied state
+// (e.g. paused leader transfers) on that failure too, not just leave the
+// scheduler unregistered.
 func (suite *scheduleTestSuite) checkEvictLeaderSchedulerMultiStoreAtomicCreate(cluster *tests.TestCluster) {
 	re := suite.Require()
 	leaderAddr := cluster.GetLeaderServer().GetAddr()
 	urlPrefix := fmt.Sprintf("%s/pd/api/v1/schedulers", leaderAddr)
-	for i := 1; i <= 2; i++ {
-		store := &metapb.Store{
-			Id:        uint64(i),
-			State:     metapb.StoreState_Up,
-			NodeState: metapb.NodeState_Serving,
-		}
-		tests.MustPutStore(re, cluster, store)
+	store := &metapb.Store{
+		Id:        1,
+		State:     metapb.StoreState_Up,
+		NodeState: metapb.NodeState_Serving,
 	}
+	tests.MustPutStore(re, cluster, store)
 
-	// persistFail only breaks the config-save path used to add the second
-	// (and later) store, not the initial scheduler-creation save, so this
-	// reproduces "first store created, batch-add the rest fails".
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/schedulers/persistFail", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/persistFail"))
-	}()
-	input := map[string]any{"name": "evict-leader-scheduler", "store_ids": []int{1, 2}}
+	// store 999 doesn't exist, so pausing its leader transfer during
+	// creation fails and the whole request is rejected.
+	input := map[string]any{"name": "evict-leader-scheduler", "store_ids": []int{1, 999}}
 	body, err := json.Marshal(input)
 	re.NoError(err)
 	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, body,
-		testutil.Status(re, http.StatusInternalServerError)),
+		testutil.Status(re, http.StatusBadRequest)),
 	)
 
-	// the whole scheduler must be rolled back, not left running with only
-	// the first store evicted.
+	// the scheduler must not exist at all, not left running with only
+	// store 1 evicted.
+	assertNoScheduler(re, urlPrefix, "evict-leader-scheduler")
+
+	// simulate a persistence failure on an otherwise-valid creation request:
+	// the scheduler must not end up registered/running without its config
+	// having actually been saved.
+	persistFailFp := "github.com/tikv/pd/pkg/schedule/schedulers/persistFail"
+	re.NoError(failpoint.Enable(persistFailFp, "return(true)"))
+	persistFailEnabled := true
+	defer func() {
+		// Guards against a failed assertion below aborting the test before
+		// the explicit Disable is reached, which would otherwise leave this
+		// process-wide failpoint enabled for later tests.
+		if persistFailEnabled {
+			re.NoError(failpoint.Disable(persistFailFp))
+		}
+	}()
+	input = map[string]any{"name": "evict-leader-scheduler", "store_id": 1}
+	body, err = json.Marshal(input)
+	re.NoError(err)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, body,
+		testutil.Status(re, http.StatusBadRequest)),
+	)
+	assertNoScheduler(re, urlPrefix, "evict-leader-scheduler")
+	re.NoError(failpoint.Disable(persistFailFp))
+	persistFailEnabled = false
+
+	// the same request succeeds once persistence works again.
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, body, testutil.StatusOK(re)))
+	suite.assertSchedulerExists(urlPrefix, "evict-leader-scheduler")
+	deleteScheduler(re, urlPrefix, "evict-leader-scheduler")
 	assertNoScheduler(re, urlPrefix, "evict-leader-scheduler")
 }
 
@@ -531,42 +659,7 @@ func (suite *scheduleTestSuite) checkAPI(cluster *tests.TestCluster) {
 			createdName: "grant-leader-scheduler",
 			args:        []arg{{"store_id", 1}},
 			extraTestFunc: func(name string) {
-				resp := make(map[string]any)
-				listURL := fmt.Sprintf("%s%s/%s/list", leaderAddr, server.SchedulerConfigHandlerPath, name)
-				expectedMap := make(map[string]any)
-				expectedMap["1"] = []any{map[string]any{"end-key": "", "start-key": ""}}
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-
-				// using /pd/v1/schedule-config/grant-leader-scheduler/config to add new store to grant-leader-scheduler
-				input := make(map[string]any)
-				input["name"] = "grant-leader-scheduler"
-				input["store_id"] = 2
-				updateURL := fmt.Sprintf("%s%s/%s/config", leaderAddr, server.SchedulerConfigHandlerPath, name)
-				body, err := json.Marshal(input)
-				re.NoError(err)
-				re.NoError(testutil.CheckPostJSON(tests.TestDialClient, updateURL, body, testutil.StatusOK(re)))
-				expectedMap["2"] = []any{map[string]any{"end-key": "", "start-key": ""}}
-				resp = make(map[string]any)
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-
-				// using /pd/v1/schedule-config/grant-leader-scheduler/config to delete exists store from grant-leader-scheduler
-				deleteURL := fmt.Sprintf("%s%s/%s/delete/%s", leaderAddr, server.SchedulerConfigHandlerPath, name, "2")
-				err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.StatusOK(re))
-				re.NoError(err)
-				delete(expectedMap, "2")
-				resp = make(map[string]any)
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-				err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.Status(re, http.StatusNotFound))
-				re.NoError(err)
+				testLeaderSchedulerStoreConfig(re, leaderAddr, name, 1, 2)
 			},
 		},
 		{
@@ -600,42 +693,7 @@ func (suite *scheduleTestSuite) checkAPI(cluster *tests.TestCluster) {
 			args:        []arg{{"store_id", 3}},
 			// Test the scheduler config handler.
 			extraTestFunc: func(name string) {
-				resp := make(map[string]any)
-				listURL := fmt.Sprintf("%s%s/%s/list", leaderAddr, server.SchedulerConfigHandlerPath, name)
-				expectedMap := make(map[string]any)
-				expectedMap["3"] = []any{map[string]any{"end-key": "", "start-key": ""}}
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-
-				// using /pd/v1/schedule-config/evict-leader-scheduler/config to add new store to evict-leader-scheduler
-				input := make(map[string]any)
-				input["name"] = "evict-leader-scheduler"
-				input["store_id"] = 4
-				updateURL := fmt.Sprintf("%s%s/%s/config", leaderAddr, server.SchedulerConfigHandlerPath, name)
-				body, err := json.Marshal(input)
-				re.NoError(err)
-				re.NoError(testutil.CheckPostJSON(tests.TestDialClient, updateURL, body, testutil.StatusOK(re)))
-				expectedMap["4"] = []any{map[string]any{"end-key": "", "start-key": ""}}
-				resp = make(map[string]any)
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-
-				// using /pd/v1/schedule-config/evict-leader-scheduler/config to delete exist store from evict-leader-scheduler
-				deleteURL := fmt.Sprintf("%s%s/%s/delete/%s", leaderAddr, server.SchedulerConfigHandlerPath, name, "4")
-				err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.StatusOK(re))
-				re.NoError(err)
-				delete(expectedMap, "4")
-				resp = make(map[string]any)
-				testutil.Eventually(re, func() bool {
-					re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-					return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
-				})
-				err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.Status(re, http.StatusNotFound))
-				re.NoError(err)
+				testLeaderSchedulerStoreConfig(re, leaderAddr, name, 3, 4)
 			},
 		},
 		{
@@ -702,7 +760,18 @@ func (suite *scheduleTestSuite) checkAPI(cluster *tests.TestCluster) {
 	re.NoError(err)
 	err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+"/all", pauseArgs, testutil.StatusOK(re))
 	re.NoError(err)
-	time.Sleep(time.Second)
+	testutil.Eventually(re, func() bool {
+		for _, testCase := range testCases {
+			createdName := testCase.createdName
+			if createdName == "" {
+				createdName = testCase.name
+			}
+			if isSchedulerPaused(re, urlPrefix, createdName) {
+				return false
+			}
+		}
+		return true
+	})
 	for _, testCase := range testCases {
 		createdName := testCase.createdName
 		if createdName == "" {
@@ -826,7 +895,7 @@ func (suite *scheduleTestSuite) testPauseOrResume(re *require.Assertions, urlPre
 	var schedulers []string
 	err := testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &schedulers)
 	re.NoError(err)
-	if !slice.Contains(schedulers, createdName) {
+	if !slices.Contains(schedulers, createdName) {
 		err := testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, body, testutil.StatusOK(re))
 		re.NoError(err)
 	}
@@ -846,7 +915,9 @@ func (suite *scheduleTestSuite) testPauseOrResume(re *require.Assertions, urlPre
 	re.NoError(err)
 	err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+"/"+createdName, pauseArgs, testutil.StatusOK(re))
 	re.NoError(err)
-	time.Sleep(time.Second * 2)
+	testutil.Eventually(re, func() bool {
+		return !isSchedulerPaused(re, urlPrefix, createdName)
+	})
 	isPaused = isSchedulerPaused(re, urlPrefix, createdName)
 	re.False(isPaused)
 
@@ -915,7 +986,7 @@ func (suite *scheduleTestSuite) assertSchedulerExists(urlPrefix string, schedule
 		err := testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &schedulers,
 			testutil.StatusOK(re))
 		re.NoError(err)
-		return slice.Contains(schedulers, scheduler)
+		return slices.Contains(schedulers, scheduler)
 	})
 }
 
@@ -925,7 +996,7 @@ func assertNoScheduler(re *require.Assertions, urlPrefix string, scheduler strin
 		err := testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &schedulers,
 			testutil.StatusOK(re))
 		re.NoError(err)
-		return !slice.Contains(schedulers, scheduler)
+		return !slices.Contains(schedulers, scheduler)
 	})
 }
 
@@ -934,12 +1005,7 @@ func isSchedulerPaused(re *require.Assertions, urlPrefix, name string) bool {
 	err := testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s?status=paused", urlPrefix), &schedulers,
 		testutil.StatusOK(re))
 	re.NoError(err)
-	for _, scheduler := range schedulers {
-		if scheduler == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(schedulers, name)
 }
 
 func (suite *scheduleTestSuite) TestBalanceRangeAPI() {
@@ -1045,4 +1111,40 @@ func (suite *scheduleTestSuite) checkBalanceRangeAPI(cluster *tests.TestCluster)
 	// delete scheduler
 	deleteURL := fmt.Sprintf("%s/schedulers/%s", urlPrefix, types.BalanceRangeScheduler.String())
 	re.NoError(testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.StatusOK(re)))
+}
+
+func testLeaderSchedulerStoreConfig(re *require.Assertions, leaderAddr, name string, initialStore, addedStore uint64) {
+	initialKey, addedKey := strconv.FormatUint(initialStore, 10), strconv.FormatUint(addedStore, 10)
+	resp := make(map[string]any)
+	listURL := fmt.Sprintf("%s%s/%s/list", leaderAddr, server.SchedulerConfigHandlerPath, name)
+	expectedMap := make(map[string]any)
+	expectedMap[initialKey] = []any{map[string]any{"end-key": "", "start-key": ""}}
+	testutil.Eventually(re, func() bool {
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
+		return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
+	})
+	input := make(map[string]any)
+	input["name"] = name
+	input["store_id"] = addedStore
+	updateURL := fmt.Sprintf("%s%s/%s/config", leaderAddr, server.SchedulerConfigHandlerPath, name)
+	body, err := json.Marshal(input)
+	re.NoError(err)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, updateURL, body, testutil.StatusOK(re)))
+	expectedMap[addedKey] = []any{map[string]any{"end-key": "", "start-key": ""}}
+	resp = make(map[string]any)
+	testutil.Eventually(re, func() bool {
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
+		return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
+	})
+	deleteURL := fmt.Sprintf("%s%s/%s/delete/%s", leaderAddr, server.SchedulerConfigHandlerPath, name, addedKey)
+	err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.StatusOK(re))
+	re.NoError(err)
+	delete(expectedMap, addedKey)
+	resp = make(map[string]any)
+	testutil.Eventually(re, func() bool {
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
+		return reflect.DeepEqual(expectedMap, resp["store-id-ranges"])
+	})
+	err = testutil.CheckDelete(tests.TestDialClient, deleteURL, testutil.Status(re, http.StatusNotFound))
+	re.NoError(err)
 }

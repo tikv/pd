@@ -16,6 +16,8 @@ package tso_test
 
 import (
 	"context"
+	"io"
+	"math"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,8 +29,10 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
@@ -40,8 +44,7 @@ func TestMain(m *testing.M) {
 
 type tsoTestSuite struct {
 	suite.Suite
-	env            *tests.SchedulingTestEnvironment
-	updateInterval time.Duration
+	env *tests.SchedulingTestEnvironment
 }
 
 func TestTSOSuite(t *testing.T) {
@@ -49,10 +52,9 @@ func TestTSOSuite(t *testing.T) {
 }
 
 func (s *tsoTestSuite) SetupSuite() {
-	// Set to max update interval so we can drain the logical part easily later.
-	s.updateInterval = config.MaxTSOUpdatePhysicalInterval
+	// Keep periodic updates infrequent while testing consecutive requests at the logical boundary.
 	s.env = tests.NewSchedulingTestEnvironment(s.T(), func(conf *config.Config, _ string) {
-		conf.TSOUpdatePhysicalInterval = typeutil.Duration{Duration: s.updateInterval}
+		conf.TSOUpdatePhysicalInterval = typeutil.Duration{Duration: config.MaxTSOUpdatePhysicalInterval}
 	})
 	s.env.PDCount = 2
 }
@@ -82,7 +84,7 @@ func (s *tsoTestSuite) checkRequestFollower(cluster *tests.TestCluster) {
 	}
 	re.NotNil(followerServer)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, followerServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(s.T().Context(), re, followerServer.GetAddr())
 	defer conn.Close()
 	clusterID := followerServer.GetClusterID()
 	req := &pdpb.TsoRequest{
@@ -129,7 +131,7 @@ func (s *tsoTestSuite) checkDelaySyncTimestamp(cluster *tests.TestCluster) {
 	}
 	re.NotNil(nextLeaderServer)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, nextLeaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(s.T().Context(), re, nextLeaderServer.GetAddr())
 	defer conn.Close()
 	clusterID := nextLeaderServer.GetClusterID()
 	req := &pdpb.TsoRequest{
@@ -170,6 +172,130 @@ func (s *tsoTestSuite) TestLogicalOverflow() {
 	s.env.RunTestInNonMicroserviceEnv(s.checkLogicalOverflow)
 }
 
+func (s *tsoTestSuite) TestForwardedInvalidCountIsolation() {
+	s.env.RunTestInNonMicroserviceEnv(func(cluster *tests.TestCluster) {
+		re := s.Require()
+		leader := cluster.GetLeaderServer()
+		var follower *tests.TestServer
+		for name, server := range cluster.GetServers() {
+			if name != cluster.GetLeader() {
+				follower = server
+				break
+			}
+		}
+		re.NotNil(follower)
+		client, conn := testutil.MustNewGRPCClient(s.T().Context(), re, follower.GetAddr())
+		defer conn.Close()
+		ctx, cancel := context.WithTimeout(s.T().Context(), 10*time.Second)
+		defer cancel()
+		ctx = grpcutil.BuildForwardContext(ctx, leader.GetAddr())
+		valid, err := client.Tso(ctx)
+		re.NoError(err)
+		defer func() { re.NoError(valid.CloseSend()) }()
+		request := &pdpb.TsoRequest{Header: testutil.NewRequestHeader(leader.GetClusterID()), Count: 1}
+		re.NoError(valid.Send(request))
+		previous, err := valid.Recv()
+		re.NoError(err)
+		checkAndReturnTimestampResponse(re, request, previous)
+
+		for _, count := range []uint32{0, 1 << 18, math.MaxUint32} {
+			invalidCtx, invalidCancel := context.WithCancel(ctx)
+			invalid, err := client.Tso(invalidCtx)
+			re.NoError(err)
+			re.NoError(invalid.Send(&pdpb.TsoRequest{Header: request.Header, Count: count}))
+			_, err = invalid.Recv()
+			invalidCancel()
+			re.ErrorContains(err, "tso count")
+
+			for _, closeSend := range []bool{false, true} {
+				pipelineCtx, pipelineCancel := context.WithCancel(ctx)
+				pipeline, err := client.Tso(pipelineCtx)
+				re.NoError(err)
+				// Establish the forwarding context before pipelining the invalid
+				// request with another message or EOF. Neither may hide its error.
+				re.NoError(pipeline.Send(request))
+				_, err = pipeline.Recv()
+				re.NoError(err)
+				re.NoError(pipeline.Send(&pdpb.TsoRequest{Header: request.Header, Count: count}))
+				if closeSend {
+					re.NoError(pipeline.CloseSend())
+				} else {
+					err = pipeline.Send(request)
+					re.True(err == nil || err == io.EOF)
+				}
+				_, err = pipeline.Recv()
+				pipelineCancel()
+				re.ErrorContains(err, "tso count")
+			}
+
+			// Keep using the same valid stream after the other stream is rejected.
+			re.NoError(valid.Send(request))
+			response, err := valid.Recv()
+			re.NoError(err)
+			checkAndReturnTimestampResponse(re, request, response)
+			re.Greater(tsoutil.GenerateTS(response.GetTimestamp()), tsoutil.GenerateTS(previous.GetTimestamp()))
+			previous = response
+		}
+	})
+}
+
+func (s *tsoTestSuite) TestInvalidCount() {
+	s.env.RunTest(func(cluster *tests.TestCluster) {
+		re := s.Require()
+		leader := cluster.GetLeaderServer()
+		if leader.GetServer().IsServiceIndependent(constant.TSOServiceName) {
+			tsoCluster, err := tests.NewTestTSOCluster(s.T().Context(), 1, leader.GetAddr())
+			re.NoError(err)
+			defer tsoCluster.Destroy()
+			tsoCluster.WaitForDefaultPrimaryServing(re)
+			testutil.Eventually(re, func() bool {
+				_, ready := leader.GetServer().GetServicePrimaryAddr(s.T().Context(), constant.TSOServiceName)
+				return ready
+			})
+		}
+		var invalidAllocations atomic.Int64
+		const beforeGenerate = "github.com/tikv/pd/pkg/tso/beforeGenerateTSO"
+		re.NoError(failpoint.EnableCall(beforeGenerate, func(_ int64, _ *int64, count int64) {
+			if count >= 1<<18 {
+				invalidAllocations.Add(1)
+			}
+		}))
+		defer func() { re.NoError(failpoint.Disable(beforeGenerate)) }()
+		client, conn := testutil.MustNewGRPCClient(s.T().Context(), re, leader.GetAddr())
+		defer conn.Close()
+		validCtx, validCancel := context.WithTimeout(s.T().Context(), 10*time.Second)
+		defer validCancel()
+		valid, err := client.Tso(validCtx)
+		re.NoError(err)
+		request := &pdpb.TsoRequest{Header: testutil.NewRequestHeader(leader.GetClusterID()), Count: 1}
+		re.NoError(valid.Send(request))
+		previous, err := valid.Recv()
+		re.NoError(err)
+		checkAndReturnTimestampResponse(re, request, previous)
+		for _, count := range []uint32{0, 1 << 18, 1<<18 + 1, math.MaxUint32} {
+			ctx, cancel := context.WithTimeout(s.T().Context(), 10*time.Second)
+			stream, err := client.Tso(ctx)
+			re.NoError(err)
+			re.NoError(stream.Send(&pdpb.TsoRequest{Header: testutil.NewRequestHeader(leader.GetClusterID()), Count: count}))
+			_, err = stream.Recv()
+			re.Error(err)
+			re.Contains(err.Error(), "tso count")
+			cancel()
+
+			// Invalid counts must not close the delegate connection shared with
+			// an established healthy stream in independent TSO service mode.
+			re.NoError(valid.Send(request))
+			response, err := valid.Recv()
+			re.NoError(err)
+			checkAndReturnTimestampResponse(re, request, response)
+			re.Greater(tsoutil.GenerateTS(response.GetTimestamp()), tsoutil.GenerateTS(previous.GetTimestamp()))
+			previous = response
+		}
+		re.Zero(invalidAllocations.Load())
+		re.NoError(valid.CloseSend())
+	})
+}
+
 func (s *tsoTestSuite) checkLogicalOverflow(cluster *tests.TestCluster) {
 	re := s.Require()
 	const (
@@ -206,7 +332,7 @@ func (s *tsoTestSuite) checkLogicalOverflow(cluster *tests.TestCluster) {
 
 	leaderServer := cluster.GetLeaderServer()
 	re.NotNil(leaderServer)
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(s.T().Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 
@@ -225,12 +351,11 @@ func (s *tsoTestSuite) checkLogicalOverflow(cluster *tests.TestCluster) {
 	for range 20 {
 		req := &pdpb.TsoRequest{
 			Header: testutil.NewRequestHeader(clusterID),
-			Count:  uint32(count),
+			Count:  count,
 		}
 		re.NoError(tsoClient.Send(req))
 		resp, err := tsoClient.Recv()
 		re.NoError(err)
-		// Check the monotonicity of the timestamp.
 		timestamp := checkAndReturnTimestampResponse(re, req, resp)
 		re.NotNil(timestamp)
 		re.Less(timestamp.GetLogical(), int64(maxLogical))

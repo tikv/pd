@@ -16,6 +16,7 @@ package election
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -63,15 +64,19 @@ type Leadership struct {
 	// name scopes test failpoints to one member.
 	name string
 	// The lease which is used to get this leadership
-	lease  atomic.Value // stored as *lease
+	lease  atomic.Pointer[Lease]
 	client *clientv3.Client
 	// leaderKey and leaderValue are key-value pair in etcd
 	leaderKey   string
-	leaderValue atomic.Value // Stored as string
+	leaderValue atomic.Value // stored as string
 
-	keepAliveCtx            context.Context
-	keepAliveCancelFunc     context.CancelFunc
-	keepAliveCancelFuncLock syncutil.Mutex
+	// mu protects keepAliveCancelFunc and serializes the publish of a new
+	// leadership (Campaign/SetLease) and the lease capture in Keep against a
+	// Reset that captures the current lease to close. The lease and leaderValue
+	// fields themselves are atomics, so getters stay lock-free. Never hold mu
+	// while closing a lease, which can block on etcd.
+	mu                  syncutil.Mutex
+	keepAliveCancelFunc context.CancelFunc
 	// campaignTimes is used to record the campaign times of the leader within `campaignTimesRecordTimeout`.
 	// It is ordered by time to prevent the leader from campaigning too frequently.
 	campaignTimes []time.Time
@@ -99,16 +104,20 @@ func NewLeadership(client *clientv3.Client, leaderKey, purpose, name string) *Le
 // GetLease gets the lease of leadership, only if leadership is valid,
 // i.e. the owner is a true leader, the lease is not nil.
 func (ls *Leadership) GetLease() *Lease {
-	l := ls.lease.Load()
-	if l == nil {
+	if ls == nil {
 		return nil
 	}
-	return l.(*Lease)
+	return ls.lease.Load()
 }
 
 // SetLease sets the lease of leadership.
 func (ls *Leadership) SetLease(lease *Lease) {
+	if ls == nil {
+		return
+	}
+	ls.mu.Lock()
 	ls.lease.Store(lease)
+	ls.mu.Unlock()
 }
 
 // GetClient is used to get the etcd client.
@@ -197,8 +206,8 @@ func (ls *Leadership) AddCampaignTimes() {
 	if ls == nil {
 		return
 	}
-	for i := len(ls.campaignTimes) - 1; i >= 0; i-- {
-		if time.Since(ls.campaignTimes[i]) > campaignTimesRecordTimeout {
+	for i, v := range slices.Backward(ls.campaignTimes) {
+		if time.Since(v) > campaignTimesRecordTimeout {
 			// remove the time which is more than `campaignTimesRecordTimeout`
 			// array is sorted by time
 			ls.campaignTimes = ls.campaignTimes[i+1:]
@@ -211,10 +220,12 @@ func (ls *Leadership) AddCampaignTimes() {
 
 // Campaign is used to campaign with given lease and returns a leadership
 func (ls *Leadership) Campaign(leaseTimeout int64, leaderData string, cmps ...clientv3.Cmp) error {
-	ls.leaderValue.Store(leaderData)
 	// Create a new lease to campaign
 	newLease := NewLease(ls.client, ls.purpose, ls.name)
-	ls.SetLease(newLease)
+	ls.mu.Lock()
+	ls.leaderValue.Store(leaderData)
+	ls.lease.Store(newLease)
+	ls.mu.Unlock()
 
 	failpoint.Inject("skipGrantLeader", func(val failpoint.Value) {
 		name, ok := val.(string)
@@ -259,15 +270,25 @@ func (ls *Leadership) Keep(ctx context.Context) {
 	if ls == nil {
 		return
 	}
-	ls.keepAliveCancelFuncLock.Lock()
-	ls.keepAliveCtx, ls.keepAliveCancelFunc = context.WithCancel(ctx)
-	ls.keepAliveCancelFuncLock.Unlock()
-	go ls.GetLease().KeepAlive(ls.keepAliveCtx)
+	ls.mu.Lock()
+	lease := ls.GetLease()
+	if lease == nil {
+		ls.mu.Unlock()
+		return
+	}
+	keepAliveCtx, cancel := context.WithCancel(ctx)
+	ls.keepAliveCancelFunc = cancel
+	ls.mu.Unlock()
+	go lease.KeepAlive(keepAliveCtx)
 }
 
 // Check returns whether the leadership is still available.
 func (ls *Leadership) Check() bool {
-	return ls != nil && ls.GetLease() != nil && !ls.GetLease().IsExpired()
+	if ls == nil {
+		return false
+	}
+	lease := ls.GetLease()
+	return lease != nil && !lease.IsExpired()
 }
 
 // LeaderTxn returns txn() with a leader comparison to guarantee that
@@ -393,6 +414,7 @@ func (ls *Leadership) Watch(serverCtx context.Context, revision int64) {
 			}
 		}
 		lastReceivedResponseTime = time.Now()
+		failpoint.InjectCall("watchLeaderReady")
 		log.Info("watch channel is created", zap.Int64("revision", revision), zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
 
 	watchChanLoop:
@@ -463,17 +485,28 @@ func (ls *Leadership) Watch(serverCtx context.Context, revision int64) {
 
 // Reset does some defer jobs such as closing lease, resetting lease etc.
 func (ls *Leadership) Reset() {
-	if ls == nil || ls.GetLease() == nil {
+	if ls == nil {
 		return
 	}
-	ls.keepAliveCancelFuncLock.Lock()
+	ls.mu.Lock()
+	// Detach the lease before blocking cleanup so a late Keep cannot restart
+	// keepalive for the leadership being reset. Campaign publishes a replacement
+	// under the same mutex, so a new leadership remains independently keepable.
+	lease := ls.lease.Swap(nil)
 	if ls.keepAliveCancelFunc != nil {
 		ls.keepAliveCancelFunc()
+		ls.keepAliveCancelFunc = nil
 	}
-	ls.keepAliveCancelFuncLock.Unlock()
-	err := ls.GetLease().Close()
+	// Clear the old value now, under the same lock that publishes a new
+	// leadership, and only close the captured lease, so this reset cannot
+	// overwrite or close a new leadership when its Close returns.
+	ls.leaderValue.Store("")
+	ls.mu.Unlock()
+	if lease == nil {
+		return
+	}
+	err := lease.Close()
 	if err != nil {
 		log.Error("close lease failed", zap.String("purpose", ls.purpose), errs.ZapError(err))
 	}
-	ls.leaderValue.Store("")
 }

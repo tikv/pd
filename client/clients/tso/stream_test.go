@@ -16,23 +16,120 @@ package tso
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/client/errs"
-	"github.com/tikv/pd/client/pkg/utils/testutil"
+	"github.com/tikv/pd/client/metrics"
+	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 )
 
 const mockStreamURL = "mock:///"
+
+type buildingTestStream struct {
+	grpc.ClientStream
+	ctx context.Context
+}
+
+func (s *buildingTestStream) RecvMsg(any) error {
+	<-s.ctx.Done()
+	return s.ctx.Err()
+}
+
+func TestTSOStreamBuild(t *testing.T) {
+	for _, factory := range []tsoStreamBuilderFactory{&PDStreamBuilderFactory{}, &MSStreamBuilderFactory{}} {
+		for _, tc := range []struct {
+			name string
+			code codes.Code
+		}{
+			{"success", codes.OK},
+			{"forwarded", codes.OK},
+			{"nil-forwarded", codes.OK},
+			{"empty-forwarded", codes.OK},
+			{"rpc-error", codes.Unavailable},
+			{"timeout", codes.DeadlineExceeded},
+			{"success-at-timeout", codes.DeadlineExceeded},
+			{"cancel", codes.Canceled},
+			{"parent-deadline", codes.DeadlineExceeded},
+		} {
+			t.Run(fmt.Sprintf("%T/%s", factory, tc.name), func(t *testing.T) {
+				var cancel context.CancelFunc
+				conn, err := grpc.NewClient(mockStreamURL, grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithStreamInterceptor(func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+						switch tc.name {
+						case "rpc-error":
+							return nil, status.Error(codes.Unavailable, "unavailable")
+						case "cancel":
+							cancel()
+						case "timeout", "success-at-timeout", "parent-deadline":
+							<-ctx.Done()
+						}
+						if ctx.Err() != nil && tc.name != "success-at-timeout" {
+							return nil, status.FromContextError(ctx.Err()).Err()
+						}
+						return &buildingTestStream{ctx: ctx}, nil
+					}))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, conn.Close()) })
+				synctest.Test(t, func(t *testing.T) {
+					ctx := t.Context()
+					if tc.name == "parent-deadline" {
+						var stop context.CancelFunc
+						ctx, stop = context.WithTimeout(ctx, time.Second/2)
+						defer stop()
+					}
+					ctx, cancel = context.WithCancel(ctx)
+					defer cancel()
+					switch tc.name {
+					case "forwarded":
+						ctx = grpcutil.BuildForwardContext(ctx, "http://leader")
+					case "nil-forwarded":
+						ctx = metadata.NewOutgoingContext(ctx, metadata.MD{grpcutil.ForwardMetadataKey: nil})
+					case "empty-forwarded":
+						ctx = metadata.NewOutgoingContext(ctx, metadata.MD{grpcutil.ForwardMetadataKey: {}})
+					}
+					stream, err := factory.makeBuilder(conn).build(ctx, cancel, time.Second)
+					require.Equal(t, tc.code, status.Code(err))
+					if tc.code != codes.OK {
+						require.Nil(t, stream)
+						return
+					}
+					require.NotNil(t, stream)
+					if _, isPD := factory.(*PDStreamBuilderFactory); isPD && tc.name == "forwarded" {
+						require.False(t, stream.hasNewLeader("https://leader"))
+						require.True(t, stream.hasNewLeader("http://new-leader"))
+					} else {
+						require.Equal(t, mockStreamURL, stream.leaderURL)
+					}
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					require.NoError(t, ctx.Err(), "construction deadlines must not cancel published streams")
+					require.NoError(t, stream.GetRecvError(), "published streams must outlive the construction deadline")
+					cancel()
+					stream.WaitForClosed()
+				})
+			})
+		}
+	}
+}
 
 type requestMsg struct {
 	clusterID       uint64
@@ -272,7 +369,7 @@ type testTSOStreamSuite struct {
 func (s *testTSOStreamSuite) SetupTest() {
 	s.re = require.New(s.T())
 	s.inner = newMockTSOStreamImpl(context.Background(), resultModeManual)
-	s.stream = newTSOStream(context.Background(), mockStreamURL, s.inner)
+	s.stream = newTSOStream(context.Background(), mockStreamURL, mockStreamURL, s.inner)
 }
 
 func (s *testTSOStreamSuite) TearDownTest() {
@@ -283,7 +380,104 @@ func (s *testTSOStreamSuite) TearDownTest() {
 }
 
 func TestTSOStreamTestSuite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*testTSOStreamSuite)
+	}{
+		{"TestTSOStreamBasic", (*testTSOStreamSuite).testTSOStreamBasic},
+		{"TestTSOStreamBrokenWithEOFNoPendingReq", (*testTSOStreamSuite).testTSOStreamBrokenWithEOFNoPendingReq},
+		{"TestTSOStreamCanceledNoPendingReq", (*testTSOStreamSuite).testTSOStreamCanceledNoPendingReq},
+		{"TestTSOStreamBrokenWithEOFWithPendingReq", (*testTSOStreamSuite).testTSOStreamBrokenWithEOFWithPendingReq},
+		{"TestTSOStreamCanceledWithPendingReq", (*testTSOStreamSuite).testTSOStreamCanceledWithPendingReq},
+		{"TestTSOStreamFIFO", (*testTSOStreamSuite).testTSOStreamFIFO},
+		{"TestTSOStreamEvictedWithPendingReq", (*testTSOStreamSuite).testTSOStreamEvictedWithPendingReq},
+		{"TestTSOStreamEvictedWithGRPCCanceled", (*testTSOStreamSuite).testTSOStreamEvictedWithGRPCCanceled},
+		{"TestTSOStreamEvictedWithOtherErr", (*testTSOStreamSuite).testTSOStreamEvictedWithOtherErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := new(testTSOStreamSuite)
+				s.SetT(t)
+				s.SetupTest()
+				defer s.TearDownTest()
+				tc.run(s)
+			})
+		})
+	}
 	suite.Run(t, new(testTSOStreamSuite))
+}
+
+func TestTSOStreamMetricLabelsRemovedOnClose(t *testing.T) {
+	for _, receivedTSO := range []bool{false, true} {
+		name := "without response"
+		if receivedTSO {
+			name = "after response"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			inner := newMockTSOStreamImpl(ctx, resultModeManual)
+			stream := newTSOStream(ctx, mockStreamURL, mockStreamURL, inner)
+			t.Cleanup(func() {
+				cancel()
+				stream.WaitForClosed()
+			})
+
+			require.NotNil(t, findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID))
+			if receivedTSO {
+				result := make(chan error, 1)
+				gaugeChecked := make(chan struct{})
+				require.NoError(t, stream.processRequests(1, 2, 3, 1, time.Now(),
+					func(_ tsoRequestResult, _ uint32, err error) {
+						result <- err
+						// Keep the callback open until the receiving caller has checked the gauge.
+						select {
+						case <-gaugeChecked:
+						case <-ctx.Done():
+						}
+					}))
+				ongoing := findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID)
+				require.NotNil(t, ongoing)
+				require.InDelta(t, 1, ongoing.GetValue(), 0)
+				inner.returnResult(10, 1, 1)
+				select {
+				case err := <-result:
+					require.NoError(t, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("TSO response was not processed")
+				}
+				ongoing = findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID)
+				require.NotNil(t, ongoing)
+				require.Zero(t, ongoing.GetValue())
+				close(gaugeChecked)
+				require.NotNil(t, findTSOStreamGauge(t, metrics.EstimateTSOLatencyGauge, stream.streamID))
+			}
+
+			inner.stop()
+			stream.WaitForClosed()
+			if receivedTSO {
+				require.Nil(t, findTSOStreamGauge(t, metrics.EstimateTSOLatencyGauge, stream.streamID))
+			}
+			require.Nil(t, findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID))
+		})
+	}
+}
+
+func findTSOStreamGauge(t *testing.T, vector *prometheus.GaugeVec, streamID string) *dto.Gauge {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(vector))
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "stream" && label.GetValue() == streamID {
+					return metric.GetGauge()
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (s *testTSOStreamSuite) noResult(ch <-chan callbackInvocation) {
@@ -327,7 +521,7 @@ func (s *testTSOStreamSuite) mustProcessRequestWithResultCh(count int64) <-chan 
 	return ch
 }
 
-func (s *testTSOStreamSuite) TestTSOStreamBasic() {
+func (s *testTSOStreamSuite) testTSOStreamBasic() {
 	ch := s.mustProcessRequestWithResultCh(1)
 	s.noResult(ch)
 	s.inner.returnResult(10, 1, 1)
@@ -348,20 +542,25 @@ func (s *testTSOStreamSuite) TestTSOStreamBasic() {
 	s.re.Equal(int64(3), res.result.logical)
 	s.re.Equal(uint32(2), res.result.count)
 
-	ch = s.mustProcessRequestWithResultCh(3)
+	errorResults := make(chan callbackInvocation, 1)
+	releaseCallback := make(chan struct{})
+	defer close(releaseCallback)
+	s.re.NoError(s.stream.processRequests(1, 2, 3, 3, time.Now(), func(result tsoRequestResult, _ uint32, err error) {
+		errorResults <- callbackInvocation{result: result, err: err}
+		// Keep the error callback open while checking that the stream rejects new requests.
+		<-releaseCallback
+	}))
+	ch = errorResults
 	s.noResult(ch)
-	s.inner.returnError(errors.New("mock rpc error"))
+	rpcErr := errors.New("mock rpc error")
+	s.inner.returnError(rpcErr)
 	res = s.getResult(ch)
-	s.re.Error(res.err)
-	s.re.Equal("mock rpc error", res.err.Error())
+	s.re.ErrorIs(res.err, rpcErr)
 
 	// After an error from the (simulated) RPC stream, the tsoStream should be in a broken status and can't accept
 	// new request anymore.
-	testutil.Eventually(s.re, func() bool {
-		return s.stream.processRequests(1, 2, 3, 1, time.Now(), func(_result tsoRequestResult, _reqKeyspaceGroupID uint32, err error) {
-			s.re.Error(err)
-		}) != nil
-	})
+	err := s.stream.processRequests(1, 2, 3, 1, time.Now(), func(tsoRequestResult, uint32, error) {})
+	s.re.ErrorIs(err, rpcErr)
 }
 
 func (s *testTSOStreamSuite) testTSOStreamBrokenImpl(err error, pendingRequests int) {
@@ -396,23 +595,63 @@ func (s *testTSOStreamSuite) testTSOStreamBrokenImpl(err error, pendingRequests 
 	}
 }
 
-func (s *testTSOStreamSuite) TestTSOStreamBrokenWithEOFNoPendingReq() {
+func (s *testTSOStreamSuite) testTSOStreamBrokenWithEOFNoPendingReq() {
 	s.testTSOStreamBrokenImpl(io.EOF, 0)
 }
 
-func (s *testTSOStreamSuite) TestTSOStreamCanceledNoPendingReq() {
+func (s *testTSOStreamSuite) testTSOStreamCanceledNoPendingReq() {
 	s.testTSOStreamBrokenImpl(context.Canceled, 0)
 }
 
-func (s *testTSOStreamSuite) TestTSOStreamBrokenWithEOFWithPendingReq() {
+func (s *testTSOStreamSuite) testTSOStreamBrokenWithEOFWithPendingReq() {
 	s.testTSOStreamBrokenImpl(io.EOF, 5)
 }
 
-func (s *testTSOStreamSuite) TestTSOStreamCanceledWithPendingReq() {
+func (s *testTSOStreamSuite) testTSOStreamCanceledWithPendingReq() {
 	s.testTSOStreamBrokenImpl(context.Canceled, 5)
 }
 
-func (s *testTSOStreamSuite) TestTSOStreamFIFO() {
+// The transport can report the cancellation of an evicted stream before the receive loop's own
+// context is canceled. The pending requests must still fail with a retryable error.
+func (s *testTSOStreamSuite) testTSOStreamEvictedWithPendingReq() {
+	ch := s.mustProcessRequestWithResultCh(1)
+	s.noResult(ch)
+
+	s.stream.markEvicted()
+	s.inner.breakStream(context.Canceled)
+	s.stream.WaitForClosed()
+
+	res := s.getResult(ch)
+	s.re.ErrorIs(res.err, errs.ErrClientTSOStreamClosed)
+}
+
+func (s *testTSOStreamSuite) testTSOStreamEvictedWithGRPCCanceled() {
+	ch := s.mustProcessRequestWithResultCh(1)
+	s.noResult(ch)
+
+	s.stream.markEvicted()
+	s.inner.breakStream(status.Error(codes.Canceled, "context canceled"))
+	s.stream.WaitForClosed()
+
+	res := s.getResult(ch)
+	s.re.ErrorIs(res.err, errs.ErrClientTSOStreamClosed)
+}
+
+func (s *testTSOStreamSuite) testTSOStreamEvictedWithOtherErr() {
+	ch := s.mustProcessRequestWithResultCh(1)
+	s.noResult(ch)
+
+	// An error the server returned before the eviction is not a cancellation, so it is kept.
+	s.stream.markEvicted()
+	s.inner.breakStream(status.Error(codes.FailedPrecondition, "mismatch cluster id"))
+	s.stream.WaitForClosed()
+
+	res := s.getResult(ch)
+	s.re.NotErrorIs(res.err, errs.ErrClientTSOStreamClosed)
+	s.re.Equal(codes.FailedPrecondition, status.Code(errors.Cause(res.err)))
+}
+
+func (s *testTSOStreamSuite) testTSOStreamFIFO() {
 	var resultChs []<-chan callbackInvocation
 	const count = 5
 	for i := range count {
@@ -614,7 +853,7 @@ func BenchmarkTSOStreamSendRecv(b *testing.B) {
 	log.SetLevel(zapcore.FatalLevel)
 
 	streamInner := newMockTSOStreamImpl(context.Background(), resultModeGenerated)
-	stream := newTSOStream(context.Background(), mockStreamURL, streamInner)
+	stream := newTSOStream(context.Background(), mockStreamURL, mockStreamURL, streamInner)
 	defer func() {
 		streamInner.stop()
 		stream.WaitForClosed()
@@ -624,7 +863,7 @@ func BenchmarkTSOStreamSendRecv(b *testing.B) {
 	resCh := make(chan tsoRequestResult, 1)
 
 	b.ResetTimer()
-	for range b.N {
+	for b.Loop() {
 		err := stream.processRequests(1, 1, 1, 1, now, func(result tsoRequestResult, _ uint32, err error) {
 			if err != nil {
 				panic(err)
@@ -641,4 +880,21 @@ func BenchmarkTSOStreamSendRecv(b *testing.B) {
 		<-resCh
 	}
 	b.StopTimer()
+}
+
+func TestCleanupMetricInitializationRace(t *testing.T) {
+	inner := newMockTSOStreamImpl(t.Context(), resultModeManual)
+	stream := newTSOStream(t.Context(), mockStreamURL, mockStreamURL, inner)
+	// Closing with a pending request records a failed TSO request duration.
+	require.NoError(t, stream.processRequests(1, 1, 1, 1, time.Now(),
+		func(tsoRequestResult, uint32, error) {}))
+
+	registered := make(chan struct{})
+	go func() {
+		defer close(registered)
+		metrics.InitAndRegisterMetrics(nil)
+	}()
+	inner.stop()
+	stream.WaitForClosed()
+	<-registered
 }

@@ -53,8 +53,7 @@ func TestMain(m *testing.M) {
 
 func TestUpdateAdvertiseUrls(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 2)
 	defer cluster.Destroy()
 	re.NoError(err)
@@ -94,8 +93,7 @@ func TestUpdateAdvertiseUrls(t *testing.T) {
 
 func TestClusterID(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	defer cluster.Destroy()
 	re.NoError(err)
@@ -124,8 +122,7 @@ func TestClusterID(t *testing.T) {
 
 func TestLeader(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	defer cluster.Destroy()
 	re.NoError(err)
@@ -145,8 +142,7 @@ func TestLeader(t *testing.T) {
 
 func TestGRPCRateLimit(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	defer cluster.Destroy()
 	re.NoError(err)
@@ -159,7 +155,7 @@ func TestGRPCRateLimit(t *testing.T) {
 	leaderServer := cluster.GetServer(leader)
 	clusterID := leaderServer.GetClusterID()
 	addr := leaderServer.GetAddr()
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, addr)
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, addr)
 	defer conn.Close()
 	err = leaderServer.BootstrapCluster()
 	re.NoError(err)
@@ -174,35 +170,57 @@ func TestGRPCRateLimit(t *testing.T) {
 
 	// test rate limit
 	urlPrefix := fmt.Sprintf("%s/pd/api/v1/service-middleware/config/grpc-rate-limit", addr)
-	input := make(map[string]any)
-	input["label"] = "GetRegion"
-	input["qps"] = 1
-	jsonBody, err := json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is updated"))
-	re.NoError(err)
-	for i := range 2 {
-		resp, err := grpcPDClient.GetRegion(context.Background(), &pdpb.GetRegionRequest{
-			Header:    &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
-			RegionKey: []byte(""),
-		})
-		re.Empty(resp.GetHeader().GetError())
-		if i == 0 {
+	header := &pdpb.RequestHeader{ClusterId: clusterID}
+	for _, test := range []struct {
+		method string
+		call   func() error
+	}{
+		{"GetMembers", func() error {
+			_, err := grpcPDClient.GetMembers(ctx, &pdpb.GetMembersRequest{Header: header})
+			return err
+		}},
+		{"GetRegion", func() error {
+			_, err := grpcPDClient.GetRegion(ctx, &pdpb.GetRegionRequest{Header: header})
+			return err
+		}},
+		{"GetPrevRegion", func() error {
+			_, err := grpcPDClient.GetPrevRegion(ctx, &pdpb.GetRegionRequest{Header: header})
+			return err
+		}},
+		{"GetRegionByID", func() error {
+			_, err := grpcPDClient.GetRegionByID(ctx, &pdpb.GetRegionByIDRequest{Header: header})
+			return err
+		}},
+		{"ReportSplit", func() error {
+			_, err := grpcPDClient.ReportSplit(ctx, &pdpb.ReportSplitRequest{Header: header})
+			return err
+		}},
+		{"ReportBatchSplit", func() error {
+			_, err := grpcPDClient.ReportBatchSplit(ctx, &pdpb.ReportBatchSplitRequest{Header: header})
+			return err
+		}},
+	} {
+		t.Run(test.method, func(t *testing.T) {
+			re := require.New(t)
+			input := map[string]any{"label": test.method, "qps": 1}
+			jsonBody, err := json.Marshal(input)
 			re.NoError(err)
-		} else {
-			re.Error(err)
-			re.Contains(err.Error(), "rate limit exceeded")
-		}
+			err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, jsonBody,
+				testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is updated"))
+			re.NoError(err)
+			re.NoError(test.call())
+			re.ErrorContains(test.call(), "rate limit exceeded")
+
+			input["qps"] = 0
+			jsonBody, err = json.Marshal(input)
+			re.NoError(err)
+			err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, jsonBody,
+				testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is deleted"))
+			re.NoError(err)
+			re.NoError(test.call())
+		})
 	}
 
-	input["label"] = "GetRegion"
-	input["qps"] = 0
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is deleted"))
-	re.NoError(err)
 	for range 100 {
 		resp, err := grpcPDClient.GetRegion(context.Background(), &pdpb.GetRegionRequest{
 			Header:    &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
@@ -213,8 +231,8 @@ func TestGRPCRateLimit(t *testing.T) {
 	}
 
 	// test concurrency limit
-	input["concurrency"] = 1
-	jsonBody, err = json.Marshal(input)
+	input := map[string]any{"label": "GetRegion", "qps": 0, "concurrency": 1}
+	jsonBody, err := json.Marshal(input)
 	re.NoError(err)
 	var (
 		okCh  = make(chan struct{})
@@ -240,7 +258,7 @@ func TestGRPCRateLimit(t *testing.T) {
 		}
 	}()
 
-	grpcPDClient1, conn1 := testutil.MustNewGrpcClient(re, addr)
+	grpcPDClient1, conn1 := testutil.MustNewGRPCClient(t.Context(), re, addr)
 	defer conn1.Close()
 	go func() {
 		defer wg.Done()
@@ -334,36 +352,15 @@ func (suite *leaderServerTestSuite) TestRegisterServerHandler() {
 }
 
 func (suite *leaderServerTestSuite) TestSourceIpForHeaderForwarded() {
-	re := suite.Require()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	mockHandler := createMockHandler(suite.Assert(), "127.0.0.2")
-	cluster, err := tests.NewTestClusterWithHandlers(ctx, 1, []server.HandlerBuilder{mockHandler})
-	re.NoError(err)
-	defer cluster.Destroy()
-
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-
-	leader := cluster.WaitLeader()
-	re.NotEmpty(leader)
-	svr := cluster.GetLeaderServer()
-
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/pd/apis/mock/v1/hello", svr.GetAddr()), http.NoBody)
-	re.NoError(err)
-	req.Header.Add(apiutil.XForwardedForHeader, "127.0.0.2")
-	resp, err := http.DefaultClient.Do(req)
-	re.NoError(err)
-	re.Equal(http.StatusOK, resp.StatusCode)
-	defer resp.Body.Close()
-	bodyBytes, err := io.ReadAll(resp.Body)
-	re.NoError(err)
-	bodyString := string(bodyBytes)
-	re.Equal("Hello World\n", bodyString)
+	suite.testSourceIPHeader(apiutil.XForwardedForHeader)
 }
 
 func (suite *leaderServerTestSuite) TestSourceIpForHeaderXReal() {
+	suite.testSourceIPHeader(apiutil.XRealIPHeader)
+}
+
+func (suite *leaderServerTestSuite) testSourceIPHeader(header string) {
+	suite.T().Helper()
 	re := suite.Require()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -382,7 +379,7 @@ func (suite *leaderServerTestSuite) TestSourceIpForHeaderXReal() {
 
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/pd/apis/mock/v1/hello", svr.GetAddr()), http.NoBody)
 	re.NoError(err)
-	req.Header.Add(apiutil.XRealIPHeader, "127.0.0.2")
+	req.Header.Add(header, "127.0.0.2")
 	resp, err := http.DefaultClient.Do(req)
 	re.NoError(err)
 	re.Equal(http.StatusOK, resp.StatusCode)
@@ -426,8 +423,7 @@ func (suite *leaderServerTestSuite) TestSourceIpForHeaderBoth() {
 
 func TestAPIService(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	cluster, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1)
 	re.NoError(err)
@@ -457,8 +453,7 @@ func TestIsPathInDirectory(t *testing.T) {
 
 func TestCheckClusterID(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	// Start a standalone cluster A
 	clusterA, err := tests.NewTestCluster(ctx, 1)
@@ -513,8 +508,7 @@ func TestCheckClusterID(t *testing.T) {
 
 func TestMeteringWriter(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	cluster, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
 		// Ensure the metering writer can be started.
@@ -543,8 +537,7 @@ func TestMeteringWriter(t *testing.T) {
 
 func TestSetPDServerConfigWithDashboard(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	defer cluster.Destroy()

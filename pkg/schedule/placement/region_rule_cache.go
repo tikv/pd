@@ -135,6 +135,9 @@ func (manager *RegionRuleFitCacheManager) SetCache(storeSet StoreSet, region *co
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
 	if cache, ok := manager.regionCaches[region.GetID()]; ok {
+		if !cache.IsUnchanged(region, fit.rules, fit.regionStores) {
+			return
+		}
 		cache.hitCount++
 		if cache.hitCount >= minHitCountToCacheHit {
 			if !allStoresLive(storeSet, fit.regionStores) {
@@ -153,6 +156,14 @@ func (manager *RegionRuleFitCacheManager) SetCache(storeSet StoreSet, region *co
 			}
 			cache.bestFit = fit
 		}
+		return
+	}
+	// Patrol tasks can outlive their region. Check membership before creating
+	// an entry under the cache lock so overlap cleanup either precedes this
+	// check or removes this write. Store-only callers have no region lifecycle.
+	if regions, ok := storeSet.(interface {
+		GetRegion(uint64) *core.RegionInfo
+	}); ok && regions.GetRegion(region.GetID()) == nil {
 		return
 	}
 	newCache, cacheable := manager.toRegionRuleFitCache(storeSet, region, fit)
@@ -199,11 +210,12 @@ func rulesEqual(ruleCaches []ruleCache, rules []*Rule) bool {
 	if len(ruleCaches) != len(rules) {
 		return false
 	}
-	return slice.AllOf(ruleCaches, func(i int) bool {
-		return slice.AnyOf(rules, func(j int) bool {
-			return ruleCaches[i].ruleEqual(rules[j])
-		})
-	})
+	for i := range ruleCaches {
+		if !ruleCaches[i].ruleEqual(rules[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func storesEqual(a []*storeCache, b []*core.StoreInfo) bool {

@@ -15,54 +15,26 @@
 package metrics
 
 import (
+	"maps"
 	"sync"
-	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	resourcegroupmetrics "github.com/tikv/pd/client/resource_group/controller/metrics"
 )
 
-// make sure register metrics only once
-var initialized int32
+var registerOnce sync.Once
 
 func init() {
-	initMetrics(prometheus.Labels{})
+	initMetrics(nil)
 	initLabelValues()
-	initRegisteredConsumers()
 }
 
-var consumersInitializers = struct {
-	sync.Mutex
-	value []func()
-}{}
-
-// RegisterConsumer registers a consumer to be initialized when the metrics are (re)initialized
+// RegisterConsumer calls initConsumer immediately if it is non-nil.
+// Collectors are already initialized and are never replaced by registration.
 func RegisterConsumer(initConsumer func()) {
-	consumersInitializers.Lock()
-	defer consumersInitializers.Unlock()
-	consumersInitializers.value = append(consumersInitializers.value, initConsumer)
-	initConsumer()
-}
-
-func initRegisteredConsumers() {
-	consumersInitializers.Lock()
-	defer consumersInitializers.Unlock()
-	for _, initConsumer := range consumersInitializers.value {
+	if initConsumer != nil {
 		initConsumer()
-	}
-}
-
-// InitAndRegisterMetrics initializes and registers the metrics manually.
-func InitAndRegisterMetrics(constLabels prometheus.Labels) {
-	if atomic.CompareAndSwapInt32(&initialized, 0, 1) {
-		// init metrics with constLabels
-		initMetrics(constLabels)
-		initLabelValues()
-		initRegisteredConsumers()
-		// register metrics
-		registerMetrics()
-		resourcegroupmetrics.InitAndRegisterMetrics(constLabels)
 	}
 }
 
@@ -293,6 +265,8 @@ var (
 	CmdDurationSetGlobalGCBarrier       prometheus.Observer
 	CmdDurationDeleteGlobalGCBarrier    prometheus.Observer
 	CmdDurationGetAllKeyspacesGCStates  prometheus.Observer
+	CmdDurationGetExternalTimestamp     prometheus.Observer
+	CmdDurationSetExternalTimestamp     prometheus.Observer
 
 	CmdFailedDurationGetRegion                prometheus.Observer
 	CmdFailedDurationTSOWait                  prometheus.Observer
@@ -324,6 +298,8 @@ var (
 	CmdFailedDurationSetGlobalGCBarrier       prometheus.Observer
 	CmdFailedDurationDeleteGlobalGCBarrier    prometheus.Observer
 	CmdFailedDurationGetAllKeyspacesGCStates  prometheus.Observer
+	CmdFailedDurationGetExternalTimestamp     prometheus.Observer
+	CmdFailedDurationSetExternalTimestamp     prometheus.Observer
 
 	InternalCmdDurationGetClusterInfo prometheus.Observer
 	InternalCmdDurationGetMembers     prometheus.Observer
@@ -385,6 +361,8 @@ func initLabelValues() {
 	CmdDurationSetGlobalGCBarrier = cmdDuration.WithLabelValues("set_global_gc_barrier")
 	CmdDurationDeleteGlobalGCBarrier = cmdDuration.WithLabelValues("delete_global_gc_barrier")
 	CmdDurationGetAllKeyspacesGCStates = cmdDuration.WithLabelValues("get_all_keyspaces_gc_states")
+	CmdDurationGetExternalTimestamp = cmdDuration.WithLabelValues("get_external_timestamp")
+	CmdDurationSetExternalTimestamp = cmdDuration.WithLabelValues("set_external_timestamp")
 
 	CmdFailedDurationGetRegion = cmdFailedDuration.WithLabelValues("get_region")
 	CmdFailedDurationTSOWait = cmdFailedDuration.WithLabelValues("wait")
@@ -415,7 +393,9 @@ func initLabelValues() {
 	CmdFailedDurationGetGCState = cmdFailedDuration.WithLabelValues("get_gc_state")
 	CmdFailedDurationSetGlobalGCBarrier = cmdFailedDuration.WithLabelValues("set_global_gc_barrier")
 	CmdFailedDurationDeleteGlobalGCBarrier = cmdFailedDuration.WithLabelValues("delete_global_gc_barrier")
-	CmdFailedDurationGetAllKeyspacesGCStates = cmdDuration.WithLabelValues("get_all_keyspaces_gc_states")
+	CmdFailedDurationGetAllKeyspacesGCStates = cmdFailedDuration.WithLabelValues("get_all_keyspaces_gc_states")
+	CmdFailedDurationGetExternalTimestamp = cmdFailedDuration.WithLabelValues("get_external_timestamp")
+	CmdFailedDurationSetExternalTimestamp = cmdFailedDuration.WithLabelValues("set_external_timestamp")
 
 	InternalCmdDurationGetClusterInfo = internalCmdDuration.WithLabelValues("get_cluster_info")
 	InternalCmdDurationGetMembers = internalCmdDuration.WithLabelValues("get_members")
@@ -434,20 +414,36 @@ func initLabelValues() {
 	QueryRegionBatchSizeByIDs = QueryRegionBatchSize.WithLabelValues("by_ids")
 }
 
-func registerMetrics() {
-	prometheus.MustRegister(cmdDuration)
-	prometheus.MustRegister(cmdFailedDuration)
-	prometheus.MustRegister(internalCmdDuration)
-	prometheus.MustRegister(internalCmdFailedDuration)
-	prometheus.MustRegister(requestDuration)
-	prometheus.MustRegister(TSOBestBatchSize)
-	prometheus.MustRegister(TSOBatchSize)
-	prometheus.MustRegister(TSORetryCount)
-	prometheus.MustRegister(TSOBatchSendLatency)
-	prometheus.MustRegister(RequestForwarded)
-	prometheus.MustRegister(EstimateTSOLatencyGauge)
-	prometheus.MustRegister(CircuitBreakerCounters)
-	prometheus.MustRegister(QueryRegionBestBatchSize)
-	prometheus.MustRegister(QueryRegionBatchSize)
-	prometheus.MustRegister(QueryRegionBatchSendLatency)
+// InitAndRegisterMetrics registers the process-wide PD client and resource group
+// metrics. The first call determines the constant labels. Applications should
+// call it once at startup before creating any PD client.
+func InitAndRegisterMetrics(constLabels prometheus.Labels) {
+	registerOnce.Do(func() {
+		if _, ok := constLabels["le"]; ok {
+			panic(`"le" is not allowed as label name in histograms`)
+		}
+		reg := prometheus.DefaultRegisterer
+		if len(constLabels) > 0 {
+			reg = prometheus.WrapRegistererWith(maps.Clone(constLabels), reg)
+		}
+		reg.MustRegister(
+			cmdDuration,
+			cmdFailedDuration,
+			internalCmdDuration,
+			internalCmdFailedDuration,
+			requestDuration,
+			TSOBestBatchSize,
+			TSOBatchSize,
+			TSORetryCount,
+			TSOBatchSendLatency,
+			RequestForwarded,
+			OngoingRequestCountGauge,
+			EstimateTSOLatencyGauge,
+			CircuitBreakerCounters,
+			QueryRegionBestBatchSize,
+			QueryRegionBatchSize,
+			QueryRegionBatchSendLatency,
+		)
+		resourcegroupmetrics.InitAndRegisterMetrics(constLabels)
+	})
 }

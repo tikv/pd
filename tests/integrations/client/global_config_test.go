@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -34,6 +33,7 @@ import (
 	"github.com/tikv/pd/client/pkg/caller"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/syncutil"
+	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/tests"
 )
@@ -41,17 +41,19 @@ import (
 const globalConfigPath = "/global/config/"
 
 type testReceiver struct {
-	re  *require.Assertions
-	ctx context.Context
+	ctx     context.Context
+	changes chan []*pdpb.GlobalConfigItem
 	grpc.ServerStream
 }
 
 func (s testReceiver) Send(m *pdpb.WatchGlobalConfigResponse) error {
 	log.Info("received", zap.Any("received", m.GetChanges()))
-	for _, change := range m.GetChanges() {
-		s.re.Contains(change.Name, globalConfigPath+string(change.Payload))
+	select {
+	case s.changes <- m.GetChanges():
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
 	}
-	return nil
 }
 
 func (s testReceiver) Context() context.Context {
@@ -174,7 +176,7 @@ func (suite *globalConfigTestSuite) TestRejectInvalidConfigPath() {
 
 		err = suite.server.WatchGlobalConfig(&pdpb.WatchGlobalConfigRequest{
 			ConfigPath: configPath,
-		}, testReceiver{re: re, ctx: suite.server.Context()})
+		}, testReceiver{ctx: suite.server.Context()})
 		re.Equal(codes.InvalidArgument, status.Code(err), configPath)
 	}
 }
@@ -265,7 +267,7 @@ func (suite *globalConfigTestSuite) TestResourceGroupControllerPrefixLoadCompati
 
 	err = suite.server.WatchGlobalConfig(&pdpb.WatchGlobalConfigRequest{
 		ConfigPath: controllerPath,
-	}, testReceiver{re: re, ctx: suite.server.Context()})
+	}, testReceiver{ctx: suite.server.Context()})
 	re.Equal(codes.InvalidArgument, status.Code(err))
 }
 
@@ -456,27 +458,52 @@ func (suite *globalConfigTestSuite) TestWatch() {
 	}()
 	ctx, cancel := context.WithCancel(suite.server.Context())
 	defer cancel()
-	server := testReceiver{re: suite.Require(), ctx: ctx}
+	res, err := suite.server.LoadGlobalConfig(ctx, &pdpb.LoadGlobalConfigRequest{ConfigPath: globalConfigPath})
+	re.NoError(err)
+	// Replay every write even if the watch goroutine starts after the writes.
+	startRevision := res.Revision + 1
+	receiver := testReceiver{ctx: ctx, changes: make(chan []*pdpb.GlobalConfigItem, 9)}
+	done := make(chan error, 1)
 	go func() {
-		err := suite.server.WatchGlobalConfig(&pdpb.WatchGlobalConfigRequest{
+		done <- suite.server.WatchGlobalConfig(&pdpb.WatchGlobalConfigRequest{
 			ConfigPath: globalConfigPath,
-			Revision:   0,
-		}, server)
-		re.NoError(err)
+			Revision:   startRevision,
+		}, receiver)
 	}()
+	defer func() {
+		cancel()
+		re.NoError(<-done)
+	}()
+	expected := make([]*pdpb.GlobalConfigItem, 0, 9)
 	for i := range 6 {
-		_, err := suite.server.GetClient().Put(suite.server.Context(), getEtcdPath(strconv.Itoa(i)), strconv.Itoa(i))
+		name := strconv.Itoa(i)
+		_, err := suite.server.GetClient().Put(ctx, getEtcdPath(name), name)
 		re.NoError(err)
+		expected = append(expected, &pdpb.GlobalConfigItem{Kind: pdpb.EventType_PUT, Name: getEtcdPath(name), Payload: []byte(name)})
 	}
 	for i := 3; i < 6; i++ {
-		_, err := suite.server.GetClient().Delete(suite.server.Context(), getEtcdPath(strconv.Itoa(i)))
+		name := strconv.Itoa(i)
+		_, err := suite.server.GetClient().Delete(ctx, getEtcdPath(name))
 		re.NoError(err)
+		expected = append(expected, &pdpb.GlobalConfigItem{Kind: pdpb.EventType_DELETE, Name: getEtcdPath(name), Payload: []byte(name)})
 	}
-	res, err := suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
+	var changes []*pdpb.GlobalConfigItem
+	testutil.Eventually(re, func() bool {
+		for {
+			select {
+			case batch := <-receiver.changes:
+				changes = append(changes, batch...)
+			default:
+				return len(changes) >= len(expected)
+			}
+		}
+	})
+	re.Equal(expected, changes)
+	res, err = suite.server.LoadGlobalConfig(ctx, &pdpb.LoadGlobalConfigRequest{
 		ConfigPath: globalConfigPath,
 	})
-	re.Len(res.Items, 3)
 	re.NoError(err)
+	re.Len(res.Items, 3)
 }
 
 func (suite *globalConfigTestSuite) TestClientLoadWithoutNames() {
@@ -583,12 +610,88 @@ func (suite *globalConfigTestSuite) TestClientWatchWithRevision() {
 		case <-timer.C:
 			re.True(runTest)
 			return
-		case res := <-configChan:
+		case res, ok := <-configChan:
+			re.True(ok, "watch closed before caller cancellation")
+			re.NotEmpty(res)
 			for _, r := range res {
 				re.Equal(getEtcdPath(r.Value), r.Name)
 			}
 			runTest = true
 		}
+	}
+}
+
+func (suite *globalConfigTestSuite) TestClientWatchSlowConsumer() {
+	re := suite.Require()
+	etcd := suite.server.GetClient()
+	cli, rpcContexts := newWatchTestSDK(suite.T(), etcd.Endpoints())
+	ctx, cancel := context.WithTimeout(suite.T().Context(), 20*time.Second)
+	defer cancel()
+	path := globalConfigPath + "client-slow/"
+	key := path + "value"
+	defer func() {
+		_, err := etcd.Delete(suite.server.Context(), key)
+		re.NoError(err)
+	}()
+	seed, err := etcd.Put(ctx, key, "0")
+	re.NoError(err)
+	events, err := cli.WatchGlobalConfig(ctx, path, seed.Header.Revision)
+	re.NoError(err)
+	var rpcCtx context.Context
+	select {
+	case rpcCtx = <-rpcContexts:
+	case <-ctx.Done():
+		suite.T().Fatal("watch RPC did not start")
+	}
+	re.NoError(rpcCtx.Err(), "watch must remain live after WatchGlobalConfig returns")
+	for i := range cap(events) {
+		if i > 0 {
+			_, err = etcd.Put(ctx, key, strconv.Itoa(i))
+			re.NoError(err)
+		}
+		re.Eventually(func() bool { return len(events) == i+1 }, 5*time.Second, time.Millisecond)
+	}
+	_, err = etcd.Put(ctx, key, "overflow")
+	re.NoError(err)
+	select {
+	case <-rpcCtx.Done():
+	case <-ctx.Done():
+		suite.T().Fatal("full receive buffer did not cancel the watch RPC")
+	}
+	count := 0
+	for changes := range events {
+		re.Len(changes, 1)
+		re.Equal(strconv.Itoa(count), changes[0].Value)
+		count++
+	}
+	re.Equal(cap(events), count)
+
+	snapshot, revision, err := cli.LoadGlobalConfig(ctx, nil, path)
+	re.NoError(err)
+	re.Len(snapshot, 1)
+	re.Equal("overflow", snapshot[0].Value)
+	events, err = cli.WatchGlobalConfig(ctx, path, revision+1)
+	re.NoError(err)
+	_, err = etcd.Put(ctx, key, "resumed")
+	re.NoError(err)
+	select {
+	case changes, ok := <-events:
+		re.True(ok)
+		re.Len(changes, 1)
+		re.Equal("resumed", changes[0].Value)
+	case <-ctx.Done():
+		suite.T().Fatal("watch did not resume after reloading the snapshot")
+	}
+	select {
+	case rpcCtx = <-rpcContexts:
+	case <-ctx.Done():
+		suite.T().Fatal("resumed watch RPC did not start")
+	}
+	cancel()
+	select {
+	case <-rpcCtx.Done():
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("caller cancellation did not cancel the watch RPC")
 	}
 }
 
