@@ -160,6 +160,10 @@ type Client interface {
 var _ Client = (*client)(nil)
 
 // serviceModeKeeper is for service mode switching.
+// serviceMode tracks the mode advertised by PD and followed by RM discovery.
+// The installed TSO provider may lag this mode while a switch is retried.
+// A non-nil tsoClient with nil tsoSvcDiscovery uses PD; standalone TSO has
+// its own non-nil tsoSvcDiscovery.
 // serviceModeMu serializes provider replacement and shutdown without blocking
 // foreground readers. The RWMutex protects published providers and mode.
 // routerClient and resourceManagerDiscovery are also read lock-free from
