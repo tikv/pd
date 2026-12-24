@@ -218,13 +218,18 @@ type etcdTxn struct {
 
 // RunInTxn runs user provided function f in a transaction.
 func (kv *etcdKVBase) RunInTxn(ctx context.Context, f func(txn Txn) error) error {
+	_, err := kv.RunInTxnWithRevision(ctx, f)
+	return err
+}
+
+// RunInTxnWithRevision returns the revision from the successful commit response.
+func (kv *etcdKVBase) RunInTxnWithRevision(ctx context.Context, f func(Txn) error) (int64, error) {
 	txn := &etcdTxn{
 		kv:  kv,
 		ctx: ctx,
 	}
-	err := f(txn)
-	if err != nil {
-		return err
+	if err := f(txn); err != nil {
+		return 0, err
 	}
 	return txn.commit()
 }
@@ -247,29 +252,43 @@ func (txn *etcdTxn) Remove(key string) error {
 
 // Load loads the target value from etcd and puts a comparator into conditions.
 func (txn *etcdTxn) Load(key string) (string, error) {
+	value, _, err := txn.loadValue(key, false)
+	return value, err
+}
+
+// LoadWithRevision returns the value and its mod revision and compares that revision
+// at commit time.
+func (txn *etcdTxn) LoadWithRevision(key string) (string, int64, error) {
+	return txn.loadValue(key, true)
+}
+
+func (txn *etcdTxn) loadValue(key string, compareRevision bool) (string, int64, error) {
 	resp, err := etcdutil.EtcdKVGetWithContext(txn.ctx, txn.kv.client, key)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	var condition clientv3.Cmp
 	var value string
-	switch respLen := len(resp.Kvs); respLen {
+	var revision int64
+	switch len(resp.Kvs) {
 	case 0:
 		// If target key does not contain a value, pin the CreateRevision of the key to 0.
-		// Returned value should be empty string.
-		value = ""
 		condition = clientv3.Compare(clientv3.CreateRevision(key), "=", 0)
 	case 1:
-		// If target key has value, must make sure it stays the same at the time of commit.
 		value = string(resp.Kvs[0].Value)
-		condition = clientv3.Compare(clientv3.Value(key), "=", value)
+		revision = resp.Kvs[0].ModRevision
+		if compareRevision {
+			condition = clientv3.Compare(clientv3.ModRevision(key), "=", revision)
+		} else {
+			condition = clientv3.Compare(clientv3.Value(key), "=", value)
+		}
 	default:
 		// If response contains multiple kvs, error occurred.
-		return "", errs.ErrEtcdKVGetResponse.GenWithStackByArgs(resp.Kvs)
+		return "", 0, errs.ErrEtcdKVGetResponse.GenWithStackByArgs(resp.Kvs)
 	}
 	// Append the check condition to transaction.
 	txn.conditions = append(txn.conditions, condition)
-	return value, nil
+	return value, revision, nil
 }
 
 // LoadRange loads the target range from etcd,
@@ -289,7 +308,7 @@ func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, val
 }
 
 // commit perform the operations on etcd, with pre-condition that values observed by user have not been changed.
-func (txn *etcdTxn) commit() error {
+func (txn *etcdTxn) commit() (int64, error) {
 	failpoint.Inject("slowTxn", func() {
 		time.Sleep(10 * time.Second)
 	})
@@ -299,12 +318,12 @@ func (txn *etcdTxn) commit() error {
 	slowLogTxn.Then(txn.operations...)
 	resp, err := slowLogTxn.Commit()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !resp.Succeeded {
-		return errs.ErrEtcdTxnConflict.FastGenByArgs()
+		return 0, errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
-	return nil
+	return resp.Header.Revision, nil
 }
 
 type rawTxnWrapper struct {

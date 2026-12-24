@@ -126,6 +126,31 @@ type Txn interface {
 	BaseReadWrite
 }
 
+// RevisionTxn is a transaction that can guard a point read by the key's mod revision
+// instead of its value. It avoids copying a large value into the commit request and
+// detects same-value rewrites as conflicts.
+type RevisionTxn interface {
+	Txn
+	// LoadWithRevision returns the value and its mod revision, or revision zero if absent.
+	LoadWithRevision(key string) (string, int64, error)
+}
+
+// LoadWithRevision loads a value and its modification revision when supported by txn.
+// Transactions without revision support return revision zero.
+func LoadWithRevision(txn Txn, key string) (string, int64, error) {
+	if revisionTxn, ok := txn.(RevisionTxn); ok {
+		return revisionTxn.LoadWithRevision(key)
+	}
+	value, err := txn.Load(key)
+	return value, 0, err
+}
+
+// RevisionTxnRunner returns the storage revision at which a transaction
+// succeeded. For keys written by the transaction this is their ModRevision.
+type RevisionTxnRunner interface {
+	RunInTxnWithRevision(ctx context.Context, f func(txn Txn) error) (int64, error)
+}
+
 // Base is an abstract interface for load/save pd cluster data.
 type Base interface {
 	BaseReadWrite

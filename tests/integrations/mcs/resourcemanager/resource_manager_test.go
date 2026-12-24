@@ -2145,6 +2145,63 @@ func (suite *resourceManagerClientTestSuite) TestResourceGroupControllerConfigCh
 	re.Equal(expectRUCfg, c1.GetConfig())
 }
 
+func (suite *resourceManagerClientTestSuite) TestCSEGroupGetAndAcquireTokenBuckets() {
+	re := suite.Require()
+	client := suite.setupKeyspaceClient(re, 100)
+	defer client.Close()
+
+	storage := suite.cluster.GetLeaderServer().GetServer().GetStorage()
+	re.NoError(storage.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+		return storage.SaveKeyspaceMeta(txn, &keyspacepb.KeyspaceMeta{
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 100},
+			Name:     "cse-keyspace",
+		})
+	}))
+	legacy := &rmpb.ResourceGroup{
+		Name: "100",
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 300}},
+		},
+	}
+	_, err := suite.client.AddResourceGroup(suite.ctx, legacy)
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		_, err := suite.client.GetResourceGroup(suite.ctx, legacy.GetName())
+		return err == nil
+	}, testutil.WithTickInterval(50*time.Millisecond))
+
+	group, err := client.GetResourceGroup(suite.ctx, "100")
+	re.NoError(err)
+	re.Equal("100", group.GetName())
+	re.Equal(uint32(100), group.GetKeyspaceId().GetValue())
+	re.Equal(uint64(300), group.GetRUSettings().GetRU().GetSettings().GetFillRate())
+
+	// The same request name must work immediately, without waiting for the watcher.
+	buckets, err := client.AcquireTokenBuckets(suite.ctx, &rmpb.TokenBucketsRequest{
+		ClientUniqueId:        1,
+		TargetRequestPeriodMs: 1000,
+		Requests: []*rmpb.TokenBucketRequest{{
+			KeyspaceId:                  group.GetKeyspaceId(),
+			ResourceGroupName:           group.GetName(),
+			ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 5},
+			Request: &rmpb.TokenBucketRequest_RuItems{RuItems: &rmpb.TokenBucketRequest_RequestRU{
+				RequestRU: []*rmpb.RequestUnitItem{{Type: rmpb.RequestUnitType_RU, Value: 10}},
+			}},
+		}},
+	})
+	re.NoError(err)
+	re.Len(buckets, 1)
+	re.Equal("100", buckets[0].GetResourceGroupName())
+	re.Len(buckets[0].GetGrantedRUTokens(), 1)
+	re.Positive(buckets[0].GetGrantedRUTokens()[0].GetGrantedTokens().GetTokens())
+
+	testutil.Eventually(re, func() bool {
+		group, err := client.GetResourceGroup(suite.ctx, server.DefaultResourceGroupName, pd.WithRUStats)
+		return err == nil && group.GetRUStats().GetRRU() == 5
+	}, testutil.WithTickInterval(50*time.Millisecond))
+}
+
 func (suite *resourceManagerClientTestSuite) TestResourceGroupCURDWithKeyspace() {
 	re := suite.Require()
 	cli := suite.client

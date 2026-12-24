@@ -47,7 +47,7 @@ func GroupSettingsPathPrefixBytes(keyspaceID uint32) []byte {
 	if keyspaceID == constants.NullKeyspaceID {
 		return []byte(groupSettingsPathPrefix)
 	}
-	return fmt.Appendf(nil, keyspaceResourceGroupSettingPathPrefix, keyspaceID)
+	return append(fmt.Appendf(nil, keyspaceResourceGroupSettingPathPrefix, keyspaceID), '/')
 }
 
 // ControllerConfigPathPrefixBytes is used to watch or get controller config.

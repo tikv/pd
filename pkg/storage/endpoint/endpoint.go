@@ -90,6 +90,15 @@ func (se *StorageEndpoint) loadValueWithRevision(ctx context.Context, key string
 	return pairs[0].Value, pairs[0].ModRevision, nil
 }
 
+// RunInTxnWithRevision returns the transaction revision without a follow-up read.
+func (se *StorageEndpoint) RunInTxnWithRevision(ctx context.Context, f func(kv.Txn) error) (int64, error) {
+	runner, ok := se.Base.(kv.RevisionTxnRunner)
+	if !ok {
+		return 0, errors.New("storage backend does not support transaction revisions")
+	}
+	return runner.RunInTxnWithRevision(ctx, f)
+}
+
 // loadJSON loads a specific key from the StorageEndpoint, and parses it as JSON into type T.
 func loadJSON[T any](se *StorageEndpoint, key string) (T, error) {
 	value, err := se.Load(key)
