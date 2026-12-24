@@ -165,9 +165,7 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 			// so it can observe a newer mode before trying the same provider again.
 			maxRetryTimes = 1
 		}
-		if err := c.resetTSOClient(newMode, maxRetryTimes); err != nil {
-			log.Error("[pd] failed to switch tso provider", zap.String("new-mode", newMode.String()), zap.Error(err))
-		}
+		c.resetTSOClient(newMode, maxRetryTimes)
 	}
 	if c.ctx.Err() != nil {
 		return
@@ -188,13 +186,13 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 
 // resetTSOClient requires serviceModeMu. Discovery, setup and teardown run
 // outside the foreground lock; only publication holds the write lock.
-func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) error {
-	if err := c.ctx.Err(); err != nil {
-		return err
+func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) {
+	if c.ctx.Err() != nil {
+		return
 	}
 	newTSOCli, newTSOSvcDiscovery, err := c.prepareTSOClient(mode, maxRetryTimes)
 	if err != nil {
-		return err
+		return
 	}
 	if c.tsoClient != nil && newTSOSvcDiscovery != nil {
 		// Membership can be learned from a secondary while its primary is
@@ -207,19 +205,20 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) e
 		_, _, err := req.Wait()
 		cancel()
 		if err != nil {
+			log.Error("[pd] failed to switch tso provider", zap.String("new-mode", mode.String()), zap.Error(err))
 			newTSOCli.Close()
 			newTSOSvcDiscovery.Close()
-			return err
+			return
 		}
 	}
 	c.Lock()
-	if err := c.ctx.Err(); err != nil {
+	if c.ctx.Err() != nil {
 		c.Unlock()
 		newTSOCli.Close()
 		if newTSOSvcDiscovery != nil {
 			newTSOSvcDiscovery.Close()
 		}
-		return err
+		return
 	}
 	oldTSOClient, oldTSOSvcDiscovery := c.tsoClient, c.tsoSvcDiscovery
 	c.tsoClient, c.tsoSvcDiscovery = newTSOCli, newTSOSvcDiscovery
@@ -234,7 +233,6 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) e
 	if oldTSOSvcDiscovery != nil {
 		oldTSOSvcDiscovery.Close()
 	}
-	return nil
 }
 
 func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) (*tso.Cli, sd.ServiceDiscovery, error) {
@@ -264,6 +262,9 @@ func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int)
 		newTSOCli = tso.NewClient(c.ctx, c.option,
 			newTSOSvcDiscovery, &tso.MSStreamBuilderFactory{})
 		if err := newTSOSvcDiscovery.Init(); err != nil {
+			log.Error("[pd] failed to initialize tso service discovery",
+				zap.Strings("svr-urls", c.svrUrls),
+				zap.Error(err))
 			newTSOCli.Close()
 			newTSOSvcDiscovery.Close()
 			return nil, nil, err

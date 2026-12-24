@@ -298,16 +298,15 @@ func createRegionBucketsSchedulingStream(ctx context.Context, client *grpc.Clien
 	return forwardStream, forwardCtx, cancelForward, err
 }
 
-func forwardRegionHeartbeatToScheduling(rc *cluster.RaftCluster, forwardStream schedulingpb.Scheduling_RegionHeartbeatClient, server *heartbeatServer, errCh chan error) {
+func forwardRegionHeartbeatToScheduling(rc *cluster.RaftCluster, forwardStream schedulingpb.Scheduling_RegionHeartbeatClient, server *heartbeatServer, errCh chan error, onRecvErr func(error)) {
 	defer logutil.LogPanic()
 	defer close(errCh)
 	for {
 		resp, err := forwardStream.Recv()
-		if err == io.EOF {
-			errCh <- errors.WithStack(err)
-			return
-		}
 		if err != nil {
+			if onRecvErr != nil {
+				onRecvErr(err)
+			}
 			errCh <- errors.WithStack(err)
 			return
 		}
@@ -485,6 +484,23 @@ func (s *GrpcServer) closeDelegateClient(forwardedHost string) {
 	}
 	client.(*grpc.ClientConn).Close()
 	log.Debug("close delegate client connection", zap.String("forwarded-host", forwardedHost))
+}
+func (s *GrpcServer) closeDelegateClientConn(forwardedHost string, target *grpc.ClientConn) {
+	if target != nil && s.clientConns.CompareAndDelete(forwardedHost, target) {
+		_ = target.Close()
+		log.Debug("close delegate client connection", zap.String("forwarded-host", forwardedHost))
+	}
+}
+
+func needRebuildSchedulingConn(ctx context.Context, err error) bool {
+	if err == nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	code := status.Code(errors.Cause(err))
+	if code == codes.Unknown {
+		code = status.Code(err)
+	}
+	return code == codes.ResourceExhausted || code == codes.Unavailable
 }
 
 func (s *GrpcServer) isLocalRequest(host string) bool {

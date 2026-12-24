@@ -448,9 +448,7 @@ func (c *client) Close() {
 func (c *client) ResetTSOClient() {
 	c.inner.serviceModeMu.Lock()
 	defer c.inner.serviceModeMu.Unlock()
-	if err := c.inner.resetTSOClient(c.inner.serviceMode, c.inner.option.MaxRetryTimes); err != nil {
-		log.Error("[pd] failed to reset tso client", zap.Error(err))
-	}
+	c.inner.resetTSOClient(c.inner.serviceMode, c.inner.option.MaxRetryTimes)
 }
 
 // GetClusterID returns the ClusterID.
@@ -1465,6 +1463,9 @@ func (c *client) WatchGlobalConfig(ctx context.Context, configPath string, revis
 
 // GetExternalTimestamp implements the RPCClient interface.
 func (c *client) GetExternalTimestamp(ctx context.Context) (uint64, error) {
+	start := time.Now()
+	defer func() { metrics.CmdDurationGetExternalTimestamp.Observe(time.Since(start).Seconds()) }()
+
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
 	protoClient, ctx := c.getClientAndContext(ctx)
@@ -1474,18 +1475,17 @@ func (c *client) GetExternalTimestamp(ctx context.Context) (uint64, error) {
 	resp, err := protoClient.GetExternalTimestamp(ctx, &pdpb.GetExternalTimestampRequest{
 		Header: c.requestHeader(),
 	})
-	if err != nil {
+	if err = c.respForErr(metrics.CmdFailedDurationGetExternalTimestamp, start, err, resp.GetHeader()); err != nil {
 		return 0, err
-	}
-	resErr := resp.GetHeader().GetError()
-	if resErr != nil {
-		return 0, errors.New("[pd]" + resErr.Message)
 	}
 	return resp.GetTimestamp(), nil
 }
 
 // SetExternalTimestamp implements the RPCClient interface.
 func (c *client) SetExternalTimestamp(ctx context.Context, timestamp uint64) error {
+	start := time.Now()
+	defer func() { metrics.CmdDurationSetExternalTimestamp.Observe(time.Since(start).Seconds()) }()
+
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
 	protoClient, ctx := c.getClientAndContext(ctx)
@@ -1496,14 +1496,7 @@ func (c *client) SetExternalTimestamp(ctx context.Context, timestamp uint64) err
 		Header:    c.requestHeader(),
 		Timestamp: timestamp,
 	})
-	if err != nil {
-		return err
-	}
-	resErr := resp.GetHeader().GetError()
-	if resErr != nil {
-		return errors.New("[pd]" + resErr.Message)
-	}
-	return nil
+	return c.respForErr(metrics.CmdFailedDurationSetExternalTimestamp, start, err, resp.GetHeader())
 }
 
 func (c *client) respForErr(observer prometheus.Observer, start time.Time, err error, header *pdpb.ResponseHeader) error {

@@ -193,11 +193,12 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 	}()
 
 	var (
-		err       error
-		streamCtx context.Context
-		cancel    context.CancelFunc
-		streamURL string
-		stream    *tsoStream
+		err           error
+		connectionCtx *cctx.ConnectionCtx[*tsoStream]
+		streamCtx     context.Context
+		cancel        context.CancelFunc
+		streamURL     string
+		stream        *tsoStream
 	)
 	// Loop through each batch of TSO requests and send them for processing.
 	streamLoopTimer := time.NewTimer(option.Timeout)
@@ -253,8 +254,8 @@ tsoBatchLoop:
 		// Choose a stream to send the TSO gRPC request.
 	streamChoosingLoop:
 		for {
-			connectionCtx := conCtxMgr.RandomlyPick()
-			if connectionCtx != nil {
+			if current := conCtxMgr.RandomlyPick(); current != nil {
+				connectionCtx = current
 				streamCtx, cancel, streamURL, stream = connectionCtx.Ctx, connectionCtx.Cancel, connectionCtx.StreamURL, connectionCtx.Stream
 			}
 			// Check stream and retry if necessary.
@@ -308,7 +309,12 @@ tsoBatchLoop:
 			case <-streamCtx.Done():
 				log.Info("[tso] tso stream is canceled", zap.String("stream-url", streamURL))
 				// Set `stream` to nil and remove this stream from the `connectionCtxs` due to being canceled.
-				conCtxMgr.Release(streamURL)
+				conCtxMgr.ReleaseIfCurrent(connectionCtx)
+				// Refresh the failed target before reconnecting unless discovery already
+				// knows a different leader, including for forwarded streams.
+				if ctx.Err() == nil && !stream.hasNewLeader(svcDiscovery.GetServingURL()) {
+					svcDiscovery.ScheduleCheckMemberChanged()
+				}
 				stream = nil
 				continue
 			default:
@@ -316,7 +322,7 @@ tsoBatchLoop:
 
 			// Check if any error has occurred on this stream when receiving asynchronously.
 			if err = stream.GetRecvError(); err != nil {
-				exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, streamURL, err)
+				exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, connectionCtx, err)
 				stream = nil
 				if exit {
 					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(err))
@@ -382,7 +388,7 @@ tsoBatchLoop:
 		}
 
 		// Requests can be canceled while waiting for a token, a stream, or more requests.
-		tsoBatchController.FilterCollectedRequests()
+		tsoBatchController.FilterCollectedRequests(filterCanceledTSORequest)
 		if tsoBatchController.GetCollectedRequestCount() == 0 {
 			td.tokenCh <- struct{}{}
 			continue tsoBatchLoop
@@ -402,7 +408,7 @@ tsoBatchLoop:
 			// finishes. Get another controller for the next batch. On error, no asynchronous work was started.
 			tsoBatchController = nil
 		} else {
-			exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, streamURL, err)
+			exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, connectionCtx, err)
 			stream = nil
 			if exit {
 				return
@@ -417,9 +423,10 @@ func (td *tsoDispatcher) handleProcessRequestError(
 	ctx context.Context,
 	bo *retry.Backoffer,
 	conCtxMgr *cctx.Manager[*tsoStream],
-	streamURL string,
+	connectionCtx *cctx.ConnectionCtx[*tsoStream],
 	err error,
 ) bool {
+	streamURL := connectionCtx.StreamURL
 	log.Error("[tso] getTS error after processing requests",
 		zap.String("stream-url", streamURL),
 		zap.Error(errs.ErrClientGetTSO.FastGenByArgs(err.Error())))
@@ -431,14 +438,19 @@ func (td *tsoDispatcher) handleProcessRequestError(
 	}
 
 	// Release this stream from the manager due to error.
-	conCtxMgr.Release(streamURL)
+	conCtxMgr.ReleaseIfCurrent(connectionCtx)
 	// Update the member list to ensure the latest topology is used before the next batch.
 	svcDiscovery := td.provider.getServiceDiscovery()
 	switch {
 	case errs.IsCalleeMismatch(err):
 		// If the callee ID mismatches, the existing gRPC connection is stale and must be recreated.
 		svcDiscovery.RemoveClientConn(streamURL)
+		svcDiscovery.ScheduleCheckMemberChanged()
 	case errs.IsLeaderChange(err):
+		// A stream can fail after discovery has selected a new target leader.
+		if connectionCtx.Stream.hasNewLeader(svcDiscovery.GetServingURL()) {
+			break
+		}
 		// If the leader changed, we better call `CheckMemberChanged` blockingly to
 		// ensure the next round of TSO requests can be sent to the new leader.
 		if err := bo.Exec(ctx, svcDiscovery.CheckMemberChanged); err != nil {

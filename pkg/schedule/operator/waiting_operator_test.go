@@ -72,39 +72,11 @@ func TestRandomBucketsWithMergeRegion(t *testing.T) {
 	for j := range 100 {
 		// adds operators
 		desc := descs[j%3]
-		op1 := NewTestOperator(uint64(1), &metapb.RegionEpoch{}, OpRegion|OpMerge, []OpStep{
-			MergeRegion{
-				FromRegion: &metapb.Region{
-					Id:          1,
-					StartKey:    []byte{},
-					EndKey:      []byte{},
-					RegionEpoch: &metapb.RegionEpoch{}},
-				ToRegion: &metapb.Region{Id: 2,
-					StartKey:    []byte{},
-					EndKey:      []byte{},
-					RegionEpoch: &metapb.RegionEpoch{}},
-				IsPassive: false,
-			},
-		}...)
-		op1.SetDesc(desc)
-		op2 := NewTestOperator(uint64(2), &metapb.RegionEpoch{}, OpRegion|OpMerge, []OpStep{
-			MergeRegion{
-				FromRegion: &metapb.Region{
-					Id:          1,
-					StartKey:    []byte{},
-					EndKey:      []byte{},
-					RegionEpoch: &metapb.RegionEpoch{}},
-				ToRegion: &metapb.Region{Id: 2,
-					StartKey:    []byte{},
-					EndKey:      []byte{},
-					RegionEpoch: &metapb.RegionEpoch{}},
-				IsPassive: true,
-			},
-		}...)
-		op2.SetDesc(desc)
-		// Set RelatedMergeRegion to make them a pair
-		op1.Sync(op2)
-		rb.PutMergeOperators([]*Operator{op1, op2})
+		ops := createMergeOps(1, 2, OpRegion|OpMerge)
+		for _, op := range ops {
+			op.SetDesc(desc)
+		}
+		rb.PutMergeOperators(ops)
 
 		op3 := NewTestOperator(uint64(3), &metapb.RegionEpoch{}, OpRegion, []OpStep{
 			RemovePeer{FromStore: uint64(3)},
@@ -121,82 +93,41 @@ func TestRandomBucketsWithMergeRegion(t *testing.T) {
 	}
 }
 
+func createMergeOps(sourceID, targetID uint64, kind OpKind) []*Operator {
+	newRegion := func(id uint64) *metapb.Region {
+		return &metapb.Region{Id: id, StartKey: []byte{}, EndKey: []byte{}, RegionEpoch: &metapb.RegionEpoch{}}
+	}
+	makeOp := func(id uint64, passive bool) *Operator {
+		return NewTestOperator(id, &metapb.RegionEpoch{}, kind, MergeRegion{
+			FromRegion: newRegion(sourceID),
+			ToRegion:   newRegion(targetID),
+			IsPassive:  passive,
+		})
+	}
+	active, passive := makeOp(sourceID, false), makeOp(targetID, true)
+	active.Sync(passive)
+	return []*Operator{active, passive}
+}
+
 func TestPutMergeOperators(t *testing.T) {
 	re := require.New(t)
 	rb := newRandBuckets()
 
-	// Helper function to create merge operators
-	createMergeOps := func(sourceID, targetID uint64, kind OpKind) []*Operator {
-		op1 := NewTestOperator(sourceID, &metapb.RegionEpoch{}, kind, []OpStep{
-			MergeRegion{
-				FromRegion: &metapb.Region{
-					Id:          sourceID,
-					StartKey:    []byte{},
-					EndKey:      []byte{},
-					RegionEpoch: &metapb.RegionEpoch{},
-				},
-				ToRegion: &metapb.Region{
-					Id:          targetID,
-					StartKey:    []byte{},
-					EndKey:      []byte{},
-					RegionEpoch: &metapb.RegionEpoch{},
-				},
-				IsPassive: false,
-			},
-		}...)
-		op2 := NewTestOperator(targetID, &metapb.RegionEpoch{}, kind, []OpStep{
-			MergeRegion{
-				FromRegion: &metapb.Region{
-					Id:          sourceID,
-					StartKey:    []byte{},
-					EndKey:      []byte{},
-					RegionEpoch: &metapb.RegionEpoch{},
-				},
-				ToRegion: &metapb.Region{
-					Id:          targetID,
-					StartKey:    []byte{},
-					EndKey:      []byte{},
-					RegionEpoch: &metapb.RegionEpoch{},
-				},
-				IsPassive: true,
-			},
-		}...)
-		// Set RelatedMergeRegion to make them a pair
-		op1.Sync(op2)
-		return []*Operator{op1, op2}
+	for _, pair := range [][]*Operator{createMergeOps(1, 2, OpMerge), createMergeOps(3, 4, OpAffinity)} {
+		rb.PutMergeOperators(pair)
+		for _, op := range pair {
+			re.True(op.HasRelatedMergeRegion())
+		}
 	}
-
-	// Test 1: PutMergeOperators with OpMerge
-	opMergeOps := createMergeOps(1, 2, OpMerge)
-	rb.PutMergeOperators(opMergeOps)
-
-	// Test 2: PutMergeOperators with OpAffinity
-	opAffinityOps := createMergeOps(3, 4, OpAffinity)
-	rb.PutMergeOperators(opAffinityOps)
-
-	// Verify both have RelatedMergeRegion set
-	re.True(opMergeOps[0].HasRelatedMergeRegion())
-	re.True(opMergeOps[1].HasRelatedMergeRegion())
-	re.True(opAffinityOps[0].HasRelatedMergeRegion())
-	re.True(opAffinityOps[1].HasRelatedMergeRegion())
-
-	// Test 3: GetOperator should return both operators for OpMerge
-	ops := rb.GetOperator()
-	re.NotNil(ops)
-	re.Len(ops, 2, "OpMerge should return 2 operators")
-	re.True(ops[0].HasRelatedMergeRegion())
-	re.True(ops[1].HasRelatedMergeRegion())
-
-	// Test 4: GetOperator should return both operators for OpAffinity
-	ops = rb.GetOperator()
-	re.NotNil(ops)
-	re.Len(ops, 2, "OpAffinity merge should return 2 operators")
-	re.True(ops[0].HasRelatedMergeRegion())
-	re.True(ops[1].HasRelatedMergeRegion())
-
-	// Test 5: Queue should be empty now
-	ops = rb.GetOperator()
-	re.Nil(ops)
+	for range 2 {
+		ops := rb.GetOperator()
+		re.NotNil(ops)
+		re.Len(ops, 2)
+		for _, op := range ops {
+			re.True(op.HasRelatedMergeRegion())
+		}
+	}
+	re.Nil(rb.GetOperator())
 
 	// Test 6: PutMergeOperators should reject operators without RelatedMergeRegion
 	invalidOps := []*Operator{
@@ -204,7 +135,7 @@ func TestPutMergeOperators(t *testing.T) {
 		NewTestOperator(6, &metapb.RegionEpoch{}, OpRegion, []OpStep{RemovePeer{FromStore: 2}}...),
 	}
 	rb.PutMergeOperators(invalidOps)
-	ops = rb.GetOperator()
+	ops := rb.GetOperator()
 	re.Nil(ops, "Invalid operators should not be added")
 
 	// Test 7: Mixed scenario - add regular operator and merge operators
