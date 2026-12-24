@@ -248,3 +248,31 @@ func countSingleLimiterHandleResult(limiter *limiter, successCount *int,
 	}
 	wg.Done()
 }
+
+// TestUpdateDimensionConfigEndState covers tikv/pd#11931: the returned status
+// describes the limiter after both dimensions have been updated.
+func TestUpdateDimensionConfigEndState(t *testing.T) {
+	qps := DimensionConfig{QPS: 10, QPSBurst: 10}
+	concurrency := DimensionConfig{ConcurrencyLimit: 1}
+	both := DimensionConfig{QPS: 10, QPSBurst: 10, ConcurrencyLimit: 1}
+	for _, tc := range []struct {
+		name             string
+		from, to         DimensionConfig
+		updated, deleted bool
+	}{
+		{"qps to concurrency keeps the limiter", qps, concurrency, true, false},
+		{"concurrency to qps keeps the limiter", concurrency, qps, true, false},
+		{"both to none deletes", both, DimensionConfig{}, true, true},
+		{"both to one keeps the limiter", both, concurrency, true, false},
+		{"unchanged", both, both, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			l := newLimiter()
+			l.updateDimensionConfig(&tc.from)
+			status := l.updateDimensionConfig(&tc.to)
+			re.Equal(tc.updated, status&LimiterUpdated != 0)
+			re.Equal(tc.deleted, status&LimiterDeleted != 0)
+		})
+	}
+}

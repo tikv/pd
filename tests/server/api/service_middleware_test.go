@@ -421,6 +421,24 @@ func (suite *rateLimitConfigTestSuite) checkUpdateGRPCRateLimitConfig(cluster *t
 		testutil.StatusOK(re),
 	)
 	re.NoError(err)
+
+	// Replacing a QPS limit with a concurrency limit in one update must keep
+	// the concurrency limit in the persisted config (tikv/pd#11931).
+	post := func(input map[string]any, expect string) {
+		jsonBody, err := json.Marshal(input)
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
+			testutil.StatusOK(re), testutil.StringContain(re, expect)))
+	}
+	post(map[string]any{"label": "GetRegion", "qps": 10}, "gRPC limiter is updated.")
+	post(map[string]any{"label": "GetRegion", "qps": 0, "concurrency": 1}, "gRPC limiter is updated.")
+	persisted := config.NewServiceMiddlewareConfig()
+	found, err := leader.GetServer().GetStorage().LoadServiceMiddlewareConfig(persisted)
+	re.NoError(err)
+	re.True(found)
+	re.Equal(uint64(1), persisted.GRPCRateLimitConfig.LimiterConfig["GetRegion"].ConcurrencyLimit)
+	// Delete the entry so no state leaks into later checks.
+	post(map[string]any{"label": "GetRegion", "concurrency": 0}, "gRPC limiter is deleted.")
 }
 
 func (suite *rateLimitConfigTestSuite) checkConfigRateLimitSwitch(cluster *tests.TestCluster) {
