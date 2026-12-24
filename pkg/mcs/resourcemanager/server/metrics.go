@@ -576,7 +576,7 @@ func newGaugeMetrics(keyspaceName, groupName string) *gaugeMetrics {
 	}
 }
 
-func (m *gaugeMetrics) setGroup(group *ResourceGroup, keyspaceName string) {
+func (m *gaugeMetrics) setGroup(group *ResourceGroup, _ string) {
 	// skip basic metrics for the default group.
 	if group.Name != DefaultResourceGroupName {
 		ru := math.Max(group.getRUToken(), 0)
@@ -589,14 +589,16 @@ func (m *gaugeMetrics) setGroup(group *ResourceGroup, keyspaceName string) {
 	// Set the override fill rate and burst limit and delete the metrics if the override is not set.
 	overrideFillRate := group.getOverrideFillRate()
 	if overrideFillRate == -1 {
-		overrideSettings.DeleteLabelValues(group.Name, keyspaceName, fillRateLabel)
+		overrideSettings.DeleteLabelValues(group.Name, m.keyspaceName, fillRateLabel)
 	} else {
+		m.overrideFillRateGauge = overrideSettings.WithLabelValues(group.Name, m.keyspaceName, fillRateLabel)
 		m.overrideFillRateGauge.Set(overrideFillRate)
 	}
 	overrideBurstLimit := group.getOverrideBurstLimit()
 	if overrideBurstLimit == -1 {
-		overrideSettings.DeleteLabelValues(group.Name, keyspaceName, burstLimitLabel)
+		overrideSettings.DeleteLabelValues(group.Name, m.keyspaceName, burstLimitLabel)
 	} else {
+		m.overrideBurstLimitGauge = overrideSettings.WithLabelValues(group.Name, m.keyspaceName, burstLimitLabel)
 		m.overrideBurstLimitGauge.Set(float64(overrideBurstLimit))
 	}
 }

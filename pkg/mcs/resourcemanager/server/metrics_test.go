@@ -20,6 +20,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
@@ -420,4 +421,87 @@ func TestMetricsResetAll(t *testing.T) {
 			re.Zero(testutil.ToFloat64(m.getCounterMetrics(505, keyspaceName, groupName, defaultTypeLabel).RRUMetrics))
 		})
 	}
+}
+
+func TestSetGroupReacquiresOverrideGaugesAfterDelete(t *testing.T) {
+	re := require.New(t)
+	const keyspaceName, groupName = "override-reacquire-ks", "override-reacquire-group"
+	t.Cleanup(func() { deleteLabelValues(keyspaceName, groupName, defaultTypeLabel) })
+
+	group := &ResourceGroup{
+		Name: groupName,
+		RUSettings: NewRequestUnitSettings(groupName, &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 200},
+		}),
+	}
+	m := newGaugeMetrics(keyspaceName, groupName)
+	fillRate := collectorWithLabels(overrideSettings, map[string]string{
+		newResourceGroupNameLabel: groupName, keyspaceNameLabel: keyspaceName, typeLabel: fillRateLabel,
+	})
+	burstLimit := collectorWithLabels(overrideSettings, map[string]string{
+		newResourceGroupNameLabel: groupName, keyspaceNameLabel: keyspaceName, typeLabel: burstLimitLabel,
+	})
+
+	group.overrideFillRateAndBurstLimit(50, 80)
+	m.setGroup(group, keyspaceName)
+	re.Equal(float64(50), testutil.ToFloat64(fillRate))
+	re.Equal(float64(80), testutil.ToFloat64(burstLimit))
+
+	// The delete uses the keyspace name the gauges were created with, even if
+	// the caller resolves a different name later.
+	group.overrideFillRateAndBurstLimit(-1, -1)
+	m.setGroup(group, "renamed-"+keyspaceName)
+	re.Zero(testutil.CollectAndCount(fillRate))
+	re.Zero(testutil.CollectAndCount(burstLimit))
+
+	group.overrideFillRateAndBurstLimit(60, 90)
+	m.setGroup(group, keyspaceName)
+	re.Equal(float64(60), testutil.ToFloat64(fillRate))
+	re.Equal(float64(90), testutil.ToFloat64(burstLimit))
+}
+
+func collectorWithLabels(collector prometheus.Collector, labels map[string]string) prometheus.Collector {
+	return labelFilterCollector{collector: collector, labels: labels}
+}
+
+type labelFilterCollector struct {
+	collector prometheus.Collector
+	labels    map[string]string
+}
+
+func (labelFilterCollector) Describe(chan<- *prometheus.Desc) {}
+
+func (c labelFilterCollector) Collect(ch chan<- prometheus.Metric) {
+	metricCh := make(chan prometheus.Metric)
+	go func() {
+		c.collector.Collect(metricCh)
+		close(metricCh)
+	}()
+	for metric := range metricCh {
+		if metricHasLabels(metric, c.labels) {
+			ch <- metric
+		}
+	}
+}
+
+func metricHasLabels(metric prometheus.Metric, labels map[string]string) bool {
+	dtoMetric := &dto.Metric{}
+	if err := metric.Write(dtoMetric); err != nil {
+		return false
+	}
+	for name, value := range labels {
+		if !metricHasLabel(dtoMetric, name, value) {
+			return false
+		}
+	}
+	return true
+}
+
+func metricHasLabel(metric *dto.Metric, name, value string) bool {
+	for _, label := range metric.GetLabel() {
+		if label.GetName() == name && label.GetValue() == value {
+			return true
+		}
+	}
+	return false
 }
