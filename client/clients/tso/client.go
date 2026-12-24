@@ -131,6 +131,15 @@ func NewClient(
 
 func (c *Cli) getOption() *opt.Option { return c.option }
 
+func (c *Cli) supportsTSOFollowerProxy() bool {
+	_, isPD := c.tsoStreamBuilderFactory.(*PDStreamBuilderFactory)
+	return isPD
+}
+
+func (c *Cli) isTSOFollowerProxyEnabled() bool {
+	return c.supportsTSOFollowerProxy() && c.option.GetEnableTSOFollowerProxy()
+}
+
 func (c *Cli) getServiceDiscovery() sd.ServiceDiscovery { return c.svcDiscovery }
 
 func (c *Cli) getConnectionCtxMgr() *cctx.Manager[*tsoStream] { return c.conCtxMgr }
@@ -331,7 +340,7 @@ func (c *Cli) connectionCtxsUpdater() {
 		}
 	}
 	// If the TSO Follower Proxy is enabled, set the update interval to the member update interval.
-	if c.option.GetEnableTSOFollowerProxy() {
+	if c.isTSOFollowerProxyEnabled() {
 		setNewUpdateTicker(sd.MemberUpdateInterval)
 	}
 	// Set to nil before returning to ensure that the existing ticker can be GC.
@@ -339,14 +348,20 @@ func (c *Cli) connectionCtxsUpdater() {
 
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
+	// Replacement clients share the option channel. Leave its notifications
+	// for the PD provider that supports follower proxy.
+	var followerProxyUpdates <-chan struct{}
+	if c.supportsTSOFollowerProxy() {
+		followerProxyUpdates = c.option.EnableTSOFollowerProxyCh
+	}
 	for {
 		c.updateConnectionCtxs(ctx)
 		select {
 		case <-ctx.Done():
 			log.Info("[tso] exit tso connection contexts updater")
 			return
-		case <-c.option.EnableTSOFollowerProxyCh:
-			enableTSOFollowerProxy := c.option.GetEnableTSOFollowerProxy()
+		case <-followerProxyUpdates:
+			enableTSOFollowerProxy := c.isTSOFollowerProxyEnabled()
 			log.Info("[tso] tso follower proxy status changed",
 				zap.Bool("enable", enableTSOFollowerProxy))
 			if enableTSOFollowerProxy && updateTicker.C == nil {
@@ -374,7 +389,7 @@ func (c *Cli) connectionCtxsUpdater() {
 func (c *Cli) updateConnectionCtxs(ctx context.Context) bool {
 	// Normal connection creating, it will be affected by the `enableForwarding`.
 	createTSOConnection := c.tryConnectToTSO
-	if c.option.GetEnableTSOFollowerProxy() {
+	if c.isTSOFollowerProxyEnabled() {
 		createTSOConnection = c.tryConnectToTSOWithProxy
 	}
 	if err := createTSOConnection(ctx); err != nil {

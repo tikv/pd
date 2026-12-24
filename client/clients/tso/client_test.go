@@ -577,12 +577,44 @@ func TestTSODispatcherDeadlineAfterLeaderChange(t *testing.T) {
 	})
 }
 
+func TestTSOFollowerProxyProviderPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		factory tsoStreamBuilderFactory
+		pd      bool
+	}{
+		{"PD", &PDStreamBuilderFactory{}, true},
+		{"standalone", &MSStreamBuilderFactory{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			option := opt.NewOption()
+			option.SetTSOClientRPCConcurrency(2)
+			cli := NewClient(t.Context(), option, sd.NewMockServiceDiscovery(nil, nil), tc.factory)
+			t.Cleanup(cli.Close)
+			dispatcher := newTSODispatcher(t.Context(), cli)
+			t.Cleanup(dispatcher.close)
+			now := time.Now()
+			for _, enabled := range []bool{true, false} {
+				option.SetEnableTSOFollowerProxy(enabled)
+				now = now.Add(dispatcherCheckRPCConcurrencyInterval)
+				require.NoError(t, dispatcher.checkTSORPCConcurrency(t.Context(), 0, now))
+				concurrency := 2
+				if tc.pd && enabled {
+					concurrency = 1
+				}
+				require.Equal(t, concurrency, dispatcher.rpcConcurrency)
+				require.Equal(t, enabled, option.GetEnableTSOFollowerProxy(), "provider policy must preserve the shared option")
+			}
+		})
+	}
+}
+
 func TestUpdateConnectionCtxsEmptyProxy(t *testing.T) {
 	re := require.New(t)
 	option := opt.NewOption()
 	option.SetEnableTSOFollowerProxy(true)
 	discovery := sd.NewMockServiceDiscovery(nil, nil)
-	cli := NewClient(t.Context(), option, discovery, nil)
+	cli := NewClient(t.Context(), option, discovery, &PDStreamBuilderFactory{})
 	cli.dispatcher.Store(&tsoDispatcher{})
 	defer cli.cancel()
 	re.NoError(cli.updateTSOLeaderURL("old"))

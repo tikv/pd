@@ -33,7 +33,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
-	"github.com/pingcap/kvproto/pkg/tsopb"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/client/constants"
@@ -68,6 +67,10 @@ func newMockTSOServiceProvider(option *opt.Option, createStream func(ctx context
 
 func (m *mockTSOServiceProvider) getOption() *opt.Option {
 	return m.option
+}
+
+func (m *mockTSOServiceProvider) isTSOFollowerProxyEnabled() bool {
+	return m.option.GetEnableTSOFollowerProxy()
 }
 
 func (m *mockTSOServiceProvider) getServiceDiscovery() sd.ServiceDiscovery {
@@ -857,7 +860,7 @@ func (s *proxyTestStream) RecvMsg(msg any) error {
 		if !s.primary {
 			return errors.New(errs.NotLeaderErr)
 		}
-		*msg.(*tsopb.TsoResponse) = tsopb.TsoResponse{
+		*msg.(*pdpb.TsoResponse) = pdpb.TsoResponse{
 			Timestamp: &pdpb.Timestamp{Physical: 1, Logical: 1},
 			Count:     1,
 		}
@@ -906,7 +909,7 @@ func TestProxyStreamMembershipRefresh(t *testing.T) {
 	option := opt.NewOption()
 	option.Timeout = time.Second
 	option.SetEnableTSOFollowerProxy(true)
-	cli := NewClient(ctx, option, discovery, &MSStreamBuilderFactory{})
+	cli := NewClient(ctx, option, discovery, &PDStreamBuilderFactory{})
 	defer cli.cancel()
 	cli.leaderURL.Store(discovery.GetServingURL())
 	// Only B can be connected from the old member list. C is discovered by the error handler.

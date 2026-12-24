@@ -32,6 +32,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/failpoint"
@@ -86,6 +88,7 @@ type serviceModeTestTSO struct {
 	failFindAfter atomic.Int32
 	finds         atomic.Int32
 	primaryURL    atomic.Pointer[string]
+	secondaryURLs atomic.Pointer[[]string]
 	tsoRequests   atomic.Int32
 	logical       atomic.Int64
 	findStarted   chan struct{}
@@ -112,9 +115,15 @@ func (s *serviceModeTestTSO) FindGroupByKeyspaceID(ctx context.Context, _ *tsopb
 	if url := s.primaryURL.Load(); url != nil {
 		primaryURL = *url
 	}
+	members := []*tsopb.KeyspaceGroupMember{{Address: primaryURL, IsPrimary: true}}
+	if urls := s.secondaryURLs.Load(); urls != nil {
+		for _, url := range *urls {
+			members = append(members, &tsopb.KeyspaceGroupMember{Address: url})
+		}
+	}
 	return &tsopb.FindGroupByKeyspaceIDResponse{
 		Header: &tsopb.ResponseHeader{ClusterId: 1}, ModRevision: 1,
-		KeyspaceGroup: &tsopb.KeyspaceGroup{Members: []*tsopb.KeyspaceGroupMember{{Address: primaryURL, IsPrimary: true}}},
+		KeyspaceGroup: &tsopb.KeyspaceGroup{Members: members},
 	}, nil
 }
 
@@ -151,6 +160,7 @@ func newServiceModeTestClient(t *testing.T, unimplemented bool, options ...opt.C
 	pdpb.RegisterPDServer(server, pdServer)
 	meta_storagepb.RegisterMetaStorageServer(server, pdServer)
 	tsopb.RegisterTSOServer(server, tsoServer)
+	healthpb.RegisterHealthServer(server, health.NewServer())
 	go func() { _ = server.Serve(listener) }()
 	options = append([]opt.ClientOption{opt.WithMaxErrorRetry(1)}, options...)
 	cli, err := NewClientWithContext(t.Context(), "test", []string{url}, SecurityOption{}, options...)
@@ -343,6 +353,77 @@ func TestServiceModeRecoveryDoesNotWaitForMembershipRefresh(t *testing.T) {
 	require.Same(t, rmDiscovery, c.inner.getResourceManagerDiscovery())
 	_, _, err := c.GetTS(t.Context())
 	require.NoError(t, err)
+}
+
+func TestServiceModeSwitchIgnoresPDOnlyFollowerProxy(t *testing.T) {
+	for _, duringSwitch := range []bool{false, true} {
+		name := "enabled before switch"
+		if duringSwitch {
+			name = "enabled during switch"
+		}
+		t.Run(name, func(t *testing.T) {
+			c, primary := newServiceModeTestClient(t, false, opt.WithCustomTimeoutOption(200*time.Millisecond))
+			oldClient := c.inner.getTSOClient()
+			var secondaryRequests atomic.Int32
+			var secondaryURLs []string
+			for range 2 {
+				listener, err := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+				secondary := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+					secondaryRequests.Add(1)
+					<-stream.Context().Done()
+					return stream.Context().Err()
+				}))
+				t.Cleanup(secondary.Stop)
+				go func() { _ = secondary.Serve(listener) }()
+				secondaryURLs = append(secondaryURLs, "http://"+listener.Addr().String())
+			}
+			primary.secondaryURLs.Store(&secondaryURLs)
+			primary.findStarted = make(chan struct{}, 1)
+			releaseFind := make(chan struct{})
+			primary.releaseFind = releaseFind
+			release := sync.OnceFunc(func() { close(releaseFind) })
+			t.Cleanup(release)
+			if !duringSwitch {
+				require.NoError(t, c.UpdateOption(opt.EnableTSOFollowerProxy, true))
+			}
+			switched := make(chan struct{})
+			go func() {
+				c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+				close(switched)
+			}()
+			select {
+			case <-primary.findStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("standalone discovery did not start")
+			}
+			if duringSwitch {
+				require.NoError(t, c.UpdateOption(opt.EnableTSOFollowerProxy, true))
+			}
+			release()
+			select {
+			case <-switched:
+			case <-time.After(5 * time.Second):
+				t.Fatal("service-mode switch did not finish")
+			}
+			// A second notification must not restart a failing proxy-based probe.
+			c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+			require.Equal(t, tsoProviderTSOServer, c.inner.getTSOProvider(),
+				"healthy primary must be installed despite unresponsive secondaries")
+			require.True(t, oldClient.IsClosed())
+			require.Positive(t, primary.tsoRequests.Load(), "readiness must reach the healthy primary")
+			require.Zero(t, secondaryRequests.Load(), "standalone TSO must not health-check secondary members")
+			require.True(t, c.inner.option.GetEnableTSOFollowerProxy(), "the shared PD option must be preserved")
+			_, _, err := c.GetTS(t.Context())
+			require.NoError(t, err)
+
+			c.inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
+			require.Equal(t, tsoProviderPD, c.inner.getTSOProvider())
+			require.True(t, c.inner.option.GetEnableTSOFollowerProxy())
+			_, _, err = c.GetTS(t.Context())
+			require.NoError(t, err, "PD follower proxy must remain usable after switching back")
+		})
+	}
 }
 
 type serviceModeRecoveryTestPD struct {
