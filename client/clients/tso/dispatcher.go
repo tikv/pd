@@ -55,6 +55,7 @@ type tsoInfo struct {
 
 type tsoServiceProvider interface {
 	getOption() *opt.Option
+	isTSOFollowerProxyEnabled() bool
 	getServiceDiscovery() sd.ServiceDiscovery
 	getConnectionCtxMgr() *cctx.Manager[*tsoStream]
 	updateConnectionCtxs(ctx context.Context) bool
@@ -670,7 +671,7 @@ func (td *tsoDispatcher) checkTSORPCConcurrency(ctx context.Context, maxBatchWai
 	td.lastCheckConcurrencyTime = now
 
 	newConcurrency := td.provider.getOption().GetTSOClientRPCConcurrency()
-	if maxBatchWaitInterval > 0 || td.provider.getOption().GetEnableTSOFollowerProxy() {
+	if maxBatchWaitInterval > 0 || td.provider.isTSOFollowerProxyEnabled() {
 		newConcurrency = 1
 	}
 
