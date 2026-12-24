@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
+	"github.com/tikv/pd/pkg/core"
 	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/keyspace"
@@ -709,6 +710,25 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 			reflect.DeepEqual(region.GetInterval(), interval) && region.GetReadQueryNum() == 18 && region.GetWriteQueryNum() == 77 &&
 			reflect.DeepEqual(region.GetDownPeers(), downPeers) && reflect.DeepEqual(region.GetPendingPeers(), pendingPeers)
 	})
+
+	// Keep the other heartbeat fields unchanged so IA-only updates must refresh
+	// both the PD and scheduling-service caches, including sub-MiB transitions.
+	for _, iaBytes := range []uint64{1, 0, units.MiB - 1, units.MiB + 1, 0} {
+		regionReq.ApproximateIaKvSize = iaBytes
+		re.NoError(stream.Send(regionReq))
+		testutil.Eventually(re, func() bool {
+			for _, region := range []*core.RegionInfo{
+				suite.pdLeader.GetRaftCluster().GetRegion(10),
+				tc.GetPrimaryServer().GetCluster().GetRegion(10),
+			} {
+				if region == nil || region.HasIAData() != (iaBytes > 0) ||
+					region.GetApproximateIAKvSize() != int64(iaBytes/units.MiB) {
+					return false
+				}
+			}
+			return true
+		})
+	}
 }
 
 func (suite *serverTestSuite) TestForwardReportBuckets() {
