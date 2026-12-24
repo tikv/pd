@@ -1553,4 +1553,62 @@ func TestRouterRequestAndStreamLifecycle(t *testing.T) {
 		re.Nil(cancel)
 		re.Nil(stream)
 	})
+
+	t.Run("healthy stream survives past dial and batch timeouts and is reused", func(t *testing.T) {
+		re := require.New(t)
+		o := opt.NewOption()
+		o.Timeout = 30 * time.Millisecond
+		cli := newRouterClient(t.Context(), newMockLeaderDiscovery(queryRegionTestLeaderURL), nil, o)
+
+		healthyStream := &queryRegionTestStream{
+			response: &pdpb.QueryRegionResponse{
+				Header:   &pdpb.ResponseHeader{},
+				KeyIdMap: []uint64{11},
+				RegionsById: map[uint64]*pdpb.RegionResponse{
+					11: newMockRegionResponse(11),
+				},
+			},
+		}
+		streamCtx, streamCancel, stream, err := openQueryRegionStream(cli.ctx, 20*time.Millisecond, func(context.Context, ...grpc.CallOption) (*queryRegionTestStream, error) {
+			return healthyStream, nil
+		})
+		re.NoError(err)
+		re.NotNil(streamCtx)
+		re.NotNil(streamCancel)
+		re.Same(healthyStream, stream)
+
+		// Wait past the dial timeout; disarming dialTimer must keep the stream alive.
+		time.Sleep(50 * time.Millisecond)
+		re.NoError(streamCtx.Err())
+
+		re.True(cli.conCtxMgr.Store(streamCtx, streamCancel, queryRegionTestLeaderURL, stream))
+		cli.wg.Add(1)
+		go cli.dispatcher()
+		t.Cleanup(func() {
+			cli.cancel()
+			cli.wg.Wait()
+			cli.conCtxMgr.ReleaseAll()
+		})
+
+		reqCtx1, reqCancel1 := context.WithTimeout(t.Context(), 2*time.Second)
+		defer reqCancel1()
+		region1, err := cli.GetRegion(reqCtx1, []byte("k-live-1"))
+		re.NoError(err)
+		re.Equal(uint64(11), region1.Meta.GetId())
+
+		// Wait past the batch I/O timeout; disarming processTimer must keep the stream reusable.
+		time.Sleep(70 * time.Millisecond)
+		re.NoError(streamCtx.Err())
+		re.True(cli.conCtxMgr.Exist(queryRegionTestLeaderURL))
+
+		reqCtx2, reqCancel2 := context.WithTimeout(t.Context(), 2*time.Second)
+		defer reqCancel2()
+		region2, err := cli.GetRegion(reqCtx2, []byte("k-live-2"))
+		re.NoError(err)
+		re.Equal(uint64(11), region2.Meta.GetId())
+
+		cli.cancel()
+		cli.wg.Wait()
+		re.Len(healthyStream.requests, 2)
+	})
 }
