@@ -669,7 +669,7 @@ func TestPushCancellationWithFullQueue(t *testing.T) {
 			ctx, cancelDispatcher := context.WithCancel(context.Background())
 			td := &tsoDispatcher{ctx: ctx, cancel: cancelDispatcher, tsoRequestCh: make(chan *Request, 1)}
 			// No consumer can free this slot before cleanup.
-			td.tsoRequestCh <- &Request{done: make(chan error, 1)}
+			td.tsoRequestCh <- &Request{clientCtx: clientCtx, done: make(chan error, 1)}
 			req := &Request{requestCtx: requestCtx, clientCtx: clientCtx, done: make(chan error, 1)}
 			pushed := make(chan struct{})
 			go func() {

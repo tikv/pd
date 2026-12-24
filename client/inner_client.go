@@ -17,7 +17,6 @@ package pd
 import (
 	"context"
 	"crypto/tls"
-	goerrors "errors"
 	"sync"
 	"time"
 
@@ -519,9 +518,9 @@ func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func(
 	if err == nil {
 		return physical, logical, false, nil
 	}
-	// The attempt can be canceled by replacing this TSO client, before or after
-	// enqueueing. A cancellation from a still-active client is a terminal error.
-	replaced := cli.IsClosed() && (goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled)
+	// Retirement carries its own retryable cause. A cancellation completed
+	// before retirement must remain terminal.
+	replaced := cli.IsClosed() && errs.ErrClientTSOStreamClosed.Equal(err)
 	if closeErr := c.ctx.Err(); closeErr != nil {
 		return 0, 0, false, errors.WithStack(closeErr)
 	}

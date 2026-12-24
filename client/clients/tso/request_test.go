@@ -65,12 +65,15 @@ func (contextWithoutDone) Done() <-chan struct{} { return nil }
 func TestTSOProviderCancellationCause(t *testing.T) {
 	for _, shutdown := range []string{"close", "retire", "parent cancellation", "parent cause", "caller cancellation", "caller deadline"} {
 		for _, completion := range []struct {
-			name string
-			err  error
+			name           string
+			err            error
+			beforeShutdown bool
 		}{
 			{name: "provider context"},
 			{name: "canceled completion", err: context.Canceled},
 			{name: "grpc canceled completion", err: status.Error(codes.Canceled, "request canceled")},
+			{name: "canceled before shutdown", err: context.Canceled, beforeShutdown: true},
+			{name: "grpc canceled before shutdown", err: status.Error(codes.Canceled, "request canceled"), beforeShutdown: true},
 		} {
 			t.Run(shutdown+"/"+completion.name, func(t *testing.T) {
 				ctx, cancel := context.WithCancelCause(t.Context())
@@ -90,6 +93,9 @@ func TestTSOProviderCancellationCause(t *testing.T) {
 				}
 				// Isolate provider and done completions even when the caller is canceled.
 				req := cli.GetTSORequest(contextWithoutDone{requestCtx})
+				if completion.beforeShutdown {
+					req.TryDone(completion.err)
+				}
 				switch shutdown {
 				case "close":
 					cli.Close()
@@ -100,7 +106,7 @@ func TestTSOProviderCancellationCause(t *testing.T) {
 				case "parent cause":
 					cancel(errors.New("caller shutdown"))
 				}
-				if completion.err != nil {
+				if completion.err != nil && !completion.beforeShutdown {
 					req.TryDone(completion.err)
 					req.clientCtx = contextWithoutDone{req.clientCtx}
 				}
@@ -108,7 +114,7 @@ func TestTSOProviderCancellationCause(t *testing.T) {
 				switch {
 				case requestCtx.Err() != nil:
 					require.ErrorIs(t, err, requestCtx.Err())
-				case shutdown == "retire":
+				case shutdown == "retire" && !completion.beforeShutdown:
 					require.True(t, errs.ErrClientTSOStreamClosed.Equal(err))
 				case completion.err != nil:
 					require.ErrorIs(t, err, completion.err)
