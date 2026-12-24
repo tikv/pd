@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -99,6 +100,11 @@ type Cluster struct {
 	pdLeader          atomic.Pointer[pdLeaderClient]
 	running           atomic.Bool
 
+	// Keep the changed IDs when multiple store events share a notification.
+	schedulerStoreChanged   chan struct{}
+	schedulerStoreChangesMu sync.Mutex
+	schedulerStoreChanges   map[uint64]struct{}
+
 	backendAddress string
 	httpClient     *http.Client
 
@@ -172,6 +178,8 @@ func NewCluster(
 		checkMembershipCh: checkMembershipCh,
 		httpClient:        httpClient,
 		backendAddress:    backendAddress,
+
+		schedulerStoreChanged: make(chan struct{}, 1),
 
 		heartbeatRunner: ratelimit.NewConcurrentRunner(heartbeatTaskRunner, ratelimit.NewConcurrencyLimiter(uint64(runtime.NumCPU()*2)), time.Minute),
 		miscRunner:      ratelimit.NewConcurrentRunner(miscTaskRunner, ratelimit.NewConcurrencyLimiter(uint64(runtime.NumCPU()*2)), time.Minute),
@@ -354,6 +362,7 @@ func (c *Cluster) SetRuntimeResources(
 	c.ruleWatcher = ruleWatcher
 	c.affinityWatcher = affinityWatcher
 	c.keyspaceWatcher = keyspaceWatcher
+	metaWatcher.SetOnStoreAvailabilityChanged(c.notifySchedulerStoreChanged)
 	metaWatcher.SetOnStoreTombstoned(func(storeID uint64) {
 		c.hotStat.RemoveRollingStoreStats(storeID)
 		c.ruleManager.RemoveStoreCache(storeID)
@@ -494,6 +503,29 @@ func trySend(notifier chan struct{}) {
 	}
 }
 
+type pendingScheduler struct {
+	config        sc.SchedulerConfig
+	missingStores []uint64
+}
+
+func (c *Cluster) notifySchedulerStoreChanged(id uint64) {
+	c.schedulerStoreChangesMu.Lock()
+	if c.schedulerStoreChanges == nil {
+		c.schedulerStoreChanges = make(map[uint64]struct{})
+	}
+	c.schedulerStoreChanges[id] = struct{}{}
+	c.schedulerStoreChangesMu.Unlock()
+	trySend(c.schedulerStoreChanged)
+}
+
+func (c *Cluster) takeSchedulerStoreChanges() map[uint64]struct{} {
+	c.schedulerStoreChangesMu.Lock()
+	defer c.schedulerStoreChangesMu.Unlock()
+	changes := c.schedulerStoreChanges
+	c.schedulerStoreChanges = nil
+	return changes
+}
+
 // updateScheduler listens on the schedulers updating notifier and manage the scheduler creation and deletion.
 func (c *Cluster) updateScheduler() {
 	defer logutil.LogPanic()
@@ -509,11 +541,12 @@ func (c *Cluster) updateScheduler() {
 	trySend(configChanged)
 	c.persistConfig.SetSchedulersUpdatingNotifier(configChanged)
 	defer c.persistConfig.ClearSchedulersUpdatingNotifier(configChanged)
-	pending := make(map[string]sc.SchedulerConfig)
+	pending := make(map[string]pendingScheduler)
 	var retry <-chan time.Time
 	schedulersController := c.coordinator.GetSchedulersController()
 	for {
-		checkRemovals, retryPending := false, false
+		checkRemovals, retryStores, retryLookups := false, false, false
+		var changedStores map[uint64]struct{}
 		select {
 		case <-c.ctx.Done():
 			log.Info("cluster is closing, stop listening the schedulers updating notifier")
@@ -521,14 +554,17 @@ func (c *Cluster) updateScheduler() {
 		case <-configChanged:
 			checkRemovals = true
 		case <-removalCompleted:
+		case <-c.schedulerStoreChanged:
+			retryStores = true
+			changedStores = c.takeSchedulerStoreChanges()
 		case <-retry:
-			retry, retryPending = nil, true
+			retry, retryLookups = nil, true
 		}
 		// Reconcile the latest declarations before retrying entries that may
 		// have been disabled or deleted.
 		select {
 		case <-configChanged:
-			checkRemovals, retryPending = true, false
+			checkRemovals, retryStores, retryLookups = true, false, false
 		default:
 		}
 
@@ -544,10 +580,8 @@ func (c *Cluster) updateScheduler() {
 			}
 		}
 
-		if retryPending {
-			for name, scheduler := range pending {
-				tryAddScheduler(schedulersController, pending, name, scheduler)
-			}
+		if retryStores || retryLookups {
+			retryPendingSchedulers(schedulersController, pending, changedStores, retryLookups)
 		} else {
 			latest := c.persistConfig.GetScheduleConfig().Schedulers
 			if checkRemovals {
@@ -565,24 +599,45 @@ func (c *Cluster) updateScheduler() {
 				removeUndeclaredSchedulers(schedulersController, latest, removalCompleted)
 			}
 		}
-		if len(pending) == 0 {
-			retry = nil
-		} else if retry == nil {
-			retry = time.After(time.Second)
+		if retry == nil {
+			for _, scheduler := range pending {
+				if len(scheduler.missingStores) == 0 {
+					retry = time.After(time.Second)
+					break
+				}
+			}
 		}
 	}
 }
 
-func tryAddScheduler(controller *schedulers.Controller, pending map[string]sc.SchedulerConfig, name string, scheduler sc.SchedulerConfig) {
+func retryPendingSchedulers(controller *schedulers.Controller, pending map[string]pendingScheduler, changedStores map[uint64]struct{}, retryLookups bool) {
+	for name, scheduler := range pending {
+		if len(scheduler.missingStores) == 0 {
+			if !retryLookups {
+				continue
+			}
+		} else if !slices.ContainsFunc(scheduler.missingStores, func(id uint64) bool {
+			_, changed := changedStores[id]
+			return changed
+		}) {
+			continue
+		}
+		tryAddScheduler(controller, pending, name, scheduler.config)
+	}
+}
+
+func tryAddScheduler(controller *schedulers.Controller, pending map[string]pendingScheduler, name string, scheduler sc.SchedulerConfig) {
 	tp := types.ConvertOldStrToType[scheduler.Type]
 	_, err := controller.RestoreScheduler(name, tp, true, false, scheduler.Args)
 	_, alreadyPending := pending[name]
-	if stderrors.Is(err, errs.ErrStoreNotFound) ||
-		(tp == types.EvictLeaderScheduler && stderrors.Is(err, errs.ErrEtcdKVGet)) {
+	missing := schedulers.MissingSchedulerStores(err)
+	retryLookup := stderrors.Is(err, errs.ErrEtcdKVGet) &&
+		(tp == types.EvictLeaderScheduler || tp == types.EvictSlowStoreScheduler)
+	if len(missing) > 0 || retryLookup {
 		if !alreadyPending {
 			log.Info("retrying scheduler after config or store lookup failure", zap.String("scheduler-name", name), errs.ZapError(err))
 		}
-		pending[name] = scheduler
+		pending[name] = pendingScheduler{config: scheduler, missingStores: missing}
 		return
 	}
 	delete(pending, name)

@@ -385,6 +385,9 @@ func (c *Controller) prepareAndRegister(scheduler Scheduler, run, restore bool) 
 	if err != nil {
 		failpoint.InjectCall("beforeRollbackSchedulerPreparation")
 		preparation.rollback()
+		if len(preparation.missingStores) > 0 {
+			return &schedulerMissingStoresError{error: err, stores: preparation.missingStores}
+		}
 		return err
 	}
 	if s, ok := scheduler.(interface{ enableForAdd() }); ok {
@@ -412,20 +415,45 @@ func (c *Controller) prepareAndRegister(scheduler Scheduler, run, restore bool) 
 // contrast to CleanConfig which tears down a registered scheduler.
 type schedulerPreparation struct {
 	sche.SchedulerCluster
-	undo   []func()
-	commit func()
+	undo          []func()
+	commit        func()
+	missingStores []uint64
+}
+
+type schedulerMissingStoresError struct {
+	error
+	stores []uint64
+}
+
+func (e *schedulerMissingStoresError) Unwrap() error {
+	return e.error
+}
+
+// MissingSchedulerStores returns the store IDs whose absence blocked preparation.
+func MissingSchedulerStores(err error) []uint64 {
+	if missing, ok := errors.AsType[*schedulerMissingStoresError](err); ok {
+		return missing.stores
+	}
+	return nil
+}
+
+func (p *schedulerPreparation) recordStoreError(id uint64, err error) error {
+	if errors.Is(err, errs.ErrStoreNotFound) {
+		p.missingStores = append(p.missingStores, id)
+	}
+	return err
 }
 
 func (p *schedulerPreparation) rollback() {
-	for i := len(p.undo) - 1; i >= 0; i-- {
-		p.undo[i]()
+	for _, undo := range slices.Backward(p.undo) {
+		undo()
 	}
 }
 
 // PauseLeaderTransfer records a successful pause for rollback.
 func (p *schedulerPreparation) PauseLeaderTransfer(id uint64, direction constant.Direction) error {
 	if err := p.SchedulerCluster.PauseLeaderTransfer(id, direction); err != nil {
-		return err
+		return p.recordStoreError(id, err)
 	}
 	p.undo = append(p.undo, func() { p.ResumeLeaderTransfer(id, direction) })
 	return nil
@@ -434,7 +462,7 @@ func (p *schedulerPreparation) PauseLeaderTransfer(id uint64, direction constant
 // SlowStoreEvicted records a successful slow-store mark for rollback.
 func (p *schedulerPreparation) SlowStoreEvicted(id uint64) error {
 	if err := p.SchedulerCluster.SlowStoreEvicted(id); err != nil {
-		return err
+		return p.recordStoreError(id, err)
 	}
 	p.undo = append(p.undo, func() { p.SlowStoreRecovered(id) })
 	return nil
@@ -443,7 +471,7 @@ func (p *schedulerPreparation) SlowStoreEvicted(id uint64) error {
 // SlowTrendEvicted records a successful slow-trend mark for rollback.
 func (p *schedulerPreparation) SlowTrendEvicted(id uint64) error {
 	if err := p.SchedulerCluster.SlowTrendEvicted(id); err != nil {
-		return err
+		return p.recordStoreError(id, err)
 	}
 	p.undo = append(p.undo, func() { p.SlowTrendRecovered(id) })
 	return nil
@@ -452,7 +480,7 @@ func (p *schedulerPreparation) SlowTrendEvicted(id uint64) error {
 // StoppingStoreEvicted records a successful stopping-store mark for rollback.
 func (p *schedulerPreparation) StoppingStoreEvicted(id uint64) error {
 	if err := p.SchedulerCluster.StoppingStoreEvicted(id); err != nil {
-		return err
+		return p.recordStoreError(id, err)
 	}
 	p.undo = append(p.undo, func() { p.StoppingStoreRecovered(id) })
 	return nil

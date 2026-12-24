@@ -54,7 +54,8 @@ type Watcher struct {
 	// package can't import without a cycle) finishes construction. The watcher
 	// itself starts watching before that point, so it's read through an atomic
 	// pointer to stay safe against a store event racing the setup.
-	onStoreTombstoned atomic.Pointer[func(storeID uint64)]
+	onStoreTombstoned          atomic.Pointer[func(storeID uint64)]
+	onStoreAvailabilityChanged atomic.Pointer[func(storeID uint64)]
 }
 
 // NewWatcher creates a new watcher to watch the meta change from PD.
@@ -106,6 +107,11 @@ func (w *Watcher) initializeStoreWatcher() error {
 				(*fn)(store.GetId())
 			}
 		}
+		if origin == nil || (store.GetNodeState() == metapb.NodeState_Removed && !origin.IsRemoved()) {
+			if fn := w.onStoreAvailabilityChanged.Load(); fn != nil {
+				(*fn)(store.GetId())
+			}
+		}
 
 		return nil
 	}
@@ -134,6 +140,9 @@ func (w *Watcher) initializeStoreWatcher() error {
 			}
 			log.Info("delete store meta", zap.Uint64("store-id", storeID))
 		}
+		if fn := w.onStoreAvailabilityChanged.Load(); fn != nil {
+			(*fn)(storeID)
+		}
 		return nil
 	}
 	w.storeWatcher = etcdutil.NewLoopWatcher(
@@ -150,6 +159,12 @@ func (w *Watcher) initializeStoreWatcher() error {
 	w.storeWatcher.SetReconcileDeletedKeys()
 	w.storeWatcher.StartWatchLoop()
 	return w.storeWatcher.WaitLoad()
+}
+
+// SetOnStoreAvailabilityChanged sets the callback invoked after store addition,
+// tombstoning, or deletion has been applied to the cache.
+func (w *Watcher) SetOnStoreAvailabilityChanged(fn func(storeID uint64)) {
+	w.onStoreAvailabilityChanged.Store(&fn)
 }
 
 // SetOnStoreTombstoned sets the callback invoked (at least once) when a store

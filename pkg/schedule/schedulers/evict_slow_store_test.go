@@ -882,6 +882,7 @@ func TestControllerPreservesSlowSchedulerConfigOnFailure(t *testing.T) {
 					re.ErrorContains(err, "fail to persist")
 				} else {
 					re.ErrorIs(err, errs.ErrStoreNotFound)
+					re.Equal([]uint64{998}, MissingSchedulerStores(err))
 				}
 				saved, err := st.LoadSchedulerConfig(name)
 				re.NoError(err)
