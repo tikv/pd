@@ -15,6 +15,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,6 +38,7 @@ import (
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
+	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
@@ -67,10 +69,13 @@ type Watcher struct {
 	// Some data, like the scheduler configs, should be loaded into the storage
 	// to make sure the coordinator could access them correctly.
 	// It is a memory storage.
-	storage storage.Storage
-	// schedulersController is used to trigger the scheduler's config reloading.
-	// Store as `*schedulers.Controller`.
-	schedulersController atomic.Value
+	storage              storage.Storage
+	schedulersController atomic.Pointer[schedulerConfigSync]
+}
+
+type schedulerConfigSync struct {
+	*schedulers.Controller
+	put func(string, []byte, int64) error
 }
 
 type persistedConfig struct {
@@ -140,16 +145,8 @@ func NewWatcher(
 }
 
 // SetSchedulersController sets the schedulers controller.
-func (cw *Watcher) SetSchedulersController(sc *schedulers.Controller) {
-	cw.schedulersController.Store(sc)
-}
-
-func (cw *Watcher) getSchedulersController() *schedulers.Controller {
-	sc := cw.schedulersController.Load()
-	if sc == nil {
-		return nil
-	}
-	return sc.(*schedulers.Controller)
+func (cw *Watcher) SetSchedulersController(sc *schedulers.Controller, put func(string, []byte, int64) error) {
+	cw.schedulersController.Store(&schedulerConfigSync{sc, put})
 }
 
 func (cw *Watcher) initializeConfigWatcher() error {
@@ -240,34 +237,74 @@ func (cw *Watcher) initializeTTLConfigWatcher() error {
 	return cw.ttlConfigWatcher.WaitLoad()
 }
 
+// MergeSchedulerEvictions takes scheduler parameters from incoming and runtime eviction fields from live.
+func MergeSchedulerEvictions(name string, incoming, live []byte) ([]byte, error) {
+	var fields []string
+	switch types.CheckerSchedulerType(name) {
+	case types.EvictSlowStoreScheduler:
+		fields = []string{"evict-stores", "evict-group-stores", "paused-network-slow-stores", "evicted-network-slow-stores"}
+	case types.EvictSlowTrendScheduler:
+		fields = []string{"evict-by-trend-stores"}
+	case types.EvictStoppingStoreScheduler:
+		fields = []string{"evicted-stores"}
+	default:
+		return incoming, nil
+	}
+	params, evictions := make(map[string]json.RawMessage), make(map[string]json.RawMessage)
+	if err := json.Unmarshal(incoming, &params); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(live, &evictions); err != nil {
+		return nil, err
+	}
+	if params == nil {
+		params = make(map[string]json.RawMessage)
+	}
+	changed := false
+	for _, field := range fields {
+		if !bytes.Equal(bytes.TrimSpace(params[field]), evictions[field]) {
+			params[field] = evictions[field]
+			changed = true
+		}
+	}
+	if !changed {
+		return incoming, nil
+	}
+	return json.Marshal(params)
+}
+
 func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 	putFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
 		name := strings.TrimPrefix(key, cw.schedulerConfigPathPrefix)
 		log.Info("update scheduler config", zap.String("name", name),
 			zap.String("value", string(kv.Value)))
-		err := cw.storage.SaveSchedulerConfig(name, kv.Value)
-		if err != nil {
-			log.Warn("failed to save scheduler config",
-				zap.String("event-kv-key", key),
-				zap.String("trimmed-key", name),
-				zap.Error(err))
-			return err
+		sc := cw.schedulersController.Load()
+		if sc == nil {
+			return cw.storage.SaveSchedulerConfig(name, kv.Value)
 		}
-		// Ensure the scheduler config could be updated as soon as possible.
-		if sc := cw.getSchedulersController(); sc != nil {
-			err1 := sc.ReloadSchedulerConfig(name)
-			if errors.Is(err1, errs.ErrSchedulerNotFound) {
-				// Mostly it is caused by the coordinator doesn't start running.
-				// But to prevent the scheduler is truly not found, we still add a debug log here.
-				log.Debug("failed to reload scheduler config, scheduler not found",
-					zap.String("scheduler-name", name),
-					zap.Error(err1))
-				return nil
+		err := sc.ApplySchedulerConfig(name, func(live []byte) error {
+			if live == nil {
+				return cw.storage.SaveSchedulerConfig(name, kv.Value)
 			}
-			return err1
+			merged, err := MergeSchedulerEvictions(name, kv.Value, live)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(merged, kv.Value) {
+				if err := sc.put(name, merged, kv.ModRevision); err != nil {
+					if errors.Is(err, errs.ErrEtcdTxnConflict) {
+						return err
+					}
+					log.Warn("failed to reconcile scheduler config in etcd", zap.String("name", name), errs.ZapError(err))
+				}
+			}
+			return cw.storage.SaveSchedulerConfig(name, merged)
+		})
+		if errors.Is(err, errs.ErrEtcdTxnConflict) {
+			return nil // A newer watch event superseded this revision.
 		}
-		return nil
+		return err
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)

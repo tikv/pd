@@ -497,7 +497,9 @@ func (handler *evictSlowStoreHandler) updateConfig(w http.ResponseWriter, r *htt
 		stored.normalizeEvictedStores()
 	}
 
-	if err := handler.config.persistLocked(func() {
+	localStores, localGroup := handler.config.EvictedStores, handler.config.EvictedGroupStores
+	localPaused, localNetwork := handler.config.PausedNetworkSlowStores, handler.config.EvictedNetworkSlowStores
+	err := handler.config.persistLocked(func() {
 		if loadErr == nil {
 			handler.config.EvictedStores = stored.EvictedStores
 			handler.config.EvictedGroupStores = stored.EvictedGroupStores
@@ -516,7 +518,10 @@ func (handler *evictSlowStoreHandler) updateConfig(w http.ResponseWriter, r *htt
 		if inputEnableGroupEviction {
 			handler.config.EnableGroupEviction = enableGroupEviction
 		}
-	}); err != nil {
+	})
+	handler.config.EvictedStores, handler.config.EvictedGroupStores = localStores, localGroup
+	handler.config.PausedNetworkSlowStores, handler.config.EvictedNetworkSlowStores = localPaused, localNetwork
+	if err != nil {
 		handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -574,7 +579,10 @@ func (s *evictSlowStoreScheduler) EncodeConfig() ([]byte, error) {
 func (s *evictSlowStoreScheduler) ReloadConfig() error {
 	s.conf.Lock()
 	defer s.conf.Unlock()
+	return s.reloadConfigLocked()
+}
 
+func (s *evictSlowStoreScheduler) reloadConfigLocked() error {
 	newCfg := &evictSlowStoreSchedulerConfig{}
 	if err := s.conf.load(newCfg); err != nil {
 		return err

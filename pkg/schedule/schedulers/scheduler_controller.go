@@ -217,6 +217,18 @@ func (c *Controller) AddSchedulerHandler(scheduler Scheduler, args ...string) er
 		return err
 	}
 	isNewConfig := len(existingCfg) == 0
+	switch scheduler.GetType() {
+	case types.EvictSlowStoreScheduler, types.EvictSlowTrendScheduler, types.EvictStoppingStoreScheduler:
+		// The scheduling service owns eviction state, including its store marks.
+		if isNewConfig {
+			if err := SaveSchedulerConfig(c.storage, scheduler); err != nil {
+				return err
+			}
+		}
+		c.schedulerHandlers[name] = scheduler
+		c.cluster.GetSchedulerConfig().AddSchedulerCfg(scheduler.GetType(), args)
+		return nil
+	}
 
 	// Run every step that can fail before registering the scheduler, so a
 	// failure here never leaves it visible (e.g. via IsSchedulerExisted)
@@ -281,7 +293,11 @@ func (c *Controller) RemoveSchedulerHandler(name string) error {
 		return err
 	}
 
-	s.(Scheduler).CleanConfig(c.cluster)
+	switch s.(Scheduler).GetType() {
+	case types.EvictSlowStoreScheduler, types.EvictSlowTrendScheduler, types.EvictStoppingStoreScheduler:
+	default:
+		s.(Scheduler).CleanConfig(c.cluster)
+	}
 	delete(c.schedulerHandlers, name)
 	return nil
 }
@@ -457,6 +473,48 @@ func (c *Controller) ReloadSchedulerConfig(name string) error {
 		return errs.ErrSchedulerNotFound.FastGenByArgs()
 	}
 	return scheduler.ReloadConfig()
+}
+
+// ApplySchedulerConfig saves a watched config and reloads the running scheduler.
+// For automatic evictions, save receives the live config under the scheduler's lock.
+func (c *Controller) ApplySchedulerConfig(name string, save func([]byte) error) error {
+	c.RLock()
+	s := c.schedulers[name]
+	if s == nil {
+		defer c.RUnlock()
+		return save(nil)
+	}
+	c.RUnlock()
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.ctx.Err() != nil {
+		return save(nil)
+	}
+	var conf sync.Locker
+	var reload func() error
+	switch scheduler := s.Scheduler.(type) {
+	case *evictSlowStoreScheduler:
+		conf, reload = scheduler.conf, scheduler.reloadConfigLocked
+	case *evictSlowTrendScheduler:
+		conf, reload = scheduler.conf, scheduler.reloadConfigLocked
+	case *evictStoppingStoreScheduler:
+		conf, reload = scheduler.conf, scheduler.reloadConfigLocked
+	default:
+		if err := save(nil); err != nil {
+			return err
+		}
+		return s.Scheduler.ReloadConfig()
+	}
+	conf.Lock()
+	defer conf.Unlock()
+	data, err := EncodeConfig(conf)
+	if err != nil {
+		return err
+	}
+	if err := save(data); err != nil {
+		return err
+	}
+	return reload()
 }
 
 // IsSchedulerAllowed returns whether a scheduler is allowed to schedule, a scheduler is not allowed to schedule if it is paused or blocked by unsafe recovery.

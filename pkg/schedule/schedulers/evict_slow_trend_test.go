@@ -302,15 +302,17 @@ func (suite *evictSlowTrendTestSuite) TestEvictSlowTrendPrepare() {
 	re.True(ok)
 	re.Zero(es2.conf.evictedStore())
 	// prepare with no evict store.
-	err := suite.es.PrepareConfig(suite.tc)
-	re.NoError(err)
+	re.NoError(suite.es.PrepareConfig(suite.tc))
 
-	err = es2.conf.setStoreAndPersist(1)
-	re.NoError(err)
+	re.NoError(es2.conf.setStoreAndPersist(1))
 	re.Equal(uint64(1), es2.conf.evictedStore())
 	// prepare with evict store.
-	err = suite.es.PrepareConfig(suite.tc)
-	re.NoError(err)
+	re.NoError(suite.es.PrepareConfig(suite.tc))
+	es2.Schedule(suite.tc, false)
+	re.True(suite.tc.GetStore(1).IsEvictedAsSlowTrend())
+	es2.conf.lastEvictCandidate.captureTS = time.Now().Add(-time.Duration(es2.conf.RecoverySec) * time.Second)
+	es2.Schedule(suite.tc, false)
+	re.False(suite.tc.GetStore(1).IsEvictedAsSlowTrend())
 }
 
 type evictionConfigSaveHook struct {
