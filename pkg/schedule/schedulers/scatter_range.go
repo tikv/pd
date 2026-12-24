@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/errors"
 
+	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/operator"
@@ -141,6 +142,14 @@ func (s *scatterRangeScheduler) EncodeConfig() ([]byte, error) {
 	s.config.RLock()
 	defer s.config.RUnlock()
 	return EncodeConfig(s.config)
+}
+
+func (s *scatterRangeScheduler) coversRegion(region *core.RegionInfo) bool {
+	if !s.config.TryRLock() {
+		return true
+	}
+	defer s.config.RUnlock()
+	return overlapsRegion(region, []byte(s.config.StartKey), []byte(s.config.EndKey))
 }
 
 // ReloadConfig implements the Scheduler interface.

@@ -39,7 +39,6 @@ import (
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/statistics/utils"
-	"github.com/tikv/pd/pkg/utils/keyutil"
 )
 
 func newIAReturnTest(t *testing.T) (*mockcluster.Cluster, *Controller, *pdpb.RegionHeartbeatRequest, *hbstream.HeartbeatStreams) {
@@ -117,21 +116,60 @@ func TestIAReturnSendsOnceAndYieldsToRepair(t *testing.T) {
 	})
 }
 
+func TestIAControllerRejectsStaleHints(t *testing.T) {
+	tc, c, hb, stream := newIAReturnTest(t)
+	r := tc.GetRegion(hb.Region.Id)
+	oc := c.opController
+	require.False(t, oc.TryTransferLeaderOnce(r.Clone(), 2))
+	require.False(t, oc.TryTransferLeaderOnce(r, 4))
+	require.Zero(t, stream.MsgLength())
+	op, err := operator.CreateTransferLeaderOperator("evict-leader", tc, r, 3, nil, operator.OpLeader)
+	require.NoError(t, err)
+	require.True(t, oc.AddOperator(op))
+	require.False(t, oc.TryTransferLeaderOnce(r, 2))
+	require.Equal(t, 1, stream.MsgLength())
+	require.Equal(t, uint64(3), stream.PopMsg().(*pdpb.RegionHeartbeatResponse).GetTransferLeader().GetPeer().GetStoreId())
+}
+
+type iaAfterFit struct {
+	*mockcluster.Cluster
+	checks int
+	resume chan struct{}
+}
+
+func (b *iaAfterFit) IsSchedulingHalted() bool {
+	b.checks++
+	if b.checks == 2 {
+		<-b.resume
+	}
+	return false
+}
+
 func TestIAReturnRespectsPlacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, stream := newIAReturnTest(t)
 		r := tc.GetRegion(hb.Region.Id)
 		tc.AddLabelsStore(1, 10, map[string]string{"role": "primary"})
+		// Commit a rule after the first fit, during the final policy check.
+		blocked := &iaAfterFit{Cluster: tc, resume: make(chan struct{})}
+		c.cluster = blocked
+		observeIA(c, r)
+		placementBefore := iaEventCount("placement")
+		c.iaLeader.tryReturn(c, r, time.Now())
+		synctest.Wait()
+		require.Equal(t, 2, blocked.checks)
 		rules := tc.GetRuleManager()
 		require.NoError(t, rules.SetRules([]*placement.Rule{
 			{GroupID: placement.DefaultGroupID, ID: "primary", Index: 1, Override: true, Role: placement.Leader, Count: 1,
 				LabelConstraints: []placement.LabelConstraint{{Key: "role", Op: placement.In, Values: []string{"primary"}}}},
 			{GroupID: placement.DefaultGroupID, ID: "followers", Index: 2, Role: placement.Follower, Count: 2},
 		}))
-		observeIA(c, r)
-		placementBefore := iaEventCount("placement")
-		checkIA(c, r)
+		close(blocked.resume)
+		synctest.Wait()
 		require.Equal(t, placementBefore+1, iaEventCount("placement"))
+		c.cluster = tc
+		checkIA(c, r)
+		require.Equal(t, placementBefore+2, iaEventCount("placement"))
 		require.Zero(t, stream.MsgLength())
 		require.Empty(t, c.opController.GetOperators())
 
@@ -349,6 +387,27 @@ func TestIAReturnAfterRestart(t *testing.T) {
 	})
 }
 
+func TestIAReturnSurvivesSlowPatrol(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc, c, hb, stream := newIAReturnTest(t)
+		r := tc.GetRegion(hb.Region.Id)
+		const round = 4096 * time.Second // 1024 batches at a 4s patrol interval.
+		c.setPatrolRegionsDuration(round)
+		checkIA(c, r)
+		require.Zero(t, stream.MsgLength())
+		// Both the first observation and the cooldown after a hint must
+		// survive until the next visit if TiKV leaves the leader in place.
+		for i := 1; i <= 2; i++ {
+			time.Sleep(round)
+			for _, peer := range hb.Region.Peers {
+				tc.SetStoreUp(peer.GetStoreId())
+			}
+			checkIA(c, r)
+			require.Equal(t, i, stream.MsgLength())
+		}
+	})
+}
+
 func TestIAHintBypassesOccupiedLeaderAndStoreBudgets(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, stream := newIAReturnTest(t)
@@ -381,7 +440,7 @@ func TestIAReturnEligibility(t *testing.T) {
 		reason string
 		store  uint64
 	}{
-		{"schedule-deny", 0}, {"affinity", 0}, {"balance-range", 0}, {"leader-limit", 0},
+		{"schedule-deny", 0}, {"affinity", 0}, {"range", 0}, {"leader-limit", 0},
 		{filter.SpecialUseReserved, 1}, {filter.SpecialUseHotRegion, 1},
 		{filter.SpecialUseReserved, 2}, {filter.SpecialUseHotRegion, 2}, {"stopping", 2},
 	} {
@@ -404,12 +463,10 @@ func TestIAReturnEligibility(t *testing.T) {
 					group := &affinity.Group{ID: "ia", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
 					require.NoError(t, createAffinityGroupForTest(m, group, affinityTestRange("a", "b")))
 					resume = func() { require.NoError(t, m.DeleteAffinityGroups([]string{group.ID}, true)) }
-				case "balance-range":
-					km := tc.GetKeyRangeManager()
-					job := []keyutil.KeyRange{{StartKey: r.GetStartKey(), EndKey: r.GetEndKey()}}
-					km.Append(job)
-					km.Append([]keyutil.KeyRange{{StartKey: r.GetEndKey()}})
-					resume = func() { km.Delete(job) }
+				case "range":
+					active := true
+					c.SetRangeSchedulingCheck(func(region *core.RegionInfo) bool { return active && region == r })
+					resume = func() { active = false }
 				case "leader-limit":
 					tc.SetLeaderScheduleLimit(0)
 					resume = func() { tc.SetLeaderScheduleLimit(1) }

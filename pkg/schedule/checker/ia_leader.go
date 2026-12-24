@@ -22,13 +22,13 @@ import (
 	"github.com/tikv/pd/pkg/cache"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/schedule/filter"
-	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/utils/logutil"
 )
 
 const (
 	iaLeaderQuietPeriod = time.Minute
+	iaObservationTTL    = time.Hour
 	iaHotQueryTimeout   = 50 * time.Millisecond
 	iaMaxHotQueries     = 128
 )
@@ -45,17 +45,23 @@ type iaObservation struct {
 }
 
 type iaLeaderChecker struct {
-	jobs         sync.WaitGroup
-	mu           sync.Mutex
-	observations *cache.TTLUint64
-	checking     map[uint64]struct{}
+	isRangeScheduling func(*core.RegionInfo) bool
+	jobs              sync.WaitGroup
+	mu                sync.Mutex
+	observations      *cache.TTLUint64
+	checking          map[uint64]struct{}
 }
 
 func newIALeaderChecker(ctx context.Context) *iaLeaderChecker {
 	return &iaLeaderChecker{
-		observations: cache.NewIDTTL(ctx, time.Minute, time.Hour),
+		observations: cache.NewIDTTL(ctx, time.Minute, iaObservationTTL),
 		checking:     make(map[uint64]struct{}),
 	}
+}
+
+// SetRangeSchedulingCheck connects the running schedulers to IA returns before patrol starts.
+func (c *Controller) SetRangeSchedulingCheck(check func(*core.RegionInfo) bool) {
+	c.iaLeader.isRangeScheduling = check
 }
 
 // Track leadership stability independently of temporary heat and eviction.
@@ -73,10 +79,12 @@ func (s *iaLeaderChecker) tryReturn(c *Controller, r *core.RegionInfo, now time.
 	if _, busy := s.checking[id]; busy {
 		return
 	}
+	// A slow patrol must still see the previous observation on its next visit.
+	ttl := max(iaObservationTTL, 2*c.GetPatrolRegionsDuration())
 	prev, _ := s.observations.Get(id)
 	obs, _ := prev.(iaObservation)
 	if obs.election != election {
-		s.observations.Put(id, iaObservation{election: election, since: now})
+		s.observations.PutWithTTL(id, iaObservation{election: election, since: now}, ttl)
 		return
 	}
 	if now.Sub(obs.since) < iaLeaderQuietPeriod || len(s.checking) >= iaMaxHotQueries {
@@ -91,7 +99,7 @@ func (s *iaLeaderChecker) tryReturn(c *Controller, r *core.RegionInfo, now time.
 			s.mu.Unlock()
 		}()
 		if election.sendHint(c, r) {
-			s.observations.Put(id, iaObservation{election: election, since: now})
+			s.observations.PutWithTTL(id, iaObservation{election: election, since: now}, ttl)
 		}
 	})
 }
@@ -115,21 +123,31 @@ func (e iaElection) sendHint(c *Controller, r *core.RegionInfo) bool {
 		iaLeaderHotCounter.Inc()
 		return false
 	}
-	// Reuse the ordinary wire command without creating or tracking an operator.
-	step := operator.TransferLeader{FromStore: e.from, ToStore: e.home}
-	cmd := step.GetCmd(r, false)
-	if cmd == nil {
-		iaLeaderRegionStateCounter.Inc()
-		return false
+	// A rule commit does not replace RegionInfo. Fence the fit across the
+	// last policy and store checks, including toggling placement rules.
+	var manager *placement.RuleManager
+	var revision uint64
+	if c.conf.IsPlacementRulesEnabled() {
+		manager = c.cluster.GetRuleManager()
+		if manager == nil {
+			iaLeaderPlacementCounter.Inc()
+			return false
+		}
+		revision = manager.GetRevision()
 	}
-	if !e.placementAllowed(c, r) {
+	if !e.placementAllowed(c, r, manager) {
 		iaLeaderPlacementCounter.Inc()
 		return false
 	}
 	if !e.canTransfer(ctx, c, r) {
 		return false
 	}
-	if !c.opController.GetHBStreams().TrySendHint(r, cmd) {
+	if c.conf.IsPlacementRulesEnabled() != (manager != nil) ||
+		(manager != nil && manager.GetRevision() != revision) {
+		iaLeaderPlacementCounter.Inc()
+		return false
+	}
+	if !c.opController.TryTransferLeaderOnce(r, e.home) {
 		iaLeaderWriterBusyCounter.Inc()
 		return false
 	}
@@ -141,8 +159,8 @@ func (e iaElection) sendHint(c *Controller, r *core.RegionInfo) bool {
 // before handoff because policy, stores and operators can change while we wait.
 func (e iaElection) canTransfer(ctx context.Context, c *Controller, r *core.RegionInfo) bool {
 	if !c.conf.IsIAStickyLeaderEnabled() || c.conf.GetLeaderScheduleLimit() == 0 || c.cluster.IsSchedulingHalted() ||
-		c.cluster.GetKeyRangeManager().Intersects(r.GetStartKey(), r.GetEndKey()) ||
-		c.cluster.GetRegionLabeler().ScheduleDisabled(r) || !filter.NewAffinityFilter(c.cluster).Select(r).IsOK() {
+		c.cluster.GetRegionLabeler().ScheduleDisabled(r) || !filter.NewAffinityFilter(c.cluster).Select(r).IsOK() ||
+		(c.iaLeader.isRangeScheduling != nil && c.iaLeader.isRangeScheduling(r)) {
 		iaLeaderPolicyCounter.Inc()
 		return false
 	}
@@ -176,11 +194,10 @@ func (e iaElection) storesReady(c *Controller, r *core.RegionInfo) bool {
 	return true
 }
 
-func (e iaElection) placementAllowed(c *Controller, r *core.RegionInfo) bool {
-	if !c.conf.IsPlacementRulesEnabled() {
+func (e iaElection) placementAllowed(c *Controller, r *core.RegionInfo, manager *placement.RuleManager) bool {
+	if manager == nil {
 		return filter.IsRegionReplicated(c.cluster, r)
 	}
-	manager := c.cluster.GetRuleManager()
 	fit := manager.FitRegion(c.cluster, r)
 	if !fit.IsSatisfied() {
 		return false

@@ -148,6 +148,10 @@
 # hot-regions-reserved-days= 7
 ## The number of Leader scheduling tasks performed at the same time.
 # leader-schedule-limit = 4
+## Ordinary leader balancing skips IA Regions. Explicit range scheduling,
+## replica moves, hot scheduling and eviction still take priority.
+## Returns pause for Regions overlapping a configured scatter-range or a
+## running balance-range job, including jobs restored after a restart.
 ## After a minute of stable leadership, patrol may send one best-effort transfer
 ## to the preferred IA voter per minute. Hints respect placement, schedule=deny,
 ## affinity, health, heat and store reservations. A zero leader-schedule-limit

@@ -804,17 +804,42 @@ func (suite *balanceLeaderSchedulerTestSuite) TestStickyIALeaderIsPreservedByBal
 	synced := core.NewRegionInfo(hb.Region, hb.Leader, core.SetSource(core.Sync), core.SetApproximateSize(10))
 	tc.PutRegion(synced)
 	suite.Empty(suite.schedule())
-	tc.PutRegion(core.RegionFromHeartbeat(hb, 0))
-	// Administrative range scattering can still move this leader.
-	scatter := newBalanceLeaderScheduler(suite.oc, suite.lb.(*balanceLeaderScheduler).conf, WithBalanceLeaderName("scatter-range-leader"))
-	ops, _ := scatter.Schedule(tc, false)
-	suite.NotEmpty(ops)
 	hb.ApproximateIaKvSize = 0
 	tc.PutRegion(core.RegionFromHeartbeat(hb, 0))
 	suite.NotEmpty(suite.schedule())
 }
 
-func TestBalanceLeaderRechecksIAAfterElection(t *testing.T) {
+func TestIAExplicitRangeCanMoveLeaders(t *testing.T) {
+	for _, kind := range []types.CheckerSchedulerType{types.ScatterRangeScheduler, types.BalanceRangeScheduler} {
+		t.Run(kind.String(), func(t *testing.T) {
+			cancel, _, tc, oc := prepareSchedulersTest(false)
+			defer cancel()
+			cfg := tc.GetScheduleConfig().Clone()
+			cfg.EnableIAStickyLeader = true
+			tc.SetScheduleConfig(cfg)
+			for id := uint64(1); id <= 3; id++ {
+				tc.AddLeaderStore(id, 1)
+			}
+			for id := uint64(1); id <= 30; id++ {
+				tc.AddLeaderRegionWithRange(id, fmt.Sprintf("%02d", id-1), fmt.Sprintf("%02d", id), 1, 2, 3)
+				tc.PutRegion(tc.GetRegion(id).Clone(core.SetApproximateIAKvSize(1)))
+			}
+			args := []string{"00", "30", "ia"}
+			if kind == types.BalanceRangeScheduler {
+				args = []string{"leader-scatter", "tikv", "1h", "ia", "00", "30"}
+			}
+			s, err := CreateScheduler(kind, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(kind, args))
+			require.NoError(t, err)
+			require.True(t, s.IsScheduleAllowed(tc))
+			ops, _ := s.Schedule(tc, false)
+			require.Len(t, ops, 1)
+			require.True(t, oc.AddOperator(ops[0]))
+			require.NotNil(t, oc.GetHBStreams().PopMsg().(*pdpb.RegionHeartbeatResponse).GetTransferLeader())
+		})
+	}
+}
+
+func TestBalanceLeaderRechecksIAAfterHeartbeat(t *testing.T) {
 	for _, source := range []string{operator.DispatchFromCreate, operator.DispatchFromHeartBeat, operator.DispatchFromNotifierQueue} {
 		t.Run(source, func(t *testing.T) {
 			cancel, _, tc, oc := prepareSchedulersTest(false)
@@ -828,10 +853,10 @@ func TestBalanceLeaderRechecksIAAfterElection(t *testing.T) {
 			peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}
 			hb := &pdpb.RegionHeartbeatRequest{
 				Region: &metapb.Region{Id: 2, RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1}, Peers: peers},
-				Term:   8, Leader: peers[0], ApproximateIaKvSize: 1, ApproximateSize: 10 * units.MiB,
+				Term:   8, Leader: peers[0], ApproximateSize: 10 * units.MiB,
 			}
 			r := core.RegionFromHeartbeat(hb, 0)
-			require.Equal(t, uint64(2), r.PreferredIALeaderStore())
+			require.True(t, r.IsNonIA())
 			tc.PutRegion(r)
 			s, err := CreateScheduler(types.BalanceLeaderScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceLeaderScheduler, []string{"", ""}))
 			require.NoError(t, err)
@@ -845,9 +870,9 @@ func TestBalanceLeaderRechecksIAAfterElection(t *testing.T) {
 				require.Equal(t, uint64(3), cmd.GetPeer().GetStoreId())
 			}
 
-			// The preferred voter wins a new term without changing the epoch.
-			hb.Term++
-			hb.Leader = peers[1]
+			// A one-byte IA report must invalidate even an away-to-away
+			// transfer without a leadership or epoch change.
+			hb.ApproximateIaKvSize = 1
 			r = core.RegionFromHeartbeat(hb, 0)
 			tc.PutRegion(r)
 			if source == operator.DispatchFromCreate {
@@ -887,17 +912,17 @@ func (suite *balanceLeaderSchedulerTestSuite) TestSkipStickyIAWithinLeaderSample
 	s := suite.lb.(*balanceLeaderScheduler)
 	for _, dir := range []string{transferOut, transferIn} {
 		suite.Run(dir, func() {
-			// Store 2 is the preferred voter. Protect it as source or target.
-			source, target := uint64(2), uint64(1)
+			// Store 2 is preferred. Skip a transfer between the other stores too.
+			source, target := uint64(1), uint64(3)
 			if dir == transferIn {
 				source, target = target, source
 			}
 			tc.AddLeaderStore(source, 100)
 			tc.AddLeaderStore(target, 1)
-			tc.AddLeaderStore(3, 1)
-			sticky := tc.AddLeaderRegion(2, source, target, 3).Clone(core.SetApproximateIAKvSize(1))
+			tc.AddLeaderStore(2, 1)
+			sticky := tc.AddLeaderRegion(2, source, target, 2).Clone(core.SetApproximateIAKvSize(1))
 			suite.Require().Equal(uint64(2), sticky.PreferredIALeaderStore())
-			movable := tc.AddLeaderRegion(11, source, target, 3).Clone(core.SetApproximateIAKvSize(0))
+			movable := tc.AddLeaderRegion(11, source, target, 2).Clone(core.SetApproximateIAKvSize(0))
 			tc.PutRegion(sticky)
 			tc.PutRegion(movable)
 			cluster := &iaLeaderSampleCluster{tc, []*core.RegionInfo{sticky, movable}}

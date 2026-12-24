@@ -810,8 +810,9 @@ func (r *RegionInfo) GetApproximateKvSize() int64 {
 	return r.approximateKvSize
 }
 
-// HasReportedIAStats reports whether a TiKV heartbeat supplied the IA byte count.
-func (r *RegionInfo) HasReportedIAStats() bool { return r.iaStatsKnown }
+// IsNonIA reports whether the Region has a known zero IA byte count.
+// Storage and follower sync omit IA statistics.
+func (r *RegionInfo) IsNonIA() bool { return r.iaStatsKnown && !r.HasIAData() }
 
 // PreferredIALeaderStore returns the preferred data voter for a Region with
 // reported IA row data. Hash Store IDs so replacing a peer preserves affinity.

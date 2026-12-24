@@ -40,13 +40,6 @@ func (s *Manager) GetNonOverlappingKeyRanges(base *keyutil.KeyRange) []keyutil.K
 	return s.sortedKeyRanges.SubtractKeyRanges(base)
 }
 
-// Intersects reports whether an active range job covers any part of [start, end).
-func (s *Manager) Intersects(start, end []byte) bool {
-	s.Lock()
-	defer s.Unlock()
-	return s.sortedKeyRanges.Intersects(start, end)
-}
-
 // IsEmpty returns true if the key ranges is empty
 func (s *Manager) IsEmpty() bool {
 	s.Lock()

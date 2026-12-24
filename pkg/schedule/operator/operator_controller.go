@@ -148,23 +148,25 @@ func (oc *Controller) GetHBStreams() *hbstream.HeartbeatStreams {
 	return oc.hbStreams
 }
 
-// AllowLeaderBalance keeps ordinary balance from moving a preferred IA leader
-// or bypassing patrol's quiet period. Administrative transfers remain independent.
-func (oc *Controller) AllowLeaderBalance(name string, region *core.RegionInfo, target uint64) bool {
-	if name != types.BalanceLeaderScheduler.String() || !oc.config.IsIAStickyLeaderEnabled() {
-		return true
-	}
-	if !region.HasReportedIAStats() {
+// TryTransferLeaderOnce hands a best-effort transfer to an idle heartbeat
+// writer. Reject obsolete snapshots and defer to active operators. No operator,
+// store tokens or retries are retained after handoff.
+func (oc *Controller) TryTransferLeaderOnce(region *core.RegionInfo, target uint64) bool {
+	if region.GetLeader() == nil || region.GetLeader().GetStoreId() == target || oc.hbStreams == nil {
 		return false
 	}
-	home := region.PreferredIALeaderStore()
-	return home == 0 || (home != region.GetLeader().GetStoreId() && home != target)
+	step := TransferLeader{FromStore: region.GetLeader().GetStoreId(), ToStore: target}
+	cmd := step.GetCmd(region, false)
+	if cmd == nil || oc.cluster.GetRegion(region.GetID()) != region || oc.GetOperator(region.GetID()) != nil {
+		return false
+	}
+	return oc.hbStreams.TrySendHint(region, cmd)
 }
 
-// An election can change the actual transfer source without changing the epoch.
-func (oc *Controller) staleLeaderBalance(op *Operator, step OpStep, region *core.RegionInfo) bool {
-	tl, ok := step.(TransferLeader)
-	return ok && !oc.AllowLeaderBalance(op.Desc(), region, tl.ToStore)
+// AllowLeaderBalance protects IA and unreported Regions from ordinary leader
+// balancing. Explicit range schedulers and administrative transfers take priority.
+func (oc *Controller) AllowLeaderBalance(name string, region *core.RegionInfo) bool {
+	return name != types.BalanceLeaderScheduler.String() || !oc.config.IsIAStickyLeaderEnabled() || region.IsNonIA()
 }
 
 // Dispatch is used to dispatch the operator of a region.
@@ -186,7 +188,7 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 		switch op.Status() {
 		case STARTED:
 			operatorCounter.WithLabelValues(op.Desc(), "check").Inc()
-			if oc.staleLeaderBalance(op, step, region) {
+			if !oc.AllowLeaderBalance(op.Desc(), region) {
 				if oc.RemoveOperator(op, StaleStatus) {
 					oc.PromoteWaitingOperator()
 				}
@@ -505,9 +507,8 @@ func (oc *Controller) checkAddOperator(isPromoting bool, ops ...*Operator) (bool
 			operatorCounter.WithLabelValues(op.Desc(), "epoch-not-match").Inc()
 			return false, EpochNotMatch
 		}
-		// An election can invalidate a queued balance without changing the epoch.
-		// Reject it before taking store tokens. Dispatch checks again for later elections.
-		if oc.staleLeaderBalance(op, op.Step(0), region) {
+		// Recheck queued leader moves before charging store tokens.
+		if !oc.AllowLeaderBalance(op.Desc(), region) {
 			return false, StaleStatus
 		}
 		if oldi, ok := oc.operators.Load(op.RegionID()); ok && oldi.(*Operator) != nil && !isHigherPriorityOperator(op, oldi.(*Operator)) {
@@ -658,7 +659,7 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 	var step OpStep
 	if region := oc.cluster.GetRegion(op.RegionID()); region != nil {
 		if step = op.Check(region); step != nil {
-			if oc.staleLeaderBalance(op, step, region) {
+			if !oc.AllowLeaderBalance(op.Desc(), region) {
 				oc.RemoveOperator(op, StaleStatus)
 				return false
 			}

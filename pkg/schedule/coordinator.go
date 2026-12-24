@@ -87,6 +87,7 @@ func NewCoordinator(parentCtx context.Context, cluster sche.ClusterInformer, hbS
 	opController := operator.NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), hbStreams)
 	schedulers := schedulers.NewController(ctx, cluster, cluster.GetStorage(), opController)
 	checkers := checker.NewController(ctx, cluster, cluster.GetCheckerConfig(), opController)
+	checkers.SetRangeSchedulingCheck(schedulers.IsRangeScheduling)
 
 	// Set the callbacks for operator success
 	opController.SetSuccessCallbacks(

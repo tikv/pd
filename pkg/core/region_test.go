@@ -2217,15 +2217,22 @@ func TestIAAffinityFromBothHeartbeatTypes(t *testing.T) {
 	// Field 22 is already emitted by CSE TiKV. A sub-MiB Region still qualifies.
 	cold := RegionFromHeartbeat(single, 0)
 	synced := NewRegionInfo(meta, single.Leader, SetSource(Sync))
-	require.False(t, synced.Clone().HasReportedIAStats())
-	require.True(t, cold.Clone().HasReportedIAStats())
+	require.False(t, synced.Clone().IsNonIA())
+	require.True(t, cold.Clone().IsNonIA())
 	_, updateCache, _, _ := GenerateRegionGuideFunc(false)(ContextTODO(), cold, synced)
 	require.True(t, updateCache)
 	require.NoError(t, single.Unmarshal([]byte{0xb0, 0x01, 0x01}))
-	_, update, _, _ := GenerateRegionGuideFunc(false)(ContextTODO(), RegionFromHeartbeat(single, 0), cold)
+	ia := RegionFromHeartbeat(single, 0)
+	ia.Inherit(cold, false)
+	_, update, _, _ := GenerateRegionGuideFunc(false)(ContextTODO(), ia, cold)
 	require.True(t, update)
-	home := RegionFromHeartbeat(single, 0).PreferredIALeaderStore()
+	home := ia.PreferredIALeaderStore()
 	require.NotZero(t, home)
+	// A new leader may have no statistics in its first heartbeat.
+	first := RegionFromHeartbeat(&schedulingpb.RegionHeartbeatRequest{Region: meta, Leader: voters[1]}, 0)
+	first.Inherit(ia, false)
+	require.False(t, first.IsNonIA())
+	require.Equal(t, home, first.PreferredIALeaderStore())
 	meta.Peers = []*metapb.Peer{voters[2], voters[0], voters[1], {Id: 40, StoreId: 4, IsWitness: true}, {Id: 50, StoreId: 5, Role: metapb.PeerRole_Learner}}
 	mcs := &schedulingpb.RegionHeartbeatRequest{Region: meta, Leader: voters[1], ApproximateIaKvSize: 1}
 	require.Equal(t, home, RegionFromHeartbeat(mcs, 0).Clone().PreferredIALeaderStore())
