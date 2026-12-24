@@ -1157,6 +1157,7 @@ type RegionsInfo struct {
 	t            RWLockStats
 	tree         *regionTree
 	regions      map[uint64]*regionItem // regionID -> regionInfo
+	flowIndex    regionFlowIndex
 	st           RWLockStats
 	subRegions   map[uint64]*regionItem // regionID -> regionInfo
 	leaders      map[uint64]*regionTree // storeID -> sub regionTree
@@ -1463,6 +1464,7 @@ func (r *RegionsInfo) setRegionLocked(region *RegionInfo, withOverlaps bool, ol 
 	if item = r.regions[region.GetID()]; item != nil {
 		// If this ID already exists, use the existing regionItem and pick out the origin.
 		origin = item.RegionInfo
+		r.flowIndex.update(origin, region)
 		rangeChanged = !origin.rangeEqualsTo(region)
 		if rangeChanged {
 			// Delete itself in regionTree so that overlaps will not contain itself.
@@ -1489,6 +1491,7 @@ func (r *RegionsInfo) setRegionLocked(region *RegionInfo, withOverlaps bool, ol 
 		}
 	} else {
 		// If this ID does not exist, generate a new regionItem and save it in the regionMap.
+		r.flowIndex.update(nil, region)
 		item = &regionItem{RegionInfo: region}
 		r.regions[region.GetID()] = item
 	}
@@ -1496,6 +1499,7 @@ func (r *RegionsInfo) setRegionLocked(region *RegionInfo, withOverlaps bool, ol 
 	if rangeChanged {
 		overlaps = r.tree.update(item, withOverlaps, ol...)
 		for _, old := range overlaps {
+			r.flowIndex.update(old, nil)
 			delete(r.regions, old.GetID())
 		}
 	}
@@ -1564,6 +1568,9 @@ func (r *RegionsInfo) RemoveRegion(region *RegionInfo) {
 	r.t.Lock()
 	defer r.t.Unlock()
 	// Remove from tree and regions.
+	if origin := r.getRegionLocked(region.GetID()); origin != nil {
+		r.flowIndex.update(origin, nil)
+	}
 	r.tree.remove(region)
 	delete(r.regions, region.GetID())
 }
@@ -1576,6 +1583,7 @@ func (r *RegionsInfo) ResetRegionCache() {
 	defer r.st.Unlock()
 	r.tree = newRegionTreeWithCountRef()
 	r.regions = make(map[uint64]*regionItem)
+	r.flowIndex = regionFlowIndex{}
 	failpoint.InjectCall("afterResetRegionRoot")
 	r.subRegions = make(map[uint64]*regionItem)
 	r.leaders = make(map[uint64]*regionTree)
