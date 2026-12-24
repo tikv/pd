@@ -80,19 +80,20 @@ func (*serviceModeTestPD) Get(context.Context, *meta_storagepb.GetRequest) (*met
 
 type serviceModeTestTSO struct {
 	tsopb.UnimplementedTSOServer
-	pd          *serviceModeTestPD
-	url         string
-	failFind    atomic.Bool
-	finds       atomic.Int32
-	primaryURL  atomic.Pointer[string]
-	tsoRequests atomic.Int32
-	logical     atomic.Int64
-	findStarted chan struct{}
-	releaseFind <-chan struct{}
+	pd            *serviceModeTestPD
+	url           string
+	failFind      atomic.Bool
+	failFindAfter atomic.Int32
+	finds         atomic.Int32
+	primaryURL    atomic.Pointer[string]
+	tsoRequests   atomic.Int32
+	logical       atomic.Int64
+	findStarted   chan struct{}
+	releaseFind   <-chan struct{}
 }
 
 func (s *serviceModeTestTSO) FindGroupByKeyspaceID(ctx context.Context, _ *tsopb.FindGroupByKeyspaceIDRequest) (*tsopb.FindGroupByKeyspaceIDResponse, error) {
-	s.finds.Add(1)
+	finds := s.finds.Add(1)
 	if s.findStarted != nil {
 		select {
 		case s.findStarted <- struct{}{}:
@@ -104,7 +105,7 @@ func (s *serviceModeTestTSO) FindGroupByKeyspaceID(ctx context.Context, _ *tsopb
 			return nil, ctx.Err()
 		}
 	}
-	if s.failFind.Load() {
+	if limit := s.failFindAfter.Load(); s.failFind.Load() || limit > 0 && finds > limit {
 		return nil, status.Error(codes.Unavailable, "tso is not ready")
 	}
 	primaryURL := s.url
@@ -300,6 +301,48 @@ func TestServiceModeRuntimeSwitchUsesSingleInitializationAttempt(t *testing.T) {
 	c.ResetTSOClient()
 	require.Equal(t, int32(3), server.finds.Load()-finds, "explicit reset must retain the configured initialization budget")
 	require.Same(t, oldClient, c.inner.getTSOClient())
+}
+
+func TestServiceModeRecoveryDoesNotWaitForMembershipRefresh(t *testing.T) {
+	c, server := newServiceModeTestClient(t, false, opt.WithCustomTimeoutOption(200*time.Millisecond))
+	oldClient := c.inner.getTSOClient()
+	server.failFind.Store(true)
+	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	require.Same(t, oldClient, c.inner.getTSOClient())
+	rmDiscovery := c.inner.getResourceManagerDiscovery()
+	require.NotNil(t, rmDiscovery)
+
+	// Recovery learns a usable primary once. Later membership queries fail,
+	// while that primary continues serving timestamps.
+	finds := server.finds.Load()
+	server.failFindAfter.Store(finds + 1)
+	server.failFind.Store(false)
+	switched := make(chan struct{})
+	go func() {
+		c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+		close(switched)
+	}()
+	t.Cleanup(func() {
+		c.inner.cancel()
+		select {
+		case <-switched:
+		case <-time.After(5 * time.Second):
+			t.Error("service-mode recovery did not stop after cancellation")
+		}
+	})
+	select {
+	case <-switched:
+	case <-time.After(time.Second):
+		require.Greater(t, server.finds.Load(), finds, "recovery must attempt discovery")
+		t.Fatal("runtime recovery waited for a redundant membership refresh")
+	}
+	require.NotSame(t, oldClient, c.inner.getTSOClient())
+	require.True(t, oldClient.IsClosed())
+	require.Equal(t, tsoProviderTSOServer, c.inner.getTSOProvider())
+	require.Positive(t, server.tsoRequests.Load(), "the replacement must serve TSO before publication")
+	require.Same(t, rmDiscovery, c.inner.getResourceManagerDiscovery())
+	_, _, err := c.GetTS(t.Context())
+	require.NoError(t, err)
 }
 
 type serviceModeRecoveryTestPD struct {

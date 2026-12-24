@@ -270,7 +270,11 @@ func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int)
 			return nil, nil, err
 		}
 	}
-	newTSOCli.Setup()
+	if newTSOSvcDiscovery != nil {
+		newTSOCli.SetupWithInitializedDiscovery()
+	} else {
+		newTSOCli.Setup()
+	}
 	return newTSOCli, newTSOSvcDiscovery, nil
 }
 

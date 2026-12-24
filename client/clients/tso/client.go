@@ -146,11 +146,23 @@ func (c *Cli) GetRequestPool() *sync.Pool {
 
 // Setup initializes the TSO client.
 func (c *Cli) Setup() {
+	c.start(false)
+}
+
+// SetupWithInitializedDiscovery starts the TSO client after discovery Init.
+// The caller must ensure Init has completed successfully.
+func (c *Cli) SetupWithInitializedDiscovery() {
+	c.start(true)
+}
+
+func (c *Cli) start(discoveryInitialized bool) {
 	// Daemon goroutine to update the connectionCtxs periodically and handle the `connectionCtxs` update event.
 	c.wg.Add(1)
 	go c.connectionCtxsUpdater()
-	if err := c.svcDiscovery.CheckMemberChanged(); err != nil {
-		log.Warn("[tso] failed to check member changed", errs.ZapError(err))
+	if !discoveryInitialized {
+		if err := c.svcDiscovery.CheckMemberChanged(); err != nil {
+			log.Warn("[tso] failed to check member changed", errs.ZapError(err))
+		}
 	}
 	c.tryCreateTSODispatcher()
 }
