@@ -2965,6 +2965,15 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 				core.WithAddPeer(&metapb.Peer{Id: hot.GetId(), StoreId: 2, Role: metapb.PeerRole_Learner}),
 				core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 5, Role: metapb.PeerRole_Voter}))
 		}, descs: []string{"remove-orphan-peer", add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}, minVoters: 3},
+		// The same, but the region reports the orphan voter on store 3 as down.
+		// Removing it would leave two voters, so the learner goes first.
+		{name: "interrupted after leave, voter down", storeIDs: []uint64{4, 2, 3}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			hot := r.GetStorePeer(2)
+			r = r.Clone(core.WithRemoveStorePeer(2),
+				core.WithAddPeer(&metapb.Peer{Id: hot.GetId(), StoreId: 2, Role: metapb.PeerRole_Learner}),
+				core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 5, Role: metapb.PeerRole_Voter}))
+			return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(3), DownSeconds: 600}}))
+		}, descs: []string{"remove-orphan-peer", add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}, minVoters: 3},
 		// A down learner of another rule is not in the quorum either.
 		{name: "down learner", storeIDs: []uint64{4, 2, 3}, setup: func() {
 			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})

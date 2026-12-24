@@ -417,6 +417,17 @@ func preferLearnerOrphan(orphans []*metapb.Peer, def *metapb.Peer, isUnhealthy f
 	return def
 }
 
+// requiredVoters returns the number of voters the rules of fit require.
+func requiredVoters(fit *placement.RegionFit) int {
+	n := 0
+	for _, rf := range fit.RuleFits {
+		if rf.Rule.Role != placement.Learner {
+			n += rf.Rule.Count
+		}
+	}
+	return n
+}
+
 // The peer's store may in Offline or Down, need to be replace.
 func (c *RuleChecker) replaceUnexpectedRulePeer(region *core.RegionInfo, rf *placement.RuleFit, fit *placement.RegionFit, peer *metapb.Peer, status string) (*operator.Operator, error) {
 	var fastFailover bool
@@ -718,6 +729,14 @@ func (c *RuleChecker) fixOrphanPeers(region *core.RegionInfo, fit *placement.Reg
 		for _, orphanPeer := range fit.OrphanPeers {
 			if isUnhealthyPeer(orphanPeer.GetId()) {
 				ruleCheckerRemoveOrphanPeerCounter.Inc()
+				// Removing an unhealthy orphan voter must not leave fewer voters
+				// than the rules require, for example after a swap interrupted
+				// after ChangePeerV2Leave. Remove a healthy learner orphan first.
+				if core.IsVoter(orphanPeer) && len(region.GetVoters()) <= requiredVoters(fit) {
+					if p := preferLearnerOrphan(fit.OrphanPeers, orphanPeer, isUnhealthyPeer); p != orphanPeer {
+						return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, p.StoreId)
+					}
+				}
 				return operator.CreateRemovePeerOperator("remove-unhealthy-orphan-peer", c.cluster, 0, region, orphanPeer.StoreId)
 			}
 			// The healthy orphan peer can be removed to keep the high availability only if the peer count is greater than the rule requirement.
