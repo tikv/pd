@@ -162,22 +162,22 @@ var _ Client = (*client)(nil)
 // serviceModeKeeper is for service mode switching.
 // serviceModeMu serializes provider replacement and shutdown without blocking
 // foreground readers. The RWMutex protects published providers and mode.
-// resourceManagerDiscovery is also read from synchronous discovery callbacks.
+// routerClient and resourceManagerDiscovery are also read lock-free from
+// synchronous discovery callbacks.
 type serviceModeKeeper struct {
 	sync.RWMutex
 	serviceModeMu            sync.Mutex
 	serviceMode              pdpb.ServiceMode
 	tsoClient                *tso.Cli
 	tsoSvcDiscovery          sd.ServiceDiscovery
-	routerClient             *router.Cli
+	routerClient             atomic.Pointer[router.Cli]
 	resourceManagerDiscovery atomic.Pointer[sd.ResourceManagerDiscovery]
 	msDiscovery              sd.ServiceDiscovery
 }
 
 func (k *serviceModeKeeper) close() {
 	k.Lock()
-	routerClient := k.routerClient
-	k.routerClient = nil
+	routerClient := k.routerClient.Swap(nil)
 	k.Unlock()
 	// Close routerClient outside the keeper lock (matching disableRouterClient)
 	// so waiting on dispatcher exit cannot deadlock with setServiceMode, while
@@ -712,9 +712,7 @@ func (c *client) GetMinTS(ctx context.Context) (physical int64, logical int64, e
 }
 
 func (c *client) getRouterClient() *router.Cli {
-	c.inner.RLock()
-	defer c.inner.RUnlock()
-	return c.inner.routerClient
+	return c.inner.getRouterClient()
 }
 
 // GetRegionFromMember implements the RPCClient interface.
