@@ -635,7 +635,7 @@ func (c *serviceDiscovery) memberHealthCheckLoop() {
 }
 
 func (c *serviceDiscovery) checkLeaderHealth(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, c.option.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, min(c.option.Timeout, MemberHealthCheckInterval/3))
 	defer cancel()
 	leader := c.getLeaderServiceClient()
 	leader.checkNetworkAvailable(ctx)
@@ -949,8 +949,8 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 }
 
 func (c *serviceDiscovery) queryMember(ctx context.Context, url string, timeout time.Duration, method string) (any, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	callerCtx, callerCancel := context.WithTimeout(ctx, timeout)
+	defer callerCancel()
 	cc, err := c.GetOrCreateGRPCConn(url)
 	if err != nil {
 		return nil, err
@@ -961,12 +961,17 @@ func (c *serviceDiscovery) queryMember(ctx context.Context, url string, timeout 
 	}
 	start := time.Now()
 	defer func() { duration.Observe(time.Since(start).Seconds()) }()
-	result := c.flight.DoChan(method+"-"+url, func() (any, error) {
+	// Only share an RPC with callers that use the same timeout budget.
+	key := method + "-" + url + ":" + timeout.String()
+	result := c.flight.DoChan(key, func() (any, error) {
+		// The shared RPC can outlive any one caller's wait.
+		rpcCtx, rpcCancel := context.WithTimeout(c.ctx, timeout)
+		defer rpcCancel()
 		client := pdpb.NewPDClient(cc)
 		if method == "GetClusterInfo" {
-			return client.GetClusterInfo(ctx, &pdpb.GetClusterInfoRequest{})
+			return client.GetClusterInfo(rpcCtx, &pdpb.GetClusterInfoRequest{})
 		}
-		return client.GetMembers(ctx, &pdpb.GetMembersRequest{})
+		return client.GetMembers(rpcCtx, &pdpb.GetMembersRequest{})
 	})
 	select {
 	case res := <-result:
@@ -978,8 +983,8 @@ func (c *serviceDiscovery) queryMember(ctx context.Context, url string, timeout 
 			}
 			err = errors.New(response.GetHeader().GetError().String())
 		}
-	case <-ctx.Done():
-		err = ctx.Err()
+	case <-callerCtx.Done():
+		err = callerCtx.Err()
 	}
 	failedDuration.Observe(time.Since(start).Seconds())
 	attachErr := errors.Errorf("error:%s target:%s status:%s", err, cc.Target(), cc.GetState().String())
