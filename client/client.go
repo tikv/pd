@@ -160,12 +160,12 @@ type Client interface {
 var _ Client = (*client)(nil)
 
 // serviceModeKeeper is for service mode switching.
-// resourceManagerDiscovery is written under the mutex but may be read lock-free
-// from synchronous discovery callbacks that run while the write lock is held
-// (see innerClient.setServiceMode -> TSO Setup -> CheckMemberChanged ->
-// switchLeader -> onPDLeaderChanged), so it is stored as an atomic pointer.
+// serviceModeMu serializes provider replacement and shutdown without blocking
+// foreground readers. The RWMutex protects published providers and mode.
+// resourceManagerDiscovery is also read from synchronous discovery callbacks.
 type serviceModeKeeper struct {
 	sync.RWMutex
+	serviceModeMu            sync.Mutex
 	serviceMode              pdpb.ServiceMode
 	tsoClient                *tso.Cli
 	tsoSvcDiscovery          sd.ServiceDiscovery
@@ -186,6 +186,8 @@ func (k *serviceModeKeeper) close() {
 		routerClient.Close()
 	}
 
+	k.serviceModeMu.Lock()
+	defer k.serviceModeMu.Unlock()
 	k.Lock()
 	defer k.Unlock()
 	// Stop TSO connection updates before closing the discovery's connections.
@@ -444,9 +446,9 @@ func (c *client) Close() {
 
 // ResetTSOClient resets the TSO client, only for test.
 func (c *client) ResetTSOClient() {
-	c.inner.Lock()
-	defer c.inner.Unlock()
-	c.inner.resetTSOClientLocked(c.inner.serviceMode)
+	c.inner.serviceModeMu.Lock()
+	defer c.inner.serviceModeMu.Unlock()
+	c.inner.resetTSOClient(c.inner.serviceMode)
 }
 
 // GetClusterID returns the ClusterID.
@@ -664,7 +666,10 @@ func (c *client) GetLocalTS(ctx context.Context, _ string) (physical int64, logi
 
 // GetMinTS implements the TSOClient interface.
 func (c *client) GetMinTS(ctx context.Context) (physical int64, logical int64, err error) {
-	if c.inner.serviceMode == pdpb.ServiceMode_UNKNOWN_SVC_MODE {
+	c.inner.RLock()
+	mode := c.inner.serviceMode
+	c.inner.RUnlock()
+	if mode == pdpb.ServiceMode_UNKNOWN_SVC_MODE {
 		return 0, 0, errs.ErrClientGetMinTSO.FastGenByArgs("unknown service mode")
 	}
 

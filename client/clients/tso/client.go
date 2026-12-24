@@ -166,7 +166,9 @@ func (c *Cli) Close() {
 	c.wg.Wait()
 
 	log.Info("[tso] close tso client")
-	c.getDispatcher().close()
+	if dispatcher := c.getDispatcher(); dispatcher != nil {
+		dispatcher.close()
+	}
 	log.Info("[tso] tso client is closed")
 }
 
@@ -677,6 +679,9 @@ func (c *Cli) getAllTSOStreamBuilders() map[string]tsoStreamBuilder {
 
 // tryCreateTSODispatcher will try to create the TSO dispatcher if it is not created yet.
 func (c *Cli) tryCreateTSODispatcher() {
+	if c.ctx.Err() != nil {
+		return
+	}
 	// The dispatcher is already created.
 	if c.getDispatcher() != nil {
 		return
