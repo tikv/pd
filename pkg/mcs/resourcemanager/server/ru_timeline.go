@@ -99,6 +99,17 @@ func (t *ruTimeline) reset() {
 	*t = *newRUTimeline()
 }
 
+// rebind moves a group created under a fallback name to its resolved name. The
+// next flush publishes the retained seconds again.
+func (t *ruTimeline) rebind(key trackerKey, keyspaceName string) {
+	g := t.groups[key]
+	if g == nil || !isFallbackKeyspaceName(g.keyspaceName) || isFallbackKeyspaceName(keyspaceName) {
+		return
+	}
+	ruPeakPerSec.DeleteLabelValues(key.groupName, g.keyspaceName)
+	g.keyspaceName = keyspaceName
+}
+
 func (t *ruTimeline) record(item *consumptionItem, now time.Time) {
 	payload := item.GetRuBySecond()
 	// TiKV background tasks and TiFlash report RU without seconds; the peak
@@ -131,6 +142,7 @@ func (t *ruTimeline) record(item *consumptionItem, now time.Time) {
 		lastOffset = off
 	}
 	key := trackerKey{item.keyspaceID, item.resourceGroupName}
+	t.rebind(key, item.keyspaceName)
 	g := t.groups[key]
 	var source *ruSource
 	if g != nil {

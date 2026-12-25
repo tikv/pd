@@ -850,8 +850,11 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 	m.flushMu.Lock()
 	defer m.flushMu.Unlock()
 	// Metric state belongs to one leadership term.
-	m.metrics.resetAll()
-	defer m.metrics.resetAll()
+	if !m.metrics.beginTerm(ctx) {
+		log.Info("resource group manager background metrics flush loop exits")
+		return
+	}
+	defer m.metrics.endTerm()
 	cleanUpTicker := time.NewTicker(metricsCleanupInterval)
 	defer cleanUpTicker.Stop()
 	metricsTicker := time.NewTicker(tickPerSecond)
@@ -890,7 +893,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 		case consumptionInfo := <-m.consumptionDispatcher:
 			m.handleConsumption(ctx, consumptionInfo)
 		case <-cleanUpTicker.C:
-			m.cleanUpMetrics(ctx)
+			m.cleanUpMetrics()
 		case <-metricsTicker.C:
 			m.metrics.ruTimeline.flush(time.Now())
 			// Prevent from holding the lock too long when there're many keyspaces and resource groups.
@@ -925,9 +928,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 			start := time.Now()
 			err := push.New(pushMetricsConfig.address, "resource_group_svc").
 				Grouping("pod", podName).
-				Collector(readRequestUnitCost).
-				Collector(writeRequestUnitCost).
-				Collector(sqlLayerRequestUnitCost).
+				Gatherer(newPushRUGatherer()).
 				PushContext(pushCtx)
 			cancel()
 			if err != nil {
@@ -954,6 +955,10 @@ func (m *Manager) handleConsumption(ctx context.Context, consumptionInfo *consum
 		consumptionInfo.keyspaceName = fallbackKeyspaceName(keyspaceID)
 	}
 	m.metrics.recordConsumption(consumptionInfo, m.GetControllerConfig(), time.Now())
+	if err != nil {
+		// Unresolved consumption is only displayed, not added to group stats.
+		return
+	}
 	// The token path already resolved the physical group. Retrying default
 	// initialization here would stall accounting for every keyspace.
 	if krgm := m.getKeyspaceResourceGroupManager(keyspaceID); krgm != nil {
@@ -963,11 +968,10 @@ func (m *Manager) handleConsumption(ctx context.Context, consumptionInfo *consum
 	}
 }
 
-func (m *Manager) cleanUpMetrics(ctx context.Context) {
+func (m *Manager) cleanUpMetrics() {
 	// Clean up the metrics that have not been updated for a long time.
 	for _, r := range m.metrics.getStaleConsumptionRecords(time.Now()) {
-		keyspaceName := m.getKeyspaceNameForMetrics(ctx, r.key.keyspaceID)
-		m.metrics.cleanupStaleMetrics(r, keyspaceName)
+		m.metrics.cleanupStaleMetrics(r)
 	}
 	// Clean up the stale RU trackers.
 	for _, krgm := range m.getKeyspaceResourceGroupManagers() {
@@ -995,6 +999,7 @@ func (m *Manager) flushResourceGroupMetrics(ctx context.Context, krgm *keyspaceR
 
 	for _, group := range krgm.getMutableResourceGroupList() {
 		groupName := group.Name
+		m.metrics.ruTimeline.rebind(trackerKey{krgm.keyspaceID, groupName}, keyspaceName)
 		// Record the sum of RRU and WRU every second.
 		m.metrics.getMaxPerSecTracker(krgm.keyspaceID, keyspaceName, groupName).flushMetrics()
 		metrics := m.metrics.getGaugeMetrics(krgm.keyspaceID, keyspaceName, groupName)
