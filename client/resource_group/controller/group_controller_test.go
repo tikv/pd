@@ -1377,3 +1377,75 @@ func TestResponseHotPathAllocations(t *testing.T) {
 	}))
 }
 
+func TestOnRequestWaitBurstableAndThrottledAccounting(t *testing.T) {
+	re := require.New(t)
+	ctx := context.Background()
+
+	// Burstable path merges consumption and penalty updates under one gc.mu
+	// acquisition and still populates storeCounter, penalty, and ruTimeline.
+	gc := createTestGroupCostController(re)
+	gc.burstable.Store(true)
+	req1 := NewTestRequestInfo(false, 128, 1, AccessUnknown)
+	req2 := NewTestRequestInfo(false, 128, 2, AccessUnknown)
+	resp := NewTestResponseInfo(200, 50*time.Microsecond, true)
+
+	// Populate globalCounter via store 1 before store 2 appears so the test
+	// verifies that new storeCounter entries are seeded from globalCounter.
+	delta1, penalty1, _, _, err := gc.onRequestWaitImpl(ctx, req1)
+	re.NoError(err)
+	re.Zero(penalty1.RRU)
+	respDelta1, _, err := gc.onResponseWaitImpl(ctx, req1, resp)
+	re.NoError(err)
+
+	// First request to store 2 seeds storeCounter[2] = globalCounter with zero penalty.
+	delta2a, penalty2a, _, _, err := gc.onRequestWaitImpl(ctx, req2)
+	re.NoError(err)
+	re.Zero(penalty2a.RRU)
+
+	// A second request to store 2 with no intervening traffic on other stores must
+	// still observe zero penalty (fails if storeCounter[2] was not seeded).
+	delta2b, penalty2b, _, _, err := gc.onRequestWaitImpl(ctx, req2)
+	re.NoError(err)
+	re.Zero(penalty2b.RRU)
+
+	// Subsequent traffic on store 1 is reflected as penalty on store 2's next request.
+	delta1b, _, _, _, err := gc.onRequestWaitImpl(ctx, req1)
+	re.NoError(err)
+	respDelta1b, _, err := gc.onResponseWaitImpl(ctx, req1, resp)
+	re.NoError(err)
+
+	delta2c, penalty2c, _, _, err := gc.onRequestWaitImpl(ctx, req2)
+	re.NoError(err)
+	re.InDelta(delta1b.RRU+respDelta1b.RRU, penalty2c.RRU, 1e-9)
+
+	// Subsequent request to store 2 sees zero penalty because storeCounter[2] was reset.
+	delta2d, penalty2d, _, _, err := gc.onRequestWaitImpl(ctx, req2)
+	re.NoError(err)
+	re.Zero(penalty2d.RRU)
+
+	expectedRRU := delta1.RRU + respDelta1.RRU + delta2a.RRU + delta2b.RRU +
+		delta1b.RRU + respDelta1b.RRU + delta2c.RRU + delta2d.RRU
+	gc.mu.Lock()
+	gotConsumptionRRU := gc.mu.consumption.RRU
+	gc.mu.Unlock()
+	re.InDelta(expectedRRU, gotConsumptionRRU, 1e-9)
+	timelineRRU, _ := timelineTotals(gc)
+	re.InDelta(expectedRRU, timelineRRU, 1e-9)
+
+	// Non-burstable throttled path must roll back consumption and record nothing
+	// into storeCounter or ruTimeline.
+	throttledGC := createTestGroupCostController(re)
+	throttledGC.burstable.Store(false)
+	throttledGC.mainCfg.WaitRetryTimes = 1
+	throttledGC.mainCfg.WaitRetryInterval = time.Millisecond
+	bigWrite := NewTestRequestInfo(true, 10_000_000, 1, AccessUnknown)
+	_, _, _, _, err = throttledGC.onRequestWaitImpl(ctx, bigWrite)
+	re.Error(err)
+	re.True(errs.ErrClientResourceGroupThrottled.Equal(err))
+	throttledGC.mu.Lock()
+	re.Zero(throttledGC.mu.consumption.WRU)
+	re.Empty(throttledGC.mu.storeCounter)
+	throttledGC.mu.Unlock()
+	_, timelineWRU := timelineTotals(throttledGC)
+	re.Zero(timelineWRU)
+}

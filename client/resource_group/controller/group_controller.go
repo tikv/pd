@@ -642,11 +642,11 @@ func (gc *groupCostController) onRequestWaitImpl(
 	calculateBeforeKVRequest(gc.calculators, delta, detail, info)
 	reportedDelta := reportedRequestConsumption(gc.calculators, info, delta)
 
-	gc.mu.Lock()
-	add(gc.mu.consumption, reportedDelta)
-	gc.mu.Unlock()
-
-	if !gc.burstable.Load() {
+	burstable := gc.burstable.Load()
+	if !burstable {
+		gc.mu.Lock()
+		add(gc.mu.consumption, reportedDelta)
+		gc.mu.Unlock()
 		d, err := gc.acquireTokens(ctx, delta, &waitDuration, false)
 		if err != nil {
 			if errs.ErrClientResourceGroupThrottled.Equal(err) {
@@ -670,8 +670,10 @@ func (gc *groupCostController) onRequestWaitImpl(
 		gc.metrics.observePagingRequest(bytesForEst)
 	}
 
-	gc.ruTimeline.record(reportedDelta.RRU, reportedDelta.WRU)
 	gc.mu.Lock()
+	if burstable {
+		add(gc.mu.consumption, reportedDelta)
+	}
 	// Calculate the penalty of the store
 	penalty = &rmpb.Consumption{}
 	if storeCounter, exist := gc.mu.storeCounter[info.StoreID()]; exist {
@@ -684,6 +686,7 @@ func (gc *groupCostController) onRequestWaitImpl(
 	// So here resets it directly as failure is rare.
 	*gc.mu.storeCounter[info.StoreID()] = *gc.mu.globalCounter
 	gc.mu.Unlock()
+	gc.ruTimeline.record(reportedDelta.RRU, reportedDelta.WRU)
 	collectRUCalculation(collector, detail, delta)
 
 	return delta, penalty, waitDuration, gc.getMeta().GetPriority(), nil
