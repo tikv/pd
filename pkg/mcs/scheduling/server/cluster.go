@@ -479,7 +479,6 @@ func (c *Cluster) updateScheduler() {
 	defer ticker.Stop()
 	var retry <-chan time.Time
 
-reconcile:
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -508,14 +507,7 @@ reconcile:
 		schedulersController := c.coordinator.GetSchedulersController()
 		scheduleConfig, retired := c.persistConfig.TakeSchedulerUpdate()
 		latestSchedulersConfig := scheduleConfig.Schedulers
-		if retired {
-			// Stop the old instance even if its replacement is already declared.
-			// A failed reload would otherwise leave the retired stores paused.
-			err := schedulersController.RemoveSchedulerFromWatch(types.EvictLeaderScheduler.String())
-			if err != nil && !errs.ErrSchedulerNotFound.Equal(err) {
-				log.Error("failed to retire evict-leader scheduler", errs.ZapError(err))
-			}
-		}
+		var evictLeader schedulers.Scheduler
 		// Create the newly added schedulers.
 		for _, scheduler := range latestSchedulersConfig {
 			// Skip the scheduler if it is disabled.
@@ -541,39 +533,19 @@ reconcile:
 					errs.ZapError(err))
 				continue
 			}
+			if schedulerType == types.EvictLeaderScheduler {
+				// Reconcile last so the etcd read cannot delay other changes in this pass.
+				evictLeader = s
+				continue
+			}
 			name := s.GetName()
 			if existed, _ := schedulersController.IsSchedulerExisted(name); existed {
-				if schedulerType == types.EvictLeaderScheduler {
-					if err := schedulersController.ReloadSchedulerConfig(name); errs.ErrStoreNotFound.Equal(err) {
-						retry = ticker.C
-					}
-				}
 				log.Debug("scheduler has already existed, skip adding it",
 					zap.String("scheduler-name", name),
 					zap.Strings("scheduler-args", scheduler.Args))
 				continue
 			}
-			// Check the cache before taking the controller lock. An old payload
-			// for the same name must not start evicting the previous stores.
-			if schedulerType == types.EvictLeaderScheduler && c.configWatcher != nil {
-				current, err := c.configWatcher.ReconcileEvictLeaderConfig(c.ctx)
-				if err != nil {
-					log.Warn("failed to check evict-leader config", zap.Error(err))
-				}
-				if c.persistConfig.GetScheduleConfig() != scheduleConfig {
-					// The declaration may have changed while waiting for etcd.
-					trySend(notifier)
-					continue reconcile
-				}
-				if !current {
-					retry = ticker.C
-					continue
-				}
-			}
-			if err := schedulersController.AddSchedulerFromWatch(s, scheduler.Args...); err != nil {
-				if schedulerType == types.EvictLeaderScheduler && errs.ErrStoreNotFound.Equal(err) {
-					retry = ticker.C
-				}
+			if err := schedulersController.AddScheduler(s, scheduler.Args...); err != nil {
 				log.Error("failed to add scheduler",
 					zap.String("scheduler-name", name),
 					zap.Strings("scheduler-args", scheduler.Args),
@@ -591,7 +563,8 @@ reconcile:
 			shouldKeep := slice.AnyOf(latestSchedulersConfig, func(i int) bool {
 				return latestSchedulersConfig[i].Type == oldType && !latestSchedulersConfig[i].Disable
 			})
-			if shouldKeep {
+			retireInstance := retired && name == types.EvictLeaderScheduler.String()
+			if shouldKeep && !retireInstance {
 				continue
 			}
 			if err := schedulersController.RemoveSchedulerFromWatch(name); err != nil {
@@ -603,7 +576,39 @@ reconcile:
 			log.Info("remove scheduler successfully",
 				zap.String("scheduler-name", name))
 		}
+		if evictLeader != nil && !c.reconcileEvictLeader(scheduleConfig, evictLeader) {
+			retry = ticker.C
+		}
 	}
+}
+
+// reconcileEvictLeader returns false if a transient failure requires a retry.
+func (c *Cluster) reconcileEvictLeader(cfg *sc.ScheduleConfig, scheduler schedulers.Scheduler) bool {
+	controller := c.coordinator.GetSchedulersController()
+	name := scheduler.GetName()
+	if c.configWatcher != nil {
+		current, replaced, err := c.configWatcher.ReconcileEvictLeaderConfig(c.ctx, cfg)
+		if err != nil {
+			log.Warn("failed to check evict-leader config", zap.Error(err))
+		}
+		if !current {
+			return false
+		}
+		if replaced && controller.GetScheduler(name) != nil {
+			if err := controller.RemoveSchedulerFromWatch(name); err != nil {
+				log.Error("failed to remove scheduler", zap.String("scheduler-name", name), errs.ZapError(err))
+				return false
+			}
+		}
+	}
+	if controller.GetScheduler(name) != nil {
+		return !errs.ErrStoreNotFound.Equal(controller.ReloadSchedulerConfig(name))
+	}
+	if err := controller.AddSchedulerFromWatch(scheduler); err != nil {
+		log.Error("failed to add scheduler", zap.String("scheduler-name", name), errs.ZapError(err))
+		return !errs.ErrStoreNotFound.Equal(err)
+	}
+	return true
 }
 
 func (c *Cluster) waitSchedulersInitialized() {
