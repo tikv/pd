@@ -28,12 +28,70 @@ import (
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
+	"github.com/tikv/pd/pkg/schedule/schedulers"
+	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
+
+func TestSchedulerConfigBeforeRegistration(t *testing.T) {
+	re := require.New(t)
+	schedulers.Register()
+	_, cluster, _ := newTestSchedulingService(t)
+	coordinator := cluster.GetCoordinator()
+	controller := coordinator.GetSchedulersController()
+	cluster.persistConfig.SetSchedulers(nil)
+	coordinator.InitSchedulers(true)
+	cluster.running.Store(true)
+	defer func() {
+		cluster.cancel()
+		cluster.wg.Wait()
+		coordinator.Stop()
+		controller.Wait()
+	}()
+
+	storage := cluster.GetStorage()
+	typ := types.EvictLeaderScheduler
+	name := typ.String()
+	// The independent config watcher sees both stores before the scheduler
+	// list watcher finishes registering the scheduler from its single-store args.
+	const watched = `{"store-id-ranges":{"1":[{"start-key":"","end-key":""}],"2":[{"start-key":"","end-key":""}]},"batch":5}`
+	re.NoError(storage.SaveSchedulerConfig(name, []byte(watched)))
+	re.ErrorIs(controller.ReloadSchedulerConfig(name), errs.ErrSchedulerNotFound)
+	cluster.persistConfig.SetSchedulers(sc.SchedulerConfigs{{
+		Type: types.SchedulerTypeCompatibleMap[typ], Args: []string{"1"},
+	}})
+	cluster.wg.Add(1)
+	go cluster.updateScheduler()
+	testutil.Eventually(re, func() bool { return controller.GetScheduler(name) != nil })
+
+	stored, err := storage.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.JSONEq(watched, stored)
+	active, err := controller.GetScheduler(name).EncodeConfig()
+	re.NoError(err)
+	re.JSONEq(watched, string(active))
+	re.False(cluster.GetStore(1).AllowLeaderTransferIn())
+	re.False(cluster.GetStore(2).AllowLeaderTransferIn())
+
+	// A delayed removal from the scheduler list must not delete a newer
+	// configuration that the independent watcher has already received.
+	const next = `{"store-id-ranges":{"2":[{"start-key":"","end-key":""}]},"batch":3}`
+	re.NoError(storage.SaveSchedulerConfig(name, []byte(next)))
+	cluster.persistConfig.SetSchedulers(nil)
+	testutil.Eventually(re, func() bool { return controller.GetScheduler(name) == nil })
+	controller.Wait()
+	re.True(cluster.GetStore(1).AllowLeaderTransferIn())
+	re.True(cluster.GetStore(2).AllowLeaderTransferIn())
+	stored, err = storage.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.JSONEq(next, stored)
+}
 
 func TestStopCluster(t *testing.T) {
 	re := require.New(t)

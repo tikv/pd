@@ -567,13 +567,13 @@ func TestEvictLeaderSchedulerCompatibility(t *testing.T) {
 }
 
 func TestEvictLeaderWatchOrder(t *testing.T) {
-	for _, order := range []string{"config-first", "registration-first", "late-store"} {
+	for _, order := range []string{"config-first", "registration-first", "late-store", "late-reload"} {
 		t.Run(order, func(t *testing.T) {
 			re := require.New(t)
 			cancel, _, tc, oc := prepareSchedulersTest()
 			defer cancel()
 			tc.AddLeaderStore(1, 0)
-			if order != "late-store" {
+			if order != "late-store" && order != "late-reload" {
 				tc.AddLeaderStore(2, 0)
 			}
 
@@ -604,7 +604,7 @@ func TestEvictLeaderWatchOrder(t *testing.T) {
 				re.NoError(tc.GetStorage().SaveSchedulerConfig(name, data))
 				return c.ReloadSchedulerConfig(name)
 			}
-			if order != "registration-first" {
+			if order == "config-first" || order == "late-store" {
 				re.ErrorIs(deliverConfig(), errs.ErrSchedulerNotFound)
 			}
 			if order == "late-store" {
@@ -614,8 +614,14 @@ func TestEvictLeaderWatchOrder(t *testing.T) {
 				tc.AddLeaderStore(2, 0)
 			}
 			re.NoError(c.AddSchedulerFromWatch(s, args...))
-			if order == "registration-first" {
+			switch order {
+			case "registration-first":
 				re.NoError(deliverConfig())
+			case "late-reload":
+				re.ErrorIs(deliverConfig(), errs.ErrStoreNotFound)
+				re.False(tc.GetStore(1).AllowLeaderTransferIn())
+				tc.AddLeaderStore(2, 0)
+				re.NoError(c.ReloadSchedulerConfig(name))
 			}
 
 			cfg, err := tc.GetStorage().LoadSchedulerConfig(name)
@@ -626,6 +632,10 @@ func TestEvictLeaderWatchOrder(t *testing.T) {
 			re.JSONEq(string(data), string(actual))
 			re.False(tc.GetStore(1).AllowLeaderTransferIn())
 			re.False(tc.GetStore(2).AllowLeaderTransferIn())
+			re.NoError(c.RemoveSchedulerFromWatch(name))
+			c.Wait()
+			re.True(tc.GetStore(1).AllowLeaderTransferIn())
+			re.True(tc.GetStore(2).AllowLeaderTransferIn())
 		})
 	}
 }

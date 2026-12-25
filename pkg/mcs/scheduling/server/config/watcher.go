@@ -34,6 +34,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
+	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
@@ -215,6 +216,23 @@ func (cw *Watcher) initializeTTLConfigWatcher() error {
 	return cw.ttlConfigWatcher.WaitLoad()
 }
 
+// IsSchedulerConfigCurrent checks for a stale cache entry when a scheduler
+// is deleted and recreated before the independent config watcher catches up.
+func (cw *Watcher) IsSchedulerConfigCurrent(ctx context.Context, name string) (bool, error) {
+	cached, err := cw.storage.LoadSchedulerConfig(name)
+	if err != nil {
+		return false, err
+	}
+	resp, err := etcdutil.EtcdKVGetWithContext(ctx, cw.etcdClient, keypath.SchedulerConfigPath(name))
+	if err != nil {
+		return false, err
+	}
+	if len(resp.Kvs) == 0 {
+		return cached == "", nil
+	}
+	return cached == string(resp.Kvs[0].Value), nil
+}
+
 func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 	putFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
@@ -232,6 +250,12 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 		// Ensure the scheduler config could be updated as soon as possible.
 		if sc := cw.getSchedulersController(); sc != nil {
 			err1 := sc.ReloadSchedulerConfig(name)
+			if name == types.EvictLeaderScheduler.String() && errors.Is(err1, errs.ErrStoreNotFound) {
+				// Store metadata is watched independently. Retry against the
+				// latest scheduler list and config when the store appears.
+				cw.tryNotifySchedulersUpdating()
+				return nil
+			}
 			if errors.Is(err1, errs.ErrSchedulerNotFound) {
 				// Mostly it is caused by the coordinator doesn't start running.
 				// But to prevent the scheduler is truly not found, we still add a debug log here.

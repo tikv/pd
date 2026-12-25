@@ -479,6 +479,7 @@ func (c *Cluster) updateScheduler() {
 	defer ticker.Stop()
 	var retry <-chan time.Time
 
+reconcile:
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -506,7 +507,8 @@ func (c *Cluster) updateScheduler() {
 		log.Info("schedulers updating notifier is triggered, try to update the scheduler")
 		var (
 			schedulersController   = c.coordinator.GetSchedulersController()
-			latestSchedulersConfig = c.persistConfig.GetScheduleConfig().Schedulers
+			scheduleConfig         = c.persistConfig.GetScheduleConfig()
+			latestSchedulersConfig = scheduleConfig.Schedulers
 		)
 		// Create the newly added schedulers.
 		for _, scheduler := range latestSchedulersConfig {
@@ -535,10 +537,32 @@ func (c *Cluster) updateScheduler() {
 			}
 			name := s.GetName()
 			if existed, _ := schedulersController.IsSchedulerExisted(name); existed {
+				if schedulerType == types.EvictLeaderScheduler {
+					if err := schedulersController.ReloadSchedulerConfig(name); errs.ErrStoreNotFound.Equal(err) {
+						retry = ticker.C
+					}
+				}
 				log.Debug("scheduler has already existed, skip adding it",
 					zap.String("scheduler-name", name),
 					zap.Strings("scheduler-args", scheduler.Args))
 				continue
+			}
+			// Check the cache before taking the controller lock. An old payload
+			// for the same name must not start evicting the previous stores.
+			if schedulerType == types.EvictLeaderScheduler && c.configWatcher != nil {
+				current, err := c.configWatcher.IsSchedulerConfigCurrent(c.ctx, name)
+				if err != nil {
+					log.Warn("failed to check evict-leader config", zap.Error(err))
+				}
+				if c.persistConfig.GetScheduleConfig() != scheduleConfig {
+					// The declaration may have changed while waiting for etcd.
+					trySend(notifier)
+					continue reconcile
+				}
+				if !current {
+					retry = ticker.C
+					continue
+				}
 			}
 			if err := schedulersController.AddSchedulerFromWatch(s, scheduler.Args...); err != nil {
 				if schedulerType == types.EvictLeaderScheduler && errs.ErrStoreNotFound.Equal(err) {
@@ -564,7 +588,7 @@ func (c *Cluster) updateScheduler() {
 			if shouldKeep {
 				continue
 			}
-			if err := schedulersController.RemoveScheduler(name); err != nil {
+			if err := schedulersController.RemoveSchedulerFromWatch(name); err != nil {
 				log.Error("failed to remove scheduler",
 					zap.String("scheduler-name", name),
 					errs.ZapError(err))

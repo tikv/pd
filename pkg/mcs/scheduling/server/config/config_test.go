@@ -25,6 +25,9 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
 
@@ -231,4 +234,28 @@ func TestAdjustScheduleConfigDefaultStoreLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSchedulerConfigFreshness(t *testing.T) {
+	re := require.New(t)
+	_, client, cleanup := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer cleanup()
+	cache := storage.NewStorageWithMemoryBackend()
+	defer cache.Close()
+	w := &Watcher{etcdClient: client, storage: cache}
+	name := types.EvictLeaderScheduler.String()
+	check := func(expected bool) {
+		current, err := w.IsSchedulerConfigCurrent(t.Context(), name)
+		re.NoError(err)
+		re.Equal(expected, current)
+	}
+
+	check(true) // Legacy declaration without independent config.
+	re.NoError(cache.SaveSchedulerConfig(name, []byte(`{"batch":3}`)))
+	check(false)
+	_, err := client.Put(t.Context(), keypath.SchedulerConfigPath(name), `{"batch":5}`)
+	re.NoError(err)
+	check(false)
+	re.NoError(cache.SaveSchedulerConfig(name, []byte(`{"batch":5}`)))
+	check(true)
 }
