@@ -741,21 +741,34 @@ func (r *RegionInfo) GetReportBuckets() *metapb.Buckets {
 }
 
 // CompareAndSetReportBuckets compares and sets the report buckets of the region.
-func (r *RegionInfo) CompareAndSetReportBuckets(buckets *metapb.Buckets) bool {
+// done is true when no CAS retry is needed (including stale or unchanged versions);
+// updated is true only when the report buckets pointer was actually replaced.
+func (r *RegionInfo) CompareAndSetReportBuckets(buckets *metapb.Buckets) (done, updated bool) {
+	if buckets == nil {
+		return true, false
+	}
 	old := (*metapb.Buckets)(atomic.LoadPointer(&r.reportBuckets))
 	// region should not update if the version of the buckets is less than the old one.
 	if old != nil {
 		reportVersion := buckets.GetVersion()
 		if reportVersion < old.GetVersion() {
 			versionStaleCounter.Inc()
-			return true
+			return true, false
 		} else if reportVersion == old.GetVersion() {
 			versionNotChangeCounter.Inc()
-			return true
+			return true, false
 		}
 	}
 	failpoint.InjectCall("concurrentBucketHeartbeat")
-	return atomic.CompareAndSwapPointer(&r.reportBuckets, unsafe.Pointer(old), unsafe.Pointer(buckets))
+	if atomic.CompareAndSwapPointer(&r.reportBuckets, unsafe.Pointer(old), unsafe.Pointer(buckets)) {
+		return true, true
+	}
+	return false, false
+}
+
+// HasBucketMeta reports whether the region carries heartbeat-provided bucket metadata.
+func (r *RegionInfo) HasBucketMeta() bool {
+	return r != nil && r.bucketMeta != nil
 }
 
 // GetBuckets returns the buckets of the region.
