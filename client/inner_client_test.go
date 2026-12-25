@@ -16,6 +16,7 @@ package pd
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net"
 	"os"
@@ -195,7 +196,6 @@ func TestServiceModeSwitchRetriesFailedInitialization(t *testing.T) {
 	require.Greater(t, server.finds.Load(), finds, "the advertised mode must not suppress a failed TSO retry")
 	require.Same(t, oldClient, c.inner.getTSOClient())
 	require.Same(t, rmDiscovery, c.inner.getResourceManagerDiscovery(), "TSO retries must preserve RM discovery")
-	require.Error(t, c.UpdateOption(opt.EnableTSOFollowerProxy, true))
 	minTS, _, err := c.GetMinTS(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 90, minTS)
@@ -324,6 +324,15 @@ func (s *serviceModeRejectedTSOStream) RecvMsg(any) error {
 }
 
 func TestServiceModeFailedProbeCancelsMembershipRefresh(t *testing.T) {
+	checkMembershipRefreshOnShutdown(t, false)
+}
+
+func TestServiceModeRetireCancelsMembershipRefresh(t *testing.T) {
+	checkMembershipRefreshOnShutdown(t, true)
+}
+
+func checkMembershipRefreshOnShutdown(t *testing.T, retire bool) {
+	t.Helper()
 	var finds atomic.Int32
 	var candidateConnections sync.Map
 	refreshes := make(chan struct{}, 2)
@@ -366,7 +375,7 @@ func TestServiceModeFailedProbeCancelsMembershipRefresh(t *testing.T) {
 		select {
 		case <-closed:
 		case <-time.After(5 * time.Second):
-			t.Error("failed candidate did not stop after root cancellation")
+			t.Error("TSO provider did not stop after root cancellation")
 		}
 	})
 	// Leave a stream with a known leader error before probing the candidate.
@@ -394,15 +403,20 @@ func TestServiceModeFailedProbeCancelsMembershipRefresh(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	closeStarted = true
 	go func() {
-		discovery.Cancel()
-		candidate.Close()
+		if retire {
+			// Replacement retires the provider before closing its discovery.
+			candidate.Retire()
+		} else {
+			discovery.Cancel()
+			candidate.Close()
+		}
 		discovery.Close()
 		close(closed)
 	}()
 	select {
 	case <-closed:
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("failed candidate cleanup waited for membership retries")
+		t.Fatal("TSO provider cleanup waited for membership retries")
 	}
 	require.Same(t, oldClient, c.inner.getTSOClient())
 	require.False(t, oldClient.IsClosed())
@@ -492,7 +506,7 @@ func TestServiceModeSwitchIgnoresPDOnlyFollowerProxy(t *testing.T) {
 	for _, duringSwitch := range []bool{false, true} {
 		name := "enabled before switch"
 		if duringSwitch {
-			name = "enable rejected during switch"
+			name = "enabled during switch"
 		}
 		t.Run(name, func(t *testing.T) {
 			c, primary := newServiceModeTestClient(t, false, opt.WithCustomTimeoutOption(200*time.Millisecond))
@@ -531,9 +545,7 @@ func TestServiceModeSwitchIgnoresPDOnlyFollowerProxy(t *testing.T) {
 				t.Fatal("standalone discovery did not start")
 			}
 			if duringSwitch {
-				require.ErrorContains(t, c.UpdateOption(opt.EnableTSOFollowerProxy, true), "only supported when PD provides TSO")
-				require.False(t, c.inner.option.GetEnableTSOFollowerProxy())
-				require.NoError(t, c.UpdateOption(opt.EnableTSOFollowerProxy, false))
+				require.NoError(t, c.UpdateOption(opt.EnableTSOFollowerProxy, true))
 			}
 			release()
 			select {
@@ -548,15 +560,13 @@ func TestServiceModeSwitchIgnoresPDOnlyFollowerProxy(t *testing.T) {
 			require.True(t, oldClient.IsClosed())
 			require.Positive(t, primary.tsoRequests.Load(), "readiness must reach the healthy primary")
 			require.Zero(t, secondaryRequests.Load(), "standalone TSO must not health-check secondary members")
-			require.Equal(t, !duringSwitch, c.inner.option.GetEnableTSOFollowerProxy(), "the shared PD option must be preserved")
-			require.Error(t, c.UpdateOption(opt.EnableTSOFollowerProxy, true))
+			require.True(t, c.inner.option.GetEnableTSOFollowerProxy(), "the shared PD option must be preserved")
 			_, _, err := c.GetTS(t.Context())
 			require.NoError(t, err)
 
 			c.inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
 			require.Equal(t, tsoProviderPD, c.inner.getTSOProvider())
-			require.Equal(t, !duringSwitch, c.inner.option.GetEnableTSOFollowerProxy())
-			require.NoError(t, c.UpdateOption(opt.EnableTSOFollowerProxy, true))
+			require.True(t, c.inner.option.GetEnableTSOFollowerProxy())
 			_, _, err = c.GetTS(t.Context())
 			require.NoError(t, err, "PD follower proxy must remain usable after switching back")
 		})
@@ -579,8 +589,7 @@ func (s *serviceModeRecoveryTestPD) GetClusterInfo(context.Context, *pdpb.GetClu
 	return response, nil
 }
 
-func newServiceModeRecoveryTestClient(t *testing.T, retries int) (*client, *serviceModeRecoveryTestPD, *serviceModeTestTSO) {
-	t.Helper()
+func TestServiceModeRecoveryObservesPDMode(t *testing.T) {
 	const fastModeUpdate = "github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode"
 	require.NoError(t, failpoint.Enable(fastModeUpdate, "return(true)"))
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(fastModeUpdate)) })
@@ -601,42 +610,11 @@ func newServiceModeRecoveryTestClient(t *testing.T, retries int) (*client, *serv
 	go func() { _ = server.Serve(listener) }()
 
 	cli, err := NewClientWithContext(t.Context(), "test", []string{url}, SecurityOption{},
-		opt.WithMaxErrorRetry(retries), opt.WithEnableRouterClient(false))
+		opt.WithMaxErrorRetry(3), opt.WithEnableRouterClient(false))
 	require.NoError(t, err)
 	t.Cleanup(cli.Close)
 	c := cli.(*client)
 	require.Nil(t, c.inner.getTSOClient(), "cold API-mode initialization must have failed")
-	return c, pdServer, tsoServer
-}
-
-func TestInitialTSODiscoveryRetriesWhileAPIServiceModePersists(t *testing.T) {
-	c, pdServer, tsoServer := newServiceModeRecoveryTestClient(t, 1)
-	_, _, err := c.GetTS(t.Context())
-	require.ErrorContains(t, err, "tso client is nil")
-	minTS, _, err := c.GetMinTS(t.Context())
-	require.NoError(t, err)
-	require.EqualValues(t, 90, minTS)
-	rm := c.inner.getResourceManagerDiscovery()
-	require.NotNil(t, rm)
-	tsoServer.failFind.Store(false)
-	require.Eventually(t, func() bool {
-		return c.inner.getTSOProvider() == tsoProviderTSOServer
-	}, 8*time.Second, 100*time.Millisecond)
-	require.Same(t, rm, c.inner.getResourceManagerDiscovery())
-	physical, _, err := c.GetTS(t.Context())
-	require.NoError(t, err)
-	require.EqualValues(t, 100, physical)
-	conn := c.GetTSOServiceDiscovery().GetServingEndpointClientConn()
-	require.NotNil(t, conn)
-	pdServer.mode.Store(int32(pdpb.ServiceMode_PD_SVC_MODE))
-	require.Eventually(t, func() bool {
-		return c.inner.getTSOProvider() == tsoProviderPD && c.inner.getResourceManagerDiscovery() == nil &&
-			conn.GetState() == connectivity.Shutdown
-	}, 8*time.Second, 100*time.Millisecond)
-}
-
-func TestServiceModeRecoveryObservesPDMode(t *testing.T) {
-	c, pdServer, tsoServer := newServiceModeRecoveryTestClient(t, 3)
 	finds := tsoServer.finds.Load()
 	require.GreaterOrEqual(t, finds, int32(3), "startup must retain its initialization retry budget")
 	require.Eventually(t, func() bool {
@@ -675,8 +653,6 @@ func TestServiceModeSwitchCompatibility(t *testing.T) {
 		minTS, _, err := c.GetMinTS(t.Context())
 		require.NoError(t, err)
 		require.EqualValues(t, 90, minTS)
-		require.NoError(t, c.UpdateOption(opt.EnableTSOFollowerProxy, true))
-		require.NoError(t, c.UpdateOption(opt.EnableTSOFollowerProxy, false))
 		c.inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
 		require.Same(t, oldClient, c.inner.getTSOClient())
 		require.Nil(t, c.inner.getResourceManagerDiscovery())
@@ -697,6 +673,78 @@ func TestServiceModeSwitchCompatibility(t *testing.T) {
 func TestCloseUninitializedTSOClient(t *testing.T) {
 	cli := tso.NewClient(t.Context(), opt.NewOption(), sd.NewMockServiceDiscovery(nil, nil), &tso.MSStreamBuilderFactory{})
 	require.NotPanics(t, cli.Close)
+}
+
+func TestTSOProviderReplacementPreservesRequests(t *testing.T) {
+	for _, api := range []string{"async", "sync"} {
+		for _, stop := range []string{"replace", "caller cancellation", "deadline", "client cancellation", "provider close"} {
+			t.Run(api+"/"+stop, func(t *testing.T) {
+				c, server := newServiceModeTestClient(t, false)
+				server.pd.received = make(chan struct{})
+				server.pd.blockFirst = true
+				timeout := 5 * time.Second
+				if stop == "deadline" {
+					timeout = 100 * time.Millisecond
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				type result struct {
+					physical, logical int64
+					err               error
+				}
+				completed := make(chan result, 1)
+				var future tso.TSFuture
+				if api == "async" {
+					future = c.GetTSAsync(ctx)
+				} else {
+					go func() {
+						p, l, err := c.GetTS(ctx)
+						completed <- result{p, l, err}
+					}()
+				}
+				select {
+				case <-server.pd.received:
+				case <-ctx.Done():
+					t.Fatal("the first request did not reach the old provider")
+				}
+				switch stop {
+				case "caller cancellation":
+					cancel()
+				case "deadline":
+					<-ctx.Done()
+				case "client cancellation":
+					c.inner.cancel()
+				case "provider close":
+					c.inner.getTSOClient().Close()
+				}
+				if stop != "client cancellation" && stop != "provider close" {
+					c.ResetTSOClient()
+				}
+				if api == "async" {
+					p, l, err := future.Wait()
+					completed <- result{p, l, err}
+				}
+				select {
+				case got := <-completed:
+					switch stop {
+					case "replace":
+						require.NoError(t, got.err)
+						require.Equal(t, int64(100), got.physical)
+						require.Equal(t, int64(1), got.logical)
+						require.Equal(t, int32(2), server.pd.requests.Load())
+					case "deadline":
+						require.ErrorIs(t, got.err, context.DeadlineExceeded)
+						require.Equal(t, int32(1), server.pd.requests.Load())
+					default:
+						require.True(t, errors.Is(got.err, context.Canceled) || status.Code(got.err) == codes.Canceled, "%v", got.err)
+						require.Equal(t, int32(1), server.pd.requests.Load())
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the timestamp request did not complete")
+				}
+			})
+		}
+	}
 }
 
 func TestServiceModePreparationKeepsForegroundAvailable(t *testing.T) {
@@ -790,12 +838,6 @@ func TestServiceModePreparationCanceled(t *testing.T) {
 }
 
 func TestTSOProviderCleanupKeepsForegroundAvailable(t *testing.T) {
-	t.Run("new request", func(t *testing.T) { checkTSOProviderCleanup(t, false) })
-	t.Run("pending future", func(t *testing.T) { checkTSOProviderCleanup(t, true) })
-}
-
-func checkTSOProviderCleanup(t *testing.T, pending bool) {
-	t.Helper()
 	c, _ := newServiceModeTestClient(t, false)
 	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
 	discovery := &delayedDialServiceDiscovery{
@@ -823,22 +865,17 @@ func checkTSOProviderCleanup(t *testing.T, pending bool) {
 	c.inner.Unlock()
 	initialClient.Close()
 	initialDiscovery.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	getTS := func() (int64, int64, error) { return c.GetTS(ctx) }
-	if pending {
-		// The old provider is stuck dialing, so this request must be retried.
-		getTS = c.GetTSAsync(ctx).Wait
-	}
 	reset := make(chan struct{})
 	go func() {
 		c.inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
 		close(reset)
 	}()
 	require.Eventually(t, oldClient.IsClosed, 5*time.Second, time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
 	completed := make(chan error, 1)
 	go func() {
-		_, _, err := getTS()
+		_, _, err := c.GetTS(ctx)
 		completed <- err
 	}()
 	select {

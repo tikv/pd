@@ -17,7 +17,6 @@ package pd
 import (
 	"context"
 	"crypto/tls"
-	goerrors "errors"
 	"sync"
 	"time"
 
@@ -149,19 +148,24 @@ func (c *innerClient) disableRouterClient() {
 func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 	c.serviceModeMu.Lock()
 	defer c.serviceModeMu.Unlock()
+	useTSOServer := newMode == pdpb.ServiceMode_API_SVC_MODE && !c.option.UseTSOServerProxy
+	providerMatches := c.tsoClient != nil && (c.tsoSvcDiscovery != nil) == useTSOServer
+	if newMode == c.serviceMode && providerMatches {
+		return
+	}
 	if newMode != pdpb.ServiceMode_PD_SVC_MODE && newMode != pdpb.ServiceMode_API_SVC_MODE {
 		log.Warn("[pd] intend to switch to unknown service mode, just return")
 		return
 	}
 	oldMode := c.serviceMode
-	if oldMode != newMode {
-		// GetMinTS and option updates need the advertised mode while discovery
-		// prepares the new provider outside the foreground lock.
+	if newMode != oldMode {
+		// GetMinTS must follow the advertised mode even while the previous
+		// provider is serving requests during discovery.
 		c.Lock()
 		c.serviceMode = newMode
 		c.Unlock()
 	}
-	if c.tsoProviderLocked() != c.tsoProviderForMode(newMode) {
+	if !providerMatches {
 		maxRetryTimes := c.option.MaxRetryTimes
 		if oldMode != pdpb.ServiceMode_UNKNOWN_SVC_MODE {
 			// The mode polling loop owns runtime retries. Return after one attempt
@@ -170,24 +174,23 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 		}
 		c.resetTSOClient(newMode, maxRetryTimes)
 	}
-	if oldMode == newMode {
-		return
-	}
 	if c.ctx.Err() != nil {
 		c.Lock()
 		c.serviceMode = oldMode
 		c.Unlock()
 		return
 	}
-	// Stop old callbacks before changing the RM route. RM discovery follows
-	// the advertised mode independently of TSO initialization.
-	if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
-		rmDiscovery.Close()
+	if newMode != oldMode {
+		// Stop old callbacks before changing the RM route. RM discovery follows
+		// the advertised mode independently of TSO initialization.
+		if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
+			rmDiscovery.Close()
+		}
+		c.Lock()
+		c.resetResourceManagerDiscoveryLocked(newMode)
+		c.Unlock()
+		log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 	}
-	c.Lock()
-	c.resetResourceManagerDiscoveryLocked(newMode)
-	c.Unlock()
-	log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 }
 
 // resetTSOClient requires serviceModeMu. Discovery, setup and teardown run
@@ -229,7 +232,6 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) {
 	}
 	oldTSOClient, oldTSOSvcDiscovery := c.tsoClient, c.tsoSvcDiscovery
 	c.tsoClient, c.tsoSvcDiscovery = newTSOCli, newTSOSvcDiscovery
-	oldTSOClient.CancelForReplacement()
 	c.Unlock()
 	if newTSOSvcDiscovery == nil {
 		log.Info("[pd] tso provider changed to pd")
@@ -237,7 +239,7 @@ func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) {
 		log.Info("[pd] tso provider changed to tso server")
 	}
 	// Stop connection updates before closing the old discovery's connections.
-	oldTSOClient.Close()
+	oldTSOClient.Retire()
 	if oldTSOSvcDiscovery != nil {
 		oldTSOSvcDiscovery.Close()
 	}
@@ -247,16 +249,21 @@ func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int)
 	if mode != pdpb.ServiceMode_PD_SVC_MODE && mode != pdpb.ServiceMode_API_SVC_MODE {
 		return nil, nil, errs.ErrClientGetTSO.FastGenByArgs("unknown service mode")
 	}
+	// `UseTSOServerProxy` is intended to force using PD as the TSO provider,
+	// but should not block other components (e.g. RM) from switching service mode.
+	if c.option.UseTSOServerProxy {
+		mode = pdpb.ServiceMode_PD_SVC_MODE
+	}
 	// Re-create a new TSO client.
 	var (
 		newTSOCli          *tso.Cli
 		newTSOSvcDiscovery sd.TSOServiceDiscovery
 	)
-	switch c.tsoProviderForMode(mode) {
-	case tsoProviderPD:
+	switch mode {
+	case pdpb.ServiceMode_PD_SVC_MODE:
 		newTSOCli = tso.NewClient(c.ctx, c.option,
 			c.serviceDiscovery, &tso.PDStreamBuilderFactory{})
-	case tsoProviderTSOServer:
+	case pdpb.ServiceMode_API_SVC_MODE:
 		newTSOSvcDiscovery = sd.NewTSOServiceDiscoveryWithInitRetry(
 			c.ctx, c, c.serviceDiscovery,
 			c.keyspaceID, c.keyspaceMeta, c.tlsCfg, c.option, maxRetryTimes)
@@ -360,35 +367,17 @@ func (c *innerClient) cancelTokenConnection() {
 type tsoProvider int
 
 const (
-	tsoProviderNone tsoProvider = iota
-	tsoProviderPD
+	tsoProviderPD tsoProvider = iota
 	tsoProviderTSOServer
 )
-
-// tsoProviderForMode selects the target provider. UseTSOServerProxy affects
-// TSO routing only, not the advertised mode used by other services.
-func (c *innerClient) tsoProviderForMode(mode pdpb.ServiceMode) tsoProvider {
-	if mode == pdpb.ServiceMode_API_SVC_MODE && !c.option.UseTSOServerProxy {
-		return tsoProviderTSOServer
-	}
-	return tsoProviderPD
-}
-
-// tsoProviderLocked returns the installed provider under the keeper lock or serviceModeMu.
-func (c *innerClient) tsoProviderLocked() tsoProvider {
-	if c.tsoClient == nil {
-		return tsoProviderNone
-	}
-	if c.tsoSvcDiscovery != nil {
-		return tsoProviderTSOServer
-	}
-	return tsoProviderPD
-}
 
 func (c *innerClient) getTSOProvider() tsoProvider {
 	c.RLock()
 	defer c.RUnlock()
-	return c.tsoProviderLocked()
+	if c.tsoSvcDiscovery != nil {
+		return tsoProviderTSOServer
+	}
+	return tsoProviderPD
 }
 
 func (c *innerClient) getTSOClient() *tso.Cli {
@@ -582,9 +571,9 @@ func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func(
 	if err == nil {
 		return physical, logical, false, nil
 	}
-	// The attempt can be canceled by replacing this TSO client, before or after
-	// enqueueing. A cancellation from a still-active client is a terminal error.
-	replaced := cli.IsClosed() && (goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled)
+	// Retirement carries its own retryable cause. A cancellation completed
+	// before retirement must remain terminal.
+	replaced := cli.IsClosed() && errs.ErrClientTSOStreamClosed.Equal(err)
 	if closeErr := c.ctx.Err(); closeErr != nil {
 		return 0, 0, false, errors.WithStack(closeErr)
 	}

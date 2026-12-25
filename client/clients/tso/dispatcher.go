@@ -121,7 +121,8 @@ func newTSODispatcher(
 }
 
 func (td *tsoDispatcher) revokePendingRequests() {
-	err := tsoClientContextError(td.ctx)
+	// Use the context error on shutdown, including TSO client replacement.
+	err := td.ctx.Err()
 	if err == nil {
 		err = errs.ErrClosing
 	}
@@ -148,10 +149,10 @@ func (td *tsoDispatcher) push(request *Request) {
 		request.TryDone(request.requestCtx.Err())
 		return
 	case <-request.clientCtx.Done():
-		request.TryDone(tsoClientContextError(request.clientCtx))
+		request.TryDone(request.clientCtx.Err())
 		return
 	case <-td.ctx.Done():
-		request.TryDone(errors.WithStack(tsoClientContextError(td.ctx)))
+		request.TryDone(errors.WithStack(td.ctx.Err()))
 		return
 	case td.tsoRequestCh <- request:
 	}
@@ -552,7 +553,7 @@ func (td *tsoDispatcher) processRequests(
 func filterCanceledTSORequest(req *Request) bool {
 	err := req.requestCtx.Err()
 	if err == nil {
-		err = tsoClientContextError(req.clientCtx)
+		err = req.clientCtx.Err()
 	}
 	if err != nil {
 		req.TryDone(err)
@@ -567,7 +568,7 @@ func tsoRequestFinisher(physical, firstLogical int64, streamID string) batch.Fin
 		requestCtx := tsoReq.requestCtx
 		tsoReq.physical, tsoReq.logical = physical, firstLogical+int64(idx)
 		tsoReq.streamID = streamID
-		tsoReq.TryDone(tsoReq.completionError(err))
+		tsoReq.TryDone(err)
 		trace.StartRegion(requestCtx, "pdclient.tsoReqDequeue").End()
 	}
 }

@@ -392,6 +392,16 @@ func (c *tsoServiceDiscovery) CheckMemberChanged() error {
 }
 
 func (c *tsoServiceDiscovery) refreshMembers(ctx context.Context) error {
+	// The dispatcher and discovery can stop independently. Cancel only this
+	// refresh; the shared PD membership RPC belongs to PD discovery.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+
 	// Read the primary before any query so that a switch made by others meanwhile is noticed.
 	oldPrimaryURL := c.getPrimaryURL()
 	if err := CheckMemberChangedWithContext(ctx, c.serviceDiscovery); err != nil {
@@ -401,6 +411,9 @@ func (c *tsoServiceDiscovery) refreshMembers(ctx context.Context) error {
 		log.Warn("[tso] failed to check member changed", errs.ZapError(err))
 	}
 	if err := c.updateMemberWithBackoff(ctx, oldPrimaryURL, checkMemberMaxRetryInterval, checkMemberMaxRetryTimes); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		log.Error("[tso] failed to update member", errs.ZapError(err))
 		return err
 	}

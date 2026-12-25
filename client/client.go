@@ -485,8 +485,6 @@ func (c *client) GetResourceManagerServiceURL() string {
 
 // GetTSOServiceDiscovery returns the TSO service discovery object. Only used for testing.
 func (c *client) GetTSOServiceDiscovery() sd.ServiceDiscovery {
-	c.inner.RLock()
-	defer c.inner.RUnlock()
 	return c.inner.tsoSvcDiscovery
 }
 
@@ -506,10 +504,7 @@ func (c *client) UpdateOption(option opt.DynamicOption, value any) error {
 		if !ok {
 			return errors.New("[pd] invalid value type for EnableTSOFollowerProxy option, it should be bool")
 		}
-		c.inner.RLock()
-		defer c.inner.RUnlock()
-		if enable && (c.inner.tsoProviderForMode(c.inner.serviceMode) != tsoProviderPD ||
-			c.inner.tsoProviderLocked() != tsoProviderPD) {
+		if c.inner.getTSOProvider() != tsoProviderPD && enable {
 			return errors.New("[pd] tso follower proxy is only supported when PD provides TSO")
 		}
 		c.inner.option.SetEnableTSOFollowerProxy(enable)
@@ -677,7 +672,7 @@ func (c *client) GetLocalTS(ctx context.Context, _ string) (physical int64, logi
 func (c *client) GetMinTS(ctx context.Context) (physical int64, logical int64, err error) {
 	c.inner.RLock()
 	mode := c.inner.serviceMode
-	useClassicTSO := mode == pdpb.ServiceMode_PD_SVC_MODE && c.inner.tsoProviderLocked() == tsoProviderPD
+	useClassicTSO := mode == pdpb.ServiceMode_PD_SVC_MODE && c.inner.tsoSvcDiscovery == nil
 	c.inner.RUnlock()
 	if mode == pdpb.ServiceMode_UNKNOWN_SVC_MODE {
 		return 0, 0, errs.ErrClientGetMinTSO.FastGenByArgs("unknown service mode")

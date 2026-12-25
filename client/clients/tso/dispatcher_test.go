@@ -239,66 +239,6 @@ func TestTSODispatcherTestSuite(t *testing.T) {
 	suite.Run(t, new(testTSODispatcherSuite))
 }
 
-func closeClientForReplacement(cli *Cli) {
-	cli.CancelForReplacement()
-	cli.Close()
-}
-
-func TestTSOClientCloseReason(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		closeClient func(*Cli)
-		wantErr     error
-		retryable   bool
-	}{
-		{"replacement", closeClientForReplacement, errs.ErrClientTSOStreamClosed, true},
-		{"shutdown", (*Cli).Close, context.Canceled, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			option := opt.NewOption()
-			cli := NewClient(t.Context(), option, sd.NewMockServiceDiscovery(nil, nil), nil)
-			dispatcher := newTSODispatcher(cli.ctx, newMockTSOServiceProvider(option, nil))
-			cli.dispatcher.Store(dispatcher)
-			t.Cleanup(cli.Close)
-
-			queued := cli.GetTSORequest(t.Context())
-			retryable, err := cli.DispatchRequest(queued)
-			require.NoError(t, err)
-			require.False(t, retryable)
-			require.Len(t, dispatcher.tsoRequestCh, 1)
-
-			waiting := cli.GetTSORequest(t.Context())
-			collected := cli.GetTSORequest(t.Context())
-			tc.closeClient(cli)
-			require.False(t, filterCanceledTSORequest(collected))
-			require.ErrorIs(t, <-collected.done, tc.wantErr)
-			require.Empty(t, dispatcher.tsoRequestCh)
-			select {
-			case err := <-queued.done:
-				require.ErrorIs(t, err, tc.wantErr)
-			default:
-				t.Fatal("the dispatcher did not complete the queued request")
-			}
-			_, _, err = waiting.Wait()
-			require.ErrorIs(t, err, tc.wantErr, "Wait must see the close reason without a completion")
-
-			late := cli.GetTSORequest(t.Context())
-			retryable, err = cli.DispatchRequest(late)
-			require.ErrorIs(t, err, tc.wantErr)
-			require.Equal(t, tc.retryable, retryable)
-
-			requestCtx, cancel := context.WithCancel(t.Context())
-			cancel()
-			canceled := cli.GetTSORequest(requestCtx)
-			retryable, err = cli.DispatchRequest(canceled)
-			require.ErrorIs(t, err, context.Canceled)
-			require.False(t, retryable)
-			_, _, err = canceled.Wait()
-			require.ErrorIs(t, err, context.Canceled)
-		})
-	}
-}
-
 func TestTSOBatchSkipsCanceledRequests(t *testing.T) {
 	re := require.New(t)
 	td := newTSODispatcher(context.Background(), nil)
@@ -443,80 +383,6 @@ func TestTSOBatchFiltersRequestsBeforeSend(t *testing.T) {
 			re.Equal(logical+1, active.logical)
 			re.NoError(stream.GetRecvError())
 		})
-	}
-}
-
-func TestTSOClientCloseWithInFlightRequest(t *testing.T) {
-	t.Run("replacement", func(t *testing.T) {
-		checkInFlightRequestOnClose(t, closeClientForReplacement, errs.ErrClientTSOStreamClosed)
-	})
-	t.Run("shutdown", func(t *testing.T) {
-		checkInFlightRequestOnClose(t, (*Cli).Close, context.Canceled)
-	})
-}
-
-func checkInFlightRequestOnClose(t *testing.T, closeClient func(*Cli), wantErr error) {
-	t.Helper()
-	option := opt.NewOption()
-	cli := NewClient(t.Context(), option, sd.NewMockServiceDiscovery(nil, nil), nil)
-	provider := newMockTSOServiceProvider(option, nil)
-	dispatcher := newTSODispatcher(cli.ctx, provider)
-	cli.dispatcher.Store(dispatcher)
-
-	streamCtx, cancel := context.WithCancel(cli.ctx)
-	defer cancel()
-	transport := newMockTSOStreamImpl(streamCtx, resultModeManual)
-	stream := newTSOStream(streamCtx, cancel, mockStreamURL, mockStreamURL, transport)
-	t.Cleanup(stream.WaitForClosed)
-	require.True(t, provider.conCtxMgr.Store(streamCtx, cancel, mockStreamURL, stream))
-
-	attached := make(chan struct{})
-	resume := make(chan struct{})
-	resumeRequest := sync.OnceFunc(func() { close(resume) })
-	const hook = "github.com/tikv/pd/client/clients/tso/pauseAfterTSORequestAttachedToStream"
-	require.NoError(t, failpoint.EnableCall(hook, func() {
-		close(attached)
-		<-resume
-	}))
-	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
-
-	cli.wg.Add(1)
-	go dispatcher.handleDispatcher(&cli.wg)
-	t.Cleanup(func() {
-		resumeRequest()
-		cli.Close()
-	})
-	req := cli.GetTSORequest(t.Context())
-	_, err := cli.DispatchRequest(req)
-	require.NoError(t, err)
-	select {
-	case <-attached:
-	case <-time.After(time.Second):
-		t.Fatal("request was not attached to the old stream")
-	}
-
-	closed := make(chan struct{})
-	go func() {
-		closeClient(cli)
-		close(closed)
-	}()
-	select {
-	case <-cli.ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("old client context was not canceled")
-	}
-	resumeRequest()
-	select {
-	case <-closed:
-	case <-time.After(time.Second):
-		t.Fatal("old client did not close")
-	}
-	stream.WaitForClosed()
-	select {
-	case err = <-req.done:
-		require.ErrorIs(t, err, wantErr)
-	default:
-		t.Fatal("old stream did not complete the in-flight request")
 	}
 }
 
@@ -824,7 +690,7 @@ func TestPushCancellationWithFullQueue(t *testing.T) {
 			ctx, cancelDispatcher := context.WithCancel(context.Background())
 			td := &tsoDispatcher{ctx: ctx, cancel: cancelDispatcher, tsoRequestCh: make(chan *Request, 1)}
 			// No consumer can free this slot before cleanup.
-			td.tsoRequestCh <- &Request{done: make(chan error, 1)}
+			td.tsoRequestCh <- &Request{clientCtx: clientCtx, done: make(chan error, 1)}
 			req := &Request{requestCtx: requestCtx, clientCtx: clientCtx, done: make(chan error, 1)}
 			pushed := make(chan struct{})
 			go func() {

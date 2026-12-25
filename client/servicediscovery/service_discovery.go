@@ -963,7 +963,9 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 }
 
 func (c *serviceDiscovery) queryMember(ctx context.Context, url string, timeout time.Duration, method string) (any, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	// Charge dialing against the RPC budget without inheriting a waiter's shorter deadline.
+	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	cc, err := c.GetOrCreateGRPCConn(url)
 	if err != nil {
@@ -977,7 +979,7 @@ func (c *serviceDiscovery) queryMember(ctx context.Context, url string, timeout 
 	defer func() { duration.Observe(time.Since(start).Seconds()) }()
 	result := c.flight.DoChan(method+"-"+url, func() (any, error) {
 		// A retired dispatcher can stop waiting without canceling the shared RPC.
-		rpcCtx, cancel := context.WithTimeout(c.ctx, timeout)
+		rpcCtx, cancel := context.WithDeadline(c.ctx, deadline)
 		defer cancel()
 		client := pdpb.NewPDClient(cc)
 		if method == "GetClusterInfo" {

@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
@@ -594,6 +595,78 @@ func TestGRPCDialOption(t *testing.T) {
 	re.Greater(time.Since(start), 500*time.Millisecond)
 }
 
+func TestQueryMemberDeadlineIncludesDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		listener := bufconn.Listen(1 << 20)
+		server := grpc.NewServer()
+		t.Cleanup(server.Stop)
+		go func() { _ = server.Serve(listener) }()
+
+		const dialTime = 800 * time.Millisecond
+		remaining := make(chan time.Duration, 1)
+		discovery := &serviceDiscovery{ctx: t.Context(), option: opt.NewOption()}
+		t.Cleanup(discovery.Close)
+		discovery.option.GRPCDialOptions = []grpc.DialOption{
+			grpc.WithBlock(), //nolint:staticcheck
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				synctest.Sleep(dialTime)
+				return listener.DialContext(ctx)
+			}),
+			grpc.WithUnaryInterceptor(func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+				deadline, _ := ctx.Deadline()
+				remaining <- time.Until(deadline)
+				return nil
+			}),
+		}
+		_, err := discovery.getMembers(t.Context(), "http://localhost:2379", time.Second)
+		require.NoError(t, err)
+		require.Equal(t, time.Second-dialTime, <-remaining)
+	})
+}
+
+func TestQueryMemberSharedRPCCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		conn, err := grpc.NewClient("passthrough:///pd", grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+				calls.Add(1)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-release:
+					return nil
+				}
+			}))
+		require.NoError(t, err)
+		const url = "http://localhost:2379"
+		discovery := &serviceDiscovery{ctx: t.Context(), option: opt.NewOption()}
+		t.Cleanup(discovery.Close)
+		discovery.clientConns.Store(url, conn)
+		query := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				_, err := discovery.getClusterInfo(ctx, url, time.Second)
+				done <- err
+			}()
+			synctest.Wait()
+			return done
+		}
+
+		// Let both callers join the same RPC before retiring the first caller.
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		first := query(ctx)
+		second := query(t.Context())
+		cancel()
+		require.ErrorContains(t, <-first, context.Canceled.Error())
+		// The shared RPC must also survive the first caller's earlier deadline.
+		synctest.Sleep(100 * time.Millisecond)
+		close(release)
+		require.NoError(t, <-second)
+		require.EqualValues(t, 1, calls.Load())
+	})
+}
+
 func TestExecWithBackoffLimitsCalls(t *testing.T) {
 	re := require.New(t)
 	for _, maxRetryTimes := range []int{0, 1, 3} {
@@ -618,7 +691,7 @@ func (m *blockingMetaStorage) Get(ctx context.Context, _ []byte, _ ...opt.MetaSt
 	return nil, ctx.Err()
 }
 
-func TestTSOMembershipRefreshCanceledWithDispatcher(t *testing.T) {
+func TestTSOMembershipRefreshCancellation(t *testing.T) {
 	discoveryCtx, closeDiscovery := context.WithCancel(t.Context())
 	defer closeDiscovery()
 	base := NewDefaultServiceDiscovery(discoveryCtx, closeDiscovery, nil, nil).(*serviceDiscovery)
@@ -636,27 +709,38 @@ func TestTSOMembershipRefreshCanceledWithDispatcher(t *testing.T) {
 	base.clientConns.Store(pdURL, conn)
 	base.leader.Store(&serviceClient{url: pdURL, conn: conn})
 
-	storage := &blockingMetaStorage{started: make(chan struct{}, 1)}
-	discovery := NewTSOServiceDiscovery(discoveryCtx, storage, base, 0, nil, nil, opt.NewOption())
-	t.Cleanup(discovery.Close)
-	dispatcherCtx, closeDispatcher := context.WithCancel(discoveryCtx)
-	defer closeDispatcher()
-	finished := make(chan error, 1)
-	go func() {
-		finished <- CheckMemberChangedWithContext(dispatcherCtx, discovery)
-	}()
+	for _, source := range []string{"dispatcher", "discovery"} {
+		t.Run(source, func(t *testing.T) {
+			storage := &blockingMetaStorage{started: make(chan struct{}, 1)}
+			discovery := NewTSOServiceDiscoveryWithInitRetry(discoveryCtx, storage, base, 0, nil, nil, opt.NewOption(), 1)
+			t.Cleanup(discovery.Close)
+			dispatcherCtx, closeDispatcher := context.WithCancel(discoveryCtx)
+			defer closeDispatcher()
+			finished := make(chan error, 1)
+			go func() {
+				finished <- CheckMemberChangedWithContext(dispatcherCtx, discovery)
+			}()
 
-	select {
-	case <-storage.started:
-	case <-time.After(time.Second):
-		t.Fatal("TSO discovery did not start the metadata lookup")
+			select {
+			case <-storage.started:
+			case <-time.After(time.Second):
+				t.Fatal("TSO discovery did not start the metadata lookup")
+			}
+			if source == "dispatcher" {
+				closeDispatcher()
+			} else {
+				discovery.Cancel()
+			}
+			select {
+			case err := <-finished:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(time.Second):
+				t.Fatalf("metadata lookup did not stop with the %s", source)
+			}
+			if source == "discovery" {
+				require.NoError(t, dispatcherCtx.Err())
+			}
+			require.NoError(t, discoveryCtx.Err())
+		})
 	}
-	closeDispatcher()
-	select {
-	case err := <-finished:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(time.Second):
-		t.Fatal("metadata lookup did not stop with the old dispatcher")
-	}
-	require.NoError(t, discoveryCtx.Err())
 }
