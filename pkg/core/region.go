@@ -2133,23 +2133,24 @@ func (r *RegionsInfo) GetRegionSizeByRange(startKey, endKey []byte) int64 {
 	for {
 		r.t.RLock()
 		var cnt int
+		var done bool
 		r.tree.scanRange(startKey, func(region *RegionInfo) bool {
 			if len(endKey) > 0 && bytes.Compare(region.GetStartKey(), endKey) >= 0 {
+				done = true
 				return false
 			}
 			if cnt >= ScanRegionLimit {
+				done = false
 				return false
 			}
+			done = true
 			cnt++
 			startKey = region.GetEndKey()
 			size += region.GetApproximateSize()
 			return true
 		})
 		r.t.RUnlock()
-		if cnt == 0 {
-			break
-		}
-		if len(startKey) == 0 {
+		if done || cnt == 0 || len(startKey) == 0 || (len(endKey) > 0 && bytes.Compare(startKey, endKey) >= 0) {
 			break
 		}
 	}
