@@ -583,6 +583,8 @@ func (s *Server) startCluster(ctx context.Context) error {
 	}
 
 	am := cluster.GetAffinityManager()
+	cluster.GetCoordinator().GetSchedulersController().SetWatchedSchedulerSource(
+		endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(s.GetClient()), nil))
 	configWatcher.SetSchedulersController(cluster.GetCoordinator().GetSchedulersController())
 	ruleWatcher, err = rule.NewWatcher(ctx, s.GetClient(), cluster.GetStorage(),
 		cluster.GetCoordinator().GetCheckerController(), cluster.GetRuleManager(), cluster.GetRegionLabeler(), am)

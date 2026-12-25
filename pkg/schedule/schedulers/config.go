@@ -74,6 +74,7 @@ type defaultSchedulerConfig interface {
 
 	isDisable() bool
 	setDisable(disabled bool) error
+	enableForAdd()
 }
 
 type baseDefaultSchedulerConfig struct {
@@ -104,4 +105,10 @@ func (b *baseDefaultSchedulerConfig) setDisable(disabled bool) error {
 	b.Disabled = disabled
 	log.Debug("set scheduler disable", zap.Bool("disabled", disabled))
 	return b.save()
+}
+
+func (b *baseDefaultSchedulerConfig) enableForAdd() {
+	b.Lock()
+	defer b.Unlock()
+	b.Disabled = false
 }

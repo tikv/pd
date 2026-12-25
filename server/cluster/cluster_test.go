@@ -4868,6 +4868,85 @@ func TestInitSchedulersRestoresLegacyFallback(t *testing.T) {
 	}
 }
 
+func TestInitSchedulersRestoresLiveEvictLeaderStores(t *testing.T) {
+	for _, needRun := range []bool{true, false} {
+		t.Run(fmt.Sprintf("run=%t", needRun), func(t *testing.T) {
+			re := require.New(t)
+			tp := types.EvictLeaderScheduler
+			declarations := sc.SchedulerConfigs{{Type: types.SchedulerTypeCompatibleMap[tp], Args: []string{"1"}}}
+			tc, co, cleanup := prepare(func(cfg *sc.ScheduleConfig) {
+				cfg.Schedulers = declarations
+			}, nil, nil, re)
+			defer cleanup()
+			re.NoError(tc.addRegionStore(1, 0))
+			re.NoError(tc.addRegionStore(2, 0))
+			// Store 3's metadata was removed. Store 2 and its ranges were
+			// added through the scheduler API after the original creation.
+			original := `{"store-id-ranges":{"1":[],"2":[{"start-key":"61","end-key":"62"}],"3":[]},"batch":7}`
+			re.NoError(tc.storage.SaveSchedulerConfig(tp.String(), []byte(original)))
+
+			const persistFail = "github.com/tikv/pd/pkg/schedule/schedulers/persistFail"
+			func() {
+				re.NoError(failpoint.Enable(persistFail, "return(true)"))
+				defer func() { re.NoError(failpoint.Disable(persistFail)) }()
+				co.InitSchedulers(needRun)
+				re.NotContains(co.GetSchedulersController().GetSchedulerHandlers(), tp.String())
+				re.Equal(declarations, tc.GetScheduleConfig().Schedulers)
+				saved, err := tc.storage.LoadSchedulerConfig(tp.String())
+				re.NoError(err)
+				re.Equal(original, saved)
+				re.True(tc.GetStore(1).AllowLeaderTransferIn())
+				re.True(tc.GetStore(2).AllowLeaderTransferIn())
+			}()
+
+			for range 2 {
+				co.InitSchedulers(needRun)
+				re.Contains(co.GetSchedulersController().GetSchedulerHandlers(), tp.String())
+				re.Equal(declarations, tc.GetScheduleConfig().Schedulers)
+				saved, err := tc.storage.LoadSchedulerConfig(tp.String())
+				re.NoError(err)
+				re.JSONEq(`{"store-id-ranges":{"1":[],"2":[{"start-key":"61","end-key":"62"}]},"batch":7}`, saved)
+				re.False(tc.GetStore(1).AllowLeaderTransferIn())
+				re.False(tc.GetStore(2).AllowLeaderTransferIn())
+			}
+		})
+	}
+}
+
+func TestInitSchedulersDoesNotFallbackAfterRestoreFailure(t *testing.T) {
+	for _, test := range []struct {
+		tp      types.CheckerSchedulerType
+		args    []string
+		payload string
+	}{
+		{types.EvictLeaderScheduler, []string{"1"}, `{"store-id-ranges":`},
+		{types.BalanceLeaderScheduler, nil, `{"batch":17}`},
+	} {
+		t.Run(test.tp.String(), func(t *testing.T) {
+			re := require.New(t)
+			declarations := sc.SchedulerConfigs{{Type: types.SchedulerTypeCompatibleMap[test.tp], Args: test.args}}
+			tc, co, cleanup := prepare(func(cfg *sc.ScheduleConfig) {
+				cfg.Schedulers = declarations
+			}, nil, nil, re)
+			defer cleanup()
+			re.NoError(tc.addRegionStore(1, 0))
+			name := test.tp.String()
+			re.NoError(tc.storage.SaveSchedulerConfig(name, []byte(test.payload)))
+			if test.tp == types.BalanceLeaderScheduler {
+				const persistFail = "github.com/tikv/pd/pkg/schedule/schedulers/persistFail"
+				re.NoError(failpoint.Enable(persistFail, "1*return(true)"))
+				defer func() { re.NoError(failpoint.Disable(persistFail)) }()
+			}
+			co.InitSchedulers(false)
+			re.NotContains(co.GetSchedulersController().GetSchedulerHandlers(), name)
+			re.Equal(declarations, tc.GetScheduleConfig().Schedulers)
+			saved, err := tc.storage.LoadSchedulerConfig(name)
+			re.NoError(err)
+			re.Equal(test.payload, saved)
+		})
+	}
+}
+
 func TestInitSchedulersNormalizesLegacyConfig(t *testing.T) {
 	for _, needRun := range []bool{true, false} {
 		for _, legacy := range []string{

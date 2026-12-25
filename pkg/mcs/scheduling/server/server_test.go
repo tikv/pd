@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,12 +28,15 @@ import (
 	"go.uber.org/goleak"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
+	"github.com/tikv/pd/pkg/mcs/scheduling/server/meta"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/ratelimit"
 	sc "github.com/tikv/pd/pkg/schedule/config"
@@ -216,6 +220,258 @@ type schedulerWithBlockingCleanup struct {
 	schedulers.Scheduler
 	cleanupEntered chan struct{}
 	resumeCleanup  <-chan struct{}
+}
+
+func TestSchedulerRetriesWhenStoreMetadataArrives(t *testing.T) {
+	for _, configFirst := range []bool{true, false} {
+		name := "declaration-first"
+		if configFirst {
+			name = "independent-config-first"
+		}
+		t.Run(name, func(t *testing.T) {
+			checkSchedulerRetryWithLateStore(t, configFirst)
+		})
+	}
+}
+
+func checkSchedulerRetryWithLateStore(t *testing.T, configFirst bool) {
+	t.Helper()
+	re := require.New(t)
+	schedulers.Register()
+	cfg, err := GenerateConfig(&config.Config{})
+	re.NoError(err)
+	cfg.Schedule.Schedulers = nil
+	persistConfig := config.NewPersistConfig(cfg, nil)
+	basic := core.NewBasicCluster()
+	hbStreams := hbstream.NewHeartbeatStreams(t.Context(), constant.SchedulingServiceName, basic)
+	local := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	_, client, closeEtcd := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer closeEtcd()
+	pd := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	cluster, err := NewCluster(t.Context(), persistConfig, local, basic, hbStreams, nil, nil, "")
+	re.NoError(err)
+	controller := cluster.GetCoordinator().GetSchedulersController()
+	controller.SetWatchedSchedulerSource(pd)
+	defer func() {
+		cluster.cancel()
+		cluster.wg.Wait()
+		controller.Wait()
+		cluster.cleanupRuntimeResources()
+	}()
+	cluster.GetCoordinator().InitSchedulers(true)
+
+	tp := types.EvictLeaderScheduler
+	name := tp.String()
+	one, two := &metapb.Store{Id: 1}, &metapb.Store{Id: 2}
+	re.NoError(pd.SaveStoreMeta(one))
+	const blockStoreWatch = "github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock"
+	re.NoError(failpoint.Enable(blockStoreWatch, "return(true)"))
+	unblockStoreWatch := sync.OnceFunc(func() { re.NoError(failpoint.Disable(blockStoreWatch)) })
+	defer unblockStoreWatch()
+	metaWatcher, err := meta.NewWatcher(t.Context(), client, basic)
+	re.NoError(err)
+	cluster.SetRuntimeResources(metaWatcher, nil, nil, nil, nil)
+	// PD has store 2, but the scheduling service has yet to receive its event.
+	re.NoError(pd.SaveStoreMeta(two))
+	const payload = `{"store-id-ranges":{"1":[],"2":[],"3":[]},"batch":7}`
+	configKey := keypath.SchedulerConfigPath(name)
+	put, err := client.Put(t.Context(), configKey, payload)
+	re.NoError(err)
+	if configFirst {
+		re.NoError(controller.SetWatchedSchedulerConfig(name, []byte(payload)))
+	}
+
+	const beforeRollback = "github.com/tikv/pd/pkg/schedule/schedulers/beforeRollbackSchedulerPreparation"
+	failed := make(chan struct{})
+	re.NoError(failpoint.EnableCall(beforeRollback, sync.OnceFunc(func() { close(failed) })))
+	defer func() { re.NoError(failpoint.Disable(beforeRollback)) }()
+	cluster.running.Store(true)
+	cluster.wg.Add(1)
+	go cluster.updateScheduler()
+
+	declarations := sc.SchedulerConfigs{{Type: types.SchedulerTypeCompatibleMap[tp], Args: []string{"1"}}}
+	persistConfig.SetSchedulers(declarations)
+	select {
+	case <-failed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler preparation did not encounter the missing store")
+	}
+	re.Nil(controller.GetScheduler(name))
+	re.True(basic.GetStore(1).AllowLeaderTransferIn())
+	saved, err := local.LoadSchedulerConfig(name)
+	re.NoError(err)
+	if configFirst {
+		re.JSONEq(payload, saved)
+	} else {
+		re.Empty(saved, "failed preparation must not populate the watched config cache")
+		// Deliver the independent config while store 2 is still missing.
+		re.NoError(controller.SetWatchedSchedulerConfig(name, []byte(payload)))
+		re.ErrorIs(controller.ReloadSchedulerConfig(name), errs.ErrSchedulerNotFound)
+	}
+
+	// Publish store 2 again in case the watcher discarded its first event.
+	// Reconciliation must wake without another scheduler declaration change.
+	unblockStoreWatch()
+	re.NoError(pd.SaveStoreMeta(two))
+	testutil.Eventually(re, func() bool { return controller.GetScheduler(name) != nil },
+		testutil.WithWaitFor(5*time.Second))
+	re.False(basic.GetStore(1).AllowLeaderTransferIn())
+	re.False(basic.GetStore(2).AllowLeaderTransferIn())
+	saved, err = local.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.JSONEq(`{"store-id-ranges":{"1":[],"2":[]},"batch":7}`, saved)
+
+	persistConfig.SetSchedulers(nil)
+	testutil.Eventually(re, func() bool { return controller.GetScheduler(name) == nil },
+		testutil.WithWaitFor(5*time.Second))
+	shared, err := client.Get(t.Context(), configKey)
+	re.NoError(err)
+	re.Len(shared.Kvs, 1)
+	re.JSONEq(payload, string(shared.Kvs[0].Value))
+	re.Equal(put.Header.Revision, shared.Kvs[0].ModRevision, "restore and local removal must not write to PD's config")
+
+	// A genuine Args-only record still starts once PD confirms the key is absent.
+	re.NoError(pd.RemoveSchedulerConfig(name))
+	persistConfig.SetSchedulers(declarations)
+	testutil.Eventually(re, func() bool { return controller.GetScheduler(name) != nil },
+		testutil.WithWaitFor(5*time.Second))
+	re.False(basic.GetStore(1).AllowLeaderTransferIn())
+	re.True(basic.GetStore(2).AllowLeaderTransferIn())
+	_, found, err := pd.LoadSchedulerConfigWithPresence(name)
+	re.NoError(err)
+	re.False(found, "Args-only creation must not create an independent config in PD")
+}
+
+func TestRetrySchedulerWhenAnyMissingStoreChanges(t *testing.T) {
+	re := require.New(t)
+	schedulers.Register()
+	cfg, err := GenerateConfig(&config.Config{})
+	re.NoError(err)
+	basic := core.NewBasicCluster()
+	hbStreams := hbstream.NewHeartbeatStreams(t.Context(), constant.SchedulingServiceName, basic)
+	local := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	pd := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	cluster, err := NewCluster(t.Context(), config.NewPersistConfig(cfg, nil), local, basic, hbStreams, nil, nil, "")
+	re.NoError(err)
+	controller := cluster.GetCoordinator().GetSchedulersController()
+	controller.SetWatchedSchedulerSource(pd)
+	defer func() {
+		cluster.cancel()
+		controller.Wait()
+		cluster.cleanupRuntimeResources()
+	}()
+
+	for id := uint64(1); id <= 4; id++ {
+		re.NoError(pd.SaveStoreMeta(&metapb.Store{Id: id}))
+	}
+	basic.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}))
+	tp := types.EvictLeaderScheduler
+	name := tp.String()
+	re.NoError(controller.SetWatchedSchedulerConfig(name, []byte(`{"store-id-ranges":{"1":[],"2":[],"3":[],"4":[]},"batch":7}`)))
+	pending := make(map[string]pendingScheduler)
+	tryAddScheduler(controller, pending, name, sc.SchedulerConfig{Type: types.SchedulerTypeCompatibleMap[tp]})
+	re.ElementsMatch([]uint64{2, 3, 4}, pending[name].missingStores)
+
+	retryAfter := func(ids ...uint64) {
+		for _, id := range ids {
+			cluster.notifySchedulerStoreChanged(id)
+		}
+		select {
+		case <-cluster.schedulerStoreChanged:
+			retryPendingSchedulers(controller, pending, cluster.takeSchedulerStoreChanges(), false)
+		default:
+			t.Fatal("missing store-change notification")
+		}
+	}
+
+	basic.PutStore(core.NewStoreInfo(&metapb.Store{Id: 2}))
+	retryAfter(9)
+	re.ElementsMatch([]uint64{2, 3, 4}, pending[name].missingStores)
+	retryAfter(2)
+	re.ElementsMatch([]uint64{3, 4}, pending[name].missingStores)
+	re.Nil(controller.GetScheduler(name))
+
+	// Store 2 disappears again, and store 4 is removed before it ever
+	// reaches the cache. The deletion notification can advance the retry.
+	basic.DeleteStore(basic.GetStore(2))
+	re.NoError(pd.DeleteStoreMeta(&metapb.Store{Id: 2}))
+	re.NoError(pd.DeleteStoreMeta(&metapb.Store{Id: 4}))
+	retryAfter(2, 4)
+	re.Equal([]uint64{3}, pending[name].missingStores)
+	re.Nil(controller.GetScheduler(name))
+
+	basic.PutStore(core.NewStoreInfo(&metapb.Store{Id: 3}))
+	retryAfter(3)
+	re.Empty(pending)
+	re.NotNil(controller.GetScheduler(name))
+	re.False(basic.GetStore(1).AllowLeaderTransferIn())
+	re.False(basic.GetStore(3).AllowLeaderTransferIn())
+	saved, err := local.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.JSONEq(`{"store-id-ranges":{"1":[],"3":[]},"batch":7}`, saved)
+}
+
+type transientStoreLookupKV struct {
+	kv.Base
+	key    string
+	failed atomic.Bool
+}
+
+func (k *transientStoreLookupKV) Load(key string) (string, error) {
+	if key == k.key && k.failed.CompareAndSwap(false, true) {
+		return "", errs.ErrEtcdKVGet.Wrap(context.DeadlineExceeded).GenWithStackByCause()
+	}
+	return k.Base.Load(key)
+}
+
+func TestRetrySlowStoreSchedulerAfterStoreLookupFailure(t *testing.T) {
+	re := require.New(t)
+	schedulers.Register()
+	cfg, err := GenerateConfig(&config.Config{})
+	re.NoError(err)
+	cfg.Schedule.Schedulers = nil
+	persistConfig := config.NewPersistConfig(cfg, nil)
+	basic := core.NewBasicCluster()
+	hbStreams := hbstream.NewHeartbeatStreams(t.Context(), constant.SchedulingServiceName, basic)
+	local := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	pdKV := &transientStoreLookupKV{Base: kv.NewMemoryKV(), key: keypath.StorePath(2)}
+	cluster, err := NewCluster(t.Context(), persistConfig, local, basic, hbStreams, nil, nil, "")
+	re.NoError(err)
+	coordinator := cluster.GetCoordinator()
+	controller := coordinator.GetSchedulersController()
+	controller.SetWatchedSchedulerSource(endpoint.NewStorageEndpoint(pdKV, nil))
+	defer func() {
+		cluster.cancel()
+		cluster.wg.Wait()
+		controller.Wait()
+		cluster.cleanupRuntimeResources()
+	}()
+	coordinator.InitSchedulers(true)
+
+	basic.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}))
+	tp := types.EvictSlowStoreScheduler
+	name := tp.String()
+	re.NoError(controller.SetWatchedSchedulerConfig(name, []byte(`{"evict-stores":[2],"evict-group-stores":[1]}`)))
+	// Publish once before starting the loop. The first attempt times out
+	// looking up store 2; a retry confirms that store 2 is gone.
+	persistConfig.SetSchedulers(sc.SchedulerConfigs{{Type: types.SchedulerTypeCompatibleMap[tp]}})
+	cluster.running.Store(true)
+	cluster.wg.Add(1)
+	go cluster.updateScheduler()
+
+	testutil.Eventually(re, func() bool { return controller.GetScheduler(name) != nil },
+		testutil.WithWaitFor(5*time.Second))
+	re.True(pdKV.failed.Load())
+	re.True(basic.GetStore(1).EvictedAsSlowStore())
+	saved, err := local.LoadSchedulerConfig(name)
+	re.NoError(err)
+	var restored struct {
+		Stores []uint64 `json:"evict-stores"`
+		Group  []uint64 `json:"evict-group-stores"`
+	}
+	re.NoError(schedulers.DecodeConfig([]byte(saved), &restored))
+	re.Equal([]uint64{1}, restored.Stores)
+	re.Empty(restored.Group)
 }
 
 func (s *schedulerWithBlockingCleanup) CleanConfig(cluster sche.SchedulerCluster) {

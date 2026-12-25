@@ -17,10 +17,12 @@ package server
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"net/http"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,6 +100,11 @@ type Cluster struct {
 	pdLeader          atomic.Pointer[pdLeaderClient]
 	running           atomic.Bool
 
+	// Keep the changed IDs when multiple store events share a notification.
+	schedulerStoreChanged   chan struct{}
+	schedulerStoreChangesMu sync.Mutex
+	schedulerStoreChanges   map[uint64]struct{}
+
 	backendAddress string
 	httpClient     *http.Client
 
@@ -171,6 +178,8 @@ func NewCluster(
 		checkMembershipCh: checkMembershipCh,
 		httpClient:        httpClient,
 		backendAddress:    backendAddress,
+
+		schedulerStoreChanged: make(chan struct{}, 1),
 
 		heartbeatRunner: ratelimit.NewConcurrentRunner(heartbeatTaskRunner, ratelimit.NewConcurrencyLimiter(uint64(runtime.NumCPU()*2)), time.Minute),
 		miscRunner:      ratelimit.NewConcurrentRunner(miscTaskRunner, ratelimit.NewConcurrencyLimiter(uint64(runtime.NumCPU()*2)), time.Minute),
@@ -353,6 +362,7 @@ func (c *Cluster) SetRuntimeResources(
 	c.ruleWatcher = ruleWatcher
 	c.affinityWatcher = affinityWatcher
 	c.keyspaceWatcher = keyspaceWatcher
+	metaWatcher.SetOnStoreAvailabilityChanged(c.notifySchedulerStoreChanged)
 	metaWatcher.SetOnStoreTombstoned(func(storeID uint64) {
 		c.hotStat.RemoveRollingStoreStats(storeID)
 		c.ruleManager.RemoveStoreCache(storeID)
@@ -493,6 +503,29 @@ func trySend(notifier chan struct{}) {
 	}
 }
 
+type pendingScheduler struct {
+	config        sc.SchedulerConfig
+	missingStores []uint64
+}
+
+func (c *Cluster) notifySchedulerStoreChanged(id uint64) {
+	c.schedulerStoreChangesMu.Lock()
+	if c.schedulerStoreChanges == nil {
+		c.schedulerStoreChanges = make(map[uint64]struct{})
+	}
+	c.schedulerStoreChanges[id] = struct{}{}
+	c.schedulerStoreChangesMu.Unlock()
+	trySend(c.schedulerStoreChanged)
+}
+
+func (c *Cluster) takeSchedulerStoreChanges() map[uint64]struct{} {
+	c.schedulerStoreChangesMu.Lock()
+	defer c.schedulerStoreChangesMu.Unlock()
+	changes := c.schedulerStoreChanges
+	c.schedulerStoreChanges = nil
+	return changes
+}
+
 // updateScheduler listens on the schedulers updating notifier and manage the scheduler creation and deletion.
 func (c *Cluster) updateScheduler() {
 	defer logutil.LogPanic()
@@ -508,11 +541,12 @@ func (c *Cluster) updateScheduler() {
 	trySend(configChanged)
 	c.persistConfig.SetSchedulersUpdatingNotifier(configChanged)
 	defer c.persistConfig.ClearSchedulersUpdatingNotifier(configChanged)
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-
+	pending := make(map[string]pendingScheduler)
+	var retry <-chan time.Time
+	schedulersController := c.coordinator.GetSchedulersController()
 	for {
-		checkRemovals := false
+		checkRemovals, retryStores, retryLookups := false, false, false
+		var changedStores map[uint64]struct{}
 		select {
 		case <-c.ctx.Done():
 			log.Info("cluster is closing, stop listening the schedulers updating notifier")
@@ -520,6 +554,18 @@ func (c *Cluster) updateScheduler() {
 		case <-configChanged:
 			checkRemovals = true
 		case <-removalCompleted:
+		case <-c.schedulerStoreChanged:
+			retryStores = true
+			changedStores = c.takeSchedulerStoreChanges()
+		case <-retry:
+			retry, retryLookups = nil, true
+		}
+		// Reconcile the latest declarations before retrying entries that may
+		// have been disabled or deleted.
+		select {
+		case <-configChanged:
+			checkRemovals, retryStores, retryLookups = true, false, false
+		default:
 		}
 
 		if !c.running.Load() {
@@ -527,83 +573,100 @@ func (c *Cluster) updateScheduler() {
 			case <-c.ctx.Done():
 				log.Info("cluster is closing, stop listening the schedulers updating notifier")
 				return
-			case <-ticker.C:
+			case <-time.After(time.Second):
 				// retry
 				trySend(configChanged)
 				continue
 			}
 		}
 
-		log.Info("schedulers updating notifier is triggered, try to update the scheduler")
-		var (
-			schedulersController   = c.coordinator.GetSchedulersController()
-			latestSchedulersConfig = c.persistConfig.GetScheduleConfig().Schedulers
-		)
-		// Create the newly added schedulers.
-		for _, scheduler := range latestSchedulersConfig {
-			// Skip the scheduler if it is disabled.
-			if scheduler.Disable {
-				continue
+		if retryStores || retryLookups {
+			retryPendingSchedulers(schedulersController, pending, changedStores, retryLookups)
+		} else {
+			latest := c.persistConfig.GetScheduleConfig().Schedulers
+			if checkRemovals {
+				clear(pending)
 			}
-			schedulerType, ok := types.ConvertOldStrToType[scheduler.Type]
-			if !ok {
-				log.Error("scheduler not found", zap.String("type", scheduler.Type))
-				continue
+			for _, scheduler := range latest {
+				if scheduler.Disable {
+					continue
+				}
+				tp := types.ConvertOldStrToType[scheduler.Type]
+				name := schedulers.SchedulerNameFromDeclaration(tp, scheduler.Args)
+				tryAddScheduler(schedulersController, pending, name, scheduler)
 			}
-			s, err := schedulers.CreateScheduler(
-				schedulerType,
-				c.coordinator.GetOperatorController(),
-				c.storage,
-				schedulers.ConfigSliceDecoder(schedulerType, scheduler.Args),
-				schedulersController.RemoveScheduler,
-			)
-			if err != nil {
-				log.Error("failed to create scheduler",
-					zap.String("scheduler-type", scheduler.Type),
-					zap.Strings("scheduler-args", scheduler.Args),
-					errs.ZapError(err))
-				continue
+			if checkRemovals {
+				removeUndeclaredSchedulers(schedulersController, latest, removalCompleted)
 			}
-			name := s.GetName()
-			if existed, _ := schedulersController.IsSchedulerExisted(name); existed {
-				log.Debug("scheduler has already existed, skip adding it",
-					zap.String("scheduler-name", name),
-					zap.Strings("scheduler-args", scheduler.Args))
-				continue
-			}
-			if err := schedulersController.AddScheduler(s, scheduler.Args...); err != nil {
-				log.Error("failed to add scheduler",
-					zap.String("scheduler-name", name),
-					zap.Strings("scheduler-args", scheduler.Args),
-					errs.ZapError(err))
-				continue
-			}
-			log.Info("add scheduler successfully",
-				zap.String("scheduler-name", name),
-				zap.Strings("scheduler-args", scheduler.Args))
 		}
-		if !checkRemovals {
+		if retry == nil {
+			for _, scheduler := range pending {
+				if len(scheduler.missingStores) == 0 {
+					retry = time.After(time.Second)
+					break
+				}
+			}
+		}
+	}
+}
+
+func retryPendingSchedulers(controller *schedulers.Controller, pending map[string]pendingScheduler, changedStores map[uint64]struct{}, retryLookups bool) {
+	for name, scheduler := range pending {
+		if len(scheduler.missingStores) == 0 {
+			if !retryLookups {
+				continue
+			}
+		} else if !slices.ContainsFunc(scheduler.missingStores, func(id uint64) bool {
+			_, changed := changedStores[id]
+			return changed
+		}) {
 			continue
 		}
-		// Remove the deleted schedulers or disabled schedulers.
-		for _, name := range schedulersController.GetSchedulerNames() {
-			scheduler := schedulersController.GetScheduler(name)
-			if scheduler == nil {
-				continue
-			}
-			oldType := types.SchedulerTypeCompatibleMap[scheduler.GetType()]
-			shouldKeep := slice.AnyOf(latestSchedulersConfig, func(i int) bool {
-				return latestSchedulersConfig[i].Type == oldType && !latestSchedulersConfig[i].Disable
-			})
-			if shouldKeep {
-				continue
-			}
-			if err := schedulersController.StartRemoveScheduler(scheduler, removalCompleted); err != nil &&
-				!errs.ErrSchedulerNotFound.Equal(err) {
-				log.Error("failed to start scheduler removal",
-					zap.String("scheduler-name", name),
-					errs.ZapError(err))
-			}
+		tryAddScheduler(controller, pending, name, scheduler.config)
+	}
+}
+
+func tryAddScheduler(controller *schedulers.Controller, pending map[string]pendingScheduler, name string, scheduler sc.SchedulerConfig) {
+	tp := types.ConvertOldStrToType[scheduler.Type]
+	_, err := controller.RestoreScheduler(name, tp, true, false, scheduler.Args)
+	_, alreadyPending := pending[name]
+	missing := schedulers.MissingSchedulerStores(err)
+	retryLookup := stderrors.Is(err, errs.ErrEtcdKVGet) &&
+		(tp == types.EvictLeaderScheduler || tp == types.EvictSlowStoreScheduler)
+	if len(missing) > 0 || retryLookup {
+		if !alreadyPending {
+			log.Info("retrying scheduler after config or store lookup failure", zap.String("scheduler-name", name), errs.ZapError(err))
+		}
+		pending[name] = pendingScheduler{config: scheduler, missingStores: missing}
+		return
+	}
+	delete(pending, name)
+	if err == nil {
+		log.Info("add scheduler successfully", zap.String("scheduler-name", name))
+	} else if !errs.ErrSchedulerExisted.Equal(err) {
+		log.Error("failed to add scheduler", zap.String("scheduler-name", name),
+			zap.Strings("scheduler-args", scheduler.Args), errs.ZapError(err))
+	}
+}
+
+func removeUndeclaredSchedulers(controller *schedulers.Controller, latest sc.SchedulerConfigs, removalCompleted chan<- struct{}) {
+	for _, name := range controller.GetSchedulerNames() {
+		scheduler := controller.GetScheduler(name)
+		if scheduler == nil {
+			continue
+		}
+		oldType := types.SchedulerTypeCompatibleMap[scheduler.GetType()]
+		shouldKeep := slice.AnyOf(latest, func(i int) bool {
+			return latest[i].Type == oldType && !latest[i].Disable
+		})
+		if shouldKeep {
+			continue
+		}
+		if err := controller.StartRemoveScheduler(scheduler, removalCompleted); err != nil &&
+			!errs.ErrSchedulerNotFound.Equal(err) {
+			log.Error("failed to start scheduler removal",
+				zap.String("scheduler-name", name),
+				errs.ZapError(err))
 		}
 	}
 }

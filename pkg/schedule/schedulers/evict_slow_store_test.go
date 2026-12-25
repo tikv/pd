@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/operator"
@@ -848,9 +850,56 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepare() {
 	re.NoError(err)
 }
 
+func TestControllerPreservesSlowSchedulerConfigOnFailure(t *testing.T) {
+	for _, run := range []bool{false, true} {
+		for _, test := range []struct {
+			tp       types.CheckerSchedulerType
+			payload  string
+			failSave bool
+		}{
+			{types.EvictSlowStoreScheduler, `{"evict-stores":[999,1],"paused-network-slow-stores":[1,998]}`, false},
+			{types.EvictSlowStoreScheduler, `{"evict-stores":[999,1],"paused-network-slow-stores":[1]}`, true},
+			{types.EvictSlowTrendScheduler, `{"evict-by-trend-stores":[1]}`, true},
+			{types.EvictStoppingStoreScheduler, `{"evicted-stores":[1]}`, true},
+		} {
+			t.Run(fmt.Sprintf("%s/run=%t/save-failure=%t", test.tp, run, test.failSave), func(t *testing.T) {
+				re := require.New(t)
+				cancel, _, tc, oc := prepareSchedulersTest()
+				defer cancel()
+				tc.AddLeaderStore(1, 0)
+				st := tc.GetStorage()
+				name := test.tp.String()
+				re.NoError(st.SaveSchedulerConfig(name, []byte(test.payload)))
+				c := NewController(t.Context(), tc, st, oc)
+				if test.failSave {
+					const persistFail = "github.com/tikv/pd/pkg/schedule/schedulers/persistFail"
+					re.NoError(failpoint.Enable(persistFail, "return(true)"))
+					defer func() { re.NoError(failpoint.Disable(persistFail)) }()
+				}
+				keep, err := c.RestoreScheduler(name, test.tp, run, true, nil)
+				re.True(keep)
+				if test.failSave {
+					re.ErrorContains(err, "fail to persist")
+				} else {
+					re.ErrorIs(err, errs.ErrStoreNotFound)
+					re.Equal([]uint64{998}, MissingSchedulerStores(err))
+				}
+				saved, err := st.LoadSchedulerConfig(name)
+				re.NoError(err)
+				re.Equal(test.payload, saved)
+				re.NotContains(c.GetSchedulerHandlers(), name)
+				store := tc.GetStore(1)
+				re.True(store.AllowLeaderTransferIn())
+				re.False(store.EvictedAsSlowStore())
+				re.False(store.IsEvictedAsSlowTrend())
+				re.False(store.EvictedAsStoppingStore())
+			})
+		}
+	}
+}
+
 // TestEvictSlowStorePrepareFailureUndoneByCleanConfig: PrepareConfig applies every mark it
-// can and reports the failures; the CleanConfig that Controller.AddScheduler and
-// AddSchedulerHandler run on that failure then undoes each mark exactly once.
+// can and reports the failures; normal CleanConfig undoes each configured mark.
 func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepareFailureUndoneByCleanConfig() {
 	re := suite.Require()
 	es2, ok := suite.es.(*evictSlowStoreScheduler)
@@ -1857,7 +1906,7 @@ func TestEvictSlowStorePersistedFormatLegacyCompatible(t *testing.T) {
 	re.NoError(err)
 	re.Equal([]uint64{3}, es2.(*evictSlowStoreScheduler).conf.EvictedStores)
 	re.Equal([]uint64{1}, es2.(*evictSlowStoreScheduler).conf.EvictedGroupStores)
-	re.Equal([]uint64{3}, loadLegacy().EvictedStores)
+	re.Equal([]uint64{3, 1}, loadLegacy().EvictedStores, "decoding alone must not persist")
 
 	// The list API exposes the whole group.
 	data, err := json.Marshal(conf)
