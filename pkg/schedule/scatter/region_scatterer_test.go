@@ -641,7 +641,7 @@ func TestRegionHasLearner(t *testing.T) {
 	check := func(ss *selectedStores) {
 		max := uint64(0)
 		min := uint64(math.MaxUint64)
-		for i := uint64(1); i <= max; i++ {
+		for i := uint64(1); i <= storeCount; i++ {
 			count := ss.Get(i, group)
 			if count > max {
 				max = count
@@ -650,6 +650,8 @@ func TestRegionHasLearner(t *testing.T) {
 				min = count
 			}
 		}
+		re.GreaterOrEqual(max, min)
+		re.Positive(min)
 		re.LessOrEqual(max-min, uint64(2))
 	}
 	check(scatterer.ordinaryEngine.selectedPeer)
@@ -665,6 +667,8 @@ func TestRegionHasLearner(t *testing.T) {
 				min = count
 			}
 		}
+		re.GreaterOrEqual(max, uint64(2))
+		re.GreaterOrEqual(min, uint64(1))
 		re.LessOrEqual(max-2, uint64(regionCount)/voterCount)
 		re.LessOrEqual(min-1, uint64(regionCount)/voterCount)
 		for i := voterCount + 1; i <= storeCount; i++ {
