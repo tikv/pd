@@ -371,7 +371,7 @@ func (s *evictSlowTrendScheduler) scheduleEvictLeader(cluster sche.SchedulerClus
 		storeSlowTrendEvictedStatusGauge.DeleteLabelValues(address, storeIDStr)
 		return nil
 	}
-	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf)
+	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf, nil)
 }
 
 // IsScheduleAllowed implements the Scheduler interface.
