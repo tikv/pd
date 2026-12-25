@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -192,6 +193,9 @@ func (c *Config) Clone() *Config {
 // allows to access them safely.
 type PersistConfig struct {
 	scheduleMu sync.Mutex
+	// The buffered notifier can coalesce a removal and a subsequent recreation.
+	// Remember the removal until the scheduler loop consumes it.
+	evictLeaderRetired bool
 
 	ttl *cache.TTLString
 	// Store the global configuration that is related to the scheduling.
@@ -286,8 +290,28 @@ func (o *PersistConfig) installScheduleConfig(cfg *sc.ScheduleConfig) {
 	// The coordinator is not aware of the underlying scheduler config changes,
 	// we should notify it to update the schedulers proactively.
 	if !reflect.DeepEqual(old.Schedulers, cfg.Schedulers) {
+		for _, prev := range old.Schedulers {
+			if prev.Type != types.SchedulerTypeCompatibleMap[types.EvictLeaderScheduler] || prev.Disable {
+				continue
+			}
+			if !slices.ContainsFunc(cfg.Schedulers, func(next sc.SchedulerConfig) bool {
+				return next.Type == prev.Type && !next.Disable && slices.Equal(next.Args, prev.Args)
+			}) {
+				o.evictLeaderRetired = true
+			}
+		}
 		o.tryNotifySchedulersUpdating()
 	}
+}
+
+// TakeSchedulerUpdate returns the latest config and consumes any pending
+// evict-leader removal in the same snapshot.
+func (o *PersistConfig) TakeSchedulerUpdate() (*sc.ScheduleConfig, bool) {
+	o.scheduleMu.Lock()
+	defer o.scheduleMu.Unlock()
+	retired := o.evictLeaderRetired
+	o.evictLeaderRetired = false
+	return o.GetScheduleConfig(), retired
 }
 
 // SetSchedulers replaces only the scheduler list.

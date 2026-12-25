@@ -102,7 +102,7 @@ func waitHeartbeatStreamBound(t *testing.T, hbStreams *hbstream.HeartbeatStreams
 func TestAskBatchSplitRejectsAffinityAutoSplit(t *testing.T) {
 	re := require.New(t)
 
-	svc, cluster, stream := newTestSchedulingServiceForSplit(t)
+	svc, cluster, stream := newTestSchedulingService(t)
 
 	region := newAffinitySplitTestRegion()
 	cluster.PutRegion(region)
@@ -146,7 +146,7 @@ func TestAskBatchSplitRejectsAffinityAutoSplit(t *testing.T) {
 func TestAskBatchSplitRecordsSplitScatterInSchedulingService(t *testing.T) {
 	re := require.New(t)
 
-	svc, cluster, _ := newTestSchedulingServiceForSplit(t)
+	svc, cluster, _ := newTestSchedulingService(t)
 	cluster.SwitchPDLeader(&splitScatterPDClient{next: 1000})
 
 	region := newAffinitySplitTestRegion()
@@ -163,7 +163,7 @@ func TestAskBatchSplitRecordsSplitScatterInSchedulingService(t *testing.T) {
 	re.Equal(float64(2), splitScatterPendingMetricValue(t))
 }
 
-func newTestSchedulingServiceForSplit(
+func newTestSchedulingService(
 	t *testing.T,
 ) (*Service, *Cluster, *captureHeartbeatStream) {
 	re := require.New(t)

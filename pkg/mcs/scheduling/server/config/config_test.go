@@ -20,11 +20,16 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.uber.org/goleak"
 
 	"github.com/tikv/pd/pkg/core/storelimit"
 	sc "github.com/tikv/pd/pkg/schedule/config"
+	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
 
@@ -231,4 +236,76 @@ func TestAdjustScheduleConfigDefaultStoreLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSchedulerConfigFreshness(t *testing.T) {
+	re := require.New(t)
+	_, client, cleanup := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer cleanup()
+	cache := storage.NewStorageWithMemoryBackend()
+	defer cache.Close()
+	w := &Watcher{etcdClient: client, storage: cache, PersistConfig: NewPersistConfig(&Config{}, nil)}
+	name := types.EvictLeaderScheduler.String()
+	key := keypath.SchedulerConfigPath(name)
+	put := func(key, value string) int64 {
+		resp, err := client.Put(t.Context(), key, value)
+		re.NoError(err)
+		return resp.Header.Revision
+	}
+	check := func(current, replaced bool, expected string) {
+		ok, changed, err := w.ReconcileEvictLeaderConfig(t.Context(), w.GetScheduleConfig())
+		re.NoError(err)
+		re.Equal(current, ok)
+		re.Equal(replaced, changed)
+		cached, err := cache.LoadSchedulerConfig(name)
+		re.NoError(err)
+		re.Equal(expected, cached)
+	}
+	declare := func(id string) {
+		cfg := newScheduleConfig(types.EvictLeaderScheduler)
+		cfg.Schedulers[0].Args = []string{id}
+		data, err := json.Marshal(persistedConfig{Schedule: *cfg})
+		re.NoError(err)
+		w.installSchedule(cfg, put(keypath.ConfigPath(), string(data)))
+	}
+
+	declare("1")
+	re.NoError(cache.SaveSchedulerConfig(name, []byte(`{"batch":3}`)))
+	check(true, false, "") // Legacy startup generated only a local config.
+	const first = `{"store-id-ranges":{"1":[]}}`
+	put(key, first)
+	check(true, false, first)
+
+	// A pending registration must not use a successor's payload before
+	// its declaration arrives, even when the payload watcher is ahead.
+	removed := put(keypath.ConfigPath(), `{"schedule":{}}`)
+	_, err := client.Delete(t.Context(), key)
+	re.NoError(err)
+	const second = `{"store-id-ranges":{"2":[]}}`
+	put(key, second)
+	w.SetSchedulersController(&schedulers.Controller{})
+	notifier := make(chan struct{}, 1)
+	w.SetSchedulersUpdatingNotifier(notifier)
+	re.NoError(w.watchEvictLeader(&mvccpb.KeyValue{Value: []byte(second)}))
+	re.Len(notifier, 1)
+	check(false, false, first)
+	w.installSchedule(&sc.ScheduleConfig{}, removed)
+	declare("2")
+	check(true, true, second)
+
+	// A snapshot after compaction may miss the deletion. The recreated
+	// key still has a different create revision even with identical args.
+	_, err = client.Delete(t.Context(), key)
+	re.NoError(err)
+	put(key, first)
+	declare("2")
+	check(true, true, first)
+	put(key, second)
+	check(true, false, second) // An in-place edit preserves the instance.
+
+	// A list-only remove and re-add leaves the old independent key in etcd.
+	w.installSchedule(&sc.ScheduleConfig{}, put(keypath.ConfigPath(), `{"schedule":{}}`))
+	declare("3")
+	check(true, true, "")
+	check(true, false, "")
 }

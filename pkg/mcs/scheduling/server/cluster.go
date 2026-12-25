@@ -477,16 +477,20 @@ func (c *Cluster) updateScheduler() {
 	defer c.persistConfig.ClearSchedulersUpdatingNotifier(notifier)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var retry <-chan time.Time
 
 	for {
 		select {
 		case <-c.ctx.Done():
 			log.Info("cluster is closing, stop listening the schedulers updating notifier")
 			return
+		case <-retry:
+			// Store metadata may arrive after the scheduler config.
 		case <-notifier:
 			// This is triggered by the watcher when the schedulers are updated.
 		}
 
+		retry = nil
 		if !c.running.Load() {
 			select {
 			case <-c.ctx.Done():
@@ -500,10 +504,10 @@ func (c *Cluster) updateScheduler() {
 		}
 
 		log.Info("schedulers updating notifier is triggered, try to update the scheduler")
-		var (
-			schedulersController   = c.coordinator.GetSchedulersController()
-			latestSchedulersConfig = c.persistConfig.GetScheduleConfig().Schedulers
-		)
+		schedulersController := c.coordinator.GetSchedulersController()
+		scheduleConfig, retired := c.persistConfig.TakeSchedulerUpdate()
+		latestSchedulersConfig := scheduleConfig.Schedulers
+		var evictLeader schedulers.Scheduler
 		// Create the newly added schedulers.
 		for _, scheduler := range latestSchedulersConfig {
 			// Skip the scheduler if it is disabled.
@@ -527,6 +531,11 @@ func (c *Cluster) updateScheduler() {
 					zap.String("scheduler-type", scheduler.Type),
 					zap.Strings("scheduler-args", scheduler.Args),
 					errs.ZapError(err))
+				continue
+			}
+			if schedulerType == types.EvictLeaderScheduler {
+				// Reconcile last so the etcd read cannot delay other changes in this pass.
+				evictLeader = s
 				continue
 			}
 			name := s.GetName()
@@ -554,10 +563,11 @@ func (c *Cluster) updateScheduler() {
 			shouldKeep := slice.AnyOf(latestSchedulersConfig, func(i int) bool {
 				return latestSchedulersConfig[i].Type == oldType && !latestSchedulersConfig[i].Disable
 			})
-			if shouldKeep {
+			retireInstance := retired && name == types.EvictLeaderScheduler.String()
+			if shouldKeep && !retireInstance {
 				continue
 			}
-			if err := schedulersController.RemoveScheduler(name); err != nil {
+			if err := schedulersController.RemoveSchedulerFromWatch(name); err != nil {
 				log.Error("failed to remove scheduler",
 					zap.String("scheduler-name", name),
 					errs.ZapError(err))
@@ -566,7 +576,39 @@ func (c *Cluster) updateScheduler() {
 			log.Info("remove scheduler successfully",
 				zap.String("scheduler-name", name))
 		}
+		if evictLeader != nil && !c.reconcileEvictLeader(scheduleConfig, evictLeader) {
+			retry = ticker.C
+		}
 	}
+}
+
+// reconcileEvictLeader returns false if a transient failure requires a retry.
+func (c *Cluster) reconcileEvictLeader(cfg *sc.ScheduleConfig, scheduler schedulers.Scheduler) bool {
+	controller := c.coordinator.GetSchedulersController()
+	name := scheduler.GetName()
+	if c.configWatcher != nil {
+		current, replaced, err := c.configWatcher.ReconcileEvictLeaderConfig(c.ctx, cfg)
+		if err != nil {
+			log.Warn("failed to check evict-leader config", zap.Error(err))
+		}
+		if !current {
+			return false
+		}
+		if replaced && controller.GetScheduler(name) != nil {
+			if err := controller.RemoveSchedulerFromWatch(name); err != nil {
+				log.Error("failed to remove scheduler", zap.String("scheduler-name", name), errs.ZapError(err))
+				return false
+			}
+		}
+	}
+	if controller.GetScheduler(name) != nil {
+		return !errs.ErrStoreNotFound.Equal(controller.ReloadSchedulerConfig(name))
+	}
+	if err := controller.AddSchedulerFromWatch(scheduler); err != nil {
+		log.Error("failed to add scheduler", zap.String("scheduler-name", name), errs.ZapError(err))
+		return !errs.ErrStoreNotFound.Equal(err)
+	}
+	return true
 }
 
 func (c *Cluster) waitSchedulersInitialized() {

@@ -16,6 +16,7 @@ package schedulers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -32,7 +33,9 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -562,6 +565,129 @@ func TestEvictLeaderSchedulerCompatibility(t *testing.T) {
 	re.NoError(err)
 	re.Equal(3, es.(*evictLeaderScheduler).conf.Batch)
 	re.NotEmpty(es.(*evictLeaderScheduler).conf.StoreIDWithRanges[1])
+}
+
+func TestEvictLeaderHandlerCleanupAfterPrepareFailure(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+	tc.AddLeaderStore(1, 0)
+	c := NewController(t.Context(), tc, tc.GetStorage(), oc)
+	data := []byte(`{"store-id-ranges":{"1":[{"start-key":"","end-key":""}],"2":[{"start-key":"","end-key":""}]}}`)
+	s, err := CreateScheduler(types.EvictLeaderScheduler, oc, tc.GetStorage(), ConfigJSONDecoder(data), c.RemoveScheduler)
+	re.NoError(err)
+
+	// PD retains the handler after preparation fails. Removal owns cleanup
+	// of the pause on store 1, unlike a discarded watch registration.
+	re.ErrorIs(c.AddSchedulerHandler(s), errs.ErrStoreNotFound)
+	re.False(tc.GetStore(1).AllowLeaderTransferIn())
+	re.NoError(c.RemoveSchedulerHandler(s.GetName()))
+	re.True(tc.GetStore(1).AllowLeaderTransferIn())
+}
+
+type failSecondPause struct {
+	core.StoreSetController
+	paused bool
+}
+
+func (c *failSecondPause) PauseLeaderTransfer(id uint64, d constant.Direction) error {
+	if c.paused {
+		return errs.ErrStoreNotFound.FastGenByArgs(id)
+	}
+	c.paused = true
+	return c.StoreSetController.PauseLeaderTransfer(id, d)
+}
+
+func TestEvictLeaderRollbackPreservesSharedPause(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, _ := prepareSchedulersTest()
+	defer cancel()
+	// Simulate another scheduler holding a pause on either possible first store.
+	for _, id := range []uint64{1, 2} {
+		tc.AddLeaderStore(id, 0)
+		re.NoError(tc.PauseLeaderTransfer(id, constant.In))
+	}
+	next := map[uint64][]keyutil.KeyRange{1: nil, 2: nil}
+	re.ErrorIs(updateEvictLeaderPauses(&failSecondPause{StoreSetController: tc}, nil, next), errs.ErrStoreNotFound)
+	for id := range next {
+		re.False(tc.GetStore(id).AllowLeaderTransferIn())
+		tc.ResumeLeaderTransfer(id, constant.In)
+		re.True(tc.GetStore(id).AllowLeaderTransferIn())
+	}
+}
+
+func TestEvictLeaderWatchOrder(t *testing.T) {
+	for _, order := range []string{"config-first", "registration-first", "late-store", "late-reload"} {
+		t.Run(order, func(t *testing.T) {
+			re := require.New(t)
+			cancel, _, tc, oc := prepareSchedulersTest()
+			defer cancel()
+			tc.AddLeaderStore(1, 0)
+			if order != "late-store" && order != "late-reload" {
+				tc.AddLeaderStore(2, 0)
+			}
+
+			ctx, stop := context.WithCancel(t.Context())
+			c := NewController(ctx, tc, tc.GetStorage(), oc)
+			defer func() {
+				stop()
+				c.Wait()
+			}()
+
+			// PD declares only the first store in the creation args. The
+			// independent config watcher delivers the complete store list.
+			name := types.EvictLeaderScheduler.String()
+			args := []string{"1"}
+			s, err := CreateScheduler(types.EvictLeaderScheduler, oc, tc.GetStorage(),
+				ConfigSliceDecoder(types.EvictLeaderScheduler, args), c.RemoveScheduler)
+			re.NoError(err)
+			expected := &evictLeaderSchedulerConfig{
+				StoreIDWithRanges: map[uint64][]keyutil.KeyRange{
+					1: {keyutil.NewKeyRange("", "")},
+					2: {keyutil.NewKeyRange("a", "b")},
+				},
+				Batch: 5,
+			}
+			data, err := json.Marshal(expected)
+			re.NoError(err)
+			deliverConfig := func() error {
+				re.NoError(tc.GetStorage().SaveSchedulerConfig(name, data))
+				return c.ReloadSchedulerConfig(name)
+			}
+			if order == "config-first" || order == "late-store" {
+				re.ErrorIs(deliverConfig(), errs.ErrSchedulerNotFound)
+			}
+			if order == "late-store" {
+				re.ErrorIs(c.AddSchedulerFromWatch(s, args...), errs.ErrStoreNotFound)
+				re.Nil(c.GetScheduler(name))
+				re.True(tc.GetStore(1).AllowLeaderTransferIn())
+				tc.AddLeaderStore(2, 0)
+			}
+			re.NoError(c.AddSchedulerFromWatch(s, args...))
+			switch order {
+			case "registration-first":
+				re.NoError(deliverConfig())
+			case "late-reload":
+				re.ErrorIs(deliverConfig(), errs.ErrStoreNotFound)
+				re.False(tc.GetStore(1).AllowLeaderTransferIn())
+				tc.AddLeaderStore(2, 0)
+				re.NoError(c.ReloadSchedulerConfig(name))
+			}
+
+			cfg, err := tc.GetStorage().LoadSchedulerConfig(name)
+			re.NoError(err)
+			re.JSONEq(string(data), cfg)
+			actual, err := c.GetScheduler(name).EncodeConfig()
+			re.NoError(err)
+			re.JSONEq(string(data), string(actual))
+			re.False(tc.GetStore(1).AllowLeaderTransferIn())
+			re.False(tc.GetStore(2).AllowLeaderTransferIn())
+			re.NoError(c.RemoveSchedulerFromWatch(name))
+			c.Wait()
+			re.True(tc.GetStore(1).AllowLeaderTransferIn())
+			re.True(tc.GetStore(2).AllowLeaderTransferIn())
+		})
+	}
 }
 
 func TestEvictLeaderDeleteWithFailedCallback(t *testing.T) {

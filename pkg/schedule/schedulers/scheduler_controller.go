@@ -216,6 +216,53 @@ func (c *Controller) RemoveSchedulerHandler(name string) error {
 	return nil
 }
 
+// AddSchedulerFromWatch registers a scheduler declared by PD in the scheduling service.
+func (c *Controller) AddSchedulerFromWatch(scheduler Scheduler, args ...string) error {
+	if scheduler.GetType() != types.EvictLeaderScheduler {
+		return c.AddScheduler(scheduler, args...)
+	}
+
+	c.Lock()
+	defer c.Unlock()
+
+	// The creation args only identify the first store. Read the independent
+	// config under the same lock as registration so a concurrent reload either
+	// already saved its config or will see the registered scheduler. Never
+	// write the initial args back over the watcher's copy.
+	data, err := c.storage.LoadSchedulerConfig(scheduler.GetName())
+	if err != nil {
+		return err
+	}
+	if data != "" {
+		scheduler, err = CreateScheduler(scheduler.GetType(), c.opController, c.storage,
+			ConfigJSONDecoder([]byte(data)), c.RemoveScheduler)
+		if err != nil {
+			return err
+		}
+	}
+	if _, ok := c.schedulers[scheduler.GetName()]; ok {
+		return errs.ErrSchedulerExisted.FastGenByArgs()
+	}
+	// A failed watched registration is discarded and may be retried. Leave
+	// PD's handler preparation and cleanup lifecycle unchanged.
+	evict, ok := scheduler.(*evictLeaderScheduler)
+	if !ok {
+		return errs.ErrScheduleConfigNotExist.FastGenByArgs()
+	}
+	if err := evict.prepareFromWatch(c.cluster); err != nil {
+		return err
+	}
+	c.startSchedulerLocked(scheduler)
+	return nil
+}
+
+func (c *Controller) startSchedulerLocked(scheduler Scheduler) {
+	s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
+	c.wg.Add(1)
+	go c.runScheduler(s)
+	c.schedulers[s.GetName()] = s
+}
+
 // AddScheduler adds a scheduler.
 func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 	c.Lock()
@@ -225,15 +272,10 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 	if _, ok := c.schedulers[name]; ok {
 		return errs.ErrSchedulerExisted.FastGenByArgs()
 	}
-
-	s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
-	if err := s.PrepareConfig(c.cluster); err != nil {
+	if err := scheduler.PrepareConfig(c.cluster); err != nil {
 		return err
 	}
-
-	c.wg.Add(1)
-	go c.runScheduler(s)
-	c.schedulers[s.GetName()] = s
+	c.startSchedulerLocked(scheduler)
 	if err := scheduler.SetDisable(false); err != nil {
 		log.Error("can not update scheduler status", zap.String("scheduler-name", name),
 			errs.ZapError(err))
@@ -243,7 +285,23 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 		log.Error("can not save scheduler config", zap.String("scheduler-name", scheduler.GetName()), errs.ZapError(err))
 		return err
 	}
-	c.cluster.GetSchedulerConfig().AddSchedulerCfg(s.GetType(), args)
+	c.cluster.GetSchedulerConfig().AddSchedulerCfg(scheduler.GetType(), args)
+	return nil
+}
+
+// RemoveSchedulerFromWatch stops a scheduler removed from PD's scheduler list.
+// A later incarnation's independent config may already be in the watcher's cache.
+func (c *Controller) RemoveSchedulerFromWatch(name string) error {
+	if name != types.EvictLeaderScheduler.String() {
+		return c.RemoveScheduler(name)
+	}
+	c.Lock()
+	defer c.Unlock()
+	s, ok := c.schedulers[name]
+	if !ok {
+		return errs.ErrSchedulerNotFound.FastGenByArgs()
+	}
+	c.stopSchedulerLocked(name, s)
 	return nil
 }
 
@@ -276,10 +334,14 @@ func (c *Controller) RemoveScheduler(name string) error {
 		return err
 	}
 
+	c.stopSchedulerLocked(name, s)
+	return nil
+}
+
+func (c *Controller) stopSchedulerLocked(name string, s *ScheduleController) {
 	s.Stop()
 	schedulerStatusGauge.DeleteLabelValues(name, "allow")
 	delete(c.schedulers, name)
-	return nil
 }
 
 // PauseOrResumeScheduler pauses or resumes a scheduler by name.
@@ -319,6 +381,16 @@ func (c *Controller) ReloadSchedulerConfig(name string) error {
 	if c.cluster == nil {
 		c.RUnlock()
 		return errs.ErrNotBootstrapped.FastGenByArgs()
+	}
+	if name == types.EvictLeaderScheduler.String() {
+		// Keep removal from cleaning up the scheduler while a reload is
+		// still acquiring pauses on its behalf.
+		defer c.RUnlock()
+		s := c.schedulers[name]
+		if s == nil {
+			return errs.ErrSchedulerNotFound.FastGenByArgs()
+		}
+		return s.ReloadConfig()
 	}
 	c.RUnlock()
 	if exist, _ := c.IsSchedulerExisted(name); !exist {

@@ -155,9 +155,35 @@ func (conf *evictLeaderSchedulerConfig) reloadConfig() error {
 	if newCfg.Batch == 0 {
 		newCfg.Batch = EvictLeaderBatchSize
 	}
-	pauseAndResumeLeaderTransfer(conf.cluster, constant.In, conf.StoreIDWithRanges, newCfg.StoreIDWithRanges)
+	if err := updateEvictLeaderPauses(conf.cluster, conf.StoreIDWithRanges, newCfg.StoreIDWithRanges); err != nil {
+		return err
+	}
 	conf.StoreIDWithRanges = newCfg.StoreIDWithRanges
 	conf.Batch = newCfg.Batch
+	return nil
+}
+
+// updateEvictLeaderPauses acquires new pauses before releasing old ones.
+// A missing store leaves the previous config active and safe to retry.
+func updateEvictLeaderPauses(cluster core.StoreSetController, old, next map[uint64][]keyutil.KeyRange) error {
+	var paused []uint64
+	for id := range next {
+		if _, exists := old[id]; exists {
+			continue
+		}
+		if err := cluster.PauseLeaderTransfer(id, constant.In); err != nil {
+			for _, pausedID := range paused {
+				cluster.ResumeLeaderTransfer(pausedID, constant.In)
+			}
+			return err
+		}
+		paused = append(paused, id)
+	}
+	for id := range old {
+		if _, exists := next[id]; !exists {
+			cluster.ResumeLeaderTransfer(id, constant.In)
+		}
+	}
 	return nil
 }
 
@@ -312,6 +338,14 @@ func (s *evictLeaderScheduler) EncodeConfig() ([]byte, error) {
 // ReloadConfig reloads the config from the storage.
 func (s *evictLeaderScheduler) ReloadConfig() error {
 	return s.conf.reloadConfig()
+}
+
+// prepareFromWatch rolls back partial pauses because an unregistered
+// scheduler will never run its normal cleanup.
+func (s *evictLeaderScheduler) prepareFromWatch(cluster sche.SchedulerCluster) error {
+	s.conf.RLock()
+	defer s.conf.RUnlock()
+	return updateEvictLeaderPauses(cluster, nil, s.conf.StoreIDWithRanges)
 }
 
 // PrepareConfig implements the Scheduler interface.
