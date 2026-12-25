@@ -22,6 +22,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/pingcap/errors"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
@@ -374,52 +375,52 @@ func (rg *ResourceGroup) RequestRU(
 		serviceTrickled: minTrickleTimeMs > 0,
 		groupTrickled:   groupTrickleTimeMs > 0,
 	}
-	sampledRUPerSec := 0.0
-	if grt != nil {
-		sampledRUPerSec = grt.getRUPerSec()
-	}
-	serviceLimit := 0.0
-	if sl != nil {
-		serviceLimit = sl.getServiceLimit()
-	}
 	overrideFillRate := rg.RUSettings.RU.overrideFillRate
 	result := &rmpb.GrantedRUTokenBucket{GrantedTokens: tb, TrickleTimeMs: trickleTimeMs}
 	rg.Unlock()
 
 	metrics.observe(observation)
-	if observation.serviceLimited || observation.groupLimited {
-		cause := groupCauseLabel
-		if observation.serviceLimited {
-			cause = serviceLimitCauseLabel
+	if (observation.serviceLimited || observation.groupLimited || observation.trickleTimeMs > 0) &&
+		log.L().Core().Enabled(zapcore.DebugLevel) {
+		serviceLimit := sl.getServiceLimit()
+		if observation.serviceLimited || observation.groupLimited {
+			sampledRUPerSec := 0.0
+			if grt != nil {
+				sampledRUPerSec = grt.getRUPerSec()
+			}
+			cause := groupCauseLabel
+			if observation.serviceLimited {
+				cause = serviceLimitCauseLabel
+			}
+			log.Debug("resource group token request is limited",
+				zap.String("resource-group", rg.Name),
+				zap.String("keyspace-name", keyspaceName),
+				zap.Uint64("client-unique-id", clientUniqueID),
+				zap.Float64("required-token", requiredToken),
+				zap.Float64("granted-token", observation.grantedTokens),
+				zap.Int64("trickle-ms", observation.trickleTimeMs),
+				zap.Float64("sampled-ru-per-sec", sampledRUPerSec),
+				zap.Float64("override-fill-rate", overrideFillRate),
+				zap.Float64("service-limit", serviceLimit),
+				zap.String("cause", cause),
+			)
 		}
-		log.Debug("resource group token request is limited",
-			zap.String("resource-group", rg.Name),
-			zap.String("keyspace-name", keyspaceName),
-			zap.Uint64("client-unique-id", clientUniqueID),
-			zap.Float64("required-token", requiredToken),
-			zap.Float64("granted-token", observation.grantedTokens),
-			zap.Int64("trickle-ms", observation.trickleTimeMs),
-			zap.Float64("sampled-ru-per-sec", sampledRUPerSec),
-			zap.Float64("override-fill-rate", overrideFillRate),
-			zap.Float64("service-limit", serviceLimit),
-			zap.String("cause", cause),
-		)
-	}
-	if observation.trickleTimeMs > 0 {
-		cause := groupCauseLabel
-		if observation.serviceTrickled {
-			cause = serviceLimitCauseLabel
+		if observation.trickleTimeMs > 0 {
+			cause := groupCauseLabel
+			if observation.serviceTrickled {
+				cause = serviceLimitCauseLabel
+			}
+			log.Debug("resource group token request is trickled",
+				zap.String("resource-group", rg.Name),
+				zap.String("keyspace-name", keyspaceName),
+				zap.Uint64("client-unique-id", clientUniqueID),
+				zap.Float64("required-token", requiredToken),
+				zap.Float64("granted-token", observation.grantedTokens),
+				zap.Int64("trickle-ms", observation.trickleTimeMs),
+				zap.Float64("service-limit", serviceLimit),
+				zap.String("cause", cause),
+			)
 		}
-		log.Debug("resource group token request is trickled",
-			zap.String("resource-group", rg.Name),
-			zap.String("keyspace-name", keyspaceName),
-			zap.Uint64("client-unique-id", clientUniqueID),
-			zap.Float64("required-token", requiredToken),
-			zap.Float64("granted-token", observation.grantedTokens),
-			zap.Int64("trickle-ms", observation.trickleTimeMs),
-			zap.Float64("service-limit", serviceLimit),
-			zap.String("cause", cause),
-		)
 	}
 	return result
 }

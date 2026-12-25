@@ -386,7 +386,7 @@ func TestServiceLimitMetricsDeletesCachedFallbackLabelWhenKeyspaceNameChanges(t 
 	re := require.New(t)
 	const (
 		keyspaceID   = uint32(10879)
-		fallbackName = "keyspace-10879"
+		fallbackName = "keyspace:10879"
 		loadedName   = "loaded-service-limit-keyspace"
 		metricName   = "resource_manager_resource_unit_service_limit"
 	)
@@ -588,7 +588,7 @@ func TestRequestMetricsDeletesCreatedLabelsWhenKeyspaceNameChanges(t *testing.T)
 	re := require.New(t)
 	const (
 		keyspaceID       = uint32(10868)
-		fallbackName     = "keyspace-10868"
+		fallbackName     = "keyspace:10868"
 		loadedName       = "loaded-keyspace"
 		groupName        = "request_metrics_label_group"
 		grantedMetric    = "resource_manager_server_granted_tokens"
@@ -645,11 +645,58 @@ func TestRequestMetricsDeletesCreatedLabelsWhenKeyspaceNameChanges(t *testing.T)
 	re.False(hasMetric(grantedMetric, loadedLabels))
 }
 
+func TestRequestMetricsIgnoresLateFallbackAfterResolved(t *testing.T) {
+	re := require.New(t)
+	const (
+		keyspaceID    = uint32(10882)
+		fallbackName  = "keyspace:10882"
+		loadedName    = "resolved-request-metrics-keyspace"
+		groupName     = "request_metrics_no_downgrade_group"
+		grantedMetric = "resource_manager_server_granted_tokens"
+	)
+	now := time.Now()
+	metrics := newMetrics()
+	t.Cleanup(func() {
+		deleteDefaultLabelValuesForTest(fallbackName, groupName)
+		deleteDefaultLabelValuesForTest(loadedName, groupName)
+	})
+
+	resolved := metrics.getRequestMetrics(keyspaceID, loadedName, groupName, now)
+	resolved.observe(requestMetricsObservation{grantedTokens: 5})
+
+	withinInterval := metrics.getRequestMetrics(keyspaceID, fallbackName, groupName, now.Add(time.Second))
+	re.Same(resolved, withinInterval)
+	re.Equal(loadedName, withinInterval.keyspaceName)
+
+	touchTime := now.Add(metricsCleanupInterval + time.Second)
+	afterInterval := metrics.getRequestMetrics(keyspaceID, fallbackName, groupName, touchTime)
+	re.Same(resolved, afterInterval)
+	re.Equal(loadedName, afterInterval.keyspaceName)
+
+	recordKey := consumptionRecordKey{
+		keyspaceID: keyspaceID,
+		groupName:  groupName,
+		ruType:     defaultTypeLabel,
+	}
+	metrics.mu.RLock()
+	re.Equal(touchTime, metrics.consumptionRecordMap[recordKey])
+	metrics.mu.RUnlock()
+
+	re.True(hasMetric(grantedMetric, map[string]string{
+		newResourceGroupNameLabel: groupName,
+		keyspaceNameLabel:         loadedName,
+	}))
+	re.False(hasMetric(grantedMetric, map[string]string{
+		newResourceGroupNameLabel: groupName,
+		keyspaceNameLabel:         fallbackName,
+	}))
+}
+
 func TestCounterMetricsDeletesCreatedLabelsWhenKeyspaceNameChanges(t *testing.T) {
 	re := require.New(t)
 	const (
 		keyspaceID   = uint32(10869)
-		fallbackName = "keyspace-10869"
+		fallbackName = "keyspace:10869"
 		loadedName   = "loaded-counter-keyspace"
 		groupName    = "counter_metrics_label_group"
 		metricName   = "resource_manager_resource_unit_read_request_unit_sum"
@@ -688,7 +735,7 @@ func TestCounterMetricsRebindKeepsSharedLabelsUsedByOtherRUType(t *testing.T) {
 	re := require.New(t)
 	const (
 		keyspaceID         = uint32(10877)
-		fallbackName       = "keyspace-10877"
+		fallbackName       = "keyspace:10877"
 		loadedName         = "loaded-counter-shared-keyspace"
 		groupName          = "counter_metrics_shared_label_group"
 		readRUMetric       = "resource_manager_resource_unit_read_request_unit_sum"
@@ -756,7 +803,7 @@ func TestGaugeMetricsDeletesCreatedLabelsWhenKeyspaceNameChanges(t *testing.T) {
 	re := require.New(t)
 	const (
 		keyspaceID   = uint32(10870)
-		fallbackName = "keyspace-10870"
+		fallbackName = "keyspace:10870"
 		loadedName   = "loaded-gauge-keyspace"
 		groupName    = "gauge_metrics_label_group"
 		metricName   = "resource_manager_resource_unit_available_ru"
@@ -793,7 +840,7 @@ func TestMaxPerSecTrackerRebindsLabelsWhenKeyspaceNameChanges(t *testing.T) {
 	re := require.New(t)
 	const (
 		keyspaceID   = uint32(10871)
-		fallbackName = "keyspace-10871"
+		fallbackName = "keyspace:10871"
 		loadedName   = "loaded-tracker-keyspace"
 		groupName    = "tracker_metrics_label_group"
 		metricName   = "resource_manager_resource_unit_read_request_unit_max_per_sec"
@@ -836,7 +883,7 @@ func TestCleanupAllMetricsDeletesCachedLabelsWhenKeyspaceNameChanges(t *testing.
 	re := require.New(t)
 	const (
 		keyspaceID          = uint32(10872)
-		fallbackName        = "keyspace-10872"
+		fallbackName        = "keyspace:10872"
 		loadedName          = "loaded-cleanup-keyspace"
 		groupName           = "cleanup_metrics_label_group"
 		readRUMetric        = "resource_manager_resource_unit_read_request_unit_sum"
@@ -1022,7 +1069,7 @@ func TestCleanupStaleRUTypeDeletesItsFallbackSharedCounterLabels(t *testing.T) {
 	re := require.New(t)
 	const (
 		keyspaceID         = uint32(10875)
-		fallbackName       = "keyspace-10875"
+		fallbackName       = "keyspace:10875"
 		loadedName         = "loaded-mixed-cleanup-keyspace"
 		groupName          = "mixed_fallback_cleanup_group"
 		readRUMetric       = "resource_manager_resource_unit_read_request_unit_sum"
@@ -1186,6 +1233,9 @@ func TestGaugeMetricsSetGroupSlotMetrics(t *testing.T) {
 	re := require.New(t)
 	groupName := "slot_group"
 	keyspaceName := "slot_keyspace"
+	t.Cleanup(func() {
+		deleteDefaultLabelValuesForTest(keyspaceName, groupName)
+	})
 	rg := &ResourceGroup{
 		Name: groupName,
 		Mode: rmpb.GroupMode_RUMode,
