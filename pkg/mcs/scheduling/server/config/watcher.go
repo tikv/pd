@@ -58,6 +58,10 @@ type Watcher struct {
 	ttlConfigWatcher       *etcdutil.LoopWatcher
 	schedulerConfigWatcher *etcdutil.LoopWatcher
 
+	// Order watched puts and authoritative reads of an absent evict-leader key.
+	evictLeaderMu       sync.Mutex
+	evictLeaderRevision int64
+
 	// Some data, like the global schedule config, should be loaded into `PersistConfig`.
 	*PersistConfig
 	// Some data, like the scheduler configs, should be loaded into the storage
@@ -216,21 +220,45 @@ func (cw *Watcher) initializeTTLConfigWatcher() error {
 	return cw.ttlConfigWatcher.WaitLoad()
 }
 
-// IsSchedulerConfigCurrent checks for a stale cache entry when a scheduler
-// is deleted and recreated before the independent config watcher catches up.
-func (cw *Watcher) IsSchedulerConfigCurrent(ctx context.Context, name string) (bool, error) {
-	cached, err := cw.storage.LoadSchedulerConfig(name)
-	if err != nil {
-		return false, err
-	}
+// ReconcileEvictLeaderConfig checks whether registration can use the local
+// cache. A legacy scheduler may have only creation args in PD, even though
+// coordinator startup saved an independent config in memory.
+func (cw *Watcher) ReconcileEvictLeaderConfig(ctx context.Context) (bool, error) {
+	name := types.EvictLeaderScheduler.String()
 	resp, err := etcdutil.EtcdKVGetWithContext(ctx, cw.etcdClient, keypath.SchedulerConfigPath(name))
 	if err != nil {
 		return false, err
 	}
 	if len(resp.Kvs) == 0 {
-		return cached == "", nil
+		return cw.updateEvictLeaderCache(resp.Header.Revision, nil)
+	}
+	cached, err := cw.storage.LoadSchedulerConfig(name)
+	if err != nil {
+		return false, err
 	}
 	return cached == string(resp.Kvs[0].Value), nil
+}
+
+// updateEvictLeaderCache discards delayed puts after a confirmed deletion and
+// prevents an older read from clearing a newer watched configuration.
+func (cw *Watcher) updateEvictLeaderCache(revision int64, value []byte) (bool, error) {
+	cw.evictLeaderMu.Lock()
+	defer cw.evictLeaderMu.Unlock()
+	if revision < cw.evictLeaderRevision {
+		return false, nil
+	}
+	name := types.EvictLeaderScheduler.String()
+	var err error
+	if value == nil {
+		err = cw.storage.RemoveSchedulerConfig(name)
+	} else {
+		err = cw.storage.SaveSchedulerConfig(name, value)
+	}
+	if err != nil {
+		return false, err
+	}
+	cw.evictLeaderRevision = revision
+	return true, nil
 }
 
 func (cw *Watcher) initializeSchedulerConfigWatcher() error {
@@ -239,7 +267,16 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 		name := strings.TrimPrefix(key, cw.schedulerConfigPathPrefix)
 		log.Info("update scheduler config", zap.String("name", name),
 			zap.String("value", string(kv.Value)))
-		err := cw.storage.SaveSchedulerConfig(name, kv.Value)
+		var err error
+		if name == types.EvictLeaderScheduler.String() {
+			var applied bool
+			applied, err = cw.updateEvictLeaderCache(kv.ModRevision, kv.Value)
+			if !applied && err == nil {
+				return nil
+			}
+		} else {
+			err = cw.storage.SaveSchedulerConfig(name, kv.Value)
+		}
 		if err != nil {
 			log.Warn("failed to save scheduler config",
 				zap.String("event-kv-key", key),

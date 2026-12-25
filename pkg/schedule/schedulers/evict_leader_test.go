@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
@@ -564,6 +565,55 @@ func TestEvictLeaderSchedulerCompatibility(t *testing.T) {
 	re.NoError(err)
 	re.Equal(3, es.(*evictLeaderScheduler).conf.Batch)
 	re.NotEmpty(es.(*evictLeaderScheduler).conf.StoreIDWithRanges[1])
+}
+
+func TestEvictLeaderHandlerCleanupAfterPrepareFailure(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+	tc.AddLeaderStore(1, 0)
+	c := NewController(t.Context(), tc, tc.GetStorage(), oc)
+	data := []byte(`{"store-id-ranges":{"1":[{"start-key":"","end-key":""}],"2":[{"start-key":"","end-key":""}]}}`)
+	s, err := CreateScheduler(types.EvictLeaderScheduler, oc, tc.GetStorage(), ConfigJSONDecoder(data), c.RemoveScheduler)
+	re.NoError(err)
+
+	// PD retains the handler after preparation fails. Removal owns cleanup
+	// of the pause on store 1, unlike a discarded watch registration.
+	re.ErrorIs(c.AddSchedulerHandler(s), errs.ErrStoreNotFound)
+	re.False(tc.GetStore(1).AllowLeaderTransferIn())
+	re.NoError(c.RemoveSchedulerHandler(s.GetName()))
+	re.True(tc.GetStore(1).AllowLeaderTransferIn())
+}
+
+type failSecondPause struct {
+	core.StoreSetController
+	paused bool
+}
+
+func (c *failSecondPause) PauseLeaderTransfer(id uint64, d constant.Direction) error {
+	if c.paused {
+		return errs.ErrStoreNotFound.FastGenByArgs(id)
+	}
+	c.paused = true
+	return c.StoreSetController.PauseLeaderTransfer(id, d)
+}
+
+func TestEvictLeaderRollbackPreservesSharedPause(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, _ := prepareSchedulersTest()
+	defer cancel()
+	// Simulate another scheduler holding a pause on either possible first store.
+	for _, id := range []uint64{1, 2} {
+		tc.AddLeaderStore(id, 0)
+		re.NoError(tc.PauseLeaderTransfer(id, constant.In))
+	}
+	next := map[uint64][]keyutil.KeyRange{1: nil, 2: nil}
+	re.ErrorIs(updateEvictLeaderPauses(&failSecondPause{StoreSetController: tc}, nil, next), errs.ErrStoreNotFound)
+	for id := range next {
+		re.False(tc.GetStore(id).AllowLeaderTransferIn())
+		tc.ResumeLeaderTransfer(id, constant.In)
+		re.True(tc.GetStore(id).AllowLeaderTransferIn())
+	}
 }
 
 func TestEvictLeaderWatchOrder(t *testing.T) {

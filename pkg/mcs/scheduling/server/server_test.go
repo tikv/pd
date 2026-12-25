@@ -29,6 +29,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
@@ -36,6 +37,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
 
@@ -91,6 +93,72 @@ func TestSchedulerConfigBeforeRegistration(t *testing.T) {
 	stored, err = storage.LoadSchedulerConfig(name)
 	re.NoError(err)
 	re.JSONEq(next, stored)
+}
+
+func TestEvictLeaderDeclarationReplacement(t *testing.T) {
+	schedulers.Register()
+	for _, mode := range []string{"legacy-reenable", "coalesced-replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			re := require.New(t)
+			_, cluster, _ := newTestSchedulingService(t)
+			coordinator := cluster.GetCoordinator()
+			controller := coordinator.GetSchedulersController()
+			typ := types.EvictLeaderScheduler
+			name := typ.String()
+			decl := sc.SchedulerConfig{Type: types.SchedulerTypeCompatibleMap[typ], Args: []string{"1"}}
+			if mode == "legacy-reenable" {
+				_, client, cleanup := etcdutil.NewTestEtcdCluster(t, 1, nil)
+				defer cleanup()
+				w, err := config.NewWatcher(cluster.ctx, client, cluster.persistConfig, cluster.storage)
+				re.NoError(err)
+				defer w.Close()
+				cluster.configWatcher = w
+				w.SetSchedulersController(controller)
+			}
+			defer func() {
+				cluster.cancel()
+				cluster.wg.Wait()
+				coordinator.Stop()
+				controller.Wait()
+			}()
+
+			cluster.persistConfig.SetSchedulers(sc.SchedulerConfigs{decl})
+			coordinator.InitSchedulers(true)
+			re.NotNil(controller.GetScheduler(name))
+			re.False(cluster.GetStore(1).AllowLeaderTransferIn())
+			if mode == "legacy-reenable" {
+				// Startup generated a local config, but PD only has creation args.
+				disabled := decl
+				disabled.Disable = true
+				cluster.persistConfig.SetSchedulers(sc.SchedulerConfigs{disabled})
+			} else {
+				// Both list changes arrive before reconciliation. The replacement
+				// cannot start yet because store 4 has not been discovered.
+				cluster.persistConfig.SetSchedulers(nil)
+				decl.Args = []string{"4"}
+				cluster.persistConfig.SetSchedulers(sc.SchedulerConfigs{decl})
+				re.NoError(cluster.storage.SaveSchedulerConfig(name, []byte(`{"store-id-ranges":{"4":[{"start-key":"","end-key":""}]}}`)))
+			}
+			cluster.running.Store(true)
+			cluster.wg.Add(1)
+			go cluster.updateScheduler()
+			testutil.Eventually(re, func() bool {
+				return controller.GetScheduler(name) == nil && cluster.GetStore(1).AllowLeaderTransferIn()
+			})
+			if mode == "legacy-reenable" {
+				cluster.persistConfig.SetSchedulers(sc.SchedulerConfigs{decl})
+				testutil.Eventually(re, func() bool {
+					return controller.GetScheduler(name) != nil && !cluster.GetStore(1).AllowLeaderTransferIn()
+				})
+			} else {
+				cluster.GetBasicCluster().PutStore(core.NewStoreInfo(&metapb.Store{Id: 4}))
+				testutil.Eventually(re, func() bool {
+					return controller.GetScheduler(name) != nil && !cluster.GetStore(4).AllowLeaderTransferIn()
+				})
+				re.True(cluster.GetStore(1).AllowLeaderTransferIn())
+			}
+		})
+	}
 }
 
 func TestStopCluster(t *testing.T) {

@@ -505,11 +505,17 @@ reconcile:
 		}
 
 		log.Info("schedulers updating notifier is triggered, try to update the scheduler")
-		var (
-			schedulersController   = c.coordinator.GetSchedulersController()
-			scheduleConfig         = c.persistConfig.GetScheduleConfig()
-			latestSchedulersConfig = scheduleConfig.Schedulers
-		)
+		schedulersController := c.coordinator.GetSchedulersController()
+		scheduleConfig, retired := c.persistConfig.TakeSchedulerUpdate()
+		latestSchedulersConfig := scheduleConfig.Schedulers
+		if retired {
+			// Stop the old instance even if its replacement is already declared.
+			// A failed reload would otherwise leave the retired stores paused.
+			err := schedulersController.RemoveSchedulerFromWatch(types.EvictLeaderScheduler.String())
+			if err != nil && !errs.ErrSchedulerNotFound.Equal(err) {
+				log.Error("failed to retire evict-leader scheduler", errs.ZapError(err))
+			}
+		}
 		// Create the newly added schedulers.
 		for _, scheduler := range latestSchedulersConfig {
 			// Skip the scheduler if it is disabled.
@@ -550,7 +556,7 @@ reconcile:
 			// Check the cache before taking the controller lock. An old payload
 			// for the same name must not start evicting the previous stores.
 			if schedulerType == types.EvictLeaderScheduler && c.configWatcher != nil {
-				current, err := c.configWatcher.IsSchedulerConfigCurrent(c.ctx, name)
+				current, err := c.configWatcher.ReconcileEvictLeaderConfig(c.ctx)
 				if err != nil {
 					log.Warn("failed to check evict-leader config", zap.Error(err))
 				}
