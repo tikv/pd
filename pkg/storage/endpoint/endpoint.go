@@ -69,15 +69,33 @@ func (se *StorageEndpoint) createRawTxnWithContext(ctx context.Context) (kv.RawT
 // loadValueWithRevision loads a key and its modification revision in one linearizable read.
 // Revision zero means the key is absent; an existing empty value retains its revision.
 func (se *StorageEndpoint) loadValueWithRevision(ctx context.Context, key string) (string, int64, error) {
+	return se.loadValueUnlessRevisionMatches(ctx, key, 0)
+}
+
+// loadValueUnlessRevisionMatches returns an empty value and knownRevision when
+// the key is unchanged. Otherwise it reads the current value in the same
+// linearizable transaction.
+func (se *StorageEndpoint) loadValueUnlessRevisionMatches(ctx context.Context, key string, knownRevision int64) (string, int64, error) {
 	txn, err := se.createRawTxnWithContext(ctx)
 	if err != nil {
 		return "", 0, err
 	}
-	response, err := txn.Then(kv.RawTxnOp{Key: key, OpType: kv.RawTxnOpGet}).Commit()
+	get := kv.RawTxnOp{Key: key, OpType: kv.RawTxnOpGet}
+	if knownRevision > 0 {
+		txn = txn.If(kv.RawTxnCondition{
+			Key: key, CmpType: kv.RawTxnCmpModRevisionEqual, ModRevision: knownRevision,
+		}).Else(get)
+	} else {
+		txn = txn.Then(get)
+	}
+	response, err := txn.Commit()
 	if err != nil {
 		return "", 0, err
 	}
-	if !response.Succeeded || len(response.Responses) != 1 {
+	if knownRevision > 0 && response.Succeeded {
+		return "", knownRevision, nil
+	}
+	if (knownRevision <= 0 && !response.Succeeded) || len(response.Responses) != 1 {
 		return "", 0, errs.ErrEtcdTxnResponse.GenWithStackByArgs("invalid response for key " + key)
 	}
 	pairs := response.Responses[0].KeyValuePairs

@@ -43,6 +43,7 @@ type KeyspaceStorage interface {
 	SaveKeyspaceMeta(txn kv.Txn, meta *keyspacepb.KeyspaceMeta) error
 	LoadKeyspaceMeta(txn kv.Txn, id uint32) (*keyspacepb.KeyspaceMeta, error)
 	LoadKeyspaceMetaWithRevision(ctx context.Context, id uint32) (*keyspacepb.KeyspaceMeta, int64, error)
+	CheckKeyspaceMeta(ctx context.Context, id uint32, knownRevision int64) (int64, error)
 	SaveKeyspaceID(txn kv.Txn, id uint32, name string) error
 	LoadKeyspaceID(txn kv.Txn, name string) (bool, uint32, error)
 	RemoveKeyspace(txn kv.Txn, id uint32, name string) error
@@ -70,12 +71,7 @@ func (*StorageEndpoint) LoadKeyspaceMeta(txn kv.Txn, id uint32) (*keyspacepb.Key
 	if err != nil || metaVal == "" {
 		return nil, err
 	}
-	meta := &keyspacepb.KeyspaceMeta{}
-	err = proto.Unmarshal([]byte(metaVal), meta)
-	if err != nil {
-		return nil, errs.ErrProtoUnmarshal.Wrap(err).GenWithStackByCause()
-	}
-	return meta, nil
+	return decodeKeyspaceMeta(metaVal)
 }
 
 // LoadKeyspaceMetaWithRevision loads metadata and its modification revision in one linearizable read.
@@ -88,11 +84,51 @@ func (se *StorageEndpoint) LoadKeyspaceMetaWithRevision(ctx context.Context, id 
 	if value == "" {
 		return nil, revision, nil
 	}
-	meta := &keyspacepb.KeyspaceMeta{}
-	if err := proto.Unmarshal([]byte(value), meta); err != nil {
-		return nil, 0, errs.ErrProtoUnmarshal.Wrap(err).GenWithStackByCause()
+	meta, err := decodeKeyspaceMeta(value)
+	if err != nil {
+		return nil, 0, err
 	}
 	return meta, revision, nil
+}
+
+// CheckKeyspaceMeta validates that keyspace metadata exists and returns its
+// modification revision. A positive knownRevision must come from a prior
+// successful validation of the same key.
+func (se *StorageEndpoint) CheckKeyspaceMeta(ctx context.Context, id uint32, knownRevision int64) (int64, error) {
+	if _, ok := se.Base.(kv.RawTxnWithContextCapable); !ok {
+		return 0, se.RunInTxn(ctx, func(txn kv.Txn) error {
+			meta, err := se.LoadKeyspaceMeta(txn, id)
+			if err != nil {
+				return err
+			}
+			if meta == nil {
+				return errs.ErrKeyspaceNotFound
+			}
+			return nil
+		})
+	}
+	value, revision, err := se.loadValueUnlessRevisionMatches(ctx, keypath.KeyspaceMetaPath(id), knownRevision)
+	if err != nil {
+		return 0, err
+	}
+	if revision > 0 && revision == knownRevision {
+		return revision, nil
+	}
+	if value == "" {
+		return 0, errs.ErrKeyspaceNotFound
+	}
+	if _, err := decodeKeyspaceMeta(value); err != nil {
+		return 0, err
+	}
+	return revision, nil
+}
+
+func decodeKeyspaceMeta(value string) (*keyspacepb.KeyspaceMeta, error) {
+	meta := &keyspacepb.KeyspaceMeta{}
+	if err := proto.Unmarshal([]byte(value), meta); err != nil {
+		return nil, errs.ErrProtoUnmarshal.Wrap(err).GenWithStackByCause()
+	}
+	return meta, nil
 }
 
 // SaveKeyspaceID saves keyspace ID to the path specified by keyspace name.
