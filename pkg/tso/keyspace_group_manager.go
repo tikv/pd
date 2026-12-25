@@ -113,10 +113,6 @@ type state struct {
 	// deletedGroups is the cache of deleted keyspace group related information.
 	// Being merged will cause the group to be added to this map and finally be deleted after the merge.
 	deletedGroups map[uint32]struct{}
-	// requestedGroups is the cache of requested keyspace group related information.
-	// Once a group receives its first TSO request and pass the certain check, it will be added to this map.
-	// Being merged will cause the group to be removed from this map eventually if the merge is successful.
-	requestedGroups map[uint32]struct{}
 
 	// modRevision is the modification revision of keyspace space.
 	// It is used to indicate that server must return the newer keyspace infos avoid to tso fallback the older keyspace.
@@ -127,7 +123,6 @@ func (s *state) initialize() {
 	s.keyspaceLookupTable = make(map[uint32]uint32)
 	s.splittingGroups = make(map[uint32]time.Time)
 	s.deletedGroups = make(map[uint32]struct{})
-	s.requestedGroups = make(map[uint32]struct{})
 }
 
 func (s *state) deInitialize() {
@@ -212,32 +207,31 @@ func (s *state) cleanKeyspaceGroup(groupID uint32) {
 	s.Lock()
 	defer s.Unlock()
 	delete(s.deletedGroups, groupID)
-	delete(s.requestedGroups, groupID)
 }
 
-// markGroupRequested checks if the given keyspace group has been requested and should be marked.
-// If yes, it will do nothing and return nil directly.
-// If not, it will try to mark the keyspace group as requested inside a critical section, which
-// will call the checker passed in to check if the keyspace group is qualified to be marked as requested.
-// Any error encountered during the check will be returned to the caller.
-func (s *state) markGroupRequested(groupID uint32, checker func() error) error {
+// markGroupRequested synchronizes a group's timestamp on its first request.
+// Initialization runs outside the state lock. Concurrent first requests share
+// the allocator's synchronization, then recheck that it is still installed.
+func (s *state) markGroupRequested(groupID uint32, allocator *Allocator) error {
 	// Fast path to check if the keyspace group has been marked as requested.
 	s.RLock()
-	_, ok := s.requestedGroups[groupID]
+	ok := allocator.firstRequestSynced.Load()
+	current := s.allocators[groupID] == allocator
 	s.RUnlock()
+	if !current {
+		return genNotServedErr(errs.ErrGetAllocator, groupID)
+	}
 	if ok {
 		return nil
 	}
-	s.Lock()
-	defer s.Unlock()
-	// Double check if the keyspace group has been marked as requested.
-	if _, ok := s.requestedGroups[groupID]; ok {
-		return nil
-	}
-	if err := checker(); err != nil {
+	if err := allocator.initializeOnFirstRequest(); err != nil {
 		return err
 	}
-	s.requestedGroups[groupID] = struct{}{}
+	s.RLock()
+	defer s.RUnlock()
+	if s.allocators[groupID] != allocator {
+		return genNotServedErr(errs.ErrGetAllocator, groupID)
+	}
 	return nil
 }
 
@@ -1196,7 +1190,7 @@ func (kgm *KeyspaceGroupManager) HandleTSORequest(
 		}
 		return pdpb.Timestamp{}, curKeyspaceGroupID, err
 	}
-	err = kgm.checkTSOSplit(curKeyspaceGroupID)
+	err = kgm.checkTSOSplit(ctx, curKeyspaceGroupID)
 	if err != nil {
 		return pdpb.Timestamp{}, curKeyspaceGroupID, err
 	}
@@ -1208,13 +1202,23 @@ func (kgm *KeyspaceGroupManager) HandleTSORequest(
 	// timestamp one more time before serving the TSO request to make sure that the
 	// TSO is the latest one from the storage, which could prevent the potential
 	// fallback caused by the rolling update of the mixed old PD and TSO service deployment.
-	err = kgm.markGroupRequested(curKeyspaceGroupID, func() error {
-		return allocator.Initialize()
-	})
+	err = kgm.markGroupRequested(curKeyspaceGroupID, allocator)
 	if err != nil {
 		return pdpb.Timestamp{}, curKeyspaceGroupID, err
 	}
 	ts, err = allocator.GenerateTSO(ctx, count)
+	if err != nil {
+		return ts, curKeyspaceGroupID, err
+	}
+	// Initialization and allocation can outlast an assignment change. Reject the
+	// old route before publishing its timestamp, including when only the target's
+	// metadata has arrived and the source group still lists this keyspace.
+	kgm.RLock()
+	defer kgm.RUnlock()
+	owner, assigned := kgm.keyspaceLookupTable[keyspaceID]
+	if kgm.allocators[curKeyspaceGroupID] != allocator || (assigned && owner != curKeyspaceGroupID) {
+		return pdpb.Timestamp{}, curKeyspaceGroupID, genNotServedErr(errs.ErrGetAllocator, curKeyspaceGroupID)
+	}
 	return ts, curKeyspaceGroupID, err
 }
 
@@ -1239,14 +1243,52 @@ func checkKeySpaceGroupID(id uint32) error {
 		fmt.Sprintf("%d shouldn't >= %d", id, mcs.MaxKeyspaceGroupCountInUse))
 }
 
-// GetMinTS returns the minimum timestamp across all keyspace groups served by this TSO server/pod.
-func (kgm *KeyspaceGroupManager) GetMinTS() (_ pdpb.Timestamp, kgAskedCount, kgTotalCount uint32, err error) {
-	kgm.RLock()
-	defer kgm.RUnlock()
+const maxGetMinTSAttempts = 3
 
+// GetMinTS returns the minimum timestamp across all keyspace groups served by this TSO server/pod.
+func (kgm *KeyspaceGroupManager) GetMinTS(ctx context.Context) (_ pdpb.Timestamp, kgAskedCount, kgTotalCount uint32, err error) {
+	for range maxGetMinTSAttempts {
+		if err := ctx.Err(); err != nil {
+			return pdpb.Timestamp{}, 0, 0, err
+		}
+		kgm.RLock()
+		allocators, groups := kgm.allocators, kgm.kgs
+		kgm.RUnlock()
+
+		// Catching up a split target may persist its timestamp window. Keep that
+		// I/O outside the state lock so unrelated groups can continue serving.
+		minTS, asked, total, err := getMinTS(ctx, allocators[:], groups[:])
+		if ctx.Err() != nil {
+			return pdpb.Timestamp{}, asked, total, ctx.Err()
+		}
+		kgm.RLock()
+		unchanged := kgm.allocators == allocators && kgm.kgs == groups
+		kgm.RUnlock()
+		if unchanged {
+			return minTS, asked, total, err
+		}
+		// A split may have finished or group membership changed while sampling.
+		// Recollect the minimum and counts from the current state.
+	}
+	return pdpb.Timestamp{}, 0, 0, errs.ErrGetMinTS.FastGenByArgs("keyspace group state changed during timestamp collection")
+}
+
+func getMinTS(ctx context.Context, allocators []*Allocator, groups []*endpoint.KeyspaceGroup) (_ pdpb.Timestamp, kgAskedCount, kgTotalCount uint32, err error) {
 	var minTS *pdpb.Timestamp
-	for i, allocator := range kgm.allocators {
-		if kgm.kgs[i] != nil {
+	var sourceSamples map[int]pdpb.Timestamp
+	for _, group := range groups {
+		if group != nil && group.IsSplitTarget() {
+			if sourceSamples == nil {
+				sourceSamples = make(map[int]pdpb.Timestamp)
+			}
+			sourceSamples[int(group.SplitSource())] = pdpb.Timestamp{}
+		}
+	}
+	for i, allocator := range allocators {
+		if err := ctx.Err(); err != nil {
+			return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+		}
+		if groups[i] != nil {
 			kgTotalCount++
 		}
 		// It's possible that the keyspace group has been unassigned from its previous TSO node,
@@ -1254,24 +1296,53 @@ func (kgm *KeyspaceGroupManager) GetMinTS() (_ pdpb.Timestamp, kgAskedCount, kgT
 		if allocator == nil {
 			continue
 		}
-		// If any keyspace group hasn't elected primary, we can't know its current timestamp of
-		// the group, so as to the min ts across all keyspace groups. Return error in this case.
-		if !allocator.isPrimaryElected() {
-			return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, errs.ErrGetMinTS.FastGenByArgs(fmt.Sprintf("keyspace group %d's primary is not elected", i))
-		}
-		// Skip the keyspace groups that are not served by this TSO Server/Pod.
-		if !allocator.isServing() {
-			continue
+		// A split target may already have sampled this source. Reuse that
+		// successful sample even if the source has since stopped serving.
+		ts, isSource := sourceSamples[i]
+		if ts.Physical == 0 {
+			if !allocator.isPrimaryElected() {
+				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, errs.ErrGetMinTS.FastGenByArgs(fmt.Sprintf("keyspace group %d's primary is not elected", i))
+			}
+			// Skip the keyspace groups that are not served by this TSO Server/Pod.
+			if !allocator.isServing() {
+				continue
+			}
 		}
 		kgAskedCount++
-		// Skip the keyspace groups that are split targets, because they always have newer
-		// time lines than the existing split sources thus won't contribute to the min ts.
-		if kgm.kgs[i] != nil && kgm.kgs[i].IsSplitTarget() {
-			continue
+		if ts.Physical == 0 {
+			ts, err = allocator.getMinTS(ctx, nil)
+			if err != nil {
+				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+			}
+			failpoint.InjectCall("afterGetMinTSSample")
+			if isSource {
+				sourceSamples[i] = ts
+			}
 		}
-		ts, err := allocator.GenerateTSO(context.Background(), 1)
-		if err != nil {
-			return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+		if group := groups[i]; group != nil && group.IsSplitTarget() {
+			// The source can advance after checkTSOSplit synchronizes the target.
+			// Include the target after catching it up so finishing the split cannot
+			// introduce a timeline behind a previously returned minimum.
+			sourceID := group.SplitSource()
+			source := allocators[sourceID]
+			if source == nil {
+				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, errs.ErrKeyspaceGroupNotInitialized.FastGenByArgs(sourceID)
+			}
+			sourceTS := sourceSamples[int(sourceID)]
+			if sourceTS.Physical == 0 {
+				sourceTS, err = source.getMinTS(ctx, nil)
+				if err != nil {
+					return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+				}
+				failpoint.InjectCall("afterGetMinTSSample")
+				sourceSamples[int(sourceID)] = sourceTS
+			}
+			if tsoutil.CompareTimestamp(&sourceTS, &ts) > 0 {
+				ts, err = allocator.getMinTS(ctx, &sourceTS)
+				if err != nil {
+					return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+				}
+			}
 		}
 		if minTS == nil || tsoutil.CompareTimestamp(&ts, minTS) < 0 {
 			minTS = &ts
@@ -1298,17 +1369,17 @@ func genNotServedErr(perr *perrors.Error, keyspaceGroupID uint32) error {
 // checkTSOSplit checks if the given keyspace group is in split state, and if so, it will make sure the
 // newly split TSO keep consistent with the original one.
 func (kgm *KeyspaceGroupManager) checkTSOSplit(
-	keyspaceGroupID uint32,
+	ctx context.Context, keyspaceGroupID uint32,
 ) error {
 	splitTargetAllocator, splitSourceAllocator, err := kgm.checkGroupSplit(keyspaceGroupID)
 	if err != nil || splitTargetAllocator == nil {
 		return err
 	}
-	splitTargetTSO, err := splitTargetAllocator.GenerateTSO(context.Background(), 1)
+	splitTargetTSO, err := splitTargetAllocator.GenerateTSO(ctx, 1)
 	if err != nil {
 		return err
 	}
-	splitSourceTSO, err := splitSourceAllocator.GenerateTSO(context.Background(), 1)
+	splitSourceTSO, err := splitSourceAllocator.GenerateTSO(ctx, 1)
 	if err != nil {
 		return err
 	}
@@ -1325,7 +1396,7 @@ func (kgm *KeyspaceGroupManager) checkTSOSplit(
 	// If the split source TSO is greater than the newly split TSO, we need to update the split
 	// TSO to make sure the following TSO will be greater than the split keyspaces ever had
 	// in the past.
-	err = splitTargetAllocator.SetTSO(tsoutil.GenerateTS(&pdpb.Timestamp{
+	err = splitTargetAllocator.SetTSO(ctx, tsoutil.GenerateTS(&pdpb.Timestamp{
 		Physical: splitSourceTSO.Physical + 1,
 		Logical:  splitSourceTSO.Logical,
 	}), true, true)
@@ -1610,7 +1681,7 @@ mergeLoop:
 				zap.Uint32s("merge-list", mergeList),
 				zap.Time("merged-ts", mergedTS))
 			err = allocator.SetTSO(
-				tsoutil.GenerateTS(tsoutil.GenerateTimestamp(mergedTS, 1)),
+				ctx, tsoutil.GenerateTS(tsoutil.GenerateTimestamp(mergedTS, 1)),
 				true, true)
 			if err != nil {
 				log.Error("failed to update the newly merged TSO",
