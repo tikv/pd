@@ -1396,6 +1396,7 @@ func TestOnRequestWaitUpdatesDemandMetricOnThrottle(t *testing.T) {
 	counter.avgLastTime = now.Add(-time.Second)
 	counter.demandAvgLastTime = now.Add(-time.Second)
 	gc.run.now = now
+	gc.metrics.demandRUPerSecGauge.Set(0)
 
 	before := promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name))
 	_, _, _, _, err := gc.onRequestWaitImpl(context.Background(), &TestRequestInfo{
@@ -1422,7 +1423,7 @@ func TestDemandMetricSamplesConsumptionPaths(t *testing.T) {
 		counter.avgLastTime = now.Add(-time.Second)
 		counter.demandAvgLastTime = now.Add(-time.Second)
 		counter.avgMu.Unlock()
-		counter.demandTotalRUScaled.Store(0)
+		counter.demandTotalRUBits.Store(0)
 		gc.run.now = now
 		gc.metrics.demandRUPerSecGauge.Set(0)
 	}
@@ -1480,6 +1481,7 @@ func TestObserveDemandDoesNotUpdateDemandMetricImmediately(t *testing.T) {
 	counter.avgLastTime = now.Add(-time.Second)
 	counter.demandAvgLastTime = now.Add(-time.Second)
 	gc.run.now = now
+	gc.metrics.demandRUPerSecGauge.Set(0)
 
 	before := promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name))
 	gc.observeDemand(&rmpb.Consumption{RRU: 100})
@@ -1534,8 +1536,44 @@ func TestRecordDemandPreservesSubRUDemand(t *testing.T) {
 	gc := createTestGroupCostController(re, t.Name())
 
 	gc.observeDemand(&rmpb.Consumption{RRU: 0.25, WRU: 0.5})
-
 	re.Equal(0.75, gc.run.requestUnitTokens.getDemandTotalRU())
+
+	// Fractional demand below 0.01 RU must accumulate without truncation.
+	gc.run.requestUnitTokens.demandTotalRUBits.Store(0)
+	for range 128 {
+		gc.observeDemand(&rmpb.Consumption{RRU: 0.0078125})
+	}
+	re.Equal(1.0, gc.run.requestUnitTokens.getDemandTotalRU())
+
+	// Non-positive, NaN, and Inf deltas must be ignored.
+	recordDemand(gc.run.requestUnitTokens, 0)
+	recordDemand(gc.run.requestUnitTokens, -1)
+	recordDemand(gc.run.requestUnitTokens, math.NaN())
+	recordDemand(gc.run.requestUnitTokens, math.Inf(1))
+	recordDemand(gc.run.requestUnitTokens, math.Inf(-1))
+	re.Equal(1.0, gc.run.requestUnitTokens.getDemandTotalRU())
+}
+
+func TestAcquireTokensTracksWaitDurationOnContextCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		gc := createTestGroupCostController(re, t.Name())
+		gc.mainCfg.LTBMaxWaitDuration = 30 * time.Second
+		gc.mainCfg.WaitRetryTimes = 1
+		counter := gc.run.requestUnitTokens
+		counter.limiter.Reconfigure(time.Now(), tokenBucketReconfigureArgs{
+			newTokens:   0,
+			newFillRate: 1000,
+			newBurst:    0,
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		var waitDuration time.Duration
+		_, err := gc.acquireTokens(ctx, &rmpb.Consumption{RRU: 10000}, &waitDuration, false)
+		re.ErrorIs(err, context.DeadlineExceeded)
+		re.Equal(30*time.Millisecond, waitDuration)
+	})
 }
 
 func TestDemandStatsConcurrentLogFields(t *testing.T) {
