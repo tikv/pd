@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -198,10 +199,19 @@ func (suite *scheduleTestSuite) checkEvictLeaderSchedulerMultiStore(cluster *tes
 	body, err = json.Marshal(input)
 	re.NoError(err)
 	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, body, testutil.StatusOK(re)))
+	defer func() {
+		deleteScheduler(re, urlPrefix, "evict-leader-scheduler")
+		assertNoScheduler(re, urlPrefix, "evict-leader-scheduler")
+	}()
 	suite.assertSchedulerExists(urlPrefix, "evict-leader-scheduler")
-	resp := make(map[string]any)
-	re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
-	re.Len(resp["store-id-ranges"], 2)
+	// The scheduling service can register the scheduler before it reloads the second store.
+	re.EventuallyWithT(func(c *assert.CollectT) {
+		check := require.New(c)
+		var resp map[string]any
+		check.NoError(testutil.ReadGetJSON(check, tests.TestDialClient, listURL, &resp))
+		check.IsType(map[string]any{}, resp["store-id-ranges"])
+		check.Len(resp["store-id-ranges"], 2)
+	}, 20*time.Second, 100*time.Millisecond)
 
 	// the config endpoint (used to batch-add the remaining stores) rejects
 	// mixing store_id and store_ids too, and validates the batch size without
@@ -221,7 +231,7 @@ func (suite *scheduleTestSuite) checkEvictLeaderSchedulerMultiStore(cluster *tes
 		testutil.Status(re, http.StatusBadRequest),
 		testutil.StringEqual(re, "batch must be an integer in [1, 100]")),
 	)
-	resp = make(map[string]any)
+	resp := make(map[string]any)
 	re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
 	re.Len(resp["store-id-ranges"], 2)
 
@@ -246,9 +256,6 @@ func (suite *scheduleTestSuite) checkEvictLeaderSchedulerMultiStore(cluster *tes
 		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, listURL, &resp))
 		return len(resp["store-id-ranges"].(map[string]any)) == 3
 	})
-
-	deleteScheduler(re, urlPrefix, "evict-leader-scheduler")
-	assertNoScheduler(re, urlPrefix, "evict-leader-scheduler")
 }
 
 func (suite *scheduleTestSuite) TestEvictLeaderSchedulerMultiStoreAtomicCreate() {
