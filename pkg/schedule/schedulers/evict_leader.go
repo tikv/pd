@@ -164,13 +164,17 @@ func (conf *evictLeaderSchedulerConfig) reloadConfig() error {
 func (conf *evictLeaderSchedulerConfig) pauseLeaderTransfer(cluster sche.SchedulerCluster) error {
 	conf.RLock()
 	defer conf.RUnlock()
-	var res error
+	paused := make([]uint64, 0, len(conf.StoreIDWithRanges))
 	for id := range conf.StoreIDWithRanges {
 		if err := cluster.PauseLeaderTransfer(id, constant.In); err != nil {
-			res = err
+			for _, pausedID := range paused {
+				cluster.ResumeLeaderTransfer(pausedID, constant.In)
+			}
+			return err
 		}
+		paused = append(paused, id)
 	}
-	return res
+	return nil
 }
 
 func (conf *evictLeaderSchedulerConfig) resumeLeaderTransfer(cluster sche.SchedulerCluster) {

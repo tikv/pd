@@ -477,16 +477,20 @@ func (c *Cluster) updateScheduler() {
 	defer c.persistConfig.ClearSchedulersUpdatingNotifier(notifier)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var retry <-chan time.Time
 
 	for {
 		select {
 		case <-c.ctx.Done():
 			log.Info("cluster is closing, stop listening the schedulers updating notifier")
 			return
+		case <-retry:
+			// Store metadata may arrive after the scheduler config.
 		case <-notifier:
 			// This is triggered by the watcher when the schedulers are updated.
 		}
 
+		retry = nil
 		if !c.running.Load() {
 			select {
 			case <-c.ctx.Done():
@@ -536,7 +540,10 @@ func (c *Cluster) updateScheduler() {
 					zap.Strings("scheduler-args", scheduler.Args))
 				continue
 			}
-			if err := schedulersController.AddScheduler(s, scheduler.Args...); err != nil {
+			if err := schedulersController.AddSchedulerFromWatch(s, scheduler.Args...); err != nil {
+				if schedulerType == types.EvictLeaderScheduler && errs.ErrStoreNotFound.Equal(err) {
+					retry = ticker.C
+				}
 				log.Error("failed to add scheduler",
 					zap.String("scheduler-name", name),
 					zap.Strings("scheduler-args", scheduler.Args),

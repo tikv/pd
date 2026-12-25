@@ -216,24 +216,58 @@ func (c *Controller) RemoveSchedulerHandler(name string) error {
 	return nil
 }
 
+// AddSchedulerFromWatch registers a scheduler declared by PD in the scheduling service.
+func (c *Controller) AddSchedulerFromWatch(scheduler Scheduler, args ...string) error {
+	if scheduler.GetType() != types.EvictLeaderScheduler {
+		return c.AddScheduler(scheduler, args...)
+	}
+
+	c.Lock()
+	defer c.Unlock()
+
+	// The creation args only identify the first store. Read the independent
+	// config under the same lock as registration so a concurrent reload either
+	// already saved its config or will see the registered scheduler. Never
+	// write the initial args back over the watcher's copy.
+	data, err := c.storage.LoadSchedulerConfig(scheduler.GetName())
+	if err != nil {
+		return err
+	}
+	if data != "" {
+		scheduler, err = CreateScheduler(scheduler.GetType(), c.opController, c.storage,
+			ConfigJSONDecoder([]byte(data)), c.RemoveScheduler)
+		if err != nil {
+			return err
+		}
+	}
+	return c.startSchedulerLocked(scheduler)
+}
+
+func (c *Controller) startSchedulerLocked(scheduler Scheduler) error {
+	name := scheduler.GetName()
+	if _, ok := c.schedulers[name]; ok {
+		return errs.ErrSchedulerExisted.FastGenByArgs()
+	}
+	if err := scheduler.PrepareConfig(c.cluster); err != nil {
+		return err
+	}
+
+	s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
+	c.wg.Add(1)
+	go c.runScheduler(s)
+	c.schedulers[name] = s
+	return nil
+}
+
 // AddScheduler adds a scheduler.
 func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 	c.Lock()
 	defer c.Unlock()
 
-	name := scheduler.GetName()
-	if _, ok := c.schedulers[name]; ok {
-		return errs.ErrSchedulerExisted.FastGenByArgs()
-	}
-
-	s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
-	if err := s.PrepareConfig(c.cluster); err != nil {
+	if err := c.startSchedulerLocked(scheduler); err != nil {
 		return err
 	}
-
-	c.wg.Add(1)
-	go c.runScheduler(s)
-	c.schedulers[s.GetName()] = s
+	name := scheduler.GetName()
 	if err := scheduler.SetDisable(false); err != nil {
 		log.Error("can not update scheduler status", zap.String("scheduler-name", name),
 			errs.ZapError(err))
@@ -243,7 +277,7 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 		log.Error("can not save scheduler config", zap.String("scheduler-name", scheduler.GetName()), errs.ZapError(err))
 		return err
 	}
-	c.cluster.GetSchedulerConfig().AddSchedulerCfg(s.GetType(), args)
+	c.cluster.GetSchedulerConfig().AddSchedulerCfg(scheduler.GetType(), args)
 	return nil
 }
 
