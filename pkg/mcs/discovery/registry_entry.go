@@ -32,6 +32,9 @@ type ServiceRegistryEntry struct {
 	GitHash        string `json:"git-hash"`
 	DeployPath     string `json:"deploy-path"`
 	StartTimestamp int64  `json:"start-timestamp"`
+	// MaxRecvMsgSize is the server's gRPC max receive message size in bytes.
+	// Omitted or zero values indicate a legacy receiver using the 4 MiB default limit.
+	MaxRecvMsgSize int `json:"max-recv-msg-size,omitempty"`
 }
 
 // Serialize this service registry entry

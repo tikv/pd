@@ -523,7 +523,7 @@ func (c *RaftCluster) runServiceCheckJob() {
 }
 
 func (c *RaftCluster) startTSOJobsIfNeeded() error {
-	if !c.tsoAllocator.IsInitialize() {
+	if c.tsoAllocator == nil || !c.tsoAllocator.IsInitialize() {
 		log.Info("initializing the TSO allocator")
 		if err := c.tsoAllocator.Initialize(); err != nil {
 			log.Error("failed to initialize the TSO allocator", errs.ZapError(err))
@@ -538,7 +538,7 @@ func (c *RaftCluster) startTSOJobsIfNeeded() error {
 }
 
 func (c *RaftCluster) stopTSOJobsIfNeeded() {
-	if !c.tsoAllocator.IsInitialize() {
+	if c.tsoAllocator == nil || !c.tsoAllocator.IsInitialize() {
 		return
 	}
 	log.Info("closing the TSO allocator")

@@ -16,8 +16,10 @@ package scheduling
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -25,8 +27,11 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -36,12 +41,17 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
+	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/mcs/discovery"
 	scheduling "github.com/tikv/pd/pkg/mcs/scheduling/server"
+	mcsutils "github.com/tikv/pd/pkg/mcs/utils"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
+	statutils "github.com/tikv/pd/pkg/statistics/utils"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/tests"
@@ -210,6 +220,18 @@ func (suite *serverTestSuite) TestForwardStoreHeartbeat() {
 	re.NoError(err)
 	re.Empty(resp.GetHeader().GetError())
 
+	const regionID uint64 = 10088
+	// Seed the hot peer on the test's scheduling primary so it stays out of the shared PD cluster.
+	cluster := tc.GetPrimaryServer().GetCluster()
+	leader := &metapb.Peer{Id: 10089, StoreId: 1}
+	re.NoError(cluster.HandleRegionHeartbeat(core.NewRegionInfo(&metapb.Region{
+		Id:          regionID,
+		StartKey:    []byte("~hot-read-a"),
+		EndKey:      []byte("~hot-read-z"),
+		Peers:       []*metapb.Peer{leader},
+		RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+	}, leader, core.SetSource(core.Heartbeat))))
+
 	testutil.Eventually(re, func() bool {
 		resp1, err := s.StoreHeartbeat(
 			context.Background(), &pdpb.StoreHeartbeatRequest{
@@ -223,19 +245,31 @@ func (suite *serverTestSuite) TestForwardStoreHeartbeat() {
 					BytesWritten: 199,
 					KeysRead:     10000,
 					BytesRead:    99,
+					Interval:     &pdpb.TimeInterval{EndTimestamp: 10},
+					CpuUsages:    []*pdpb.RecordPair{{Key: "unified-read-pool-0", Value: 200}},
+					PeerStats: []*pdpb.PeerStat{{
+						RegionId:   regionID,
+						ReadBytes:  64 * units.KiB,
+						ReadKeys:   256,
+						QueryStats: &pdpb.QueryStats{Get: 256},
+						CpuStats:   &pdpb.CPUStats{UnifiedRead: 80},
+					}},
 				},
 			},
 		)
 		re.NoError(err)
 		re.Empty(resp1.GetHeader().GetError())
-		store := tc.GetPrimaryServer().GetCluster().GetStore(1)
+		store := cluster.GetStore(1)
+		hotPeer := cluster.GetHotPeerStat(statutils.Read, regionID, 1)
+		storeLoads := cluster.GetStoresLoads()[1]
 		return store.GetStoreStats().GetCapacity() == uint64(1798985089024) &&
 			store.GetStoreStats().GetAvailable() == uint64(1709868695552) &&
 			store.GetStoreStats().GetUsedSize() == uint64(85150956358) &&
 			store.GetStoreStats().GetKeysWritten() == uint64(20000) &&
 			store.GetStoreStats().GetBytesWritten() == uint64(199) &&
 			store.GetStoreStats().GetKeysRead() == uint64(10000) &&
-			store.GetStoreStats().GetBytesRead() == uint64(99)
+			store.GetStoreStats().GetBytesRead() == uint64(99) &&
+			hotPeer != nil && hotPeer.GetLoad(statutils.CPUDim) == 80 && storeLoads[statutils.StoreReadCPU] == 200
 	})
 }
 
@@ -535,7 +569,22 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
 	defer tc.Destroy()
-	tc.WaitForPrimaryServing(re)
+	primary := tc.WaitForPrimaryServing(re)
+	schedulingCluster := primary.GetCluster()
+
+	etcdClient := suite.pdLeader.GetEtcdClient()
+	registryKey := keypath.RegistryPath(constant.SchedulingServiceName, primary.GetAdvertiseListenAddr())
+	resp, err := etcdClient.Get(suite.ctx, registryKey)
+	re.NoError(err)
+	re.Len(resp.Kvs, 1)
+	var entry discovery.ServiceRegistryEntry
+	re.NoError(entry.Deserialize(resp.Kvs[0].Value))
+	re.Equal(mcsutils.DefaultGRPCMaxRecvMsgSize, entry.MaxRecvMsgSize)
+	entry.MaxRecvMsgSize = 0
+	legacyEntry, err := entry.Serialize()
+	re.NoError(err)
+	_, err = etcdClient.Put(suite.ctx, registryKey, legacyEntry, clientv3.WithIgnoreLease())
+	re.NoError(err)
 
 	s := &server.GrpcServer{Server: suite.pdLeader.GetServer()}
 	for i := uint64(1); i <= 3; i++ {
@@ -566,10 +615,10 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 		{Id: 22, StoreId: 2},
 		{Id: 33, StoreId: 3},
 	}
-	if len(peers) == 0 {
-		re.FailNow("peer list should not be empty")
-	}
 	leaderPeer := peers[0]
+	testutil.Eventually(re, func() bool {
+		return schedulingCluster.GetStore(leaderPeer.GetStoreId()) != nil
+	})
 	queryStats := &pdpb.QueryStats{
 		Get:                    5,
 		Coprocessor:            6,
@@ -587,7 +636,7 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	pendingPeers := []*metapb.Peer{peers[2]}
 	regionReq := &pdpb.RegionHeartbeatRequest{
 		Header:          testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
-		Region:          &metapb.Region{Id: 10, Peers: peers, StartKey: []byte("a"), EndKey: []byte("b")},
+		Region:          &metapb.Region{Id: 10080, Peers: peers, StartKey: []byte("~heartbeat-a"), EndKey: []byte("~heartbeat-z")},
 		Leader:          leaderPeer,
 		DownPeers:       downPeers,
 		PendingPeers:    pendingPeers,
@@ -601,18 +650,79 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 		QueryStats:      queryStats,
 		Term:            1,
 		CpuUsage:        100,
+		CpuStats:        &pdpb.CPUStats{UnifiedRead: 80},
 	}
+	bucketKeys := make([][]byte, 1025+2)
+	bucketKeys[0], bucketKeys[len(bucketKeys)-1] = regionReq.Region.StartKey, regionReq.Region.EndKey
+	for i := 1; i < len(bucketKeys)-1; i++ {
+		key := make([]byte, 4*units.KiB)
+		n := copy(key, "~heartbeat-m")
+		binary.BigEndian.PutUint32(key[n:], uint32(i))
+		bucketKeys[i] = key
+	}
+	regionReq.BucketMeta = &metapb.BucketMeta{Version: 1, Keys: bucketKeys}
+	re.Greater(regionReq.BucketMeta.Size(), 4*units.MiB)
+	stripCount := func() float64 {
+		recorder := httptest.NewRecorder()
+		promhttp.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		re.Equal(http.StatusOK, recorder.Code)
+		_, sample, _ := strings.Cut(recorder.Body.String(), `pd_scheduler_region_heartbeat{address="mock://tikv-1:1",status="strip-bucket-meta",store="1",type="forward"} `)
+		var count float64
+		_, _ = fmt.Fscan(strings.NewReader(sample), &count)
+		return count
+	}
+	before := stripCount()
 	err = stream.Send(regionReq)
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
-		region := tc.GetPrimaryServer().GetCluster().GetRegion(10)
+		region := schedulingCluster.GetRegion(regionReq.Region.Id)
 		return region != nil && region.GetBytesRead() == 20 && region.GetBytesWritten() == 10 &&
 			region.GetKeysRead() == 200 && region.GetKeysWritten() == 100 && region.GetTerm() == 1 &&
 			region.GetApproximateKeys() == 300 && region.GetApproximateSize() == 30 &&
-			reflect.DeepEqual(region.GetLeader(), leaderPeer) &&
+			reflect.DeepEqual(region.GetPeers(), peers) && reflect.DeepEqual(region.GetLeader(), leaderPeer) &&
 			reflect.DeepEqual(region.GetInterval(), interval) && region.GetReadQueryNum() == 18 && region.GetWriteQueryNum() == 77 &&
-			reflect.DeepEqual(region.GetDownPeers(), downPeers) && reflect.DeepEqual(region.GetPendingPeers(), pendingPeers)
+			reflect.DeepEqual(region.GetDownPeers(), downPeers) && reflect.DeepEqual(region.GetPendingPeers(), pendingPeers) &&
+			region.GetBuckets() == nil && region.GetReadCPUUsage() == 80
 	})
+	re.Equal(before+1, stripCount())
+
+	// Even if etcd later advertises a larger limit before the connected forwarding
+	// stream is replaced, the existing stream stays bound to the legacy 4 MiB limit.
+	_, err = etcdClient.Put(suite.ctx, registryKey, string(resp.Kvs[0].Value), clientv3.WithIgnoreLease())
+	re.NoError(err)
+	followup := *regionReq
+	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 90}
+	re.NoError(stream.Send(&followup))
+	testutil.Eventually(re, func() bool {
+		region := schedulingCluster.GetRegion(regionReq.Region.Id)
+		return region != nil && region.GetBytesRead() == 20 && region.GetReadCPUUsage() == 90 && region.GetBuckets() == nil
+	})
+
+	// Replace the scheduling instance in place at the same address while keeping
+	// the TiKV-to-PD stream open; PD reconnects its forwarding stream and sends full BucketMeta.
+	primaryAddr := primary.GetAdvertiseListenAddr()
+	tc.DestroyServer(primaryAddr)
+	re.NoError(tc.AddServer(primaryAddr))
+	primary = tc.WaitForPrimaryServing(re)
+	schedulingCluster = primary.GetCluster()
+	testutil.Eventually(re, func() bool {
+		return schedulingCluster.GetStore(leaderPeer.GetStoreId()) != nil
+	})
+	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 95}
+	re.EventuallyWithT(func(c *assert.CollectT) {
+		if !assert.NoError(c, stream.Send(&followup)) {
+			return
+		}
+		region := schedulingCluster.GetRegion(regionReq.Region.Id)
+		if !assert.NotNil(c, region) || !assert.Equal(c, uint64(95), region.GetReadCPUUsage()) {
+			return
+		}
+		buckets := region.GetBuckets()
+		if assert.Equal(c, uint64(1), buckets.GetVersion()) {
+			assert.Equal(c, regionReq.Region.Id, buckets.GetRegionId())
+			assert.Equal(c, bucketKeys, buckets.GetKeys())
+		}
+	}, 20*time.Second, 500*time.Millisecond)
 }
 
 func (suite *serverTestSuite) TestForwardReportBuckets() {
@@ -1598,7 +1708,15 @@ func (suite *serverTestSuite) checkConcurrentAllocatedID(re *require.Assertions,
 
 func (suite *serverTestSuite) TestForwardSplitRegion() {
 	re := suite.Require()
+	// Recreate the shared cluster so the split regions and their epochs do not affect later tests.
+	defer func() {
+		suite.TearDownSuite()
+		suite.SetupSuite()
+	}()
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker"))
+	defer func() {
+		re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker", `return(true)`))
+	}()
 	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
 	defer tc.Destroy()
@@ -1715,7 +1833,6 @@ func (suite *serverTestSuite) TestForwardSplitRegion() {
 	re.Equal(uint64(100), splitResp.GetFinishedPercentage())
 	// Should have regions IDs for the split operation
 	re.Equal([]uint64{101}, splitResp.GetRegionsId())
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker", `return(true)`))
 }
 
 func (suite *serverTestSuite) TestRegionBucketsStoreNotFound() {
