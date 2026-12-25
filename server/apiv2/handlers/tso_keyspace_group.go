@@ -323,6 +323,10 @@ func SplitKeyspaceGroupByID(c *gin.Context) {
 	}
 
 	if err := manager.EnsureKeyspaceAssignmentPatrolled(c.Request.Context()); err != nil {
+		if goerrors.Is(err, errs.ErrEtcdTxnConflict) {
+			c.AbortWithStatusJSON(http.StatusConflict, err.Error())
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -332,6 +336,10 @@ func SplitKeyspaceGroupByID(c *gin.Context) {
 		id, splitParams.NewID,
 		splitParams.Keyspaces, splitParams.StartKeyspaceID, splitParams.EndKeyspaceID)
 	if err != nil {
+		if goerrors.Is(err, errs.ErrEtcdTxnConflict) {
+			c.AbortWithStatusJSON(http.StatusConflict, err.Error())
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
 	}

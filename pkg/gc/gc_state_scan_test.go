@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
@@ -75,17 +76,17 @@ type gcScanPageStorage struct {
 	release chan struct{}
 }
 
-func (s *gcScanPageStorage) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+func (s *gcScanPageStorage) ScanKeyspaceMeta(ctx context.Context, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error) {
 	select {
 	case s.entered <- ctx:
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	case <-s.release:
-		return s.KeyspaceStorage.RunInTxn(ctx, f)
+		return s.KeyspaceStorage.ScanKeyspaceMeta(ctx, startID, limit)
 	}
 }
 

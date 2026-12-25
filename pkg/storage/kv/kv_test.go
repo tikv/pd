@@ -48,11 +48,20 @@ func TestEtcd(t *testing.T) {
 	testReadWrite(re, kv)
 	testRange(re, kv)
 	testSaveMultiple(re, kv, 20)
-	testLoadConflict(re, kv)
+	testReadOnlyPointLoads(t, kv)
 	testRevisionLoadConflict(re, kv)
 	testCommitRevision(re, kv)
 	testRunInTxnWithConditions(re, kv)
 	testRawTxn(re, kv)
+	t.Run("load-mod-revision", func(t *testing.T) {
+		testTxnLoadModRevision(t, kv)
+	})
+	t.Run("load-large-json", func(t *testing.T) {
+		testTxnLoadLargeJSON(t, kv)
+	})
+	t.Run("load-range-mod-revision", func(t *testing.T) {
+		testTxnLoadRangeModRevision(t, kv)
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -207,16 +216,35 @@ func TestPrefetch(t *testing.T) {
 		}
 	}
 
-	// A later revision read strengthens the original comparison without rereading.
-	re.NoError(base.Save("revision-upgrade", "same"))
-	re.ErrorIs(base.RunInTxn(t.Context(), func(txn Txn) error {
-		re.NoError(Prefetch(txn, []string{"revision-upgrade"}))
-		re.NoError(base.Save("revision-upgrade", "same"))
-		_, _, err := txn.(RevisionTxn).LoadWithRevision("revision-upgrade")
-		re.NoError(err)
-		re.Len(txn.(*etcdTxn).conditions, 1)
-		return txn.Save("copy", "must-not-commit")
-	}), errs.ErrEtcdTxnConflict)
+	for _, read := range []string{"prefetch-only", "load", "load-with-revision"} {
+		t.Run(read+"-same-value-rewrite", func(t *testing.T) {
+			re := require.New(t)
+			key := "prefetched-revision/" + read
+			re.NoError(base.Save(key, "same"))
+			pointReads.Store(0)
+			re.ErrorIs(base.RunInTxn(t.Context(), func(txn Txn) error {
+				re.NoError(Prefetch(txn, []string{key}))
+				re.NoError(base.Save(key, "same"))
+				switch read {
+				case "load":
+					value, err := txn.Load(key)
+					re.NoError(err)
+					re.Equal("same", value)
+				case "load-with-revision":
+					value, revision, err := txn.(RevisionTxn).LoadWithRevision(key)
+					re.NoError(err)
+					re.Equal("same", value)
+					re.Positive(revision)
+				}
+				re.Len(txn.(*etcdTxn).conditions, 1)
+				if read == "load-with-revision" {
+					return txn.Save("copy", "must-not-commit")
+				}
+				return Prefetch(txn, []string{key + "-other"})
+			}), errs.ErrEtcdTxnConflict)
+			re.Zero(pointReads.Load(), "prefetched loads must not issue individual RPCs")
+		})
+	}
 
 	batchReads.Store(0)
 	rpcs.Store(0)
@@ -312,6 +340,13 @@ func testCommitRevision(re *require.Assertions, runner RevisionTxnRunner) {
 	})
 	re.NoError(err)
 	re.Equal(deleted, missing, "deleting a missing key must not advance the revision")
+	read, err := runner.RunInTxnWithRevision(ctx, func(txn Txn) error {
+		_, err := txn.Load(key)
+		return err
+	})
+	re.NoError(err)
+	re.Equal(deleted, read)
+
 	recreated, err := runner.RunInTxnWithRevision(ctx, write)
 	re.NoError(err)
 	re.Greater(recreated, deleted)
@@ -403,33 +438,50 @@ func testSaveMultiple(re *require.Assertions, kv Base, count int) {
 	}
 }
 
-// testLoadConflict checks that if any value loaded during the current transaction
-// has been modified by another transaction before the current one commit,
-// then the current transaction must fail.
-func testLoadConflict(re *require.Assertions, kv Base) {
-	re.NoError(kv.Save("testKey", "initialValue"))
-	// loader loads the test key value.
-	loader := func(txn Txn) error {
-		_, err := txn.Load("testKey")
-		if err != nil {
-			return err
-		}
-		return nil
-	}
-	// When no other writer, loader must succeed.
-	re.NoError(kv.RunInTxn(context.Background(), loader))
+func testReadOnlyPointLoads(t *testing.T, kv *etcdKVBase) {
+	t.Run("single-key-read-only", func(t *testing.T) {
+		re := require.New(t)
+		const key = "single-point-read"
+		re.NoError(kv.Save(key, "initial"))
+		re.NoError(kv.RunInTxn(t.Context(), func(txn Txn) error {
+			value, err := txn.Load(key)
+			re.NoError(err)
+			re.Equal("initial", value)
+			return kv.Save(key, "updated")
+		}))
+	})
 
-	conflictLoader := func(txn Txn) error {
-		_, err := txn.Load("testKey")
-		// update key after load.
-		re.NoError(kv.Save("testKey", "newValue"))
-		if err != nil {
-			return err
-		}
-		return nil
-	}
-	// When other writer exists, loader must error.
-	re.Error(kv.RunInTxn(context.Background(), conflictLoader))
+	t.Run("multi-key-read-only", func(t *testing.T) {
+		re := require.New(t)
+		const key, otherKey = "multi-point-read-a", "multi-point-read-b"
+		re.NoError(kv.Save(key, "initial"))
+		re.NoError(kv.Save(otherKey, "other"))
+		re.ErrorIs(kv.RunInTxn(t.Context(), func(txn Txn) error {
+			value, err := txn.Load(key)
+			re.NoError(err)
+			re.Equal("initial", value)
+			value, err = txn.Load(otherKey)
+			re.NoError(err)
+			re.Equal("other", value)
+			return kv.Save(key, "updated")
+		}), errs.ErrEtcdTxnConflict)
+	})
+
+	t.Run("single-key-with-empty-range-read-only", func(t *testing.T) {
+		re := require.New(t)
+		const key = "point-read-with-empty-range"
+		re.NoError(kv.Save(key, "initial"))
+		re.ErrorIs(kv.RunInTxn(t.Context(), func(txn Txn) error {
+			value, err := txn.Load(key)
+			re.NoError(err)
+			re.Equal("initial", value)
+			keys, values, err := txn.LoadRange("empty-point-read-range/", "\x00", 0)
+			re.NoError(err)
+			re.Empty(keys)
+			re.Empty(values)
+			return kv.Save(key, "initial")
+		}), errs.ErrEtcdTxnConflict)
+	})
 }
 
 func testRunInTxnWithConditions(re *require.Assertions, kv *etcdKVBase) {
@@ -460,6 +512,14 @@ func testRunInTxnWithConditions(re *require.Assertions, kv *etcdKVBase) {
 	value, err = kv.Load(dataKey)
 	re.NoError(err)
 	re.Equal("committed", value)
+
+	re.ErrorIs(kv.RunInTxnWithConditions(
+		context.Background(),
+		[]clientv3.Cmp{clientv3.Compare(clientv3.Value(conditionKey), "=", "current")},
+		func(Txn) error {
+			return kv.Save(conditionKey, "updated")
+		},
+	), errs.ErrEtcdTxnConflict)
 }
 
 func testRevisionLoadConflict(re *require.Assertions, kv *etcdKVBase) {
@@ -484,6 +544,132 @@ func testRevisionLoadConflict(re *require.Assertions, kv *etcdKVBase) {
 	value, err := kv.Load(resultKey)
 	re.NoError(err)
 	re.Empty(value)
+}
+
+func testTxnLoadModRevision(t *testing.T, kv *etcdKVBase) {
+	for _, tc := range []struct {
+		name    string
+		initial string
+		rewrite func(*require.Assertions, string)
+	}{
+		{"same-value", "A", func(re *require.Assertions, key string) {
+			re.NoError(kv.Save(key, "A"))
+		}},
+		{"A-B-A", "A", func(re *require.Assertions, key string) {
+			re.NoError(kv.Save(key, "B"))
+			re.NoError(kv.Save(key, "A"))
+		}},
+		{"delete-recreate", "A", func(re *require.Assertions, key string) {
+			re.NoError(kv.Remove(key))
+			re.NoError(kv.Save(key, "A"))
+		}},
+		{"missing-then-insert", "", func(re *require.Assertions, key string) {
+			re.NoError(kv.Save(key, "A"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			key := "load-mod-revision/" + tc.name
+			if tc.initial != "" {
+				re.NoError(kv.Save(key, tc.initial))
+			}
+			err := kv.RunInTxn(t.Context(), func(txn Txn) error {
+				value, err := txn.Load(key)
+				re.NoError(err)
+				re.Equal(tc.initial, value)
+				tc.rewrite(re, key)
+				return txn.Save(key, "must-not-commit")
+			})
+			re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+			value, err := kv.Load(key)
+			re.NoError(err)
+			re.Equal("A", value)
+		})
+	}
+}
+
+func testTxnLoadLargeJSON(t *testing.T, kv *etcdKVBase) {
+	re := require.New(t)
+	const key = "load-large-json"
+	// Either value fits within the default 1.5 MiB etcd request limit alone,
+	// but the old value comparison and the new put would exceed it together.
+	initial := `{"payload":"` + strings.Repeat("x", 1<<20) + `"}`
+	expected := strings.TrimSuffix(initial, "}") + `,"updated":true}`
+	re.NoError(kv.Save(key, initial))
+	re.NoError(kv.RunInTxn(t.Context(), func(txn Txn) error {
+		value, err := txn.Load(key)
+		if err != nil {
+			return err
+		}
+		return txn.Save(key, strings.TrimSuffix(value, "}")+`,"updated":true}`)
+	}))
+	value, err := kv.Load(key)
+	re.NoError(err)
+	re.Equal(expected, value)
+}
+
+func testTxnLoadRangeModRevision(t *testing.T, kv *etcdKVBase) {
+	re := require.New(t)
+	const prefix = "range-mod-revision/"
+	re.NoError(kv.Save(prefix+"a", "A"))
+	re.NoError(kv.Save(prefix+"b", "A"))
+	re.NoError(kv.Save("range-mod-revision0", "outside prefix"))
+
+	t.Run("unreturned-key-update", func(t *testing.T) {
+		re := require.New(t)
+		// Writing b after a makes a's ModRevision older than the range response's revision.
+		re.NoError(kv.RunInTxn(t.Context(), func(txn Txn) error {
+			keys, values, err := txn.LoadRange(prefix, "\x00", 1)
+			re.NoError(err)
+			re.Equal([]string{prefix + "a"}, keys)
+			re.Equal([]string{"A"}, values)
+			return kv.Save(prefix+"b", "B")
+		}))
+		re.NoError(kv.Save(prefix+"b", "A"))
+	})
+
+	for _, tc := range []struct {
+		name         string
+		limit        int
+		wantKeys     []string
+		rewriteKey   string
+		intermediate string
+	}{
+		{
+			name:       "same-value",
+			limit:      1,
+			wantKeys:   []string{prefix + "a"},
+			rewriteKey: prefix + "a",
+		},
+		{
+			name:         "A-B-A",
+			wantKeys:     []string{prefix + "a", prefix + "b"},
+			rewriteKey:   prefix + "b",
+			intermediate: "B",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			err := kv.RunInTxn(t.Context(), func(txn Txn) error {
+				keys, values, err := txn.LoadRange(prefix, "\x00", tc.limit)
+				re.NoError(err)
+				re.Equal(tc.wantKeys, keys)
+				re.Len(values, len(keys))
+				for _, value := range values {
+					re.Equal("A", value)
+				}
+				if tc.intermediate != "" {
+					re.NoError(kv.Save(tc.rewriteKey, tc.intermediate))
+				}
+				re.NoError(kv.Save(tc.rewriteKey, "A"))
+				return txn.Remove(tc.rewriteKey)
+			})
+			re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+			value, err := kv.Load(tc.rewriteKey)
+			re.NoError(err)
+			re.Equal("A", value)
+		})
+	}
 }
 
 // nolint:unparam

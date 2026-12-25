@@ -83,7 +83,7 @@ func (kv *etcdKVBase) LoadRange(key, endKey string, limit int) (keys, values []s
 	return kv.LoadRangeWithContext(kv.client.Ctx(), key, endKey, limit)
 }
 
-// LoadRangeWithContext loads a range of keys from etcd using the caller's context.
+// LoadRangeWithContext loads a linearizable range of keys [key, endKey) from etcd.
 func (kv *etcdKVBase) LoadRangeWithContext(ctx context.Context, key, endKey string, limit int) (keys, values []string, err error) {
 	items, err := kv.loadRangeWithMetadata(ctx, key, endKey, limit)
 	if err != nil {
@@ -234,35 +234,33 @@ func (t *SlowLogTxn) Commit() (*clientv3.TxnResponse, error) {
 	return resp, errors.WithStack(err)
 }
 
-// etcdTxn is used to record user's action during RunInTxn,
-// It stores modification in operations to apply as a single transaction during commit.
-// All load/loadRange result will be stored in conditions.
-// Transaction commit will be successful only if all conditions are met,
-// aka, no other transaction has modified values loaded during current transaction.
+// etcdTxn buffers operations and records revision comparisons for reads.
+// A single unconditional point read can complete at the read's own revision.
 type etcdTxn struct {
-	kv         *etcdKVBase
-	ctx        context.Context
-	conditions []clientv3.Cmp
-	operations []clientv3.Op
-	loaded     map[string]txnRead
+	kv           *etcdKVBase
+	ctx          context.Context
+	conditions   []clientv3.Cmp
+	operations   []clientv3.Op
+	loaded       map[string]txnRead
+	linearizeKey string
+	hasRangeRead bool
 }
 
 type txnRead struct {
 	value          string
 	modRevision    int64
 	createRevision int64
-	condition      int
 }
 
 // RunInTxn runs user provided function f in a transaction.
 func (kv *etcdKVBase) RunInTxn(ctx context.Context, f func(txn Txn) error) error {
-	_, err := kv.RunInTxnWithRevision(ctx, f)
+	_, err := kv.runTxn(ctx, nil, f, false)
 	return err
 }
 
 // RunInTxnWithRevision returns the revision from the successful commit response.
 func (kv *etcdKVBase) RunInTxnWithRevision(ctx context.Context, f func(Txn) error) (int64, error) {
-	return kv.runTxn(ctx, nil, f)
+	return kv.runTxn(ctx, nil, f, true)
 }
 
 // RunInTxnWithConditions runs user provided function f in a transaction with
@@ -272,11 +270,11 @@ func (kv *etcdKVBase) RunInTxnWithConditions(
 	conditions []clientv3.Cmp,
 	f func(txn Txn) error,
 ) error {
-	_, err := kv.runTxn(ctx, conditions, f)
+	_, err := kv.runTxn(ctx, conditions, f, false)
 	return err
 }
 
-func (kv *etcdKVBase) runTxn(ctx context.Context, conditions []clientv3.Cmp, f func(Txn) error) (int64, error) {
+func (kv *etcdKVBase) runTxn(ctx context.Context, conditions []clientv3.Cmp, f func(Txn) error, requireCommitRevision bool) (int64, error) {
 	txn := &etcdTxn{
 		kv:         kv,
 		ctx:        ctx,
@@ -285,7 +283,7 @@ func (kv *etcdKVBase) runTxn(ctx context.Context, conditions []clientv3.Cmp, f f
 	if err := f(txn); err != nil {
 		return 0, err
 	}
-	return txn.commit()
+	return txn.commit(requireCommitRevision)
 }
 
 // Save puts a put operation into operations.
@@ -304,9 +302,10 @@ func (txn *etcdTxn) Remove(key string) error {
 	return nil
 }
 
-// Load loads the target value from etcd and puts a comparator into conditions.
+// Load reads a key from etcd. It records a comparison for the key's
+// ModRevision or, for a missing key, its continued absence.
 func (txn *etcdTxn) Load(key string) (string, error) {
-	value, _, err := txn.loadValue(key, false)
+	value, _, err := txn.LoadWithRevision(key)
 	return value, err
 }
 
@@ -338,101 +337,114 @@ func (txn *etcdTxn) Prefetch(keys []string) error {
 		return err
 	}
 	for i, key := range unique {
-		if _, _, err := txn.recordRead(key, resp.Responses[i].GetResponseRange().Kvs, false); err != nil {
+		if _, _, err := txn.recordRead(key, resp.Responses[i].GetResponseRange().Kvs); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// LoadWithRevision returns the value and its mod revision and compares that revision
-// at commit time, keeping large values out of the transaction request.
+// LoadWithRevision returns the value and records a comparison based on its mod
+// revision, keeping large values out of the transaction request.
 func (txn *etcdTxn) LoadWithRevision(key string) (string, int64, error) {
-	return txn.loadValue(key, true)
-}
-
-// LoadWithRevisions also returns the creation revision from the guarded read.
-func (txn *etcdTxn) LoadWithRevisions(key string) (value string, modRevision, createRevision int64, err error) {
-	value, modRevision, err = txn.loadValue(key, true)
-	return value, modRevision, txn.loaded[key].createRevision, err
-}
-
-func (txn *etcdTxn) loadValue(key string, compareRevision bool) (string, int64, error) {
 	if read, ok := txn.loaded[key]; ok {
-		if compareRevision && read.modRevision != 0 {
-			txn.conditions[read.condition] = clientv3.Compare(clientv3.ModRevision(key), "=", read.modRevision)
-		}
 		return read.value, read.modRevision, nil
 	}
 	resp, err := etcdutil.EtcdKVGetWithContext(txn.ctx, txn.kv.client, key)
 	if err != nil {
 		return "", 0, err
 	}
-	return txn.recordRead(key, resp.Kvs, compareRevision)
+	return txn.recordRead(key, resp.Kvs)
 }
 
-func (txn *etcdTxn) recordRead(key string, values []*mvccpb.KeyValue, compareRevision bool) (string, int64, error) {
+// LoadWithRevisions also returns the creation revision from the guarded read.
+func (txn *etcdTxn) LoadWithRevisions(key string) (value string, modRevision, createRevision int64, err error) {
+	value, modRevision, err = txn.LoadWithRevision(key)
+	return value, modRevision, txn.loaded[key].createRevision, err
+}
+
+func (txn *etcdTxn) recordRead(key string, values []*mvccpb.KeyValue) (string, int64, error) {
 	var condition clientv3.Cmp
 	var value string
 	var revision int64
+	var createRevision int64
 	switch len(values) {
 	case 0:
-		// If target key does not contain a value, pin the CreateRevision of the key to 0.
-		// Returned value should be empty string.
-		value = ""
 		condition = clientv3.Compare(clientv3.CreateRevision(key), "=", 0)
 	case 1:
 		value = string(values[0].Value)
 		revision = values[0].ModRevision
-		if compareRevision {
-			condition = clientv3.Compare(clientv3.ModRevision(key), "=", revision)
-		} else {
-			// If target key has value, must make sure it stays the same at the time of commit.
-			condition = clientv3.Compare(clientv3.Value(key), "=", value)
-		}
+		createRevision = values[0].CreateRevision
+		condition = clientv3.Compare(clientv3.ModRevision(key), "=", revision)
 	default:
-		// If response contains multiple kvs, error occurred.
 		return "", 0, errs.ErrEtcdKVGetResponse.GenWithStackByArgs(values)
 	}
-	// Append the check condition to transaction.
+	if txn.linearizeKey == "" {
+		txn.linearizeKey = key
+	}
 	if txn.loaded == nil {
 		txn.loaded = make(map[string]txnRead)
 	}
-	var createRevision int64
-	if len(values) == 1 {
-		createRevision = values[0].CreateRevision
-	}
-	txn.loaded[key] = txnRead{value: value, modRevision: revision, createRevision: createRevision, condition: len(txn.conditions)}
+	txn.loaded[key] = txnRead{value: value, modRevision: revision, createRevision: createRevision}
 	txn.conditions = append(txn.conditions, condition)
 	return value, revision, nil
 }
 
-// LoadRange loads the target range from etcd,
-// Then for each value loaded, it puts a comparator into conditions.
+// LoadRange reads a range from etcd and checks the ModRevision of each
+// returned key at commit time.
 func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, values []string, err error) {
-	keys, values, err = txn.kv.LoadRangeWithContext(txn.ctx, key, endKey, limit)
-	// If LoadRange failed, preserve the failure behavior of base LoadRange.
+	txn.hasRangeRead = true
+	items, err := txn.kv.loadRangeWithMetadata(txn.ctx, key, endKey, limit)
 	if err != nil {
-		return keys, values, err
+		return nil, nil, err
 	}
-	// If LoadRange successful, must make sure values stay the same before commit.
-	for i := range keys {
-		condition := clientv3.Compare(clientv3.Value(keys[i]), "=", values[i])
+	keys = make([]string, 0, len(items))
+	values = make([]string, 0, len(items))
+	for _, item := range items {
+		key := string(item.Key)
+		keys = append(keys, key)
+		values = append(values, string(item.Value))
+		condition := clientv3.Compare(clientv3.ModRevision(key), "=", item.ModRevision)
 		txn.conditions = append(txn.conditions, condition)
 	}
-	return keys, values, err
+	if txn.linearizeKey == "" {
+		if len(keys) > 0 {
+			txn.linearizeKey = keys[0]
+		} else if key != "" {
+			txn.linearizeKey = key
+		}
+	}
+	return keys, values, nil
 }
 
-// commit perform the operations on etcd, with pre-condition that values observed by user have not been changed.
-func (txn *etcdTxn) commit() (int64, error) {
+// commit applies the operations in etcd if all transaction conditions hold.
+func (txn *etcdTxn) commit(requireCommitRevision bool) (int64, error) {
+	if !requireCommitRevision && len(txn.operations) == 0 && !txn.hasRangeRead &&
+		len(txn.conditions) == 1 && len(txn.loaded) == 1 {
+		// The single point read already observed a linearizable revision.
+		return 0, nil
+	}
 	failpoint.InjectCall("beforeTxnCommit", txn.operations)
 	failpoint.Inject("slowTxn", func() {
 		time.Sleep(10 * time.Second)
 	})
-	// Using slowLogTxn to commit transaction.
+	ops := txn.operations
+	if (len(txn.conditions) > 0 || txn.hasRangeRead) && len(ops) == 0 {
+		key := txn.linearizeKey
+		if key == "" && len(txn.conditions) > 0 {
+			// A caller can supply comparisons without reading through the transaction.
+			key = string(txn.conditions[0].KeyBytes())
+		}
+		if key == "" {
+			key = "\x00"
+		}
+		// A non-serializable Get makes etcd linearize the transaction before
+		// evaluating comparisons, even when it takes the empty Else branch.
+		ops = append(ops, clientv3.OpGet(key, clientv3.WithCountOnly()))
+	}
 	slowLogTxn := NewSlowLogTxnWithContext(txn.ctx, txn.kv.client)
 	slowLogTxn.If(txn.conditions...)
-	slowLogTxn.Then(txn.operations...)
+	slowLogTxn.Then(ops...)
 	resp, err := slowLogTxn.Commit()
 	if err != nil {
 		return 0, err
