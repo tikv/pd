@@ -700,6 +700,40 @@ func (m *Manager) getKeyspaceNameByID(ctx context.Context, id uint32) (string, e
 	return loadedName, nil
 }
 
+const fallbackKeyspaceNamePrefix = "keyspace:"
+
+func fallbackKeyspaceName(id uint32) string {
+	return fmt.Sprintf("%s%d", fallbackKeyspaceNamePrefix, id)
+}
+
+func isFallbackKeyspaceName(name string) bool {
+	return strings.HasPrefix(name, fallbackKeyspaceNamePrefix)
+}
+
+func (m *Manager) getKeyspaceNameForMetrics(ctx context.Context, id uint32) string {
+	name, err := m.getKeyspaceNameByID(ctx, id)
+	if err == nil {
+		return name
+	}
+	if id == constant.NullKeyspaceID {
+		return ""
+	}
+	return fallbackKeyspaceName(id)
+}
+
+func (m *Manager) getCachedKeyspaceNameForMetrics(id uint32) string {
+	if id == constant.NullKeyspaceID {
+		return ""
+	}
+	m.RLock()
+	name, ok := m.keyspaceNameLookup[id]
+	m.RUnlock()
+	if ok {
+		return name
+	}
+	return fallbackKeyspaceName(id)
+}
+
 func (m *Manager) updateKeyspaceNameLookup(id uint32, name string) {
 	m.Lock()
 	defer m.Unlock()
@@ -778,79 +812,16 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 			log.Info("resource group manager background metrics flush loop exits")
 			return
 		case consumptionInfo := <-m.consumptionDispatcher:
-			if consumptionInfo == nil || consumptionInfo.Consumption == nil {
-				continue
-			}
-			keyspaceID := consumptionInfo.keyspaceID
-			keyspaceName, err := m.getKeyspaceNameByID(ctx, keyspaceID)
-			if err != nil {
-				continue
-			}
-			consumptionInfo.keyspaceName = keyspaceName
-			m.ruCollector.Collect(consumptionInfo)
-			m.metrics.recordConsumption(consumptionInfo, m.GetControllerConfig(), time.Now())
-			// The token path already resolved the physical group. Retrying default
-			// initialization here would stall accounting for every keyspace.
-			if krgm := m.getKeyspaceResourceGroupManager(keyspaceID); krgm != nil {
-				if rg := krgm.getMutableResourceGroup(consumptionInfo.resourceGroupName); rg != nil {
-					rg.UpdateRUConsumption(consumptionInfo.Consumption)
-				}
-			}
+			m.handleConsumption(ctx, consumptionInfo)
 		case <-cleanUpTicker.C:
-			// Clean up the metrics that have not been updated for a long time.
-			for r, lastTime := range m.metrics.consumptionRecordMap {
-				if time.Since(lastTime) <= metricsCleanupTimeout {
-					continue
-				}
-				keyspaceName, err := m.getKeyspaceNameByID(ctx, r.keyspaceID)
-				if err != nil {
-					continue
-				}
-				m.metrics.cleanupAllMetrics(r, keyspaceName)
-				m.ruCollector.remove(keyspaceName)
-			}
-			// Clean up the stale RU trackers.
-			for _, krgm := range m.getKeyspaceResourceGroupManagers() {
-				groups, _ := krgm.getResourceGroupList(false, true)
-				for _, group := range groups {
-					grt := krgm.getGroupRUTracker(group.Name)
-					if grt == nil {
-						continue
-					}
-					if staleClientUniqueIDs := grt.cleanupStaleRUTrackers(); len(staleClientUniqueIDs) > 0 {
-						log.Info("cleaned up stale ru trackers",
-							zap.Uint32("keyspace-id", krgm.keyspaceID),
-							zap.String("group-name", group.Name),
-							zap.Int("stale-client-unique-ids-count", len(staleClientUniqueIDs)),
-							zap.Uint64s("stale-client-unique-ids", staleClientUniqueIDs),
-						)
-					}
-				}
-			}
+			m.cleanUpMetrics(ctx)
 		case <-metricsTicker.C:
 			// Prevent from holding the lock too long when there're many keyspaces and resource groups.
 			for _, krgm := range m.getKeyspaceResourceGroupManagers() {
 				// Conciliate the fill rates.
 				krgm.conciliateFillRates()
 				// Record the metrics.
-				keyspaceName, err := m.getKeyspaceNameByID(ctx, krgm.keyspaceID)
-				if err != nil {
-					continue
-				}
-				setOrRemoveServiceLimitMetrics(keyspaceName, krgm.getServiceLimiter().getServiceLimit())
-
-				groups, _ := krgm.getResourceGroupList(true, true)
-				for _, group := range groups {
-					groupName := group.Name
-					// Record the sum of RRU and WRU every second.
-					m.metrics.getMaxPerSecTracker(krgm.keyspaceID, keyspaceName, groupName).flushMetrics()
-					metrics := m.metrics.getGaugeMetrics(krgm.keyspaceID, keyspaceName, groupName)
-					metrics.setGroup(group, keyspaceName)
-					// Record the tracked RU per second.
-					if grt := krgm.getGroupRUTracker(groupName); grt != nil {
-						metrics.setSampledRUPerSec(grt.getRUPerSec())
-					}
-				}
+				m.flushResourceGroupMetrics(ctx, krgm)
 			}
 			newPushMetricsConfig := getPushMetricsConfig(m.GetControllerConfig())
 			if pushMetricsConfig != newPushMetricsConfig {
@@ -886,6 +857,73 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 				log.Warn("push metrics to Prometheus failed", zap.Error(err))
 			}
 			pushRUMetricsDuration.Observe(time.Since(start).Seconds())
+		}
+	}
+}
+
+func (m *Manager) handleConsumption(ctx context.Context, consumptionInfo *consumptionItem) {
+	if consumptionInfo == nil || consumptionInfo.Consumption == nil {
+		return
+	}
+	keyspaceID := consumptionInfo.keyspaceID
+	keyspaceName, err := m.getKeyspaceNameByID(ctx, keyspaceID)
+	if err == nil {
+		consumptionInfo.keyspaceName = keyspaceName
+		if m.ruCollector != nil {
+			m.ruCollector.Collect(consumptionInfo)
+		}
+	} else {
+		consumptionInfo.keyspaceName = fallbackKeyspaceName(keyspaceID)
+	}
+	m.metrics.recordConsumption(consumptionInfo, m.GetControllerConfig(), time.Now())
+	// The token path already resolved the physical group. Retrying default
+	// initialization here would stall accounting for every keyspace.
+	if krgm := m.getKeyspaceResourceGroupManager(keyspaceID); krgm != nil {
+		if rg := krgm.getMutableResourceGroup(consumptionInfo.resourceGroupName); rg != nil {
+			rg.UpdateRUConsumption(consumptionInfo.Consumption)
+		}
+	}
+}
+
+func (m *Manager) cleanUpMetrics(ctx context.Context) {
+	// Clean up the metrics that have not been updated for a long time.
+	for _, r := range m.metrics.getStaleConsumptionRecords(time.Now()) {
+		keyspaceName := m.getKeyspaceNameForMetrics(ctx, r.key.keyspaceID)
+		m.metrics.cleanupStaleMetrics(r, keyspaceName)
+	}
+	// Clean up the stale RU trackers.
+	for _, krgm := range m.getKeyspaceResourceGroupManagers() {
+		groups, _ := krgm.getResourceGroupList(false, true)
+		for _, group := range groups {
+			grt := krgm.getGroupRUTracker(group.Name)
+			if grt == nil {
+				continue
+			}
+			if staleClientUniqueIDs := grt.cleanupStaleRUTrackers(); len(staleClientUniqueIDs) > 0 {
+				log.Info("cleaned up stale ru trackers",
+					zap.Uint32("keyspace-id", krgm.keyspaceID),
+					zap.String("group-name", group.Name),
+					zap.Int("stale-client-unique-ids-count", len(staleClientUniqueIDs)),
+					zap.Uint64s("stale-client-unique-ids", staleClientUniqueIDs),
+				)
+			}
+		}
+	}
+}
+
+func (m *Manager) flushResourceGroupMetrics(ctx context.Context, krgm *keyspaceResourceGroupManager) {
+	keyspaceName := m.getKeyspaceNameForMetrics(ctx, krgm.keyspaceID)
+	m.metrics.setOrRemoveServiceLimitMetrics(krgm.keyspaceID, keyspaceName, krgm.getServiceLimiter().getServiceLimit())
+
+	for _, group := range krgm.getMutableResourceGroupList() {
+		groupName := group.Name
+		// Record the sum of RRU and WRU every second.
+		m.metrics.getMaxPerSecTracker(krgm.keyspaceID, keyspaceName, groupName).flushMetrics()
+		metrics := m.metrics.getGaugeMetrics(krgm.keyspaceID, keyspaceName, groupName)
+		metrics.setGroup(group, keyspaceName)
+		// Record the tracked RU per second.
+		if grt := krgm.getGroupRUTracker(groupName); grt != nil {
+			metrics.setSampledRUPerSec(grt.getRUPerSec())
 		}
 	}
 }
