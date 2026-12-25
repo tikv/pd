@@ -16,6 +16,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	errorspkg "errors"
 	"fmt"
@@ -182,6 +183,9 @@ type RaftCluster struct {
 	minResolvedTS            atomic.Value // Store as uint64
 	externalTS               atomic.Value // Store as uint64
 
+	// Boundary lookups must bypass both the cluster and scheduling controller locks during shutdown.
+	boundaryWatcher atomic.Pointer[embeddedBoundaryWatcher]
+
 	// Keep the previous store limit settings when removing a store.
 	prevStoreLimit sync.Map // map[uint64]map[storelimit.Type]float64
 
@@ -296,6 +300,15 @@ func (c *RaftCluster) GetSchedulerConfig() sc.SchedulerConfigProvider {
 // GetSharedConfig returns the shared config.
 func (c *RaftCluster) GetSharedConfig() sc.SharedConfigProvider {
 	return c.GetOpts()
+}
+
+// GetKeyspaceBoundaryIDs looks up watched keyspace boundaries for embedded scheduling.
+func (c *RaftCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
+	if watch := c.boundaryWatcher.Load(); watch != nil {
+		return watch.watcher.Lookup(raw, txn, limit, watch.options.GetKeyType(), includeUnknown)
+	}
+	// A merge request can reach PD before its watcher starts or after it stops.
+	return nil, nil, false
 }
 
 // LoadClusterStatus loads the cluster status.
@@ -556,7 +569,13 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	go c.runUpdateStoreStats()
 	go c.startGCTuner()
 	go c.startProgressGC()
-	go c.runStorageSizeCollector(s.GetMeteringWriter(), c.regionLabeler, s.GetKeyspaceManager())
+	keyspaceManager := s.GetKeyspaceManager()
+	go c.runStorageSizeCollector(s.GetMeteringWriter(), c.regionLabeler, keyspaceManager)
+	if c.isKeyspaceGroupEnabled && keyspaceManager != nil {
+		keyspaceManager.ResetKeyspaceAssignmentPatrol()
+		c.wg.Add(1)
+		go c.runKeyspaceAssignmentPatrol(keyspaceManager)
+	}
 
 	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesLeader()
 
@@ -569,6 +588,26 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	c.syncRegionRunner.Start(c.ctx)
 	log.Info("start runners completed", zap.Duration("cost", time.Since(runnersStart)))
 	return nil
+}
+
+func (c *RaftCluster) runKeyspaceAssignmentPatrol(manager *keyspace.Manager) {
+	defer logutil.LogPanic()
+	defer c.wg.Done()
+	for delay := 200 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		err := manager.EnsureKeyspaceAssignmentPatrolled(c.ctx)
+		if err == nil || errorspkg.Is(err, context.Canceled) {
+			return
+		}
+		if !errorspkg.Is(err, errs.ErrKeyspaceGroupInSplit) && !errorspkg.Is(err, errs.ErrKeyspaceGroupInMerging) {
+			log.Warn("failed to patrol keyspace assignments", zap.Error(err))
+			return
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
 }
 
 func (c *RaftCluster) checkSchedulingService() {
@@ -2173,12 +2212,14 @@ type regionSizeCacheKey struct {
 type regionSizeCache struct {
 	loader func(startKey, endKey []byte) int64
 	sizes  map[regionSizeCacheKey]int64
+	round  *regionSizeRound
 }
 
 func newRegionSizeCache(loader func(startKey, endKey []byte) int64) regionSizeCache {
 	return regionSizeCache{
 		loader: loader,
 		sizes:  make(map[regionSizeCacheKey]int64),
+		round:  &regionSizeRound{},
 	}
 }
 
@@ -2192,8 +2233,111 @@ func (c regionSizeCache) getRegionSize(startKey, endKey []byte) int64 {
 	}
 
 	size := c.loader(startKey, endKey)
-	c.sizes[key] = size
+	if c.sizes != nil {
+		c.sizes[key] = size
+	}
 	return size
+}
+
+type regionSizeRound struct {
+	activeStores map[uint64]*core.StoreInfo
+	matchStores  map[string][]*core.StoreInfo
+}
+
+func (r *regionSizeRound) ensureActiveStores(stores []*core.StoreInfo) *regionSizeRound {
+	if r == nil {
+		r = &regionSizeRound{}
+	}
+	count, changed := 0, false
+	for _, store := range stores {
+		if store.IsRemoving() || store.IsRemoved() {
+			continue
+		}
+		count++
+		previous := r.activeStores[store.GetID()]
+		// StoreInfo metadata is copy-on-write. Label lookup uses the first matching key.
+		if previous != store && (previous == nil || previous.IsUp() != store.IsUp() ||
+			!slices.EqualFunc(previous.GetLabels(), store.GetLabels(), func(a, b *metapb.StoreLabel) bool {
+				return a.GetKey() == b.GetKey() && a.GetValue() == b.GetValue()
+			})) {
+			changed = true
+			break
+		}
+	}
+	if changed || count != len(r.activeStores) {
+		r.activeStores = make(map[uint64]*core.StoreInfo, len(stores))
+		for _, store := range stores {
+			if !store.IsRemoving() && !store.IsRemoved() {
+				r.activeStores[store.GetID()] = store
+			}
+		}
+		clear(r.matchStores)
+	}
+	if r.matchStores == nil {
+		r.matchStores = make(map[string][]*core.StoreInfo)
+	}
+	return r
+}
+
+func (r *regionSizeRound) storesMatching(key string, constraints []placement.LabelConstraint) []*core.StoreInfo {
+	if stores, ok := r.matchStores[key]; ok {
+		return stores
+	}
+	var stores []*core.StoreInfo
+	for _, store := range r.activeStores {
+		if placement.MatchLabelConstraints(store, constraints) {
+			stores = append(stores, store)
+		}
+	}
+	r.matchStores[key] = stores
+	return stores
+}
+
+func appendCacheString(key []byte, value string) []byte {
+	return append(binary.AppendUvarint(key, uint64(len(value))), value...)
+}
+
+func appendCacheStrings(key []byte, values []string) []byte {
+	key = binary.AppendUvarint(key, uint64(len(values)))
+	for _, value := range values {
+		key = appendCacheString(key, value)
+	}
+	return key
+}
+
+func constraintCacheKey(constraints []placement.LabelConstraint) string {
+	key := binary.AppendUvarint(nil, uint64(len(constraints)))
+	for _, constraint := range constraints {
+		key = appendCacheString(key, constraint.Key)
+		key = appendCacheString(key, string(constraint.Op))
+		key = appendCacheStrings(key, constraint.Values)
+	}
+	return string(key)
+}
+
+func (r *regionSizeRound) weightsFor(store *core.StoreInfo) func(*placement.Rule) float64 {
+	byRule := make(map[*placement.Rule]float64)
+	byPolicy := make(map[string]float64)
+	return func(rule *placement.Rule) float64 {
+		if weight, ok := byRule[rule]; ok {
+			return weight
+		}
+		weight := -1.0
+		if placement.MatchLabelConstraints(store, rule.LabelConstraints) {
+			constraints := constraintCacheKey(rule.LabelConstraints)
+			key := appendCacheStrings(binary.AppendVarint(nil, int64(rule.Count)), rule.LocationLabels)
+			policy := string(append(key, constraints...))
+			if cached, ok := byPolicy[policy]; ok {
+				weight = cached
+			} else {
+				stores := r.storesMatching(constraints, rule.LabelConstraints)
+				weight = core.GetStoreTopoWeight(store, stores, rule.LocationLabels, rule.Count)
+				byPolicy[policy] = weight
+			}
+		}
+		byRule[rule] = weight
+		return weight
+	}
 }
 
 func (c *RaftCluster) checkStores() {
@@ -2316,15 +2460,14 @@ func (c *RaftCluster) getThreshold(
 		return c.calculateRange(stores, store, kr.StartKey, kr.EndKey, regionSizes) * 0.9
 	}
 
+	weightForRule := regionSizes.round.ensureActiveStores(stores).weightsFor(store)
 	storeSize := 0.0
 	startKey := kr.StartKey
-	for _, key := range keys {
-		endKey := key
-		storeSize += c.calculateRange(stores, store, startKey, endKey, regionSizes)
+	for _, endKey := range keys {
+		storeSize += c.calculateRangeWithWeights(store, startKey, endKey, regionSizes, weightForRule)
 		startKey = endKey
 	}
-	// the range from the last split key to the last key
-	storeSize += c.calculateRange(stores, store, startKey, kr.EndKey, regionSizes)
+	storeSize += c.calculateRangeWithWeights(store, startKey, kr.EndKey, regionSizes, weightForRule)
 	log.Debug("threshold calculation time", zap.Duration("cost", time.Since(start)))
 	return storeSize * 0.9
 }
@@ -2335,6 +2478,16 @@ func (c *RaftCluster) calculateRange(
 	startKey, endKey []byte,
 	regionSizes regionSizeCache,
 ) float64 {
+	weightForRule := regionSizes.round.ensureActiveStores(stores).weightsFor(store)
+	return c.calculateRangeWithWeights(store, startKey, endKey, regionSizes, weightForRule)
+}
+
+func (c *RaftCluster) calculateRangeWithWeights(
+	store *core.StoreInfo,
+	startKey, endKey []byte,
+	regionSizes regionSizeCache,
+	weightForRule func(*placement.Rule) float64,
+) float64 {
 	rules := c.ruleManager.GetRulesForApplyRange(startKey, endKey)
 	var (
 		regionSize       int64
@@ -2342,7 +2495,8 @@ func (c *RaftCluster) calculateRange(
 		storeSize        float64
 	)
 	for _, rule := range rules {
-		if !placement.MatchLabelConstraints(store, rule.LabelConstraints) {
+		weight := weightForRule(rule)
+		if weight == -1 {
 			continue
 		}
 		if !regionSizeLoaded {
@@ -2350,27 +2504,19 @@ func (c *RaftCluster) calculateRange(
 			regionSizeLoaded = true
 		}
 
-		var matchStores []*core.StoreInfo
-		for _, s := range stores {
-			if s.IsRemoving() || s.IsRemoved() {
-				continue
-			}
-			if placement.MatchLabelConstraints(s, rule.LabelConstraints) {
-				matchStores = append(matchStores, s)
-			}
-		}
 		ruleRegionSize := regionSize * int64(rule.Count)
-		weight := core.GetStoreTopoWeight(store, matchStores, rule.LocationLabels, rule.Count)
 		storeSize += float64(ruleRegionSize) * weight
-		log.Debug("calculate range result",
-			logutil.ZapRedactString("start-key", string(core.HexRegionKey(startKey))),
-			logutil.ZapRedactString("end-key", string(core.HexRegionKey(endKey))),
-			zap.Uint64("store-id", store.GetID()),
-			logutil.ZapRedactString("rule", rule.String()),
-			zap.Int64("region-size", ruleRegionSize),
-			zap.Float64("weight", weight),
-			zap.Float64("store-size", storeSize),
-		)
+		if log.GetLevel() <= zap.DebugLevel {
+			log.Debug("calculate range result",
+				logutil.ZapRedactString("start-key", string(core.HexRegionKey(startKey))),
+				logutil.ZapRedactString("end-key", string(core.HexRegionKey(endKey))),
+				zap.Uint64("store-id", store.GetID()),
+				logutil.ZapRedactString("rule", rule.String()),
+				zap.Int64("region-size", ruleRegionSize),
+				zap.Float64("weight", weight),
+				zap.Float64("store-size", storeSize),
+			)
+		}
 	}
 	return storeSize
 }

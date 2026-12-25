@@ -54,9 +54,6 @@ type innerClient struct {
 
 	// For service mode switching.
 	serviceModeKeeper
-	// Replacements are registered under the service-mode lock so shutdown can
-	// wait for them before closing shared PD discovery.
-	tsoRetirement sync.WaitGroup
 
 	// For internal usage.
 	updateTokenConnectionCh chan struct{}
@@ -83,6 +80,8 @@ func (c *innerClient) init(updateKeyspaceIDCb sd.UpdateKeyspaceIDFunc) error {
 	}
 	c.msDiscovery = sd.NewRouterServiceDiscovery(c.ctx, c, c.serviceDiscovery,
 		c.tlsCfg, c.option)
+	c.serviceDiscovery.AddMembersChangedCallback(c.onRouterMembersChanged)
+	c.msDiscovery.AddMembersChangedCallback(c.onRouterMembersChanged)
 
 	// Check if the router client has been enabled.
 	if c.option.GetEnableRouterClient() {
@@ -116,101 +115,151 @@ func (c *innerClient) routerClientInitializer() {
 
 func (c *innerClient) enableRouterClient() {
 	// Check if the router client has been enabled.
-	c.RLock()
-	if c.routerClient != nil {
-		c.RUnlock()
+	if c.routerClient.Load() != nil {
 		return
 	}
-	c.RUnlock()
 	// Create a new router client first before acquiring the lock.
-	routerClient := router.NewClient(c.ctx, c.serviceDiscovery, c.msDiscovery, c.option)
+	routerClient := router.NewClientWithoutCallbacks(c.ctx, c.serviceDiscovery, c.msDiscovery, c.option)
 	c.Lock()
 	// Double check if the router client has been enabled.
-	if c.routerClient != nil {
+	if c.routerClient.Load() != nil {
 		// Release the lock and close the router client.
 		c.Unlock()
 		routerClient.Close()
 		return
 	}
-	c.routerClient = routerClient
+	c.routerClient.Store(routerClient)
 	c.Unlock()
+	// Trigger a refresh after publishing routerClient in case a leader switch
+	// or member change raced with NewClientWithoutCallbacks before callbacks saw it.
+	routerClient.ScheduleUpdateConnection()
 }
 
 func (c *innerClient) disableRouterClient() {
 	c.Lock()
-	if c.routerClient == nil {
-		c.Unlock()
+	routerClient := c.routerClient.Swap(nil)
+	c.Unlock()
+	if routerClient == nil {
 		return
 	}
-	routerClient := c.routerClient
-	c.routerClient = nil
-	c.Unlock()
 	// Close the router client after the lock is released.
 	routerClient.Close()
 }
 
 func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
+	c.serviceModeMu.Lock()
+	defer c.serviceModeMu.Unlock()
 	if newMode != pdpb.ServiceMode_PD_SVC_MODE && newMode != pdpb.ServiceMode_API_SVC_MODE {
 		log.Warn("[pd] intend to switch to unknown service mode, just return")
 		return
 	}
-	c.Lock()
-	if c.serviceMode != newMode {
+	oldMode := c.serviceMode
+	if oldMode != newMode {
+		// GetMinTS and option updates need the advertised mode while discovery
+		// prepares the new provider outside the foreground lock.
+		c.Lock()
 		c.serviceMode = newMode
-		log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
+		c.Unlock()
 	}
-	c.resetResourceManagerDiscoveryLocked(newMode)
-	matches := c.hasMatchingTSOClientLocked(newMode)
-	c.Unlock()
-	if matches {
+	if c.tsoProviderLocked() != c.tsoProviderForMode(newMode) {
+		maxRetryTimes := c.option.MaxRetryTimes
+		if oldMode != pdpb.ServiceMode_UNKNOWN_SVC_MODE {
+			// The mode polling loop owns runtime retries. Return after one attempt
+			// so it can observe a newer mode before trying the same provider again.
+			maxRetryTimes = 1
+		}
+		c.resetTSOClient(newMode, maxRetryTimes)
+	}
+	if oldMode == newMode {
 		return
 	}
-
-	// Discovery can retry for several minutes. Leave the current clients usable until it succeeds.
-	newTSOCli, newTSOSvcDiscovery := c.newTSOClient(newMode)
-	if newTSOCli == nil {
+	if c.ctx.Err() != nil {
+		c.Lock()
+		c.serviceMode = oldMode
+		c.Unlock()
 		return
+	}
+	// Stop old callbacks before changing the RM route. RM discovery follows
+	// the advertised mode independently of TSO initialization.
+	if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
+		rmDiscovery.Close()
 	}
 	c.Lock()
-	if c.ctx.Err() == nil && c.serviceMode == newMode && !c.hasMatchingTSOClientLocked(newMode) {
-		oldClient, oldDiscovery := c.replaceTSOClientLocked(newTSOCli, newTSOSvcDiscovery)
-		c.Unlock()
-		c.closeReplacedTSOClient(oldClient, oldDiscovery)
+	c.resetResourceManagerDiscoveryLocked(newMode)
+	c.Unlock()
+	log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
+}
+
+// resetTSOClient requires serviceModeMu. Discovery, setup and teardown run
+// outside the foreground lock; only publication holds the write lock.
+func (c *innerClient) resetTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) {
+	if c.ctx.Err() != nil {
 		return
 	}
+	newTSOCli, newTSOSvcDiscovery, err := c.prepareTSOClient(mode, maxRetryTimes)
+	if err != nil {
+		return
+	}
+	if c.tsoClient != nil && newTSOSvcDiscovery != nil {
+		// Membership can be learned from a secondary while its primary is
+		// unreachable. Keep the active provider until the replacement serves TSO.
+		ctx, cancel := context.WithTimeout(c.ctx, c.option.Timeout)
+		req, _, dispatchErr := dispatchTSOAttempt(ctx, newTSOCli, nil)
+		if dispatchErr != nil {
+			req.TryDone(dispatchErr)
+		}
+		_, _, err := req.Wait()
+		cancel()
+		if err != nil {
+			// Stop discovery retries before waiting for the candidate dispatcher.
+			newTSOSvcDiscovery.Cancel()
+			newTSOCli.Close()
+			newTSOSvcDiscovery.Close()
+			return
+		}
+	}
+	c.Lock()
+	if c.ctx.Err() != nil {
+		c.Unlock()
+		newTSOCli.Close()
+		if newTSOSvcDiscovery != nil {
+			newTSOSvcDiscovery.Close()
+		}
+		return
+	}
+	oldTSOClient, oldTSOSvcDiscovery := c.tsoClient, c.tsoSvcDiscovery
+	c.tsoClient, c.tsoSvcDiscovery = newTSOCli, newTSOSvcDiscovery
+	oldTSOClient.CancelForReplacement()
 	c.Unlock()
-
-	newTSOCli.Close()
-	if newTSOSvcDiscovery != nil {
-		newTSOSvcDiscovery.Close()
+	if newTSOSvcDiscovery == nil {
+		log.Info("[pd] tso provider changed to pd")
+	} else {
+		log.Info("[pd] tso provider changed to tso server")
+	}
+	// Stop connection updates before closing the old discovery's connections.
+	oldTSOClient.Close()
+	if oldTSOSvcDiscovery != nil {
+		oldTSOSvcDiscovery.Close()
 	}
 }
 
-func (c *innerClient) hasMatchingTSOClientLocked(mode pdpb.ServiceMode) bool {
-	wantDirectTSO := mode == pdpb.ServiceMode_API_SVC_MODE && !c.option.UseTSOServerProxy
-	return c.tsoClient != nil && (c.tsoSvcDiscovery != nil) == wantDirectTSO
-}
-
-func (c *innerClient) newTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceDiscovery) {
-	// `UseTSOServerProxy` is intended to force using PD as the TSO provider,
-	// but should not block other components (e.g. RM) from switching service mode.
-	if c.option.UseTSOServerProxy && mode == pdpb.ServiceMode_API_SVC_MODE {
-		mode = pdpb.ServiceMode_PD_SVC_MODE
+func (c *innerClient) prepareTSOClient(mode pdpb.ServiceMode, maxRetryTimes int) (*tso.Cli, sd.TSOServiceDiscovery, error) {
+	if mode != pdpb.ServiceMode_PD_SVC_MODE && mode != pdpb.ServiceMode_API_SVC_MODE {
+		return nil, nil, errs.ErrClientGetTSO.FastGenByArgs("unknown service mode")
 	}
 	// Re-create a new TSO client.
 	var (
 		newTSOCli          *tso.Cli
-		newTSOSvcDiscovery sd.ServiceDiscovery
+		newTSOSvcDiscovery sd.TSOServiceDiscovery
 	)
-	switch mode {
-	case pdpb.ServiceMode_PD_SVC_MODE:
+	switch c.tsoProviderForMode(mode) {
+	case tsoProviderPD:
 		newTSOCli = tso.NewClient(c.ctx, c.option,
 			c.serviceDiscovery, &tso.PDStreamBuilderFactory{})
-		log.Info("[pd] tso provider changed to pd")
-	case pdpb.ServiceMode_API_SVC_MODE:
-		newTSOSvcDiscovery = sd.NewTSOServiceDiscovery(
+	case tsoProviderTSOServer:
+		newTSOSvcDiscovery = sd.NewTSOServiceDiscoveryWithInitRetry(
 			c.ctx, c, c.serviceDiscovery,
-			c.keyspaceID, c.keyspaceMeta, c.tlsCfg, c.option)
+			c.keyspaceID, c.keyspaceMeta, c.tlsCfg, c.option, maxRetryTimes)
 		// At this point, the keyspace group isn't known yet. Starts from the default keyspace group,
 		// and will be updated later.
 		newTSOCli = tso.NewClient(c.ctx, c.option,
@@ -221,45 +270,22 @@ func (c *innerClient) newTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceD
 				zap.Error(err))
 			newTSOCli.Close()
 			newTSOSvcDiscovery.Close()
-			return nil, nil
+			return nil, nil, err
 		}
-		log.Info("[pd] tso provider changed to tso server")
 	}
-	if newTSOCli != nil {
+	if newTSOSvcDiscovery != nil {
+		newTSOCli.SetupWithInitializedDiscovery()
+	} else {
 		newTSOCli.Setup()
 	}
-	return newTSOCli, newTSOSvcDiscovery
-}
-
-func (c *innerClient) replaceTSOClientLocked(newTSOCli *tso.Cli, newTSOSvcDiscovery sd.ServiceDiscovery) (*tso.Cli, sd.ServiceDiscovery) {
-	oldClient, oldDiscovery := c.tsoClient, c.tsoSvcDiscovery
-	c.tsoClient = newTSOCli
-	c.tsoSvcDiscovery = newTSOSvcDiscovery
-	oldClient.CancelForReplacement()
-	c.tsoRetirement.Add(1)
-	return oldClient, oldDiscovery
-}
-
-func (c *innerClient) closeReplacedTSOClient(oldClient *tso.Cli, oldDiscovery sd.ServiceDiscovery) {
-	defer c.tsoRetirement.Done()
-	// Stop connection updates before closing the old discovery's connections.
-	oldClient.Close()
-	if oldDiscovery != nil {
-		oldDiscovery.Close()
-	}
+	return newTSOCli, newTSOSvcDiscovery, nil
 }
 
 func (c *innerClient) resetResourceManagerDiscoveryLocked(mode pdpb.ServiceMode) {
 	switch mode {
 	case pdpb.ServiceMode_PD_SVC_MODE:
-		if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
-			rmDiscovery.Close()
-		}
 		c.resourceManagerDiscovery.Store(nil)
 	case pdpb.ServiceMode_API_SVC_MODE:
-		if c.resourceManagerDiscovery.Load() != nil {
-			return
-		}
 		rmDiscovery := sd.NewResourceManagerDiscovery(
 			c.ctx, c.serviceDiscovery.GetClusterID(), c, c.tlsCfg, c.option, c.scheduleUpdateTokenConnection)
 		c.resourceManagerDiscovery.Store(rmDiscovery)
@@ -286,16 +312,19 @@ func (c *innerClient) scheduleUpdateTokenConnection(string) error {
 	return nil
 }
 
-// onPDLeaderChanged is the PD service-discovery leader callback. It decides
-// whether a token-connection update is needed after a PD leader switch:
+// onPDLeaderChanged is the PD service-discovery leader callback. It notifies
+// the active router client first (before any resource-manager early return) and
+// decides whether a token-connection update is needed after a PD leader switch:
 // while the client serves token streams from the PD-provided resource
 // manager the target has moved, so the in-flight stream is canceled and a
 // reconnect is scheduled. When a standalone resource-manager connection is
-// in use the token target is unchanged, so neither is done. It reads the
-// lock-free RM discovery pointer so it is safe to run while the caller
-// holds the service-mode write lock (ResetTSOClient -> TSO Setup ->
-// CheckMemberChanged -> switchLeader).
+// in use the token target is unchanged, so neither is done. The atomic pointers
+// also let synchronous discovery callbacks read the published router client and
+// RM route without taking the keeper lock.
 func (c *innerClient) onPDLeaderChanged(string) error {
+	if rc := c.getRouterClient(); rc != nil {
+		rc.ScheduleUpdateConnection()
+	}
 	rmDiscovery := c.resourceManagerDiscovery.Load()
 	if rmDiscovery != nil && rmDiscovery.GetConn() != nil {
 		return nil
@@ -306,6 +335,16 @@ func (c *innerClient) onPDLeaderChanged(string) error {
 	default:
 	}
 	return nil
+}
+
+func (c *innerClient) onRouterMembersChanged() {
+	if rc := c.getRouterClient(); rc != nil {
+		rc.ScheduleUpdateConnection()
+	}
+}
+
+func (c *innerClient) getRouterClient() *router.Cli {
+	return c.routerClient.Load()
 }
 
 func (c *innerClient) cancelTokenConnection() {
@@ -321,17 +360,35 @@ func (c *innerClient) cancelTokenConnection() {
 type tsoProvider int
 
 const (
-	tsoProviderPD tsoProvider = iota
+	tsoProviderNone tsoProvider = iota
+	tsoProviderPD
 	tsoProviderTSOServer
 )
 
-func (c *innerClient) getTSOProvider() tsoProvider {
-	c.RLock()
-	defer c.RUnlock()
+// tsoProviderForMode selects the target provider. UseTSOServerProxy affects
+// TSO routing only, not the advertised mode used by other services.
+func (c *innerClient) tsoProviderForMode(mode pdpb.ServiceMode) tsoProvider {
+	if mode == pdpb.ServiceMode_API_SVC_MODE && !c.option.UseTSOServerProxy {
+		return tsoProviderTSOServer
+	}
+	return tsoProviderPD
+}
+
+// tsoProviderLocked returns the installed provider under the keeper lock or serviceModeMu.
+func (c *innerClient) tsoProviderLocked() tsoProvider {
+	if c.tsoClient == nil {
+		return tsoProviderNone
+	}
 	if c.tsoSvcDiscovery != nil {
 		return tsoProviderTSOServer
 	}
 	return tsoProviderPD
+}
+
+func (c *innerClient) getTSOProvider() tsoProvider {
+	c.RLock()
+	defer c.RUnlock()
+	return c.tsoProviderLocked()
 }
 
 func (c *innerClient) getTSOClient() *tso.Cli {
@@ -345,9 +402,6 @@ func (c *innerClient) close() {
 	c.wg.Wait()
 
 	c.serviceModeKeeper.close()
-	// The client context is canceled and close has passed through the
-	// service-mode lock, so no more TSO replacements can be registered.
-	c.tsoRetirement.Wait()
 	c.serviceDiscovery.Close()
 
 	if c.tokenDispatcher != nil {
@@ -508,7 +562,7 @@ func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func(
 	if err := c.ctx.Err(); err != nil {
 		return 0, 0, false, errors.WithStack(err)
 	}
-	// Do not block a retry on the mode lock, for example during ResetTSOClient.
+	// Do not wait for a provider publication or shutdown here.
 	if !c.TryRLock() {
 		return 0, 0, true, nil
 	}

@@ -526,6 +526,17 @@ type loopWatcherTestSuite struct {
 	config *embed.Config
 }
 
+func newTestLoopWatcher(
+	ctx context.Context,
+	wg *sync.WaitGroup,
+	client *clientv3.Client,
+	name, key string,
+) *LoopWatcher {
+	noOpEvents := func([]*clientv3.Event) error { return nil }
+	noOpKey := func(*mvccpb.KeyValue) error { return nil }
+	return NewLoopWatcher(ctx, wg, client, name, key, noOpEvents, noOpKey, noOpKey, noOpEvents, false /* withPrefix */)
+}
+
 func TestLoopWatcherTestSuite(t *testing.T) {
 	suite.Run(t, new(loopWatcherTestSuite))
 }
@@ -584,20 +595,50 @@ func (suite *loopWatcherTestSuite) TestLoadNoExistedKey() {
 	re.Empty(cache)
 }
 
-func (suite *loopWatcherTestSuite) TestWatcherLoadInitializesEmptyReconciliationSnapshot() {
+func (suite *loopWatcherTestSuite) TestWatcherRetriesFailedInitialSnapshot() {
 	re := suite.Require()
-	watcher := NewLoopWatcher(
-		suite.ctx,
-		&suite.wg,
-		suite.client,
-		"test",
-		"TestWatcherLoadInitializesEmptyReconciliationSnapshot",
+	ctx, cancel := context.WithTimeout(suite.T().Context(), 10*time.Second)
+	defer cancel()
+	const key = "TestWatcherRetriesFailedInitialSnapshot"
+	suite.put(re, key, "invalid")
+
+	loadError := errors.New("invalid snapshot value")
+	var failures atomic.Int32
+	watcher := NewLoopWatcher(ctx, &suite.wg, suite.client, "test", key,
 		func([]*clientv3.Event) error { return nil },
-		func(*mvccpb.KeyValue) error { return nil },
+		func(kv *mvccpb.KeyValue) error {
+			if string(kv.Value) == "invalid" {
+				return loadError
+			}
+			return nil
+		},
 		func(*mvccpb.KeyValue) error { return nil },
 		func([]*clientv3.Event) error { return nil },
 		false, /* withPrefix */
 	)
+	watcher.SetLoadRetryTimes(1)
+	watcher.SetRetryInitialLoad()
+	watcher.SetSnapshotCallbacks(nil, func(complete bool) {
+		if !complete {
+			failures.Add(1)
+		}
+	})
+	watcher.watchChangeRetryInterval = time.Millisecond
+	watcher.StartWatchLoop()
+
+	testutil.Eventually(re, func() bool { return failures.Load() >= 2 })
+	suite.put(re, key, "valid")
+	select {
+	case err := <-watcher.isLoadedCh:
+		re.NoError(err)
+	case <-ctx.Done():
+		re.FailNow("initial snapshot did not recover")
+	}
+}
+
+func (suite *loopWatcherTestSuite) TestWatcherLoadInitializesEmptyReconciliationSnapshot() {
+	re := suite.Require()
+	watcher := newTestLoopWatcher(suite.ctx, &suite.wg, suite.client, "test", "TestWatcherLoadInitializesEmptyReconciliationSnapshot")
 	watcher.SetReconcileDeletedKeys()
 
 	revision, err := watcher.load(suite.ctx)
@@ -611,18 +652,7 @@ func (suite *loopWatcherTestSuite) TestInitialLoadFailsWhenContextCanceled() {
 	re := suite.Require()
 	ctx, cancel := context.WithCancel(suite.ctx)
 	cancel()
-	watcher := NewLoopWatcher(
-		ctx,
-		&suite.wg,
-		suite.client,
-		"test",
-		"TestInitialLoadFailsWhenContextCanceled",
-		func([]*clientv3.Event) error { return nil },
-		func(*mvccpb.KeyValue) error { return nil },
-		func(*mvccpb.KeyValue) error { return nil },
-		func([]*clientv3.Event) error { return nil },
-		false, /* withPrefix */
-	)
+	watcher := newTestLoopWatcher(ctx, &suite.wg, suite.client, "test", "TestInitialLoadFailsWhenContextCanceled")
 	watcher.StartWatchLoop()
 	re.Error(watcher.WaitLoad())
 }
@@ -654,18 +684,7 @@ func (suite *loopWatcherTestSuite) TestWatcherLoadCancelsInFlightRequest() {
 
 	ctx, cancel := context.WithCancel(suite.ctx)
 	defer cancel()
-	watcher := NewLoopWatcher(
-		ctx,
-		&suite.wg,
-		client,
-		"test",
-		"TestWatcherLoadCancelsInFlightRequest",
-		func([]*clientv3.Event) error { return nil },
-		func(*mvccpb.KeyValue) error { return nil },
-		func(*mvccpb.KeyValue) error { return nil },
-		func([]*clientv3.Event) error { return nil },
-		false, /* withPrefix */
-	)
+	watcher := newTestLoopWatcher(ctx, &suite.wg, client, "test", "TestWatcherLoadCancelsInFlightRequest")
 	loadDone := make(chan error, 1)
 	go func() {
 		_, err := watcher.load(ctx)
@@ -2366,18 +2385,7 @@ func (suite *loopWatcherTestSuite) TestWatcherRequestProgress() {
 		advancedResp, err := suite.client.Put(ctx, watcherName+"-advance", "advanced")
 		re.NoError(err)
 
-		watcher := NewLoopWatcher(
-			ctx,
-			&sync.WaitGroup{},
-			suite.client,
-			watcherName,
-			"TestWatcherChanBlock",
-			func([]*clientv3.Event) error { return nil },
-			func(*mvccpb.KeyValue) error { return nil },
-			func(*mvccpb.KeyValue) error { return nil },
-			func([]*clientv3.Event) error { return nil },
-			false, /* withPrefix */
-		)
+		watcher := newTestLoopWatcher(ctx, &sync.WaitGroup{}, suite.client, watcherName, "TestWatcherChanBlock")
 		watcher.watchChTimeoutDuration = 2 * RequestProgressInterval
 
 		type watchResult struct {

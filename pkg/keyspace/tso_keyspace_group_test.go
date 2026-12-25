@@ -824,7 +824,7 @@ func TestRemoveKeyspacesFromGroupIsFencedByLeadershipTerm(t *testing.T) {
 	re.NoError(err)
 	removed := 0
 	for _, keyspaceID := range keyspaceIDs {
-		_, err := keyspaceManager.LoadKeyspaceByID(keyspaceID)
+		_, err := keyspaceManager.LoadKeyspaceByID(t.Context(), keyspaceID)
 		if errors.Is(err, errs.ErrKeyspaceNotFound) {
 			removed++
 			re.NotContains(group.Keyspaces, keyspaceID)
@@ -892,7 +892,7 @@ func TestRemoveKeyspacesFromGroupStaysWithinEtcdLimits(t *testing.T) {
 	re.NoError(err)
 	for _, keyspaceID := range keyspaceIDs {
 		re.NotContains(group.Keyspaces, keyspaceID)
-		_, err := keyspaceManager.LoadKeyspaceByID(keyspaceID)
+		_, err := keyspaceManager.LoadKeyspaceByID(t.Context(), keyspaceID)
 		re.ErrorIs(err, errs.ErrKeyspaceNotFound)
 	}
 }
@@ -978,17 +978,18 @@ func (suite *keyspaceGroupTestSuite) TestRemoveKeyspacesFromGroupUsesBoundedTran
 
 	result := <-resultCh
 	re.NoError(result.err)
-	// Three removal transactions plus one group-membership transaction for each
-	// concurrently created keyspace.
-	re.Equal(int32(5), countingStore.runInTxnCount.Load())
+	// Three removal transactions run through the group store. The two
+	// concurrent creates save the group in their keyspace transactions.
+	re.Equal(int32(3), countingStore.runInTxnCount.Load())
+	re.Equal(5, countingStore.saveGroupCount)
 	for _, keyspaceID := range keyspaceIDs {
 		re.NotContains(result.group.Keyspaces, keyspaceID)
-		_, err := suite.kg.LoadKeyspaceByID(keyspaceID)
+		_, err := suite.kg.LoadKeyspaceByID(suite.T().Context(), keyspaceID)
 		re.ErrorIs(err, errs.ErrKeyspaceNotFound)
 	}
 	for _, keyspaceID := range createdKeyspaceIDs {
 		re.Contains(result.group.Keyspaces, keyspaceID)
-		meta, err := suite.kg.LoadKeyspaceByID(keyspaceID)
+		meta, err := suite.kg.LoadKeyspaceByID(suite.T().Context(), keyspaceID)
 		re.NoError(err)
 		re.Equal(keyspacepb.KeyspaceState_ENABLED, meta.GetState())
 	}
@@ -1019,7 +1020,7 @@ func (suite *keyspaceGroupTestSuite) TestRemoveKeyspacesFromGroupRefreshesCaches
 	re.ErrorIs(err, context.DeadlineExceeded)
 	removedIDs := make([]uint32, 0, maxKeyspaceRemovalBatchSize)
 	for _, keyspaceID := range keyspaceIDs {
-		_, err = suite.kg.LoadKeyspaceByID(keyspaceID)
+		_, err = suite.kg.LoadKeyspaceByID(suite.T().Context(), keyspaceID)
 		if errors.Is(err, errs.ErrKeyspaceNotFound) {
 			removedIDs = append(removedIDs, keyspaceID)
 			continue
@@ -1121,7 +1122,7 @@ func (suite *keyspaceGroupTestSuite) TestRemoveKeyspacesFromGroupFiltersProtecte
 	re.NotContains(group.Keyspaces, archivedID)
 	re.Contains(group.Keyspaces, enabled.GetId())
 	re.Contains(group.Keyspaces, missingID)
-	_, err = suite.kg.LoadKeyspaceByID(archivedID)
+	_, err = suite.kg.LoadKeyspaceByID(suite.T().Context(), archivedID)
 	re.ErrorIs(err, errs.ErrKeyspaceNotFound)
 
 	// Retrying the same mixed request is a no-op: protected, already removed,
@@ -1269,9 +1270,9 @@ func (suite *keyspaceGroupTestSuite) TestRemoveKeyspacesFromGroupFiltersInBatch(
 	re.NotContains(group.Keyspaces, archivedID)
 	re.Contains(group.Keyspaces, enabled.GetId())
 	re.Contains(group.Keyspaces, staleMemberID)
-	_, err = suite.kg.LoadKeyspaceByID(archivedID)
+	_, err = suite.kg.LoadKeyspaceByID(suite.T().Context(), archivedID)
 	re.ErrorIs(err, errs.ErrKeyspaceNotFound)
-	_, err = suite.kg.LoadKeyspaceByID(enabled.GetId())
+	_, err = suite.kg.LoadKeyspaceByID(suite.T().Context(), enabled.GetId())
 	re.NoError(err)
 }
 
@@ -1354,7 +1355,7 @@ func (suite *keyspaceGroupTestSuite) TestRemoveKeyspacesFromGroupDoesNotDeadlock
 	targetGroup, err := suite.kgm.GetKeyspaceGroupByID(1)
 	re.NoError(err)
 	re.Contains(targetGroup.Keyspaces, enabled.GetId())
-	meta, err := suite.kg.LoadKeyspaceByID(enabled.GetId())
+	meta, err := suite.kg.LoadKeyspaceByID(suite.T().Context(), enabled.GetId())
 	re.NoError(err)
 	re.Equal("1", meta.GetConfig()[TSOKeyspaceGroupIDKey])
 }
@@ -1383,7 +1384,7 @@ func (suite *keyspaceGroupTestSuite) TestRemoveKeyspacesFromGroupStopsAfterCance
 	re.NoError(err)
 	removed := 0
 	for _, keyspaceID := range keyspaceIDs {
-		_, err := suite.kg.LoadKeyspaceByID(keyspaceID)
+		_, err := suite.kg.LoadKeyspaceByID(suite.T().Context(), keyspaceID)
 		if errors.Is(err, errs.ErrKeyspaceNotFound) {
 			removed++
 			re.NotContains(group.Keyspaces, keyspaceID)
@@ -1945,6 +1946,41 @@ func (suite *keyspaceGroupTestSuite) TestKeyspaceGroupMerge() {
 	// merge the default keyspace group
 	err = suite.kgm.MergeKeyspaceGroups(1, []uint32{constant.DefaultKeyspaceGroupID})
 	re.ErrorIs(err, errs.ErrModifyDefaultKeyspaceGroup)
+}
+
+func (suite *keyspaceGroupTestSuite) TestMergeAllIntoDefaultCanceled() {
+	re := suite.Require()
+	// Leave at least one group for the next transaction batch.
+	groups := make([]*endpoint.KeyspaceGroup, etcdutil.MaxEtcdTxnOps/2)
+	for i := range groups {
+		id := uint32(i + 1)
+		groups[i] = &endpoint.KeyspaceGroup{
+			ID:        id,
+			UserKind:  endpoint.Basic.String(),
+			Keyspaces: []uint32{id},
+		}
+	}
+	re.NoError(suite.kgm.CreateKeyspaceGroups(groups))
+	result := make(chan error, 1)
+	go func() { result <- suite.kgm.MergeAllIntoDefaultKeyspaceGroup() }()
+	// Cancel only after the first batch has committed and is awaiting TSO
+	// synchronization. No TSO service finishes the merge in this fixture.
+	testutil.Eventually(re, func() bool {
+		group, err := suite.kgm.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
+		re.NoError(err)
+		return group.IsMergeTarget()
+	})
+	suite.cancel()
+	select {
+	case err := <-result:
+		re.ErrorIs(err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("merge did not return after cancellation")
+	}
+	remaining, err := suite.kgm.GetKeyspaceGroups(0, 0)
+	re.NoError(err)
+	re.Len(remaining, 2)
+	re.True(remaining[0].IsMergeTarget())
 }
 
 func TestBuildSplitKeyspaces(t *testing.T) {

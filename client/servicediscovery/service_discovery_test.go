@@ -21,6 +21,7 @@ import (
 	"log"
 	"net"
 	"net/url"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -145,7 +146,7 @@ func TestServiceClientClientTestSuite(t *testing.T) {
 func TestServiceClientGetClientConnReturnsNilAfterClose(t *testing.T) {
 	re := require.New(t)
 
-	conn, err := grpc.Dial("localhost:0", grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
+	conn, err := grpc.Dial("127.0.0.1:0", grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
 	re.NoError(err)
 
 	client := &serviceClient{conn: conn}
@@ -161,30 +162,56 @@ func TestServiceAPIClientConcurrentCooldown(t *testing.T) {
 
 	follower := newPDServiceClient("http://follower:2379", "http://leader:2379", conn, false)
 	pdErr := &pdpb.Error{Type: pdpb.ErrorType_REGION_NOT_FOUND}
+	for range 1000 {
+		client := newPDServiceAPIClient(follower, regionAPIErrorFn).(*serviceAPIClient)
+		ready := make(chan struct{})
+		start := make(chan struct{})
+		retryDone := make(chan struct{})
+		checkDone := make(chan struct{})
+		var retry bool
+		go func() {
+			ready <- struct{}{}
+			<-start
+			retry = client.NeedRetry(pdErr, nil)
+			close(retryDone)
+		}()
+		go func() {
+			defer close(checkDone)
+			ready <- struct{}{}
+			<-start
+			for {
+				client.markAsAvailable()
+				client.Available()
+				select {
+				case <-retryDone:
+					return
+				default:
+					runtime.Gosched()
+				}
+			}
+		}()
+		<-ready
+		<-ready
+		close(start)
+		<-checkDone
+		require.True(t, retry)
+	}
+
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
 		client := newPDServiceAPIClient(follower, regionAPIErrorFn).(*serviceAPIClient)
-		for range 100 {
-			re.True(client.Available())
+		re.True(client.Available())
+		re.True(client.NeedRetry(pdErr, nil))
+		re.False(client.Available())
 
-			var retry bool
-			go func() {
-				retry = client.NeedRetry(pdErr, nil)
-			}()
-			client.markAsAvailable()
-			synctest.Wait()
-			re.True(retry)
-			re.False(client.Available())
+		synctest.Sleep(10 * time.Second)
+		re.True(client.NeedRetry(pdErr, nil))
+		client.markAsAvailable()
+		re.False(client.Available())
 
-			synctest.Sleep(10 * time.Second)
-			re.True(client.NeedRetry(pdErr, nil))
-			client.markAsAvailable()
-			re.False(client.Available())
-
-			synctest.Sleep(time.Nanosecond)
-			client.markAsAvailable()
-			re.True(client.Available())
-		}
+		synctest.Sleep(time.Nanosecond)
+		client.markAsAvailable()
+		re.True(client.Available())
 	})
 }
 
@@ -559,7 +586,8 @@ func TestGRPCDialOption(t *testing.T) {
 		tlsCfg:            nil,
 		option:            opt.NewOption(),
 	}
-	cli.urls.Store([]string{"tmp://test.url:5255"})
+	// A numeric loopback address keeps this timeout test independent of DNS.
+	cli.urls.Store([]string{"http://127.0.0.1:0"})
 	cli.option.GRPCDialOptions = []grpc.DialOption{grpc.WithBlock()} //nolint:staticcheck
 	err := cli.updateMember()
 	re.Error(err)

@@ -230,6 +230,10 @@ func (c *MergeChecker) checkTarget(region, adjacent *core.RegionInfo) bool {
 
 // AllowMerge reports whether regular scheduling can merge two regions.
 func AllowMerge(cluster sche.SharedCluster, region, adjacent *core.RegionInfo) bool {
+	if !operator.IsIAMergeCompatible(region, adjacent) {
+		return false
+	}
+
 	start, middle, end, ok := mergeKeyRange(region, adjacent)
 	if !ok {
 		return false
@@ -288,13 +292,24 @@ func allowMergeAcrossBoundaries(cluster sche.SharedCluster, l *labeler.RegionLab
 	if l != nil && len(l.GetSplitKeys(start, end)) > 0 {
 		return false
 	}
-	if finder, ok := cluster.(keyspace.BoundaryFinder); ok && !keyspace.CanMergeAcrossMetadata(start, end, finder) {
-		return false
-	}
+	allowed, _ := AllowMergeAcrossKeyspaceBoundaries(cluster, start, middle, end)
+	return allowed
+}
+
+// AllowMergeAcrossKeyspaceBoundaries checks whether merging adjacent ranges
+// [start, middle) and [middle, end) respects keyspace boundaries. If required
+// metadata is unavailable, both results are false.
+func AllowMergeAcrossKeyspaceBoundaries(cluster sche.SharedCluster, start, middle, end []byte) (allowed, ready bool) {
 	// Reclamation deletes keyspace labels as well as placement rules. In
 	// NextGen, each side must contain a complete keyspace when merging across
 	// keyspaces. Classic raw/txn keys can contain arbitrary APIv2-like bytes.
-	return !kerneltype.IsNextGen() || allowMergeKeyspace(start, middle, end)
+	if kerneltype.IsNextGen() && !allowMergeKeyspace(start, middle, end) {
+		return false, true
+	}
+	if finder, ok := cluster.(keyspace.BoundaryFinder); ok {
+		return keyspace.CanMergeAcrossMetadata(start, end, finder)
+	}
+	return true, true
 }
 
 // allowMergeKeyspace permits merges within a keyspace, or across keyspaces when

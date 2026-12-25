@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -110,14 +111,21 @@ func (*testServiceDiscovery) AddMembersChangedCallback(func())                  
 var _ sd.ServiceDiscovery = (*testServiceDiscovery)(nil)
 
 type fakeMetaStorageClient struct {
-	value []byte
+	value  []byte
+	getCtx chan<- context.Context
 }
 
 func (*fakeMetaStorageClient) Watch(context.Context, []byte, ...opt.MetaStorageOption) (chan *metastorage.WatchResponse, error) {
 	return nil, errors.New("not implemented")
 }
 
-func (f *fakeMetaStorageClient) Get(context.Context, []byte, ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
+func (f *fakeMetaStorageClient) Get(ctx context.Context, _ []byte, _ ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
+	if f.getCtx != nil {
+		select {
+		case f.getCtx <- ctx:
+		default:
+		}
+	}
 	if len(f.value) == 0 {
 		return &meta_storagepb.GetResponse{
 			Header: &meta_storagepb.ResponseHeader{Revision: 1},
@@ -130,6 +138,55 @@ func (f *fakeMetaStorageClient) Get(context.Context, []byte, ...opt.MetaStorageO
 		},
 		Count: 1,
 	}, nil
+}
+
+func TestServiceModeSwitchStopsOldRMCallbacksBeforePublication(t *testing.T) {
+	c, _ := newServiceModeTestClient(t, false)
+	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	c.inner.getResourceManagerDiscovery().Close()
+	value, err := proto.Marshal(&rmpb.Participant{ListenUrls: []string{c.GetLeaderURL()}})
+	require.NoError(t, err)
+	getCtx := make(chan context.Context, 1)
+	callbackStarted := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseCallback) })
+	staleCallback := make(chan bool, 1)
+	var discovery *sd.ResourceManagerDiscovery
+	discovery = sd.NewResourceManagerDiscovery(c.inner.ctx, 1,
+		&fakeMetaStorageClient{value: value, getCtx: getCtx}, nil, c.inner.option,
+		func(string) error {
+			close(callbackStarted)
+			<-releaseCallback
+			staleCallback <- c.inner.resourceManagerDiscovery.Load() != discovery
+			return c.inner.scheduleUpdateTokenConnection("")
+		})
+	c.inner.resourceManagerDiscovery.Store(discovery)
+	discovery.Init()
+	t.Cleanup(release)
+	select {
+	case <-callbackStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the old RM callback did not start")
+	}
+	discoveryCtx := <-getCtx
+	switched := make(chan struct{})
+	go func() {
+		c.inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
+		close(switched)
+	}()
+	select {
+	case <-discoveryCtx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the mode switch did not stop the old RM discovery")
+	}
+	release()
+	require.False(t, <-staleCallback, "a retired RM callback must not act on a newly published route")
+	select {
+	case <-switched:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the service-mode switch did not finish")
+	}
+	require.Nil(t, c.inner.getResourceManagerDiscovery())
 }
 
 func (*fakeMetaStorageClient) Put(context.Context, []byte, []byte, ...opt.MetaStorageOption) (*meta_storagepb.PutResponse, error) {
@@ -318,7 +375,10 @@ func TestGroupSettingsPathPrefixBytes(t *testing.T) {
 	re.Equal("resource_group/settings", string(prefix))
 	// Non-null keyspace should use the keyspace-specific prefix.
 	prefix = GroupSettingsPathPrefixBytes(1)
-	re.Contains(string(prefix), "resource_group/keyspace/settings/1")
+	re.Equal("resource_group/keyspace/settings/1/", string(prefix))
+	for _, other := range []string{"resource_group/keyspace/settings/10/g", "resource_group/keyspace/settings/11/g"} {
+		re.False(strings.HasPrefix(other, string(prefix)))
+	}
 }
 
 func TestResourceManagerWritesUsePDAndReadsUseRM(t *testing.T) {

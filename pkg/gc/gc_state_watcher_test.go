@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sync"
 	"testing"
@@ -36,6 +37,21 @@ import (
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
+
+func registeredGCStateWatchers(m *GCStateManager) map[uint64]*GCStateWatcher {
+	m.watchersMu.Lock()
+	defer m.watchersMu.Unlock()
+	return maps.Clone(m.watchers)
+}
+
+func (s *gcStateManagerTestSuite) TestGCStateWatcherRejectsCanceledStream() {
+	ctx, cancel := context.WithCancel(s.T().Context())
+	cancel()
+	w, err := s.manager.WatchGCStates(ctx, true)
+	s.Require().ErrorIs(err, context.Canceled)
+	s.Require().Nil(w)
+	s.Require().Empty(registeredGCStateWatchers(s.manager))
+}
 
 func TestGCStateWatcherInitialThenLive(t *testing.T) {
 	w := newGCStateWatcher(context.Background(), gcStateWatchConfig{initChannelCapacity: 1, liveChannelCapacity: 2}, false)
@@ -540,8 +556,9 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchSlowConsumerIsolation() {
 
 	re.ErrorIs(watcherA.Err(), errs.ErrGCStateWatcherSlowConsumer)
 	re.NoError(watcherB.Err())
-	re.NotContains(s.manager.watchers, watcherA.id)
-	re.Contains(s.manager.watchers, watcherB.id)
+	registered := registeredGCStateWatchers(s.manager)
+	re.NotContains(registered, watcherA.id)
+	re.Contains(registered, watcherB.id)
 
 	reconnected, err := s.manager.WatchGCStates(context.Background(), false)
 	re.NoError(err)
@@ -583,7 +600,7 @@ func TestGCStateWatcherBulkRemovalsKeepBackpressure(t *testing.T) {
 	require.True(t, index.publish(context.Background(), entries, 1))
 	index.publishProgress(context.Background(), changes, 2)
 	require.ErrorIs(t, slow.Err(), errs.ErrGCStateWatcherSlowConsumer)
-	require.NotContains(t, manager.watchers, slow.id)
+	require.NotContains(t, registeredGCStateWatchers(manager), slow.id)
 	require.NoError(t, healthy.Err())
 	require.Len(t, healthy.liveCh, count)
 	batch, err := healthy.RecvBatch(count)
@@ -699,7 +716,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherSendTimeoutPreservesFirstCau
 			w.CloseForSlowConsumer()
 			w.Close()
 			re.ErrorIs(w.Err(), tc.cause)
-			re.Empty(s.manager.watchers)
+			re.Empty(registeredGCStateWatchers(s.manager))
 			re.Equal(activeBefore, promtestutil.ToFloat64(gcStateWatcherGauge))
 			re.Equal(clientBefore, promtestutil.ToFloat64(gcStateWatcherTerminationClientCancelCounter))
 			re.Equal(leaderBefore, promtestutil.ToFloat64(gcStateWatcherTerminationLeaderLostCounter))
@@ -743,7 +760,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherSendTimeoutStopsInitialLoade
 		re.FailNow("send timeout did not release the initial loader")
 	}
 	re.ErrorIs(w.Err(), errs.ErrGCStateWatcherSlowConsumer)
-	re.Empty(s.manager.watchers)
+	re.Empty(registeredGCStateWatchers(s.manager))
 }
 
 func mustUpsert(t testing.TB, change GCStateChange) GCState {
@@ -779,8 +796,9 @@ func TestGCStateWatcherDonePublishesFirstCause(t *testing.T) {
 func TestGCStateWatcherRemovesDisabledKeyspace(t *testing.T) {
 	var client *clientv3.Client
 	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-		useEnabledKeyspaceIndex: true,
-		beforeLeader:            func(c *clientv3.Client) { client = c },
+		useNextGenGC:      true,
+		warmupConcurrency: 1,
+		beforeLeader:      func(c *clientv3.Client) { client = c },
 	})
 	defer clean()
 	defer cancel()
@@ -788,11 +806,6 @@ func TestGCStateWatcherRemovesDisabledKeyspace(t *testing.T) {
 	defer stop()
 	index := manager.generation.index
 	require.NoError(t, index.waitReady(ctx))
-	select {
-	case <-manager.generation.warmup.done:
-	case <-ctx.Done():
-		t.Fatal("initial warmup did not finish")
-	}
 	w, err := manager.WatchGCStates(ctx, true)
 	require.NoError(t, err)
 	defer w.Close()
@@ -842,7 +855,7 @@ func TestGCStateWatcherRemovesDisabledKeyspace(t *testing.T) {
 }
 
 func TestGCStateWatcherIgnoresOldRemovalCallback(t *testing.T) {
-	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useEnabledKeyspaceIndex: true})
+	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useNextGenGC: true, warmupConcurrency: 1})
 	defer clean()
 	defer cancel()
 	oldCallback := manager.generation.index.onRemoved
@@ -859,7 +872,7 @@ func TestGCStateWatcherIgnoresOldRemovalCallback(t *testing.T) {
 }
 
 func TestGCStateWatcherUsesEnabledMetadataIndex(t *testing.T) {
-	storage, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useEnabledKeyspaceIndex: true})
+	storage, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useNextGenGC: true, warmupConcurrency: 1})
 	defer clean()
 	defer cancel()
 	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -979,7 +992,8 @@ func TestGCStateWatcherWaitsForCommittedMetadataRevision(t *testing.T) {
 
 func TestGCStateWatcherWaitReadyStopsOnCancelAndLeaderLoss(t *testing.T) {
 	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-		useEnabledKeyspaceIndex: true,
+		useNextGenGC:      true,
+		warmupConcurrency: 1,
 		beforeLeader: func(c *clientv3.Client) {
 			_, err := c.Put(context.Background(), keypath.KeyspaceMetaPath(19), "invalid protobuf")
 			require.NoError(t, err)
@@ -996,7 +1010,7 @@ func TestGCStateWatcherWaitReadyStopsOnCancelAndLeaderLoss(t *testing.T) {
 	}()
 	stop()
 	require.ErrorIs(t, <-result, context.Canceled)
-	require.Empty(t, manager.watchers)
+	require.Empty(t, registeredGCStateWatchers(manager))
 
 	waiting := make(chan struct{}, 1)
 	const waitHook = "github.com/tikv/pd/pkg/gc/watchGCStatesBeforeCacheReady"
@@ -1020,11 +1034,11 @@ func TestGCStateWatcherWaitReadyStopsOnCancelAndLeaderLoss(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("watcher did not exit on leader change")
 	}
-	require.Empty(t, manager.watchers)
+	require.Empty(t, registeredGCStateWatchers(manager))
 }
 
 func TestGCStateWatcherIndexedInitialMergesConcurrentGCWrite(t *testing.T) {
-	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useEnabledKeyspaceIndex: true})
+	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useNextGenGC: true, warmupConcurrency: 1})
 	defer clean()
 	defer cancel()
 	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1079,7 +1093,7 @@ func TestGCStateWatcherIndexedInitialMergesConcurrentGCWrite(t *testing.T) {
 }
 
 func TestGCStateWatcherIndexedPostRegistrationErrorCleansUp(t *testing.T) {
-	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useEnabledKeyspaceIndex: true})
+	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useNextGenGC: true, warmupConcurrency: 1})
 	defer clean()
 	defer cancel()
 	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1093,5 +1107,5 @@ func TestGCStateWatcherIndexedPostRegistrationErrorCleansUp(t *testing.T) {
 	defer w.Close()
 	_, err = w.RecvBatch(1)
 	require.Error(t, err)
-	require.NotContains(t, manager.watchers, w.id)
+	require.NotContains(t, registeredGCStateWatchers(manager), w.id)
 }

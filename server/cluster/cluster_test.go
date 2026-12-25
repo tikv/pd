@@ -15,7 +15,9 @@
 package cluster
 
 import (
+	"cmp"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -23,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +44,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/eraftpb"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
@@ -51,6 +55,8 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/id"
+	"github.com/tikv/pd/pkg/keyspace"
+	keyspaceconstant "github.com/tikv/pd/pkg/keyspace/constant"
 	mcsconstant "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/mock/mockhbstream"
@@ -72,6 +78,8 @@ import (
 	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
@@ -87,6 +95,36 @@ func TestMain(m *testing.M) {
 	// Pooled timers cannot cross synctest bubble boundaries.
 	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
+func TestRunKeyspaceAssignmentPatrol(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		store := storage.NewStorageWithMemoryBackend()
+		groups := keyspace.NewKeyspaceGroupManager(ctx, store, nil)
+		re.NoError(groups.Bootstrap(ctx))
+		manager := keyspace.NewKeyspaceManager(ctx, store, nil, nil, nil, groups, nil)
+		const source, orphan = uint32(1), uint32(111)
+		re.NoError(groups.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: source}}))
+		re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error {
+			return store.SaveKeyspaceMeta(txn, &keyspacepb.KeyspaceMeta{
+				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: orphan}, Name: "orphan", State: keyspacepb.KeyspaceState_ENABLED,
+			})
+		}))
+		const target = keyspaceconstant.DefaultKeyspaceGroupID
+		re.NoError(groups.MergeKeyspaceGroups(target, []uint32{source}))
+		c := &RaftCluster{ctx: ctx}
+		c.wg.Add(1)
+		go c.runKeyspaceAssignmentPatrol(manager)
+		synctest.Wait()
+		re.NoError(groups.FinishMergeKeyspaceByID(target))
+		c.wg.Wait()
+		groupID, err := groups.GetGroupByKeyspaceID(orphan)
+		re.NoError(err)
+		re.Equal(target, groupID)
+	})
 }
 
 func TestStoreHeartbeat(t *testing.T) {
@@ -2859,6 +2897,287 @@ func TestRegionSizeCacheAcrossStoresAndRules(t *testing.T) {
 	nextRoundRegionSizes := newRegionSizeCache(loader)
 	re.Equal(threshold1, cluster.getThreshold(stores, cluster.GetStore(1), &kr, nextRoundRegionSizes))
 	re.Equal(2, loadCounts[regionSizeCacheKey{startKey: "a", endKey: "m"}])
+}
+
+func TestPreparingThresholdSplitRanges(t *testing.T) {
+	re := require.New(t)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	opt.SetPlacementRuleEnabled(true)
+	locations := []string{"zone", "rack", "host"}
+	opt.SetLocationLabels(locations)
+	cluster := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+
+	topologies := []struct {
+		zone, rack, host, tier string
+	}{
+		{"east", "r1", "h1", "data"},
+		{"east", "r1", "h1", "data"},
+		{"east", "r1", "h2", "data"},
+		{"east", "r2", "h3", "data"},
+		{"west", "r3", "h4", "data"},
+		{"west", "r3", "h5", "archive"},
+		{"east", "r2", "h6", "archive"},
+		{"north", "r4", "h7", "reserve"},
+	}
+	for i, store := range newTestStores(uint64(len(topologies)), "6.0.0") {
+		topo := topologies[i]
+		re.NoError(cluster.PutMetaStore(store.Clone(
+			core.SetNodeState(metapb.NodeState_Preparing),
+			core.SetStoreLabels([]*metapb.StoreLabel{
+				{Key: "zone", Value: topo.zone},
+				{Key: "rack", Value: topo.rack},
+				{Key: "host", Value: topo.host},
+				{Key: "tier", Value: topo.tier},
+			}),
+		).GetMeta()))
+	}
+
+	addRule := func(id, start, end, label, value string, count int) placement.RuleOp {
+		return placement.RuleOp{
+			Action: placement.RuleOpAdd,
+			Rule: &placement.Rule{
+				GroupID:          placement.DefaultGroupID,
+				ID:               id,
+				Index:            1,
+				Override:         true,
+				StartKeyHex:      hex.EncodeToString([]byte(start)),
+				EndKeyHex:        hex.EncodeToString([]byte(end)),
+				Role:             placement.Voter,
+				Count:            count,
+				LocationLabels:   locations,
+				LabelConstraints: []placement.LabelConstraint{{Key: label, Op: placement.In, Values: []string{value}}},
+			},
+		}
+	}
+	re.NoError(cluster.ruleManager.Batch([]placement.RuleOp{
+		addRule(placement.DefaultRuleID, "", "", "tier", "reserve", 1),
+		addRule("table-a", "a", "b", "tier", "data", 5),
+		addRule("table-b", "c", "d", "zone", "west", 5),
+		addRule("table-c", "e", "f", "tier", "data", 5),
+	}))
+	re.Len(cluster.ruleManager.GetSplitKeys(nil, nil), 6)
+
+	sizeByRange := map[regionSizeCacheKey]int64{
+		{startKey: "a", endKey: "b"}: 160,
+		{startKey: "c", endKey: "d"}: 200,
+		{startKey: "e", endKey: "f"}: 320,
+	}
+	loads := make(map[regionSizeCacheKey]int)
+	regionSizes := newRegionSizeCache(func(startKey, endKey []byte) int64 {
+		key := regionSizeCacheKey{startKey: string(startKey), endKey: string(endKey)}
+		loads[key]++
+		return sizeByRange[key]
+	})
+	kr := keyutil.NewKeyRange("", "")
+	// The two data tables contribute 2400 across stores. In the east,
+	// each rack receives a quarter, and stores on the same host share
+	// the host's allocation. The west-only table contributes 500 per west store.
+	for _, tc := range []struct {
+		name      string
+		storeID   uint64
+		threshold float64
+	}{
+		{"no matching rule", 7, 0},
+		{"shared host", 1, 135},
+		{"other host in same rack", 3, 270},
+		{"other rack in same zone", 4, 540},
+		{"both policies", 5, 1530},
+		{"west policy only", 6, 450},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.InDelta(t, tc.threshold, cluster.getThreshold(
+				cluster.GetStores(), cluster.GetStore(tc.storeID), &kr, regionSizes), 1e-9)
+			if tc.threshold == 0 {
+				require.Empty(t, loads)
+			}
+		})
+	}
+
+	// The four intervening ranges have no matching store among the targets.
+	re.Equal(map[regionSizeCacheKey]int{
+		{startKey: "a", endKey: "b"}: 1,
+		{startKey: "c", endKey: "d"}: 1,
+		{startKey: "e", endKey: "f"}: 1,
+	}, loads)
+	re.Len(regionSizes.round.matchStores, 2)
+}
+
+func TestPreparingThresholdStoreChanges(t *testing.T) {
+	re := require.New(t)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	opt.SetPlacementRuleEnabled(true)
+	locations := []string{"zone", "rack", "host"}
+	opt.SetLocationLabels(locations)
+	cluster := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+
+	labels := func(zone, rack, host string) []*metapb.StoreLabel {
+		return []*metapb.StoreLabel{
+			{Key: "zone", Value: zone},
+			{Key: "rack", Value: rack},
+			{Key: "host", Value: host},
+		}
+	}
+	for i, store := range newTestStores(4, "6.0.0") {
+		if i < 2 {
+			store = store.Clone(core.SetNodeState(metapb.NodeState_Preparing),
+				core.SetStoreLabels(labels("east", "r1", fmt.Sprintf("h%d", i+1))))
+		} else {
+			store = store.Clone(core.SetStoreLabels(labels("east", "r2", "h3")))
+		}
+		re.NoError(cluster.PutMetaStore(store.GetMeta()))
+	}
+	re.NoError(cluster.ruleManager.SetRule(&placement.Rule{
+		GroupID:          placement.DefaultGroupID,
+		ID:               placement.DefaultRuleID,
+		Role:             placement.Voter,
+		Count:            5,
+		LocationLabels:   locations,
+		LabelConstraints: []placement.LabelConstraint{{Key: "zone", Op: placement.In, Values: []string{"east"}}},
+	}))
+
+	loads := 0
+	regionSizes := newRegionSizeCache(func(_, _ []byte) int64 {
+		loads++
+		return 400
+	})
+	kr := keyutil.NewKeyRange("", "")
+	originalStore2 := cluster.GetStore(2)
+	// Every call uses the same replica budget (400 * 5 * 0.9). Store 1
+	// gets half of the budget for rack r1 when it shares the rack.
+	for i, tc := range []struct {
+		name          string
+		change        func(*testing.T)
+		threshold     float64
+		wantStoreIDs  []uint64
+		wantOriginal2 bool
+	}{
+		{"initial", func(*testing.T) {}, 450, []uint64{1, 2, 3, 4}, true},
+		{"preparing to serving", func(t *testing.T) {
+			cluster.checkStore(2, regionSizes)
+			require.True(t, cluster.GetStore(2).IsServing())
+			require.NotSame(t, originalStore2, cluster.GetStore(2))
+		}, 450, []uint64{1, 2, 3, 4}, true},
+		{"serving to removing", func(t *testing.T) {
+			require.NoError(t, cluster.RemoveStore(2, false))
+		}, 900, []uint64{1, 3, 4}, false},
+		{"location label changes", func(t *testing.T) {
+			require.NoError(t, cluster.UpdateStoreLabels(3, labels("east", "r1", "h2"), true))
+		}, 450, []uint64{1, 3, 4}, false},
+		{"constraint label changes", func(t *testing.T) {
+			require.NoError(t, cluster.UpdateStoreLabels(3, labels("west", "r1", "h2"), true))
+		}, 900, []uint64{1, 4}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.change(t)
+			stores := cluster.GetStores()
+			slices.SortFunc(stores, func(a, b *core.StoreInfo) int { return cmp.Compare(a.GetID(), b.GetID()) })
+			if i%2 != 0 {
+				slices.Reverse(stores)
+			}
+			require.InDelta(t, tc.threshold, cluster.getThreshold(stores, cluster.GetStore(1), &kr, regionSizes), 1e-9)
+			require.Equal(t, 1, loads)
+
+			require.Len(t, regionSizes.round.matchStores, 1)
+			for _, matches := range regionSizes.round.matchStores {
+				ids := make([]uint64, 0, len(matches))
+				for _, store := range matches {
+					id := store.GetID()
+					ids = append(ids, id)
+					if tc.wantOriginal2 && id == 2 {
+						require.Same(t, originalStore2, store)
+					} else {
+						require.Same(t, cluster.GetStore(id), store)
+					}
+				}
+				require.ElementsMatch(t, tc.wantStoreIDs, ids)
+			}
+		})
+	}
+}
+
+func BenchmarkPreparingThresholdScaleOut(b *testing.B) {
+	const (
+		numRegions   = 200_000
+		numStores    = 100
+		numPreparing = 50
+		numSplitKeys = 1_000
+		numZones     = 5
+	)
+	re := require.New(b)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	opt.SetPlacementRuleEnabled(true)
+	locations := []string{"zone", "rack", "host"}
+	opt.SetLocationLabels(locations)
+	cluster := newTestRaftCluster(b.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+
+	preparing := make([]*core.StoreInfo, 0, numPreparing)
+	for i, store := range newTestStores(numStores, "6.0.0") {
+		store = store.Clone(core.SetStoreLabels([]*metapb.StoreLabel{
+			{Key: "zone", Value: fmt.Sprintf("zone%d", i%numZones)},
+			{Key: "rack", Value: fmt.Sprintf("rack%d", i/numZones%5)},
+			{Key: "host", Value: fmt.Sprintf("host%d", i)},
+		}))
+		if i >= numStores-numPreparing {
+			store = store.Clone(core.SetNodeState(metapb.NodeState_Preparing))
+			preparing = append(preparing, store)
+		}
+		cluster.PutStore(store)
+	}
+
+	key := func(i int) []byte {
+		if i == 0 || i == numRegions {
+			return nil
+		}
+		return fmt.Appendf(nil, "%06d", i)
+	}
+	var start []byte
+	for i := range numRegions {
+		end := key(i + 1)
+		cluster.SetRegion(core.NewTestRegionInfo(
+			uint64(i+1), uint64(i%numStores+1), start, end, core.SetApproximateSize(96),
+		))
+		start = end
+	}
+
+	rules := make([]placement.RuleOp, 0, numSplitKeys+1)
+	for i := range numSplitKeys + 1 {
+		rule := &placement.Rule{
+			GroupID:        placement.DefaultGroupID,
+			ID:             fmt.Sprintf("table-%d", i),
+			StartKeyHex:    hex.EncodeToString(key(i * numRegions / (numSplitKeys + 1))),
+			EndKeyHex:      hex.EncodeToString(key((i + 1) * numRegions / (numSplitKeys + 1))),
+			Role:           placement.Voter,
+			Count:          3,
+			LocationLabels: locations,
+		}
+		if i%2 != 0 {
+			rule.LabelConstraints = []placement.LabelConstraint{
+				{Key: "zone", Op: placement.In, Values: []string{fmt.Sprintf("zone%d", i%numZones)}},
+			}
+		}
+		rules = append(rules, placement.RuleOp{Action: placement.RuleOpAdd, Rule: rule})
+	}
+	// A thousand rules make the Batch log large, so suppress that setup message.
+	level := log.GetLevel()
+	log.SetLevel(zap.WarnLevel)
+	err = cluster.ruleManager.Batch(rules)
+	log.SetLevel(level)
+	re.NoError(err)
+	re.Len(cluster.ruleManager.GetSplitKeys(nil, nil), numSplitKeys)
+	re.Equal(numRegions, cluster.GetTotalRegionCount())
+	re.Len(preparing, numPreparing)
+
+	kr := keyutil.NewKeyRange("", "")
+	b.ReportAllocs()
+	for b.Loop() {
+		regionSizes := newRegionSizeCache(cluster.GetRegionSizeByRange)
+		for _, store := range preparing {
+			cluster.getThreshold(cluster.GetStores(), store, &kr, regionSizes)
+		}
+	}
 }
 
 func TestCalculateRangeLogRedact(t *testing.T) {
@@ -6546,6 +6865,45 @@ func TestStopDoesNotHoldClusterLockWhileWaitingSchedulingJobs(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("raft cluster stop blocked on scheduling jobs while holding cluster lock")
 	}
+}
+
+func TestBoundaryLookupDuringSchedulingControllerReinit(t *testing.T) {
+	re := require.New(t)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	allocator := mockid.NewIDAllocator()
+	cluster := newTestRaftCluster(t.Context(), allocator, opt, storage.NewStorageWithMemoryBackend())
+
+	// The old session has no watcher. Keep lookups running while the next
+	// session replaces the controller to catch unsynchronized controller reads.
+	started := make(chan struct{})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		const id = keyspaceconstant.StartKeyspaceID
+		ids := &keyspace.IDRange{Start: id, End: id}
+		lookup := func() {
+			_, _, ready := cluster.GetKeyspaceBoundaryIDs(nil, ids, 1, true)
+			assert.False(t, ready)
+		}
+		lookup()
+		close(started)
+		for {
+			lookup()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	})
+	<-started
+	cluster.Lock()
+	err = cluster.InitCluster(allocator, opt, nil, nil)
+	cluster.Unlock()
+	close(stop)
+	wg.Wait()
+	re.NoError(err)
 }
 
 func BenchmarkHandleStatsAsync(b *testing.B) {
