@@ -438,7 +438,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 							continue
 						}
 						// If the resource group is marked as tombstone before, re-create the resource group controller.
-						newGC, err := newGroupCostController(group, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+						newGC, err := newGroupCostController(group, c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 						if err != nil {
 							log.Warn("[resource group controller] re-create resource group cost controller for tombstone failed",
 								zap.String("name", name), zap.Error(err))
@@ -632,7 +632,7 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 		return gc, nil
 	}
 	// Initialize the resource group controller.
-	gc, err = newGroupCostController(group, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+	gc, err = newGroupCostController(group, c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 	if err != nil {
 		return nil, err
 	}
@@ -650,7 +650,7 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 // Do not delete the resource group immediately to prevent from interrupting the ongoing request,
 // mark it as tombstone and create a default resource group controller for it.
 func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
-	_, ok := c.loadGroupController(name)
+	oldGC, ok := c.loadGroupController(name)
 	if !ok {
 		return
 	}
@@ -665,23 +665,54 @@ func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
 			zap.String("name", name), zap.Error(err))
 		// Directly delete the resource group controller if the default group is not available.
 		c.groupsController.Delete(name)
+		deleteResourceGroupMetrics(oldGC, name)
 		return
 	}
 	// Create a default resource group controller for the tombstone resource group independently.
-	gc, err := newGroupCostController(defaultGC.getMeta(), c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+	gc, err := newGroupCostController(defaultGC.getMeta(), c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 	if err != nil {
 		log.Warn("[resource group controller] create default resource group cost controller for tombstone failed",
 			zap.String("name", name), zap.Error(err))
 		// Directly delete the resource group controller if the default group controller cannot be created.
 		c.groupsController.Delete(name)
+		deleteResourceGroupMetrics(oldGC, name)
 		return
 	}
+	// Keep gc.name as default for PD token requests, while binding metrics to the tombstoned group
+	// so periodic sampling does not overwrite the live default group's gauges.
+	gc.metrics = initMetrics(name, name)
 	gc.tombstone.Store(true)
 	c.groupsController.Store(name, gc)
 	// Its metrics will be deleted in the cleanup process.
 	metrics.ResourceGroupStatusGauge.WithLabelValues(name, name).Set(2)
 	log.Info("[resource group controller] default resource group controller cost created for tombstone",
 		zap.String("name", name))
+}
+
+func deleteResourceGroupMetrics(gc *groupCostController, resourceGroupName string) {
+	metrics.ResourceGroupStatusGauge.DeleteLabelValues(resourceGroupName, resourceGroupName)
+	var gmc *groupMetricsCollection
+	if gc != nil {
+		gmc = gc.metrics
+	}
+	gmc.deletePagingLabels(resourceGroupName)
+	metrics.TokenConsumedHistogram.DeleteLabelValues(resourceGroupName)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "rru", chargeDirection)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "rru", refundDirection)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "wru", chargeDirection)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "wru", refundDirection)
+	metrics.TokenBalanceGauge.DeleteLabelValues(resourceGroupName)
+	metrics.FillRateGauge.DeleteLabelValues(resourceGroupName)
+	metrics.BurstLimitGauge.DeleteLabelValues(resourceGroupName)
+	metrics.AvgRUPerSecGauge.DeleteLabelValues(resourceGroupName)
+	metrics.DemandRUPerSecGauge.DeleteLabelValues(resourceGroupName)
+	metrics.ActualGrantTokensCounter.DeleteLabelValues(resourceGroupName)
+	metrics.ThrottledGauge.DeleteLabelValues(resourceGroupName)
+	metrics.ReadByteCost.DeleteLabelValues(resourceGroupName)
+	metrics.WriteByteCost.DeleteLabelValues(resourceGroupName, chargeDirection)
+	metrics.WriteByteCost.DeleteLabelValues(resourceGroupName, refundDirection)
+	metrics.KVCPUCost.DeleteLabelValues(resourceGroupName)
+	metrics.SQLCPUCost.DeleteLabelValues(resourceGroupName)
 }
 
 func (c *ResourceGroupsController) cleanUpResourceGroup() {
@@ -695,8 +726,7 @@ func (c *ResourceGroupsController) cleanUpResourceGroup() {
 		if equalRU(latestConsumption, *gc.run.consumption) {
 			if gc.inactive || gc.tombstone.Load() {
 				c.groupsController.Delete(resourceGroupName)
-				metrics.ResourceGroupStatusGauge.DeleteLabelValues(resourceGroupName, resourceGroupName)
-				gc.metrics.deletePagingLabels(resourceGroupName)
+				deleteResourceGroupMetrics(gc, resourceGroupName)
 				return true
 			}
 			gc.inactive = true
@@ -779,7 +809,17 @@ func (c *ResourceGroupsController) sendTokenBucketRequests(ctx context.Context, 
 			metrics.SuccessfulTokenRequestDuration.Observe(latency.Seconds())
 		}
 		if !notifyMsg.startTime.IsZero() && time.Since(notifyMsg.startTime) > slowNotifyFilterDuration {
-			log.Warn("[resource group controller] slow token bucket request", zap.String("source", source), zap.Duration("cost", time.Since(notifyMsg.startTime)))
+			groupNames := make([]string, 0, len(req.Requests))
+			for _, request := range req.Requests {
+				groupNames = append(groupNames, request.GetResourceGroupName())
+			}
+			log.Warn(
+				"[resource group controller] slow token bucket request",
+				zap.String("source", source),
+				zap.Duration("cost", time.Since(notifyMsg.startTime)),
+				zap.Uint64("client_unique_id", c.clientUniqueID),
+				zap.Strings("resource_groups", groupNames),
+			)
 		}
 		logControllerTrace("[resource group controller] token bucket response", zap.Time("now", time.Now()), zap.Any("resp", resp), zap.String("source", source), zap.Duration("latency", latency))
 		select {

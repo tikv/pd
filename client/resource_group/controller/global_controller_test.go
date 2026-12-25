@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -42,6 +43,7 @@ import (
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/utils/testutil"
+	"github.com/tikv/pd/client/resource_group/controller/metrics"
 )
 
 func TestMain(m *testing.M) {
@@ -335,6 +337,289 @@ func TestTryGetController(t *testing.T) {
 	re.NotEmpty(consumption)
 }
 
+func TestCleanupResourceGroupMetrics(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mockProvider := newMockResourceGroupProvider()
+	controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
+	re.NoError(err)
+
+	testResourceGroup := &rmpb.ResourceGroup{
+		Name: "cleanup-group",
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{FillRate: 1000},
+			},
+		},
+	}
+	mockProvider.On("GetResourceGroup", mock.Anything, "cleanup-group", mock.Anything).Return(testResourceGroup, nil)
+
+	gc, err := controller.tryGetResourceGroupController(ctx, "cleanup-group", false)
+	re.NoError(err)
+	re.NotNil(gc)
+
+	metrics.ResourceGroupStatusGauge.WithLabelValues("cleanup-group", "cleanup-group").Set(1)
+	metrics.TokenConsumedHistogram.WithLabelValues("cleanup-group").Observe(1)
+	metrics.TokenConsumedByTypeCounter.WithLabelValues("cleanup-group", "rru", chargeDirection).Add(1)
+	metrics.TokenConsumedByTypeCounter.WithLabelValues("cleanup-group", "rru", refundDirection).Add(1)
+	metrics.TokenConsumedByTypeCounter.WithLabelValues("cleanup-group", "wru", chargeDirection).Add(1)
+	metrics.TokenConsumedByTypeCounter.WithLabelValues("cleanup-group", "wru", refundDirection).Add(1)
+	metrics.TokenBalanceGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.FillRateGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.BurstLimitGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.AvgRUPerSecGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.DemandRUPerSecGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.ActualGrantTokensCounter.WithLabelValues("cleanup-group").Add(1)
+	metrics.ThrottledGauge.WithLabelValues("cleanup-group").Set(1)
+	metrics.ReadByteCost.WithLabelValues("cleanup-group").Add(1)
+	metrics.WriteByteCost.WithLabelValues("cleanup-group", chargeDirection).Add(1)
+	metrics.WriteByteCost.WithLabelValues("cleanup-group", refundDirection).Add(1)
+	metrics.KVCPUCost.WithLabelValues("cleanup-group").Add(1)
+	metrics.SQLCPUCost.WithLabelValues("cleanup-group").Add(1)
+
+	gc.inactive = true
+	controller.cleanUpResourceGroup()
+
+	re.False(metrics.ResourceGroupStatusGauge.DeleteLabelValues("cleanup-group", "cleanup-group"))
+	re.False(metrics.TokenConsumedHistogram.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues("cleanup-group", "rru", chargeDirection))
+	re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues("cleanup-group", "rru", refundDirection))
+	re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues("cleanup-group", "wru", chargeDirection))
+	re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues("cleanup-group", "wru", refundDirection))
+	re.False(metrics.TokenBalanceGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.FillRateGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.BurstLimitGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.AvgRUPerSecGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.DemandRUPerSecGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.ActualGrantTokensCounter.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.ThrottledGauge.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.ReadByteCost.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.WriteByteCost.DeleteLabelValues("cleanup-group", chargeDirection))
+	re.False(metrics.WriteByteCost.DeleteLabelValues("cleanup-group", refundDirection))
+	re.False(metrics.KVCPUCost.DeleteLabelValues("cleanup-group"))
+	re.False(metrics.SQLCPUCost.DeleteLabelValues("cleanup-group"))
+}
+
+func TestTombstoneMetricsDoNotOverwriteDefault(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mockProvider := newMockResourceGroupProvider()
+	controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
+	re.NoError(err)
+
+	defaultGroup := &rmpb.ResourceGroup{
+		Name: defaultResourceGroupName,
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{FillRate: 1000, BurstLimit: 0},
+			},
+		},
+	}
+	targetName := "tombstone-metrics-group"
+	targetGroup := &rmpb.ResourceGroup{
+		Name: targetName,
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{FillRate: 500, BurstLimit: 0},
+			},
+		},
+	}
+	mockProvider.On("GetResourceGroup", mock.Anything, defaultResourceGroupName, mock.Anything).Return(defaultGroup, nil)
+	mockProvider.On("GetResourceGroup", mock.Anything, targetName, mock.Anything).Return(targetGroup, nil)
+
+	defaultGC, err := controller.tryGetResourceGroupController(ctx, defaultResourceGroupName, false)
+	re.NoError(err)
+	_, err = controller.tryGetResourceGroupController(ctx, targetName, false)
+	re.NoError(err)
+
+	// Give the live default group distinct gauge values: non-default token balance,
+	// positive demand RU/s, and throttled=1.
+	defaultCounter := defaultGC.run.requestUnitTokens
+	defaultCounter.limiter.Reconfigure(time.Now(), tokenBucketReconfigureArgs{
+		newTokens:   123,
+		newFillRate: 1000,
+		newBurst:    0,
+	})
+	defaultGC.isThrottled.Store(true)
+	defaultGC.observeDemand(&rmpb.Consumption{RRU: 200})
+	now := time.Now()
+	defaultCounter.avgLastTime = now.Add(-time.Second)
+	defaultCounter.demandAvgLastTime = now.Add(-time.Second)
+	defaultGC.updateRunState()
+	defaultGC.updateAvgRequestResourcePerSec()
+
+	defaultBalanceBefore := promtestutil.ToFloat64(metrics.TokenBalanceGauge.WithLabelValues(defaultResourceGroupName))
+	defaultDemandBefore := promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(defaultResourceGroupName))
+	defaultThrottledBefore := promtestutil.ToFloat64(metrics.ThrottledGauge.WithLabelValues(defaultResourceGroupName))
+	re.Greater(defaultDemandBefore, 0.0)
+	re.Equal(1.0, defaultThrottledBefore)
+
+	// Tombstone the deleted group and run its periodic state/rate updates.
+	controller.tombstoneGroupCostController(targetName)
+	tombstoneGC, ok := controller.loadGroupController(targetName)
+	re.True(ok)
+	re.True(tombstoneGC.tombstone.Load())
+	re.Equal(defaultResourceGroupName, tombstoneGC.name)
+
+	tombstoneCounter := tombstoneGC.run.requestUnitTokens
+	tombstoneNow := time.Now()
+	tombstoneCounter.avgLastTime = tombstoneNow.Add(-time.Second)
+	tombstoneCounter.demandAvgLastTime = tombstoneNow.Add(-time.Second)
+	tombstoneGC.updateRunState()
+	tombstoneGC.updateAvgRequestResourcePerSec()
+
+	// The live default group's gauges must remain intact.
+	re.Equal(defaultBalanceBefore, promtestutil.ToFloat64(metrics.TokenBalanceGauge.WithLabelValues(defaultResourceGroupName)))
+	re.Equal(defaultDemandBefore, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(defaultResourceGroupName)))
+	re.Equal(defaultThrottledBefore, promtestutil.ToFloat64(metrics.ThrottledGauge.WithLabelValues(defaultResourceGroupName)))
+
+	// The tombstone's gauges are recorded under the tombstoned group's label.
+	re.GreaterOrEqual(promtestutil.ToFloat64(metrics.TokenBalanceGauge.WithLabelValues(targetName)), 1000.0)
+	re.Equal(0.0, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(targetName)))
+	re.Equal(0.0, promtestutil.ToFloat64(metrics.ThrottledGauge.WithLabelValues(targetName)))
+
+	t.Cleanup(func() {
+		deleteResourceGroupMetrics(tombstoneGC, targetName)
+	})
+}
+
+func TestTombstoneDirectDeleteCleansUpMetrics(t *testing.T) {
+	populateAllMetrics := func(name string) {
+		metrics.ResourceGroupStatusGauge.WithLabelValues(name, name).Set(1)
+		metrics.CopReadPrechargeCounter.WithLabelValues(name).Add(1)
+		metrics.CopReadNoPrechargeCounter.WithLabelValues(name).Add(1)
+		metrics.PagingPrechargeBytesCounter.WithLabelValues(name).Add(1)
+		metrics.PagingActualBytesCounter.WithLabelValues(name).Add(1)
+		metrics.PagingPredictionResidualBytes.WithLabelValues(name).Observe(1)
+		metrics.TokenConsumedHistogram.WithLabelValues(name).Observe(1)
+		metrics.TokenConsumedByTypeCounter.WithLabelValues(name, "rru", chargeDirection).Add(1)
+		metrics.TokenConsumedByTypeCounter.WithLabelValues(name, "rru", refundDirection).Add(1)
+		metrics.TokenConsumedByTypeCounter.WithLabelValues(name, "wru", chargeDirection).Add(1)
+		metrics.TokenConsumedByTypeCounter.WithLabelValues(name, "wru", refundDirection).Add(1)
+		metrics.TokenBalanceGauge.WithLabelValues(name).Set(1)
+		metrics.FillRateGauge.WithLabelValues(name).Set(1)
+		metrics.BurstLimitGauge.WithLabelValues(name).Set(1)
+		metrics.AvgRUPerSecGauge.WithLabelValues(name).Set(1)
+		metrics.DemandRUPerSecGauge.WithLabelValues(name).Set(1)
+		metrics.ActualGrantTokensCounter.WithLabelValues(name).Add(1)
+		metrics.ThrottledGauge.WithLabelValues(name).Set(1)
+		metrics.ReadByteCost.WithLabelValues(name).Add(1)
+		metrics.WriteByteCost.WithLabelValues(name, chargeDirection).Add(1)
+		metrics.WriteByteCost.WithLabelValues(name, refundDirection).Add(1)
+		metrics.KVCPUCost.WithLabelValues(name).Add(1)
+		metrics.SQLCPUCost.WithLabelValues(name).Add(1)
+	}
+	assertAllMetricsDeleted := func(re *require.Assertions, name string) {
+		re.False(metrics.ResourceGroupStatusGauge.DeleteLabelValues(name, name))
+		re.False(metrics.CopReadPrechargeCounter.DeleteLabelValues(name))
+		re.False(metrics.CopReadNoPrechargeCounter.DeleteLabelValues(name))
+		re.False(metrics.PagingPrechargeBytesCounter.DeleteLabelValues(name))
+		re.False(metrics.PagingActualBytesCounter.DeleteLabelValues(name))
+		re.False(metrics.PagingPredictionResidualBytes.DeleteLabelValues(name))
+		re.False(metrics.TokenConsumedHistogram.DeleteLabelValues(name))
+		re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues(name, "rru", chargeDirection))
+		re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues(name, "rru", refundDirection))
+		re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues(name, "wru", chargeDirection))
+		re.False(metrics.TokenConsumedByTypeCounter.DeleteLabelValues(name, "wru", refundDirection))
+		re.False(metrics.TokenBalanceGauge.DeleteLabelValues(name))
+		re.False(metrics.FillRateGauge.DeleteLabelValues(name))
+		re.False(metrics.BurstLimitGauge.DeleteLabelValues(name))
+		re.False(metrics.AvgRUPerSecGauge.DeleteLabelValues(name))
+		re.False(metrics.DemandRUPerSecGauge.DeleteLabelValues(name))
+		re.False(metrics.ActualGrantTokensCounter.DeleteLabelValues(name))
+		re.False(metrics.ThrottledGauge.DeleteLabelValues(name))
+		re.False(metrics.ReadByteCost.DeleteLabelValues(name))
+		re.False(metrics.WriteByteCost.DeleteLabelValues(name, chargeDirection))
+		re.False(metrics.WriteByteCost.DeleteLabelValues(name, refundDirection))
+		re.False(metrics.KVCPUCost.DeleteLabelValues(name))
+		re.False(metrics.SQLCPUCost.DeleteLabelValues(name))
+	}
+
+	t.Run("default lookup failure", func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		mockProvider := newMockResourceGroupProvider()
+		controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
+		re.NoError(err)
+		controller.loopCtx = ctx
+
+		groupName := "direct-delete-no-default"
+		group := &rmpb.ResourceGroup{
+			Name: groupName,
+			Mode: rmpb.GroupMode_RUMode,
+			RUSettings: &rmpb.GroupRequestUnitSettings{
+				RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000}},
+			},
+		}
+		mockProvider.On("GetResourceGroup", mock.Anything, groupName, mock.Anything).Return(group, nil)
+		mockProvider.On("GetResourceGroup", mock.Anything, defaultResourceGroupName, mock.Anything).Return((*rmpb.ResourceGroup)(nil), errors.New("default lookup failed"))
+
+		_, err = controller.tryGetResourceGroupController(ctx, groupName, false)
+		re.NoError(err)
+		populateAllMetrics(groupName)
+
+		controller.tombstoneGroupCostController(groupName)
+		_, ok := controller.loadGroupController(groupName)
+		re.False(ok)
+		assertAllMetricsDeleted(re, groupName)
+	})
+
+	t.Run("fallback creation failure", func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		mockProvider := newMockResourceGroupProvider()
+		controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
+		re.NoError(err)
+
+		groupName := "direct-delete-bad-default"
+		group := &rmpb.ResourceGroup{
+			Name: groupName,
+			Mode: rmpb.GroupMode_RUMode,
+			RUSettings: &rmpb.GroupRequestUnitSettings{
+				RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000}},
+			},
+		}
+		validDefault := &rmpb.ResourceGroup{
+			Name: defaultResourceGroupName,
+			Mode: rmpb.GroupMode_RUMode,
+			RUSettings: &rmpb.GroupRequestUnitSettings{
+				RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000}},
+			},
+		}
+		mockProvider.On("GetResourceGroup", mock.Anything, groupName, mock.Anything).Return(group, nil)
+		mockProvider.On("GetResourceGroup", mock.Anything, defaultResourceGroupName, mock.Anything).Return(validDefault, nil)
+
+		defaultGC, err := controller.tryGetResourceGroupController(ctx, defaultResourceGroupName, false)
+		re.NoError(err)
+		// Corrupt the cached default group's metadata so newGroupCostController fails.
+		defaultGC.modifyMeta(&rmpb.ResourceGroup{
+			Name:       defaultResourceGroupName,
+			Mode:       rmpb.GroupMode_RUMode,
+			RUSettings: &rmpb.GroupRequestUnitSettings{},
+		})
+
+		_, err = controller.tryGetResourceGroupController(ctx, groupName, false)
+		re.NoError(err)
+		populateAllMetrics(groupName)
+
+		controller.tombstoneGroupCostController(groupName)
+		_, ok := controller.loadGroupController(groupName)
+		re.False(ok)
+		assertAllMetricsDeleted(re, groupName)
+	})
+}
+
 func TestGetResourceGroup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -593,7 +878,7 @@ func TestGetResourceGroupRuntimeState(t *testing.T) {
 					},
 				},
 			}
-			gc, err := newGroupCostController(group, DefaultRUConfig(), make(chan notifyMsg), make(chan *groupCostController))
+			gc, err := newGroupCostController(group, 0, DefaultRUConfig(), make(chan notifyMsg), make(chan *groupCostController))
 			re.NoError(err)
 
 			controller := &ResourceGroupsController{}
