@@ -205,6 +205,7 @@ type testRMServer struct {
 	modifyCount atomic.Int32
 	deleteCount atomic.Int32
 	tokenCount  atomic.Int32
+	tokenError  atomic.Bool
 	getErr      error
 
 	blockTokenResponse   bool
@@ -258,6 +259,14 @@ func (s *testRMServer) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTo
 			return err
 		}
 		s.tokenCount.Add(1)
+		if s.tokenError.Load() {
+			if err := stream.Send(&rmpb.TokenBucketsResponse{
+				Error: &rmpb.Error{Message: "token error"},
+			}); err != nil {
+				return err
+			}
+			continue
+		}
 		if s.tokenRequestReceived != nil {
 			select {
 			case s.tokenRequestReceived <- struct{}{}:
@@ -826,4 +835,48 @@ func TestLeaderChangeDuringServiceModeSwitch(t *testing.T) {
 	inner.RLock()
 	require.Equal(t, pdpb.ServiceMode_PD_SVC_MODE, inner.serviceMode)
 	inner.RUnlock()
+}
+
+func TestAcquireTokenBucketsWithCanceledContextDoesNotEnqueue(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	tokenRequestCh := make(chan *tokenRequest, 1)
+	tokenRequestCh <- &tokenRequest{done: make(chan error, 1)}
+	cli := &client{
+		inner: &innerClient{
+			ctx: ctx,
+			tokenDispatcher: &tokenDispatcher{
+				tokenBatchController: newTokenBatchController(tokenRequestCh),
+			},
+		},
+	}
+
+	requestCtx, requestCancel := context.WithCancel(context.Background())
+	requestCancel()
+	_, err := cli.AcquireTokenBuckets(requestCtx, &rmpb.TokenBucketsRequest{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, tokenRequestCh, 1)
+}
+
+func TestAcquireTokenBucketsReturnsServerError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	pdAddr, pdServer, pdCleanup := startTestRMServer(t, "pd")
+	t.Cleanup(pdCleanup)
+	pdServer.tokenError.Store(true)
+
+	inner := newInnerClientForRMRouteTest(t, ctx, pdAddr)
+	inner.createTokenDispatcher()
+	t.Cleanup(func() {
+		inner.tokenDispatcher.dispatcherCancel()
+		inner.wg.Wait()
+	})
+	cli := &client{inner: inner}
+
+	_, err := cli.AcquireTokenBuckets(ctx, &rmpb.TokenBucketsRequest{
+		Requests: []*rmpb.TokenBucketRequest{{ResourceGroupName: "test-group"}},
+	})
+	require.ErrorContains(t, err, "token error")
+	require.EqualValues(t, 1, pdServer.tokenCount.Load())
 }

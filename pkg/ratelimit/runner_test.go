@@ -238,4 +238,25 @@ func TestConcurrentRunner(t *testing.T) {
 		require.NoError(t, runner.RunTask(initialCapacity*2+1, "test7", func(context.Context) {}))
 		require.Same(t, storage, &runner.pendingTasks[0])
 	})
+
+	t.Run("ReleaseTokenWhenContextCanceled", func(t *testing.T) {
+		limiter := NewConcurrencyLimiter(1)
+		runner := NewConcurrentRunner("test", limiter, time.Minute)
+		token, err := limiter.AcquireToken(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), limiter.GetRunningTasksNum())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		called := false
+		runner.run(ctx, &Task{
+			name: "test4",
+			f: func(context.Context) {
+				called = true
+			},
+		}, token)
+
+		require.False(t, called)
+		require.Zero(t, limiter.GetRunningTasksNum())
+	})
 }
