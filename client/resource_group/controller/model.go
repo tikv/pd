@@ -200,11 +200,18 @@ type ResourceCalculator interface {
 
 func calculateBeforeKVRequest(calculators []ResourceCalculator, consumption *rmpb.Consumption, detail *RUCalculation, req RequestInfo) {
 	for _, calc := range calculators {
-		if kvCalc, ok := calc.(*KVCalculator); ok && detail != nil {
-			kvCalc.beforeKVRequestWithDetail(consumption, detail, req)
-			continue
+		switch c := calc.(type) {
+		case *KVCalculator:
+			c.beforeKVRequestWithDetail(consumption, detail, req)
+		case *SQLCalculator:
+			c.BeforeKVRequest(consumption, req)
+		default:
+			// Copy through a local value so the interface call does not force
+			// stack-allocated callers (such as response `count`) onto the heap.
+			tmp := *consumption
+			calc.BeforeKVRequest(&tmp, req)
+			*consumption = tmp
 		}
-		calc.BeforeKVRequest(consumption, req)
 	}
 }
 

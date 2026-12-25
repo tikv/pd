@@ -1352,3 +1352,28 @@ func TestAcquireTokensCancelKeepsLastMonotonic(t *testing.T) {
 
 	re.False(counter.limiter.last.Before(tMid), "stale CancelAt rewound lim.last")
 }
+
+func TestResponseHotPathAllocations(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re)
+	gc.burstable.Store(true)
+	req := NewTestRequestInfo(false, 128, 1, AccessUnknown)
+	resp := NewTestResponseInfo(200, 50*time.Microsecond, true)
+	ctx := context.Background()
+
+	// Warm storeCounter entry.
+	_, _, _, _, err := gc.onRequestWaitImpl(ctx, req)
+	re.NoError(err)
+	_, err = gc.onResponseImpl(req, resp)
+	re.NoError(err)
+
+	// Only the returned delta *rmpb.Consumption should allocate; the temporary
+	// `count` consumption must stay on the stack.
+	re.Equal(float64(1), testing.AllocsPerRun(50, func() {
+		_, _ = gc.onResponseImpl(req, resp)
+	}))
+	re.Equal(float64(1), testing.AllocsPerRun(50, func() {
+		_, _, _ = gc.onResponseWaitImpl(ctx, req, resp)
+	}))
+}
+

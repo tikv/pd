@@ -697,9 +697,8 @@ func (gc *groupCostController) onResponseImpl(
 	calculateAfterKVRequest(gc.calculators, delta, detail, req, resp)
 	reportedDelta := reportedResponseConsumption(gc.calculators, req, delta)
 	// `count` is the full per-request consumption (BeforeKVRequest + AfterKVRequest).
-	count := &rmpb.Consumption{}
-	*count = *delta
-	calculateBeforeKVRequest(gc.calculators, count, nil, req)
+	count := *delta
+	calculateBeforeKVRequest(gc.calculators, &count, nil, req)
 	bytesForEst, isPagingRead := pagingReadEstimate(req)
 	if isPagingRead {
 		gc.metrics.observePagingResponse(bytesForEst, resp.ReadBytes())
@@ -717,8 +716,8 @@ func (gc *groupCostController) onResponseImpl(
 	gc.ruTimeline.record(reportedDelta.RRU, reportedDelta.WRU)
 	gc.mu.Lock()
 	add(gc.mu.consumption, reportedDelta)
-	add(gc.mu.storeCounter[req.StoreID()], count)
-	add(gc.mu.globalCounter, count)
+	add(gc.mu.storeCounter[req.StoreID()], &count)
+	add(gc.mu.globalCounter, &count)
 	gc.mu.Unlock()
 
 	collectRUCalculation(collector, detail, delta)
@@ -737,9 +736,8 @@ func (gc *groupCostController) onResponseWaitImpl(
 	// wait below fails.
 	gc.ruTimeline.record(reportedDelta.RRU, reportedDelta.WRU)
 	// `count` is the full per-request consumption (BeforeKVRequest + AfterKVRequest).
-	count := &rmpb.Consumption{}
-	*count = *delta
-	calculateBeforeKVRequest(gc.calculators, count, nil, req)
+	count := *delta
+	calculateBeforeKVRequest(gc.calculators, &count, nil, req)
 	bytesForEst, isPagingRead := pagingReadEstimate(req)
 	var waitDuration time.Duration
 	if !gc.burstable.Load() {
@@ -779,8 +777,8 @@ func (gc *groupCostController) onResponseWaitImpl(
 
 	gc.mu.Lock()
 	add(gc.mu.consumption, reportedDelta)
-	add(gc.mu.storeCounter[req.StoreID()], count)
-	add(gc.mu.globalCounter, count)
+	add(gc.mu.storeCounter[req.StoreID()], &count)
+	add(gc.mu.globalCounter, &count)
 	gc.mu.Unlock()
 
 	collectRUCalculation(collector, detail, delta)
