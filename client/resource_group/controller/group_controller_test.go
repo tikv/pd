@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1448,4 +1449,101 @@ func TestOnRequestWaitBurstableAndThrottledAccounting(t *testing.T) {
 	throttledGC.mu.Unlock()
 	_, timelineWRU := timelineTotals(throttledGC)
 	re.Zero(timelineWRU)
+}
+
+func newBenchmarkResourceGroupsController(b *testing.B, burstable bool) *ResourceGroupsController {
+	b.Helper()
+	cfg := DefaultConfig()
+	ruCfg := GenerateRUConfig(cfg)
+	c := &ResourceGroupsController{
+		ruConfig:              ruCfg,
+		lowTokenNotifyChan:    make(chan notifyMsg, 16),
+		tokenBucketUpdateChan: make(chan *groupCostController, 16),
+	}
+	burst := int64(-1)
+	if !burstable {
+		burst = math.MaxInt32
+	}
+	group := &rmpb.ResourceGroup{
+		Name:     defaultResourceGroupName,
+		Mode:     rmpb.GroupMode_RUMode,
+		Priority: 8,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{
+					FillRate:   math.MaxInt32,
+					BurstLimit: burst,
+				},
+			},
+		},
+	}
+	gc, err := newGroupCostController(group, ruCfg, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+	if err != nil {
+		b.Fatal(err)
+	}
+	c.groupsController.Store(defaultResourceGroupName, gc)
+	return c
+}
+
+func BenchmarkGroupCostControllerKVHotPath(b *testing.B) {
+	cases := []struct {
+		name      string
+		burstable bool
+		parallel  bool
+	}{
+		{name: "Burstable/Serial", burstable: true, parallel: false},
+		{name: "Burstable/Parallel", burstable: true, parallel: true},
+		{name: "Limited/Serial", burstable: false, parallel: false},
+		{name: "Limited/Parallel", burstable: false, parallel: true},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			c := newBenchmarkResourceGroupsController(b, tc.burstable)
+			ctx := context.Background()
+			reqs := []*TestRequestInfo{
+				NewTestRequestInfo(false, 128, 1, AccessUnknown),
+				NewTestRequestInfo(false, 128, 2, AccessUnknown),
+				NewTestRequestInfo(false, 128, 3, AccessUnknown),
+			}
+			resp := NewTestResponseInfo(200, 50*time.Microsecond, true)
+			for _, r := range reqs {
+				_, _, _, _, err := c.OnRequestWait(ctx, defaultResourceGroupName, r)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_, _, err = c.OnResponseWait(ctx, defaultResourceGroupName, r, resp)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			if !tc.parallel {
+				for i := range b.N {
+					r := reqs[i%len(reqs)]
+					if _, _, _, _, err := c.OnRequestWait(ctx, defaultResourceGroupName, r); err != nil {
+						b.Fatal(err)
+					}
+					if _, _, err := c.OnResponseWait(ctx, defaultResourceGroupName, r, resp); err != nil {
+						b.Fatal(err)
+					}
+				}
+				return
+			}
+			var id atomic.Uint64
+			b.RunParallel(func(pb *testing.PB) {
+				idx := int(id.Add(1))
+				for pb.Next() {
+					r := reqs[idx%len(reqs)]
+					idx++
+					if _, _, _, _, err := c.OnRequestWait(ctx, defaultResourceGroupName, r); err != nil {
+						b.Fatal(err)
+					}
+					if _, _, err := c.OnResponseWait(ctx, defaultResourceGroupName, r, resp); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
 }
