@@ -445,20 +445,16 @@ func (m *metrics) getRequestMetrics(keyspaceID uint32, keyspaceName, groupName s
 	key := requestMetricsKey{keyspaceID: keyspaceID, groupName: groupName}
 	m.mu.RLock()
 	rm := m.requestMetricsMap[key]
-	if rm != nil && rm.matchLabels(keyspaceName, groupName) {
-		if !rm.shouldTouchRecord(now) {
-			m.mu.RUnlock()
-			return rm
-		}
+	if rm.shouldReuseFor(keyspaceName, groupName) && !rm.shouldTouchRecord(now) {
 		m.mu.RUnlock()
-	} else {
-		m.mu.RUnlock()
+		return rm
 	}
+	m.mu.RUnlock()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rm = m.requestMetricsMap[key]
-	if rm == nil || !rm.matchLabels(keyspaceName, groupName) {
+	if !rm.shouldReuseFor(keyspaceName, groupName) {
 		if rm != nil && !m.hasOtherRequestMetricsWithLabelsLocked(key, rm.keyspaceName, rm.groupName) {
 			rm.deleteLabelValues()
 		}
@@ -960,6 +956,13 @@ func newRequestMetrics(keyspaceName, groupName string) *requestMetrics {
 
 func (m *requestMetrics) matchLabels(keyspaceName, groupName string) bool {
 	return m != nil && m.keyspaceName == keyspaceName && m.groupName == groupName
+}
+
+func (m *requestMetrics) shouldReuseFor(keyspaceName, groupName string) bool {
+	if m.matchLabels(keyspaceName, groupName) {
+		return true
+	}
+	return m != nil && m.groupName == groupName && isFallbackKeyspaceName(keyspaceName) && !isFallbackKeyspaceName(m.keyspaceName)
 }
 
 func (m *requestMetrics) deleteLabelValues() {

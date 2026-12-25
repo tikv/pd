@@ -764,6 +764,16 @@ func (m *Manager) getKeyspaceNameByID(ctx context.Context, id uint32) (string, e
 	return loadedName, nil
 }
 
+const fallbackKeyspaceNamePrefix = "keyspace:"
+
+func fallbackKeyspaceName(id uint32) string {
+	return fmt.Sprintf("%s%d", fallbackKeyspaceNamePrefix, id)
+}
+
+func isFallbackKeyspaceName(name string) bool {
+	return strings.HasPrefix(name, fallbackKeyspaceNamePrefix)
+}
+
 func (m *Manager) getKeyspaceNameForMetrics(ctx context.Context, id uint32) string {
 	name, err := m.getKeyspaceNameByID(ctx, id)
 	if err == nil {
@@ -772,7 +782,7 @@ func (m *Manager) getKeyspaceNameForMetrics(ctx context.Context, id uint32) stri
 	if id == constant.NullKeyspaceID {
 		return ""
 	}
-	return fmt.Sprintf("keyspace-%d", id)
+	return fallbackKeyspaceName(id)
 }
 
 func (m *Manager) getCachedKeyspaceNameForMetrics(id uint32) string {
@@ -785,7 +795,7 @@ func (m *Manager) getCachedKeyspaceNameForMetrics(id uint32) string {
 	if ok {
 		return name
 	}
-	return fmt.Sprintf("keyspace-%d", id)
+	return fallbackKeyspaceName(id)
 }
 
 func (m *Manager) updateKeyspaceNameLookup(id uint32, name string) {
@@ -878,23 +888,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 		case consumptionInfo := <-m.consumptionDispatcher:
-			if consumptionInfo == nil || consumptionInfo.Consumption == nil {
-				continue
-			}
-			keyspaceID := consumptionInfo.keyspaceID
-			keyspaceName := m.getKeyspaceNameForMetrics(ctx, keyspaceID)
-			consumptionInfo.keyspaceName = keyspaceName
-			if m.ruCollector != nil {
-				m.ruCollector.Collect(consumptionInfo)
-			}
-			m.metrics.recordConsumption(consumptionInfo, m.GetControllerConfig(), time.Now())
-			// The token path already resolved the physical group. Retrying default
-			// initialization here would stall accounting for every keyspace.
-			if krgm := m.getKeyspaceResourceGroupManager(keyspaceID); krgm != nil {
-				if rg := krgm.getMutableResourceGroup(consumptionInfo.resourceGroupName); rg != nil {
-					rg.UpdateRUConsumption(consumptionInfo.Consumption)
-				}
-			}
+			m.handleConsumption(ctx, consumptionInfo)
 		case <-cleanUpTicker.C:
 			m.cleanUpMetrics(ctx)
 		case <-metricsTicker.C:
@@ -945,13 +939,35 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 	log.Info("resource group manager background metrics flush loop exits")
 }
 
+func (m *Manager) handleConsumption(ctx context.Context, consumptionInfo *consumptionItem) {
+	if consumptionInfo == nil || consumptionInfo.Consumption == nil {
+		return
+	}
+	keyspaceID := consumptionInfo.keyspaceID
+	keyspaceName, err := m.getKeyspaceNameByID(ctx, keyspaceID)
+	if err == nil {
+		consumptionInfo.keyspaceName = keyspaceName
+		if m.ruCollector != nil {
+			m.ruCollector.Collect(consumptionInfo)
+		}
+	} else {
+		consumptionInfo.keyspaceName = fallbackKeyspaceName(keyspaceID)
+	}
+	m.metrics.recordConsumption(consumptionInfo, m.GetControllerConfig(), time.Now())
+	// The token path already resolved the physical group. Retrying default
+	// initialization here would stall accounting for every keyspace.
+	if krgm := m.getKeyspaceResourceGroupManager(keyspaceID); krgm != nil {
+		if rg := krgm.getMutableResourceGroup(consumptionInfo.resourceGroupName); rg != nil {
+			rg.UpdateRUConsumption(consumptionInfo.Consumption)
+		}
+	}
+}
+
 func (m *Manager) cleanUpMetrics(ctx context.Context) {
 	// Clean up the metrics that have not been updated for a long time.
 	for _, r := range m.metrics.getStaleConsumptionRecords(time.Now()) {
 		keyspaceName := m.getKeyspaceNameForMetrics(ctx, r.key.keyspaceID)
-		if m.metrics.cleanupStaleMetrics(r, keyspaceName) && m.ruCollector != nil {
-			m.ruCollector.remove(keyspaceName)
-		}
+		m.metrics.cleanupStaleMetrics(r, keyspaceName)
 	}
 	// Clean up the stale RU trackers.
 	for _, krgm := range m.getKeyspaceResourceGroupManagers() {

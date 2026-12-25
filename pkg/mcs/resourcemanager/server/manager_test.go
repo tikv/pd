@@ -1274,6 +1274,100 @@ func TestFlushResourceGroupMetricsDrainsLiveSlotEvents(t *testing.T) {
 	re.Equal(3.0, promtestutil.ToFloat64(gm.slotExpiredCounter))
 }
 
+func TestUnresolvedKeyspaceConsumptionSkipsMetering(t *testing.T) {
+	re := require.New(t)
+	const (
+		keyspaceID   = uint32(10880)
+		resolvedName = "resolved_metering_keyspace"
+		groupName    = "unresolved_metering_group"
+	)
+	fallbackName := fallbackKeyspaceName(keyspaceID)
+	m := prepareManager()
+	t.Cleanup(m.metrics.resetAll)
+
+	ctx := t.Context()
+	m.handleConsumption(ctx, &consumptionItem{
+		keyspaceID:        keyspaceID,
+		resourceGroupName: groupName,
+		Consumption: &rmpb.Consumption{
+			RRU: 15,
+			WRU: 5,
+		},
+	})
+
+	re.Empty(m.ruCollector.Aggregate())
+	counter := m.metrics.getCounterMetrics(keyspaceID, fallbackName, groupName, defaultTypeLabel)
+	re.Equal(15.0, promtestutil.ToFloat64(counter.RRUMetrics))
+	re.Equal(5.0, promtestutil.ToFloat64(counter.WRUMetrics))
+
+	prepareKeyspaceName(ctx, re, m, &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}, resolvedName)
+	m.handleConsumption(ctx, &consumptionItem{
+		keyspaceID:        keyspaceID,
+		resourceGroupName: groupName,
+		Consumption: &rmpb.Consumption{
+			RRU: 12,
+			WRU: 8,
+		},
+	})
+
+	records := m.ruCollector.Aggregate()
+	re.Len(records, 1)
+	re.Equal(resolvedName, records[0][metering.DataClusterIDField])
+	re.Equal(metering.NewRUValue(20.0), records[0][meteringDataOLTPRUField])
+}
+
+func TestCleanUpStaleGroupKeepsKeyspaceMetering(t *testing.T) {
+	re := require.New(t)
+	const (
+		keyspaceID   = uint32(10881)
+		keyspaceName = "metering_cleanup_keyspace"
+		activeGroup  = "active_metering_group"
+		staleGroup   = "stale_grant_only_group"
+	)
+	m := prepareManager()
+	t.Cleanup(m.metrics.resetAll)
+
+	ctx := t.Context()
+	prepareKeyspaceName(ctx, re, m, &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}, keyspaceName)
+
+	m.handleConsumption(ctx, &consumptionItem{
+		keyspaceID:        keyspaceID,
+		resourceGroupName: activeGroup,
+		Consumption: &rmpb.Consumption{
+			RRU: 30,
+			WRU: 10,
+		},
+	})
+
+	staleTime := time.Now().Add(-metricsCleanupTimeout - time.Second)
+	rm := m.metrics.getRequestMetrics(keyspaceID, keyspaceName, staleGroup, staleTime)
+	rm.observe(requestMetricsObservation{grantedTokens: 5})
+
+	m.cleanUpMetrics(ctx)
+
+	m.metrics.mu.RLock()
+	_, staleRequestExists := m.metrics.requestMetricsMap[requestMetricsKey{keyspaceID: keyspaceID, groupName: staleGroup}]
+	_, staleRecordExists := m.metrics.consumptionRecordMap[consumptionRecordKey{
+		keyspaceID: keyspaceID,
+		groupName:  staleGroup,
+		ruType:     defaultTypeLabel,
+	}]
+	_, activeRecordExists := m.metrics.consumptionRecordMap[consumptionRecordKey{
+		keyspaceID: keyspaceID,
+		groupName:  activeGroup,
+		ruType:     defaultTypeLabel,
+	}]
+	m.metrics.mu.RUnlock()
+	re.False(staleRequestExists)
+	re.False(staleRecordExists)
+	re.True(activeRecordExists)
+
+	records := m.ruCollector.Aggregate()
+	re.Len(records, 1)
+	re.Equal(keyspaceName, records[0][metering.DataClusterIDField])
+	re.Equal(metering.NewRUValue(40.0), records[0][meteringDataOLTPRUField])
+}
+
 func TestKeyspaceServiceLimit(t *testing.T) {
 	re := require.New(t)
 
@@ -1355,8 +1449,8 @@ func TestKeyspaceNameLookup(t *testing.T) {
 	name, err = m.getKeyspaceNameByID(ctx, 1)
 	re.Error(err)
 	re.Empty(name)
-	re.Equal("keyspace-1", m.getKeyspaceNameForMetrics(ctx, 1))
-	re.Equal("keyspace-1", m.getCachedKeyspaceNameForMetrics(1))
+	re.Equal("keyspace:1", m.getKeyspaceNameForMetrics(ctx, 1))
+	re.Equal("keyspace:1", m.getCachedKeyspaceNameForMetrics(1))
 	// Get the keyspace ID by name first, then get the keyspace name by ID.
 	prepareKeyspaceName(ctx, re, m, &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 1}}, "test_keyspace")
 	idValue, err = m.GetKeyspaceIDByName(ctx, "test_keyspace")
