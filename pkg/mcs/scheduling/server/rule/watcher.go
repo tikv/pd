@@ -30,6 +30,7 @@ import (
 
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/placement"
@@ -80,6 +81,8 @@ type Watcher struct {
 	ruleManager *placement.RuleManager
 	// regionLabeler is used to manage the region label rules.
 	regionLabeler *labeler.RegionLabeler
+	// affinityManager is used to clear the Region cache of affinity groups when their label rules changed.
+	affinityManager *affinity.Manager
 
 	ruleWatcher  *etcdutil.LoopWatcher
 	labelWatcher *etcdutil.LoopWatcher
@@ -99,6 +102,7 @@ func NewWatcher(
 	checkerController *checker.Controller,
 	ruleManager *placement.RuleManager,
 	regionLabeler *labeler.RegionLabeler,
+	affinityManager *affinity.Manager,
 ) (*Watcher, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	rw := &Watcher{
@@ -112,6 +116,7 @@ func NewWatcher(
 		checkerController:     checkerController,
 		ruleManager:           ruleManager,
 		regionLabeler:         regionLabeler,
+		affinityManager:       affinityManager,
 	}
 	err := rw.initializeRuleWatcher()
 	if err != nil {
@@ -559,6 +564,7 @@ func (rw *Watcher) initializeRuleWatcher() error {
 
 func (rw *Watcher) initializeRegionLabelWatcher() error {
 	suspectKeyRanges := make([]*labeler.KeyRangeRule, 0)
+	affinityRuleIDs := make([]string, 0)
 	// TODO: use txn in region labeler.
 	preEventsFn := func([]*clientv3.Event) error {
 		// It will be locked until the postEventsFn is finished.
@@ -567,39 +573,56 @@ func (rw *Watcher) initializeRegionLabelWatcher() error {
 			suspectKeyRanges[i] = nil // avoid memory leak
 		}
 		suspectKeyRanges = suspectKeyRanges[:0]
+		affinityRuleIDs = affinityRuleIDs[:0]
 		return nil
 	}
-	putFn := func(kv *mvccpb.KeyValue) error {
-		log.Debug("update region label rule", zap.String("key", string(kv.Key)), zap.String("value", string(kv.Value)))
-		rule, err := labeler.NewLabelRuleFromJSON(kv.Value)
-		if err != nil {
-			return err
+	recordChange := func(id string, previous, current *labeler.LabelRule) {
+		if previous == nil && current == nil {
+			return
 		}
-		err = rw.regionLabeler.SetLabelRuleLocked(rule)
-		if err == nil {
-			krs := rule.GetKeyRanges()
-			if krs != nil {
-				suspectKeyRanges = append(suspectKeyRanges, krs...)
-			}
+		if previous != nil {
+			suspectKeyRanges = append(suspectKeyRanges, previous.GetKeyRanges()...)
 		}
-		return err
+		if current != nil {
+			suspectKeyRanges = append(suspectKeyRanges, current.GetKeyRanges()...)
+		}
+		if strings.HasPrefix(id, affinity.LabelRuleIDPrefix) {
+			affinityRuleIDs = append(affinityRuleIDs, id)
+		}
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
 		log.Debug("delete region label rule", zap.String("key", key))
 		id := strings.TrimPrefix(key, rw.regionLabelPathPrefix)
-		rule := rw.regionLabeler.GetLabelRuleLocked(id)
-		err := rw.regionLabeler.DeleteLabelRuleLocked(id)
-		if err == nil && rule != nil {
-			krs := rule.GetKeyRanges()
-			if krs != nil {
-				suspectKeyRanges = append(suspectKeyRanges, krs...)
-			}
+		previous, err := rw.regionLabeler.DeleteLabelRuleLocked(id)
+		if err == nil {
+			recordChange(id, previous, nil)
+		}
+		return err
+	}
+	putFn := func(kv *mvccpb.KeyValue) error {
+		log.Debug("update region label rule", zap.String("key", string(kv.Key)), zap.String("value", string(kv.Value)))
+		rule, err := labeler.LoadLabelRuleFromJSON(kv.Value)
+		if err != nil {
+			return err
+		}
+		if rule == nil {
+			// Etcd can retain expired rules until PD's label GC runs.
+			return deleteFn(kv)
+		}
+		previous, err := rw.regionLabeler.SetLabelRuleLocked(rule)
+		if err == nil {
+			recordChange(rule.ID, previous, rule)
 		}
 		return err
 	}
 	postEventsFn := func([]*clientv3.Event) error {
-		defer rw.regionLabeler.Unlock()
+		rw.regionLabeler.Unlock()
+		// The affinity manager reads the region labeler while holding its own lock,
+		// so clear its cache after unlocking the labeler.
+		if rw.affinityManager != nil && len(affinityRuleIDs) > 0 {
+			rw.affinityManager.InvalidCacheByLabelRules(affinityRuleIDs)
+		}
 		if rw.checkerController == nil {
 			return errors.New("checker controller is nil")
 		}
@@ -619,6 +642,7 @@ func (rw *Watcher) initializeRegionLabelWatcher() error {
 		postEventsFn,
 		true, /* withPrefix */
 	)
+	rw.labelWatcher.SetReconcileDeletedKeys()
 	rw.labelWatcher.StartWatchLoop()
 	return rw.labelWatcher.WaitLoad()
 }
