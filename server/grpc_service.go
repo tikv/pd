@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/docker/go-units"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -41,6 +42,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/mcs/discovery"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/ratelimit"
 	"github.com/tikv/pd/pkg/storage/kv"
@@ -59,6 +61,8 @@ const (
 	retryIntervalRequestTSOServer = 500 * time.Millisecond
 	getMinTSFromTSOServerTimeout  = 1 * time.Second
 	defaultGRPCDialTimeout        = 3 * time.Second
+
+	legacyGRPCMaxRecvMsgSize = 4 * units.MiB
 
 	gRPCServiceName = "pdpb.PD"
 )
@@ -1067,6 +1071,7 @@ func (s *GrpcServer) ReportBuckets(stream pdpb.PD_ReportBucketsServer) error {
 		errCh                       chan error
 		forwardErrCh                chan error
 		forwardSchedulingStream     schedulingpb.Scheduling_RegionBucketsClient
+		forwardSchedulingClient     *grpc.ClientConn
 		lastForwardedSchedulingHost string
 	)
 	defer func() {
@@ -1204,7 +1209,7 @@ func (s *GrpcServer) ReportBuckets(stream pdpb.PD_ReportBucketsServer) error {
 					log.Debug("failed to create stream", zap.Error(err))
 					continue
 				}
-				lastForwardedSchedulingHost = forwardedSchedulingHost
+				lastForwardedSchedulingHost, forwardSchedulingClient = forwardedSchedulingHost, client
 				forwardErrCh = make(chan error, 1)
 				go forwardRegionBucketsToScheduling(forwardSchedulingStream, server, forwardErrCh)
 			}
@@ -1219,7 +1224,7 @@ func (s *GrpcServer) ReportBuckets(stream pdpb.PD_ReportBucketsServer) error {
 			if err := forwardSchedulingStream.Send(schedulingpbReq); err != nil {
 				forwardSchedulingStream = nil
 				if grpcutil.NeedRebuildConnection(err) {
-					s.closeDelegateClient(lastForwardedSchedulingHost)
+					s.closeDelegateClientConn(lastForwardedSchedulingHost, forwardSchedulingClient)
 				}
 				log.Error("failed to send request to scheduling service", zap.Error(err))
 			}
@@ -1227,6 +1232,9 @@ func (s *GrpcServer) ReportBuckets(stream pdpb.PD_ReportBucketsServer) error {
 			select {
 			case err, ok := <-forwardErrCh:
 				if ok {
+					if cancel != nil {
+						cancel()
+					}
 					forwardSchedulingStream = nil
 					log.Error("failed to send response", zap.Error(err))
 				}
@@ -1248,7 +1256,9 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 		lastForwardedHost           string
 		forwardErrCh                chan error
 		forwardSchedulingStream     schedulingpb.Scheduling_RegionHeartbeatClient
+		forwardSchedulingClient     *grpc.ClientConn
 		lastForwardedSchedulingHost string
+		schedulingMaxRecvMsgSize    = legacyGRPCMaxRecvMsgSize
 	)
 	defer func() {
 		// cancel the forward stream
@@ -1392,13 +1402,20 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 				if cancel != nil {
 					cancel()
 				}
+				forwardSchedulingStream = nil
 				continue
 			}
 			if forwardSchedulingStream == nil || lastForwardedSchedulingHost != forwardedSchedulingHost {
 				if cancel != nil {
 					cancel()
 				}
+				forwardSchedulingStream = nil
 
+				recvLimit, ready := s.getSchedulingRecvLimit(stream.Context(), forwardedSchedulingHost)
+				if !ready {
+					log.Debug("scheduling receive limit is not ready", zap.String("forwarded-host", forwardedSchedulingHost))
+					continue
+				}
 				client, err := s.getDelegateClient(s.ctx, forwardedSchedulingHost)
 				if err != nil {
 					errRegionHeartbeatClient.Inc()
@@ -1410,11 +1427,22 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 				if err != nil {
 					errRegionHeartbeatStream.Inc()
 					log.Debug("failed to create stream", zap.Error(err))
+					if needRebuildSchedulingConn(stream.Context(), err) {
+						s.closeDelegateClientConn(forwardedSchedulingHost, client)
+					}
 					continue
 				}
-				lastForwardedSchedulingHost = forwardedSchedulingHost
+				lastForwardedSchedulingHost, forwardSchedulingClient = forwardedSchedulingHost, client
+				// Pin the limit for this forwarding stream's lifetime: a later registry update may
+				// describe a replacement instance while this stream still reaches an older 4 MiB receiver.
+				schedulingMaxRecvMsgSize = recvLimit
 				forwardErrCh = make(chan error, 1)
-				go forwardRegionHeartbeatToScheduling(rc, forwardSchedulingStream, server, forwardErrCh)
+				streamCtx, host, conn := stream.Context(), forwardedSchedulingHost, client
+				go forwardRegionHeartbeatToScheduling(rc, forwardSchedulingStream, server, forwardErrCh, func(recvErr error) {
+					if needRebuildSchedulingConn(streamCtx, recvErr) {
+						s.closeDelegateClientConn(host, conn)
+					}
+				})
 			}
 			schedulingpbReq := &schedulingpb.RegionHeartbeatRequest{
 				Header: &schedulingpb.RequestHeader{
@@ -1434,11 +1462,23 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 				Interval:        request.GetInterval(),
 				Term:            request.GetTerm(),
 				QueryStats:      request.GetQueryStats(),
+				BucketMeta:      request.GetBucketMeta(),
+				CpuStats:        request.GetCpuStats(),
+			}
+			if schedulingpbReq.BucketMeta != nil && schedulingpbReq.Size() > schedulingMaxRecvMsgSize {
+				schedulingpbReq.BucketMeta = nil
+				if size := schedulingpbReq.Size(); size > schedulingMaxRecvMsgSize {
+					regionHeartbeatCounter.WithLabelValues(storeAddress, storeLabel, "forward", "oversize-dropped").Inc()
+					log.Warn("region heartbeat exceeds scheduling receive limit without bucket metadata",
+						zap.Int("size", size), zap.Int("limit", schedulingMaxRecvMsgSize))
+					continue
+				}
+				regionHeartbeatCounter.WithLabelValues(storeAddress, storeLabel, "forward", "strip-bucket-meta").Inc()
 			}
 			if err := forwardSchedulingStream.Send(schedulingpbReq); err != nil {
 				forwardSchedulingStream = nil
-				if grpcutil.NeedRebuildConnection(err) {
-					s.closeDelegateClient(lastForwardedSchedulingHost)
+				if needRebuildSchedulingConn(stream.Context(), err) {
+					s.closeDelegateClientConn(lastForwardedSchedulingHost, forwardSchedulingClient)
 				}
 				errRegionHeartbeatSend.Inc()
 				log.Error("failed to send request to scheduling service", zap.Error(err))
@@ -1447,6 +1487,9 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 			select {
 			case err, ok := <-forwardErrCh:
 				if ok {
+					if cancel != nil {
+						cancel()
+					}
 					forwardSchedulingStream = nil
 					errRegionHeartbeatRecv.Inc()
 					log.Error("failed to send response", zap.Error(err))
@@ -1455,6 +1498,25 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 			}
 		}
 	}
+}
+
+func (s *GrpcServer) getSchedulingRecvLimit(ctx context.Context, addr string) (int, bool) {
+	client := s.GetClient()
+	if client == nil {
+		return legacyGRPCMaxRecvMsgSize, true
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	key := keypath.RegistryPath(constant.SchedulingServiceName, addr)
+	resp, err := clientv3.NewKV(client).Get(ctx, key)
+	if err != nil || len(resp.Kvs) == 0 {
+		return 0, false
+	}
+	var entry discovery.ServiceRegistryEntry
+	if err := entry.Deserialize(resp.Kvs[0].Value); err != nil {
+		return legacyGRPCMaxRecvMsgSize, true
+	}
+	return max(legacyGRPCMaxRecvMsgSize, entry.MaxRecvMsgSize), true
 }
 
 // GetRegion implements gRPC PDServer.

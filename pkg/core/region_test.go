@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/keyutil"
@@ -304,6 +305,22 @@ func TestInherit(t *testing.T) {
 	re.Equal(uint64(1), new1.GetReportBuckets().Version)
 }
 
+func TestRegionFromHeartbeatCPUFields(t *testing.T) {
+	re := require.New(t)
+	peer := &metapb.Peer{Id: 11, StoreId: 1}
+	meta := &metapb.Region{Id: 100, Peers: []*metapb.Peer{peer}}
+	stats := &pdpb.CPUStats{UnifiedRead: 80}
+	pd := &pdpb.RegionHeartbeatRequest{Region: meta, Leader: peer, CpuUsage: 100, CpuStats: stats}
+	scheduling := &schedulingpb.RegionHeartbeatRequest{Region: meta, Leader: peer, CpuStats: stats}
+
+	region := RegionFromHeartbeat(pd, 0)
+	re.Equal(uint64(100), region.GetCPUUsage())
+	re.Equal(uint64(80), region.GetReadCPUUsage())
+	region = RegionFromHeartbeat(scheduling, 0)
+	re.Zero(region.GetCPUUsage())
+	re.Equal(uint64(80), region.GetReadCPUUsage())
+}
+
 func TestRegionRoundingFlow(t *testing.T) {
 	re := require.New(t)
 	testCases := []struct {
@@ -428,6 +445,36 @@ func TestNeedSync(t *testing.T) {
 		regionB := region.Clone(testCase.optionsB...)
 		_, _, needSync, _ := RegionGuide(ContextTODO(), regionA, regionB)
 		re.Equal(testCase.needSync, needSync)
+	}
+
+	withCPUStats := func(read uint64) RegionCreateOption {
+		return func(region *RegionInfo) {
+			region.cpuStats = &pdpb.CPUStats{UnifiedRead: read}
+		}
+	}
+	legacyBefore, legacyAfter := []RegionCreateOption{SetCPUUsage(80)}, []RegionCreateOption{SetCPUUsage(100)}
+	readBefore, readAfter := []RegionCreateOption{withCPUStats(80)}, []RegionCreateOption{withCPUStats(100)}
+	pendingPeer := WithPendingPeers(meta.Peers[1:2])
+	downPeer := WithDownPeers([]*pdpb.PeerStats{{Peer: meta.Peers[1], DownSeconds: 600}})
+	for _, tc := range []struct {
+		name                string
+		before, after       []RegionCreateOption
+		saveCache, needSync bool
+	}{
+		{"legacy cpu_usage", legacyBefore, legacyAfter, false, false},
+		{"unified read cpu", readBefore, readAfter, true, false},
+		{"unchanged unified read cpu", readBefore, []RegionCreateOption{withCPUStats(80)}, false, false},
+		{"cpu_stats and pending peer", readBefore, append(readAfter, pendingPeer), true, true},
+		{"cpu_stats and down peer", readBefore, append(readAfter, downPeer), true, true},
+		{"cpu_stats and flow", readBefore, append(readAfter, SetWrittenBytes(100000)), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin, incoming := region.Clone(tc.before...), region.Clone(tc.after...)
+			saveKV, saveCache, needSync, _ := RegionGuide(ContextTODO(), incoming, origin)
+			require.False(t, saveKV)
+			require.Equal(t, tc.saveCache, saveCache)
+			require.Equal(t, tc.needSync, needSync)
+		})
 	}
 }
 
