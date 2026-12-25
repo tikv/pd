@@ -651,3 +651,30 @@ func TestAddBalanceRangeJobWithInvalidFieldType(t *testing.T) {
 	re.NoError(err)
 	checkFn(body, false)
 }
+
+func TestAddBalanceRangeJobWithEscapedKey(t *testing.T) {
+	re := require.New(t)
+	conf := &balanceRangeSchedulerConfig{
+		schedulerConfig: &baseSchedulerConfig{},
+		jobs:            make([]*balanceRangeSchedulerJob, 0),
+	}
+	conf.init("test", storage.NewStorageWithMemoryBackend(), conf)
+	handler := &balanceRangeSchedulerHandler{
+		config: conf,
+		rd:     render.New(render.Options{IndentJSON: true}),
+	}
+	body, err := json.Marshal(map[string]any{
+		"alias":     "a",
+		"engine":    "tikv",
+		"rule":      "leader-scatter",
+		"start-key": url.QueryEscape("a+b"),
+		"end-key":   url.QueryEscape("a+c"),
+	})
+	re.NoError(err)
+	req := httptest.NewRequest(http.MethodPut, "/job", bytes.NewReader(body))
+	resp := httptest.NewRecorder()
+	handler.addJob(resp, req)
+	re.Equal(http.StatusOK, resp.Code)
+	re.Len(conf.jobs, 1)
+	re.Equal([]keyutil.KeyRange{keyutil.NewKeyRange("a+b", "a+c")}, conf.jobs[0].Ranges)
+}
