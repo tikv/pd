@@ -15,14 +15,18 @@
 package gc
 
 import (
+	"context"
 	"math"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/server/config"
 )
 
@@ -80,6 +84,82 @@ func TestGCSafePointUpdateCurrently(t *testing.T) {
 	safePoint, err := gcSafePointManager.LoadGCSafePoint()
 	re.NoError(err)
 	re.Equal(maxSafePoint, safePoint)
+}
+
+// beforeGCCommitKV lets another manager advance the safe point between the
+// first manager's read and its write, for both direct and transactional saves.
+type beforeGCCommitKV struct {
+	kv.Base
+	beforeCommit func()
+}
+
+func (s beforeGCCommitKV) Save(key, value string) error {
+	s.beforeCommit()
+	return s.Base.Save(key, value)
+}
+
+func (s beforeGCCommitKV) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	return s.Base.RunInTxn(ctx, func(txn kv.Txn) error {
+		if err := f(txn); err != nil {
+			return err
+		}
+		s.beforeCommit()
+		return nil
+	})
+}
+
+func TestGCSafePointUpdateConflict(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1)
+	defer clean()
+	newManager := func(base kv.Base) *SafePointManager {
+		return NewSafePointManager(endpoint.NewStorageEndpoint(base, nil), config.PDServerConfig{})
+	}
+	for _, tc := range []struct {
+		name                        string
+		initial, pending, competing uint64
+	}{
+		{"initialize", 0, 20, 30},
+		{"keep larger value", 10, 20, 30},
+		{"retry larger update", 10, 30, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			base := kv.NewEtcdKVBase(client, "/pd/"+tc.name)
+			other := newManager(base)
+			_, err := other.UpdateGCSafePoint(tc.initial)
+			re.NoError(err)
+
+			delayed := beforeGCCommitKV{base, sync.OnceFunc(func() {
+				old, err := other.UpdateGCSafePoint(tc.competing)
+				re.NoError(err)
+				re.Equal(tc.initial, old)
+			})}
+			old, err := newManager(delayed).UpdateGCSafePoint(tc.pending)
+			re.NoError(err)
+			stored, err := other.LoadGCSafePoint()
+			re.NoError(err)
+			re.Equal(max(tc.pending, tc.competing), stored)
+			re.Equal(tc.competing, old)
+		})
+	}
+
+	t.Run("retry limit", func(t *testing.T) {
+		re := require.New(t)
+		base := kv.NewEtcdKVBase(client, "/pd/conflicts")
+		other := newManager(base)
+		var attempts uint64
+		delayed := beforeGCCommitKV{base, func() {
+			attempts++
+			_, err := other.UpdateGCSafePoint(attempts)
+			re.NoError(err)
+		}}
+		_, err := newManager(delayed).UpdateGCSafePoint(10)
+		re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+		re.Equal(uint64(3), attempts)
+		current, err := other.UpdateGCSafePoint(0)
+		re.NoError(err)
+		re.Equal(attempts, current)
+	})
 }
 
 func TestServiceGCSafePointUpdate(t *testing.T) {
@@ -176,9 +256,11 @@ func TestBlockUpdateSafePointV1(t *testing.T) {
 	re.False(updated)
 	re.Nil(min)
 
+	re.NoError(manager.store.SaveGCSafePoint(5))
 	oldSafePoint, err := manager.UpdateGCSafePoint(gcWorkerSafePoint)
-	re.Error(err)
-	re.Equal(err.Error(), blockGCSafePointErrmsg)
-
-	re.Equal(uint64(0), oldSafePoint)
+	re.EqualError(err, blockGCSafePointErrmsg)
+	re.Equal(uint64(5), oldSafePoint)
+	current, err := manager.LoadGCSafePoint()
+	re.NoError(err)
+	re.Equal(oldSafePoint, current)
 }
