@@ -1369,13 +1369,21 @@ func TestResponseHotPathAllocations(t *testing.T) {
 	re.NoError(err)
 
 	// Only the returned delta *rmpb.Consumption should allocate; the temporary
-	// `count` consumption must stay on the stack.
+	// `count` consumption must stay on the stack. Errors are checked after the
+	// measurement so the assertions do not add to the allocation count.
+	var respErr, respWaitErr error
 	re.Equal(float64(1), testing.AllocsPerRun(50, func() {
-		_, _ = gc.onResponseImpl(req, resp)
+		if _, err := gc.onResponseImpl(req, resp); err != nil {
+			respErr = err
+		}
 	}))
+	re.NoError(respErr)
 	re.Equal(float64(1), testing.AllocsPerRun(50, func() {
-		_, _, _ = gc.onResponseWaitImpl(ctx, req, resp)
+		if _, _, err := gc.onResponseWaitImpl(ctx, req, resp); err != nil {
+			respWaitErr = err
+		}
 	}))
+	re.NoError(respWaitErr)
 }
 
 func TestOnRequestWaitBurstableAndThrottledAccounting(t *testing.T) {
