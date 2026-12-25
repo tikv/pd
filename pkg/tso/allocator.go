@@ -228,7 +228,7 @@ func (a *Allocator) GenerateTSO(ctx context.Context, count uint32) (pdpb.Timesta
 	lease := a.member.GetLeadership().GetLease()
 	// A closing allocator resets its timestamp before it resigns, so treat it as not serving
 	// once it starts to close, and let the clients look for the new primary.
-	if !a.isServing() || a.ctx.Err() != nil {
+	if lease == nil || !a.isServing() || a.ctx.Err() != nil {
 		return pdpb.Timestamp{}, a.notLeaderErr()
 	}
 	failpoint.InjectCall("afterGenerateTSOServingCheck")
