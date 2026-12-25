@@ -55,6 +55,9 @@ func needsTxnSafePointMigration(pair endpoint.GCSafePointReadResult, cutoff int6
 // Call outside the manager lock. Competing first uses are resolved by the
 // conditional write on T's revision.
 func (m *GCStateManager) ensureMigratedTxnSafePoint(ctx context.Context, generation *gcStateGeneration, id uint32) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if m.migrationCutoff == 0 {
 		return nil
 	}
@@ -292,11 +295,10 @@ func (m *GCStateManager) commitTxnSafePointMigration(ctx context.Context, genera
 		ids[i] = item.localRead.KeyspaceID
 	}
 	failpoint.InjectCall("gcMigrationSourceLoaded", ids[0])
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := lockGCState(ctx, &m.mu); err != nil {
 		return err
 	}
+	defer m.mu.Unlock()
 	if m.activeGeneration.Load() != generation {
 		return errs.ErrNotLeader
 	}
@@ -310,7 +312,7 @@ func (m *GCStateManager) commitTxnSafePointMigration(ctx context.Context, genera
 	// The source T stays frozen during migration. If this generation retires
 	// before etcd commits, a successful CAS still installs a valid migration
 	// result. A competing write to T changes its revision and rejects this CAS.
-	err := m.gcMetaStorage.RunInGCStateTransactionWithContext(ctx, func(wb *endpoint.GCStateWriteBatch) error {
+	err := m.gcMetaStorage.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
 		if groupID != "" {
 			if err := wb.ExpectConfigRevision(configRevision); err != nil {
 				return err

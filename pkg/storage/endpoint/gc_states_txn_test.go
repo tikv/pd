@@ -43,7 +43,7 @@ func TestGCStateReadOnlyTransactionLaggingFollower(t *testing.T) {
 			re := require.New(t)
 			servers, _, clean := etcdutil.NewTestEtcdCluster(t, 3, nil)
 			defer clean()
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 
 			leader, follower := servers[0], servers[1]
@@ -69,10 +69,11 @@ func TestGCStateReadOnlyTransactionLaggingFollower(t *testing.T) {
 			// reproduces the problematic round-robin routing without relying on chance.
 			reader := NewStorageEndpoint(struct {
 				kv.Base
-				kv.RawTxnCapable
-			}{freshKV, staleKV}, nil).GetGCStateProvider()
+				kv.ReadWithContextCapable
+				kv.RawTxnWithContextCapable
+			}{freshKV, freshKV, staleKV}, nil).GetGCStateProvider()
 			write := func() error {
-				return writer.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+				return writer.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 					return wb.SetGCSafePoint(0, 100)
 				})
 			}
@@ -108,7 +109,7 @@ func TestGCStateReadOnlyTransactionLaggingFollower(t *testing.T) {
 			ready := make(chan struct{})
 			done := make(chan error, 1)
 			go func() {
-				done <- reader.RunInGCStateTransaction(func(_ *GCStateWriteBatch) error {
+				done <- reader.RunInGCStateTransaction(ctx, func(_ *GCStateWriteBatch) error {
 					defer close(ready)
 					if concurrentWrite {
 						// Commit after the reader has sampled revision 1, so validation
@@ -160,22 +161,23 @@ func TestGCStateReadOnlyTransactionLaggingFollower(t *testing.T) {
 }
 
 func TestGCStateReadOnlyTransactionRevision(t *testing.T) {
+	ctx := t.Context()
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	defer clean()
 	re := require.New(t)
 	provider := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()
 	for _, initialized := range []bool{false, true} {
 		if initialized {
-			re.NoError(provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+			re.NoError(provider.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 				return wb.SetGCSafePoint(0, 100)
 			}))
 		}
-		before, err := client.Get(client.Ctx(), keypath.GCStateRevisionPath())
+		before, err := client.Get(ctx, keypath.GCStateRevisionPath())
 		re.NoError(err)
 		for range 2 {
-			re.NoError(provider.RunInGCStateTransaction(func(_ *GCStateWriteBatch) error { return nil }))
+			re.NoError(provider.RunInGCStateTransaction(ctx, func(_ *GCStateWriteBatch) error { return nil }))
 		}
-		after, err := client.Get(client.Ctx(), keypath.GCStateRevisionPath())
+		after, err := client.Get(ctx, keypath.GCStateRevisionPath())
 		re.NoError(err)
 		re.Equal(before.Kvs, after.Kvs)
 		re.Equal(before.Header.Revision, after.Header.Revision)
@@ -184,14 +186,14 @@ func TestGCStateReadOnlyTransactionRevision(t *testing.T) {
 
 func TestGCStateTransactionKeyspaceRevision(t *testing.T) {
 	re := require.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	defer clean()
 	store := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
 	provider := store.GetGCStateProvider()
 	metadataKey := keypath.KeyspaceMetaPath(1)
 	for _, revision := range []int64{0, -1} {
-		re.Error(provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error { return wb.ExpectKeyspaceMetaRevision(1, revision) }))
+		re.Error(provider.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error { return wb.ExpectKeyspaceMetaRevision(1, revision) }))
 	}
 	for _, readOnly := range []bool{false, true} {
 		for _, changed := range []bool{false, true} {
@@ -199,7 +201,7 @@ func TestGCStateTransactionKeyspaceRevision(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				re := require.New(t)
 				re.NoError(store.Save(metadataKey, "group-a"))
-				re.NoError(provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+				re.NoError(provider.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 					if err := wb.SetTxnSafePoint(1, 50); err != nil {
 						return err
 					}
@@ -211,7 +213,7 @@ func TestGCStateTransactionKeyspaceRevision(t *testing.T) {
 				re.NoError(err)
 				response, err := client.Get(ctx, metadataKey)
 				re.NoError(err)
-				err = provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+				err = provider.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 					if err := wb.ExpectKeyspaceMetaRevision(1, response.Kvs[0].ModRevision); err != nil {
 						return err
 					}
@@ -233,7 +235,7 @@ func TestGCStateTransactionKeyspaceRevision(t *testing.T) {
 				} else {
 					re.NoError(err)
 				}
-				safePoint, err := provider.LoadTxnSafePoint(1)
+				safePoint, err := provider.LoadTxnSafePoint(ctx, 1)
 				re.NoError(err)
 				barrier, err := store.Load(keypath.GCBarrierPath(1, "expired"))
 				re.NoError(err)
@@ -255,12 +257,12 @@ func TestGCStateTransactionKeyspaceRevision(t *testing.T) {
 
 func TestGCStateTransactionTxnSafePointRevision(t *testing.T) {
 	re := require.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	defer clean()
 	store := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
 	provider := store.GetGCStateProvider()
-	re.Error(provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+	re.Error(provider.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 		return wb.ExpectTxnSafePointRevision(1, -1)
 	}))
 	for _, scope := range []uint32{1, constant.NullKeyspaceID} {
@@ -277,7 +279,7 @@ func TestGCStateTransactionTxnSafePointRevision(t *testing.T) {
 			t.Run(fmt.Sprintf("scope=%d/%s", scope, tc.name), func(t *testing.T) {
 				re := require.New(t)
 				re.NoError(store.Remove(keypath.TxnSafePointPath(scope)))
-				re.NoError(provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+				re.NoError(provider.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 					if tc.initialized {
 						if err := wb.SetTxnSafePoint(scope, 50); err != nil {
 							return err
@@ -296,7 +298,7 @@ func TestGCStateTransactionTxnSafePointRevision(t *testing.T) {
 				re.NoError(err)
 				beforeBarrier, err := store.Load(keypath.GCBarrierPath(scope, "expired"))
 				re.NoError(err)
-				err = provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+				err = provider.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 					if err := wb.ExpectTxnSafePointRevision(scope, revision); err != nil {
 						return err
 					}
@@ -321,7 +323,7 @@ func TestGCStateTransactionTxnSafePointRevision(t *testing.T) {
 				} else {
 					re.NoError(err)
 				}
-				safePoint, err := provider.LoadTxnSafePoint(scope)
+				safePoint, err := provider.LoadTxnSafePoint(ctx, scope)
 				re.NoError(err)
 				barrier, err := store.Load(keypath.GCBarrierPath(scope, "expired"))
 				re.NoError(err)

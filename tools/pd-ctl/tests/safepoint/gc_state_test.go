@@ -144,11 +144,12 @@ func TestGCState(t *testing.T) {
 
 	manager := leaderServer.GetServer().GetGCStateManager()
 	now := time.Now()
-	_, err = manager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 100, now)
+	_, err = manager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, 100, now)
 	re.NoError(err)
-	_, _, err = manager.AdvanceGCSafePoint(constant.NullKeyspaceID, 90)
+	_, _, err = manager.AdvanceGCSafePoint(ctx, constant.NullKeyspaceID, 90)
 	re.NoError(err)
 	_, err = manager.SetGCBarrier(
+		ctx,
 		constant.NullKeyspaceID,
 		"z-null",
 		120,
@@ -157,6 +158,7 @@ func TestGCState(t *testing.T) {
 	)
 	re.NoError(err)
 	_, err = manager.SetGCBarrier(
+		ctx,
 		constant.NullKeyspaceID,
 		"a-null",
 		110,
@@ -165,11 +167,12 @@ func TestGCState(t *testing.T) {
 	)
 	re.NoError(err)
 
-	_, err = manager.AdvanceTxnSafePoint(keyspaceLevelID, 200, now)
+	_, err = manager.AdvanceTxnSafePoint(ctx, keyspaceLevelID, 200, now)
 	re.NoError(err)
-	_, _, err = manager.AdvanceGCSafePoint(keyspaceLevelID, 190)
+	_, _, err = manager.AdvanceGCSafePoint(ctx, keyspaceLevelID, 190)
 	re.NoError(err)
 	_, err = manager.SetGCBarrier(
+		ctx,
 		keyspaceLevelID,
 		"z-local",
 		220,
@@ -178,6 +181,7 @@ func TestGCState(t *testing.T) {
 	)
 	re.NoError(err)
 	_, err = manager.SetGCBarrier(
+		ctx,
 		keyspaceLevelID,
 		"a-local",
 		210,
@@ -188,6 +192,7 @@ func TestGCState(t *testing.T) {
 	// Backdate the creation time so the barrier stays persisted until the next
 	// safe-point advancement but is already inactive when the RPC reads it.
 	_, err = manager.SetGCBarrier(
+		ctx,
 		keyspaceLevelID,
 		"expired-local",
 		230,
@@ -198,7 +203,7 @@ func TestGCState(t *testing.T) {
 
 	// Seed the global records, including the expired one, for the read-only command.
 	provider := leaderServer.GetServer().GetStorage().GetGCStateProvider()
-	re.NoError(provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	re.NoError(provider.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
 		expiredAt := now.Add(-time.Hour)
 		for _, barrier := range []*endpoint.GlobalGCBarrier{
 			endpoint.NewGlobalGCBarrier("z-global", 320, nil),
