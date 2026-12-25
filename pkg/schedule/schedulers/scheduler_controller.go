@@ -51,13 +51,13 @@ type Controller struct {
 	ctx     context.Context
 	cluster sche.SchedulerCluster
 	storage endpoint.ConfigStorage
-	// schedulers are used to manage all schedulers, which will only be initialized
-	// and used in the non-microservice env now.
+	// schedulers run in either standalone PD or the scheduling service.
 	schedulers map[string]*ScheduleController
 	// schedulerHandlers is used to manage the HTTP handlers of schedulers,
 	// which will only be initialized and used in the microservice env now.
 	schedulerHandlers map[string]http.Handler
 	opController      *operator.Controller
+	useWatchedConfig  bool
 }
 
 // NewController creates a scheduler controller.
@@ -70,6 +70,14 @@ func NewController(ctx context.Context, cluster sche.SchedulerCluster, storage e
 		schedulerHandlers: make(map[string]http.Handler),
 		opController:      opController,
 	}
+}
+
+// UseWatchedConfig makes the scheduling service consume scheduler configs
+// maintained by the PD watcher. Call it before initializing schedulers.
+func (c *Controller) UseWatchedConfig() {
+	c.Lock()
+	defer c.Unlock()
+	c.useWatchedConfig = true
 }
 
 // Wait waits on all schedulers to exit.
@@ -226,6 +234,22 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 		return errs.ErrSchedulerExisted.FastGenByArgs()
 	}
 
+	if c.useWatchedConfig {
+		// Read under the registration lock. Earlier updates are already in
+		// storage, and later updates will reload after the scheduler is visible.
+		data, err := c.storage.LoadSchedulerConfig(name)
+		if err != nil {
+			return err
+		}
+		if data != "" {
+			scheduler, err = CreateScheduler(scheduler.GetType(), c.opController, c.storage,
+				ConfigJSONDecoder([]byte(data)), c.RemoveScheduler)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
 	if err := s.PrepareConfig(c.cluster); err != nil {
 		return err
@@ -234,6 +258,9 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 	c.wg.Add(1)
 	go c.runScheduler(s)
 	c.schedulers[s.GetName()] = s
+	if c.useWatchedConfig {
+		return nil
+	}
 	if err := scheduler.SetDisable(false); err != nil {
 		log.Error("can not update scheduler status", zap.String("scheduler-name", name),
 			errs.ZapError(err))
@@ -259,21 +286,23 @@ func (c *Controller) RemoveScheduler(name string) error {
 		return errs.ErrSchedulerNotFound.FastGenByArgs()
 	}
 
-	conf := c.cluster.GetSchedulerConfig()
-	conf.RemoveSchedulerCfg(s.GetType())
-	if err := conf.Persist(c.storage); err != nil {
-		log.Error("the option can not persist scheduler config", errs.ZapError(err))
-		return err
-	}
+	if !c.useWatchedConfig {
+		conf := c.cluster.GetSchedulerConfig()
+		conf.RemoveSchedulerCfg(s.GetType())
+		if err := conf.Persist(c.storage); err != nil {
+			log.Error("the option can not persist scheduler config", errs.ZapError(err))
+			return err
+		}
 
-	// nolint:errcheck
-	// SetDisable will not work now, because the config is removed. We can't
-	// remove the config in the future, if we want to use `Disable` of independent
-	// config.
-	_ = s.SetDisable(true)
-	if err := c.storage.RemoveSchedulerConfig(name); err != nil {
-		log.Error("can not remove the scheduler config", errs.ZapError(err))
-		return err
+		// nolint:errcheck
+		// SetDisable will not work now, because the config is removed. We can't
+		// remove the config in the future, if we want to use `Disable` of independent
+		// config.
+		_ = s.SetDisable(true)
+		if err := c.storage.RemoveSchedulerConfig(name); err != nil {
+			log.Error("can not remove the scheduler config", errs.ZapError(err))
+			return err
+		}
 	}
 
 	s.Stop()

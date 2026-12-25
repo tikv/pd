@@ -173,6 +173,7 @@ func NewCluster(
 	}
 
 	c.coordinator = schedule.NewCoordinator(ctx, c, hbStreams)
+	c.coordinator.GetSchedulersController().UseWatchedConfig()
 	err = c.ruleManager.Initialize(persistConfig.GetMaxReplicas(), persistConfig.GetLocationLabels(), persistConfig.GetIsolationLevel(), true)
 	if err != nil {
 		storage.Close()
