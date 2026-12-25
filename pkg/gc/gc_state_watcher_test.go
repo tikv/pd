@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sync"
 	"testing"
@@ -33,9 +34,23 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/storage/endpoint"
-	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
+
+func registeredGCStateWatchers(m *GCStateManager) map[uint64]*GCStateWatcher {
+	m.watchersMu.Lock()
+	defer m.watchersMu.Unlock()
+	return maps.Clone(m.watchers)
+}
+
+func (s *gcStateManagerTestSuite) TestGCStateWatcherRejectsCanceledStream() {
+	ctx, cancel := context.WithCancel(s.T().Context())
+	cancel()
+	w, err := s.manager.WatchGCStates(ctx, true)
+	s.Require().ErrorIs(err, context.Canceled)
+	s.Require().Nil(w)
+	s.Require().Empty(registeredGCStateWatchers(s.manager))
+}
 
 func TestGCStateWatcherInitialThenLive(t *testing.T) {
 	w := newGCStateWatcher(context.Background(), gcStateWatchConfig{initChannelCapacity: 1, liveChannelCapacity: 2}, false)
@@ -274,13 +289,13 @@ func TestGCStateWatcherFirstCancellationCauseWins(t *testing.T) {
 func (s *gcStateManagerTestSuite) TestGCStateWatchPublishesAdvanceGCSafePoint() {
 	re := s.Require()
 	const keyspaceID = uint32(2)
-	_, err := s.manager.AdvanceTxnSafePoint(keyspaceID, 20, time.Now())
+	_, err := s.manager.AdvanceTxnSafePoint(s.T().Context(), keyspaceID, 20, time.Now())
 	re.NoError(err)
 	w, err := s.manager.WatchGCStates(context.Background(), true)
 	re.NoError(err)
 	defer w.Close()
 
-	_, _, err = s.manager.AdvanceGCSafePoint(keyspaceID, 10)
+	_, _, err = s.manager.AdvanceGCSafePoint(s.T().Context(), keyspaceID, 10)
 	re.NoError(err)
 	changes, err := w.RecvBatch(1)
 	re.NoError(err)
@@ -296,7 +311,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchPublishesAdvanceTxnSafePoint()
 	re.NoError(err)
 	defer w.Close()
 
-	_, err = s.manager.AdvanceTxnSafePoint(keyspaceID, 20, time.Now())
+	_, err = s.manager.AdvanceTxnSafePoint(s.T().Context(), keyspaceID, 20, time.Now())
 	re.NoError(err)
 	changes, err := w.RecvBatch(1)
 	re.NoError(err)
@@ -306,14 +321,15 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchPublishesAdvanceTxnSafePoint()
 }
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchCompatiblePathsPublishOnce() {
+	ctx := s.T().Context()
 	re := s.Require()
 	const keyspaceID = uint32(2)
-	_, err := s.manager.AdvanceTxnSafePoint(keyspaceID, 30, time.Now())
+	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 30, time.Now())
 	re.NoError(err)
 
 	gcWatcher, err := s.manager.WatchGCStates(context.Background(), true)
 	re.NoError(err)
-	_, _, err = s.manager.CompatibleUpdateGCSafePoint(keyspaceID, 10)
+	_, _, err = s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, 10)
 	re.NoError(err)
 	changes, err := gcWatcher.RecvBatch(1)
 	re.NoError(err)
@@ -326,7 +342,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchCompatiblePathsPublishOnce() {
 
 	txnWatcher, err := s.manager.WatchGCStates(context.Background(), true)
 	re.NoError(err)
-	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(keyspaceID, keypath.GCWorkerServiceSafePointID, 40, math.MaxInt64, time.Now())
+	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, keypath.GCWorkerServiceSafePointID, 40, math.MaxInt64, time.Now())
 	re.NoError(err)
 	changes, err = txnWatcher.RecvBatch(1)
 	re.NoError(err)
@@ -339,20 +355,21 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchCompatiblePathsPublishOnce() {
 }
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchPublishesNoOpAdvances() {
+	ctx := s.T().Context()
 	re := s.Require()
 	const keyspaceID = uint32(2)
-	_, err := s.manager.AdvanceTxnSafePoint(keyspaceID, 20, time.Now())
+	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 20, time.Now())
 	re.NoError(err)
-	_, _, err = s.manager.AdvanceGCSafePoint(keyspaceID, 10)
+	_, _, err = s.manager.AdvanceGCSafePoint(ctx, keyspaceID, 10)
 	re.NoError(err)
-	_, err = s.manager.SetGCBarrier(keyspaceID, "backup", 20, time.Hour, time.Now())
+	_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "backup", 20, time.Hour, time.Now())
 	re.NoError(err)
 	w, err := s.manager.WatchGCStates(context.Background(), true)
 	re.NoError(err)
 	defer w.Close()
 
 	for _, target := range []uint64{20, 30} {
-		result, err := s.manager.AdvanceTxnSafePoint(keyspaceID, target, time.Now())
+		result, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, target, time.Now())
 		re.NoError(err)
 		re.Equal(uint64(20), result.OldTxnSafePoint)
 		re.Equal(uint64(20), result.NewTxnSafePoint)
@@ -361,8 +378,8 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchPublishesNoOpAdvances() {
 		re.NoError(err)
 		re.Equal(GCState{KeyspaceID: keyspaceID, IsKeyspaceLevel: true, TxnSafePoint: 20, GCSafePoint: 10}, mustUpsert(s.T(), changes[0]))
 	}
-	for _, advance := range []func(uint32, uint64) (uint64, uint64, error){s.manager.AdvanceGCSafePoint, s.manager.CompatibleUpdateGCSafePoint} {
-		oldSafePoint, newSafePoint, err := advance(keyspaceID, 10)
+	for _, advance := range []func(context.Context, uint32, uint64) (uint64, uint64, error){s.manager.AdvanceGCSafePoint, s.manager.CompatibleUpdateGCSafePoint} {
+		oldSafePoint, newSafePoint, err := advance(ctx, keyspaceID, 10)
 		re.NoError(err)
 		re.Equal(uint64(10), oldSafePoint)
 		re.Equal(uint64(10), newSafePoint)
@@ -375,61 +392,20 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchPublishesNoOpAdvances() {
 }
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchDoesNotPublishFailure() {
+	ctx := s.T().Context()
 	re := s.Require()
 	const keyspaceID = uint32(2)
-	_, err := s.manager.AdvanceTxnSafePoint(keyspaceID, 20, time.Now())
+	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 20, time.Now())
 	re.NoError(err)
-	_, _, err = s.manager.AdvanceGCSafePoint(keyspaceID, 10)
+	_, _, err = s.manager.AdvanceGCSafePoint(ctx, keyspaceID, 10)
 	re.NoError(err)
 	w, err := s.manager.WatchGCStates(context.Background(), true)
 	re.NoError(err)
 	defer w.Close()
 
-	_, _, err = s.manager.AdvanceGCSafePoint(keyspaceID, 9)
+	_, _, err = s.manager.AdvanceGCSafePoint(ctx, keyspaceID, 9)
 	re.ErrorIs(err, errs.ErrDecreasingGCSafePoint)
 	re.Empty(w.liveCh)
-}
-
-// commitErrorKV preserves the real transaction's writes while losing its response.
-type commitErrorKV struct{ kv.Base }
-
-func (store commitErrorKV) CreateRawTxn() kv.RawTxn {
-	return &commitErrorTxn{RawTxn: store.Base.(kv.RawTxnCapable).CreateRawTxn()}
-}
-
-func (store commitErrorKV) CreateRawTxnWithContext(ctx context.Context) kv.RawTxn {
-	return &commitErrorTxn{RawTxn: store.Base.(kv.RawTxnWithContextCapable).CreateRawTxnWithContext(ctx)}
-}
-
-type commitErrorTxn struct {
-	kv.RawTxn
-	hasWrites bool
-}
-
-func (txn *commitErrorTxn) If(conditions ...kv.RawTxnCondition) kv.RawTxn {
-	txn.RawTxn = txn.RawTxn.If(conditions...)
-	return txn
-}
-
-func (txn *commitErrorTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
-	for _, op := range ops {
-		txn.hasWrites = txn.hasWrites || op.OpType == kv.RawTxnOpPut || op.OpType == kv.RawTxnOpDelete
-	}
-	txn.RawTxn = txn.RawTxn.Then(ops...)
-	return txn
-}
-
-func (txn *commitErrorTxn) Else(ops ...kv.RawTxnOp) kv.RawTxn {
-	txn.RawTxn = txn.RawTxn.Else(ops...)
-	return txn
-}
-
-func (txn *commitErrorTxn) Commit() (kv.RawTxnResponse, error) {
-	result, err := txn.RawTxn.Commit()
-	if err != nil || !result.Succeeded || !txn.hasWrites {
-		return result, err
-	}
-	return kv.RawTxnResponse{}, context.DeadlineExceeded
 }
 
 func TestGCStateWatchRetryPublishesAfterCommitError(t *testing.T) {
@@ -442,7 +418,7 @@ func TestGCStateWatchRetryPublishesAfterCommitError(t *testing.T) {
 		{
 			name: "txn-safe-point",
 			advance: func(m *GCStateManager) (uint64, uint64, error) {
-				result, err := m.AdvanceTxnSafePoint(keyspaceID, 40, time.Now())
+				result, err := m.AdvanceTxnSafePoint(t.Context(), keyspaceID, 40, time.Now())
 				return result.OldTxnSafePoint, result.NewTxnSafePoint, err
 			},
 			want: GCState{KeyspaceID: keyspaceID, IsKeyspaceLevel: true, TxnSafePoint: 30, GCSafePoint: 10},
@@ -450,7 +426,7 @@ func TestGCStateWatchRetryPublishesAfterCommitError(t *testing.T) {
 		{
 			name: "gc-safe-point",
 			advance: func(m *GCStateManager) (uint64, uint64, error) {
-				return m.AdvanceGCSafePoint(keyspaceID, 15)
+				return m.AdvanceGCSafePoint(t.Context(), keyspaceID, 15)
 			},
 			want: GCState{KeyspaceID: keyspaceID, IsKeyspaceLevel: true, TxnSafePoint: 20, GCSafePoint: 15},
 		},
@@ -460,29 +436,36 @@ func TestGCStateWatchRetryPublishesAfterCommitError(t *testing.T) {
 			storage, provider, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
 			defer clean()
 			defer cancel()
-			_, err := manager.AdvanceTxnSafePoint(keyspaceID, 20, time.Now())
+			_, err := manager.AdvanceTxnSafePoint(t.Context(), keyspaceID, 20, time.Now())
 			re.NoError(err)
-			_, _, err = manager.AdvanceGCSafePoint(keyspaceID, 10)
+			_, _, err = manager.AdvanceGCSafePoint(t.Context(), keyspaceID, 10)
 			re.NoError(err)
-			_, err = manager.SetGCBarrier(keyspaceID, "backup", 30, time.Hour, time.Now())
+			_, err = manager.SetGCBarrier(t.Context(), keyspaceID, "backup", 30, time.Hour, time.Now())
 			re.NoError(err)
 			w, err := manager.WatchGCStates(context.Background(), true)
 			re.NoError(err)
 			defer w.Close()
 
-			manager.gcMetaStorage = endpoint.NewStorageEndpoint(commitErrorKV{storage.Base}, nil).GetGCStateProvider()
+			store := &gcStateTestKV{Base: storage.Base, writeReplyErr: context.DeadlineExceeded}
+			manager.gcMetaStorage = endpoint.NewStorageEndpoint(store, nil).GetGCStateProvider()
 			_, _, err = tc.advance(manager)
 			manager.gcMetaStorage = provider
 			re.ErrorIs(err, context.DeadlineExceeded)
 			re.Empty(w.liveCh, "an unsuccessful call must not publish even if its write committed")
 			_, cached := manager.gcStateCache.load(keyspaceID)
 			re.False(cached, "a commit error must invalidate the cached state")
-			txnSafePoint, err := provider.LoadTxnSafePoint(keyspaceID)
+			txnSafePoint, err := provider.LoadTxnSafePoint(t.Context(), keyspaceID)
 			re.NoError(err)
 			re.Equal(tc.want.TxnSafePoint, txnSafePoint)
-			gcSafePoint, err := provider.LoadGCSafePoint(keyspaceID)
+			gcSafePoint, err := provider.LoadGCSafePoint(t.Context(), keyspaceID)
 			re.NoError(err)
 			re.Equal(tc.want.GCSafePoint, gcSafePoint)
+
+			// Refilling the cache before a retry must not suppress the lost notification.
+			state, err := manager.GetGCState(t.Context(), keyspaceID, true)
+			re.NoError(err)
+			re.Equal(tc.want, state)
+			re.Empty(w.liveCh)
 
 			oldSafePoint, newSafePoint, err := tc.advance(manager)
 			re.NoError(err)
@@ -497,17 +480,18 @@ func TestGCStateWatchRetryPublishesAfterCommitError(t *testing.T) {
 }
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchDoesNotPublishBarrierOnlyChanges() {
+	ctx := s.T().Context()
 	re := s.Require()
 	const keyspaceID = uint32(2)
-	_, err := s.manager.AdvanceTxnSafePoint(keyspaceID, 20, time.Now())
+	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 20, time.Now())
 	re.NoError(err)
 	w, err := s.manager.WatchGCStates(context.Background(), true)
 	re.NoError(err)
 	defer w.Close()
 
-	_, err = s.manager.SetGCBarrier(keyspaceID, "backup", 30, time.Hour, time.Now())
+	_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "backup", 30, time.Hour, time.Now())
 	re.NoError(err)
-	_, err = s.manager.DeleteGCBarrier(keyspaceID, "backup")
+	_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "backup")
 	re.NoError(err)
 	re.Empty(w.liveCh)
 }
@@ -522,7 +506,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchSlowConsumerIsolation() {
 	re.NoError(err)
 	defer watcherB.Close()
 
-	_, err = s.manager.AdvanceTxnSafePoint(keyspaceID, 10, time.Now())
+	_, err = s.manager.AdvanceTxnSafePoint(s.T().Context(), keyspaceID, 10, time.Now())
 	re.NoError(err)
 	changes, err := watcherB.RecvBatch(1)
 	re.NoError(err)
@@ -530,7 +514,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchSlowConsumerIsolation() {
 	re.Equal(GCState{KeyspaceID: keyspaceID, IsKeyspaceLevel: true, TxnSafePoint: 10}, state)
 	re.Empty(state.GCBarriers)
 
-	_, err = s.manager.AdvanceTxnSafePoint(keyspaceID, 20, time.Now())
+	_, err = s.manager.AdvanceTxnSafePoint(s.T().Context(), keyspaceID, 20, time.Now())
 	re.NoError(err)
 	changes, err = watcherB.RecvBatch(1)
 	re.NoError(err)
@@ -540,8 +524,9 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchSlowConsumerIsolation() {
 
 	re.ErrorIs(watcherA.Err(), errs.ErrGCStateWatcherSlowConsumer)
 	re.NoError(watcherB.Err())
-	re.NotContains(s.manager.watchers, watcherA.id)
-	re.Contains(s.manager.watchers, watcherB.id)
+	registered := registeredGCStateWatchers(s.manager)
+	re.NotContains(registered, watcherA.id)
+	re.Contains(registered, watcherB.id)
 
 	reconnected, err := s.manager.WatchGCStates(context.Background(), false)
 	re.NoError(err)
@@ -583,7 +568,7 @@ func TestGCStateWatcherBulkRemovalsKeepBackpressure(t *testing.T) {
 	require.True(t, index.publish(context.Background(), entries, 1))
 	index.publishProgress(context.Background(), changes, 2)
 	require.ErrorIs(t, slow.Err(), errs.ErrGCStateWatcherSlowConsumer)
-	require.NotContains(t, manager.watchers, slow.id)
+	require.NotContains(t, registeredGCStateWatchers(manager), slow.id)
 	require.NoError(t, healthy.Err())
 	require.Len(t, healthy.liveCh, count)
 	batch, err := healthy.RecvBatch(count)
@@ -637,10 +622,10 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherMetrics() {
 	slowConsumer, err := s.manager.registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: 1})
 	re.NoError(err)
 	re.Equal(activeBefore+1, promtestutil.ToFloat64(gcStateWatcherGauge))
-	_, err = s.manager.AdvanceTxnSafePoint(2, 10, time.Now())
+	_, err = s.manager.AdvanceTxnSafePoint(s.T().Context(), 2, 10, time.Now())
 	re.NoError(err)
 	re.Equal(activeBefore+1, promtestutil.ToFloat64(gcStateWatcherGauge))
-	_, err = s.manager.AdvanceTxnSafePoint(2, 20, time.Now())
+	_, err = s.manager.AdvanceTxnSafePoint(s.T().Context(), 2, 20, time.Now())
 	re.NoError(err)
 	re.ErrorIs(slowConsumer.Err(), errs.ErrGCStateWatcherSlowConsumer)
 	re.Equal(activeBefore, promtestutil.ToFloat64(gcStateWatcherGauge))
@@ -699,7 +684,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherSendTimeoutPreservesFirstCau
 			w.CloseForSlowConsumer()
 			w.Close()
 			re.ErrorIs(w.Err(), tc.cause)
-			re.Empty(s.manager.watchers)
+			re.Empty(registeredGCStateWatchers(s.manager))
 			re.Equal(activeBefore, promtestutil.ToFloat64(gcStateWatcherGauge))
 			re.Equal(clientBefore, promtestutil.ToFloat64(gcStateWatcherTerminationClientCancelCounter))
 			re.Equal(leaderBefore, promtestutil.ToFloat64(gcStateWatcherTerminationLeaderLostCounter))
@@ -743,7 +728,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherSendTimeoutStopsInitialLoade
 		re.FailNow("send timeout did not release the initial loader")
 	}
 	re.ErrorIs(w.Err(), errs.ErrGCStateWatcherSlowConsumer)
-	re.Empty(s.manager.watchers)
+	re.Empty(registeredGCStateWatchers(s.manager))
 }
 
 func mustUpsert(t testing.TB, change GCStateChange) GCState {
@@ -993,7 +978,7 @@ func TestGCStateWatcherWaitReadyStopsOnCancelAndLeaderLoss(t *testing.T) {
 	}()
 	stop()
 	require.ErrorIs(t, <-result, context.Canceled)
-	require.Empty(t, manager.watchers)
+	require.Empty(t, registeredGCStateWatchers(manager))
 
 	waiting := make(chan struct{}, 1)
 	const waitHook = "github.com/tikv/pd/pkg/gc/watchGCStatesBeforeCacheReady"
@@ -1017,7 +1002,7 @@ func TestGCStateWatcherWaitReadyStopsOnCancelAndLeaderLoss(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("watcher did not exit on leader change")
 	}
-	require.Empty(t, manager.watchers)
+	require.Empty(t, registeredGCStateWatchers(manager))
 }
 
 func TestGCStateWatcherIndexedInitialMergesConcurrentGCWrite(t *testing.T) {
@@ -1027,7 +1012,7 @@ func TestGCStateWatcherIndexedInitialMergesConcurrentGCWrite(t *testing.T) {
 	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stop()
 	require.NoError(t, manager.generation.index.waitReady(ctx))
-	_, err := manager.AdvanceTxnSafePoint(2, 10, time.Now())
+	_, err := manager.AdvanceTxnSafePoint(t.Context(), 2, 10, time.Now())
 	require.NoError(t, err)
 
 	reached := make(chan struct{})
@@ -1051,7 +1036,7 @@ func TestGCStateWatcherIndexedInitialMergesConcurrentGCWrite(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("initial loader did not reach keyspace 2")
 	}
-	_, err = manager.AdvanceTxnSafePoint(2, 20, time.Now())
+	_, err = manager.AdvanceTxnSafePoint(t.Context(), 2, 20, time.Now())
 	require.NoError(t, err)
 	for {
 		changes, err := w.RecvBatch(1)
@@ -1090,5 +1075,5 @@ func TestGCStateWatcherIndexedPostRegistrationErrorCleansUp(t *testing.T) {
 	defer w.Close()
 	_, err = w.RecvBatch(1)
 	require.Error(t, err)
-	require.NotContains(t, manager.watchers, w.id)
+	require.NotContains(t, registeredGCStateWatchers(manager), w.id)
 }

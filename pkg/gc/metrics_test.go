@@ -89,44 +89,47 @@ func gatherBarrierMetricNames(t testing.TB, registry prometheus.Gatherer) map[st
 
 // The wrapper keeps real etcd reads/transactions and controls only the commit
 // boundary, allowing assertions about failure publication and added storage IO.
-type barrierMetricsTestKV struct {
+type gcStateTestKV struct {
 	kv.Base
 	failReads, failWrites bool
 	beforeCommit          func()
 	afterCommit           func()
+	writeReplyErr         error
 	loads, ranges         int
 }
 
-func (s *barrierMetricsTestKV) Load(key string) (string, error) { s.loads++; return s.Base.Load(key) }
-func (s *barrierMetricsTestKV) LoadRange(key, end string, limit int) (keys, values []string, err error) {
-	s.ranges++
-	return s.Base.LoadRange(key, end, limit)
-}
-func (s *barrierMetricsTestKV) CreateRawTxn() kv.RawTxn {
-	return &barrierMetricsTestTxn{RawTxn: s.Base.(kv.RawTxnCapable).CreateRawTxn(), store: s}
-}
-func (s *barrierMetricsTestKV) CreateRawTxnWithContext(ctx context.Context) kv.RawTxn {
-	return &barrierMetricsTestTxn{RawTxn: s.Base.(kv.RawTxnWithContextCapable).CreateRawTxnWithContext(ctx), store: s}
+func (s *gcStateTestKV) LoadWithContext(ctx context.Context, key string) (string, error) {
+	s.loads++
+	return s.Base.(kv.ReadWithContextCapable).LoadWithContext(ctx, key)
 }
 
-type barrierMetricsTestTxn struct {
+func (s *gcStateTestKV) LoadRangeWithContext(ctx context.Context, key, end string, limit int) (keys, values []string, err error) {
+	s.ranges++
+	return s.Base.(kv.ReadWithContextCapable).LoadRangeWithContext(ctx, key, end, limit)
+}
+
+func (s *gcStateTestKV) CreateRawTxnWithContext(ctx context.Context) kv.RawTxn {
+	return &gcStateTestTxn{RawTxn: s.Base.(kv.RawTxnWithContextCapable).CreateRawTxnWithContext(ctx), store: s}
+}
+
+type gcStateTestTxn struct {
 	kv.RawTxn
-	store     *barrierMetricsTestKV
+	store     *gcStateTestKV
 	hasWrites bool
 }
 
-func (t *barrierMetricsTestTxn) If(conditions ...kv.RawTxnCondition) kv.RawTxn {
+func (t *gcStateTestTxn) If(conditions ...kv.RawTxnCondition) kv.RawTxn {
 	t.RawTxn = t.RawTxn.If(conditions...)
 	return t
 }
-func (t *barrierMetricsTestTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
+func (t *gcStateTestTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
 	for _, op := range ops {
 		t.hasWrites = t.hasWrites || op.OpType == kv.RawTxnOpPut || op.OpType == kv.RawTxnOpDelete
 	}
 	t.RawTxn = t.RawTxn.Then(ops...)
 	return t
 }
-func (t *barrierMetricsTestTxn) Commit() (kv.RawTxnResponse, error) {
+func (t *gcStateTestTxn) Commit() (kv.RawTxnResponse, error) {
 	if t.store.beforeCommit != nil {
 		t.store.beforeCommit()
 	}
@@ -134,21 +137,28 @@ func (t *barrierMetricsTestTxn) Commit() (kv.RawTxnResponse, error) {
 		return kv.RawTxnResponse{Succeeded: false}, nil
 	}
 	response, err := t.RawTxn.Commit()
-	if err == nil && response.Succeeded && t.hasWrites && t.store.afterCommit != nil {
+	if err != nil || !response.Succeeded || !t.hasWrites {
+		return response, err
+	}
+	if t.store.afterCommit != nil {
 		t.store.afterCommit()
 	}
-	return response, err
+	// Lose the response only after the real write succeeded.
+	if t.store.writeReplyErr != nil {
+		return kv.RawTxnResponse{}, t.store.writeReplyErr
+	}
+	return response, nil
 }
 
 func (s *gcStateManagerTestSuite) TestBarrierMetricsKVLeaderColdRead() {
 	re := s.Require()
-	re.NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	re.NoError(s.provider.RunInGCStateTransaction(s.T().Context(), func(wb *endpoint.GCStateWriteBatch) error {
 		if err := wb.SetTxnSafePoint(2, 90); err != nil {
 			return err
 		}
 		return wb.SetGCSafePoint(2, 70)
 	}))
-	wrapped := &barrierMetricsTestKV{Base: s.storage.Base}
+	wrapped := &gcStateTestKV{Base: s.storage.Base}
 	s.manager.gcMetaStorage = endpoint.NewStorageEndpoint(wrapped, nil).GetGCStateProvider()
 	re.True(s.manager.nodeIsLeader())
 	_, cached := s.manager.gcStateCache.load(2)
@@ -176,7 +186,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsKVContextCancellation() {
 	defer cancel()
 	// Cancel after the provider's initial context check and transaction creation,
 	// so the real etcd transaction must observe the forwarded context.
-	wrapped := &barrierMetricsTestKV{Base: s.storage.Base, beforeCommit: cancel}
+	wrapped := &gcStateTestKV{Base: s.storage.Base, beforeCommit: cancel}
 	provider := endpoint.NewStorageEndpoint(wrapped, nil).GetGCStateProvider()
 	results, err := provider.LoadGCSafePointPairs(ctx, []uint32{2})
 	re.ErrorIs(err, context.Canceled)
@@ -456,26 +466,26 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsKeyspaceNames() {
 	} {
 		s.Run(tc.name, func() {
 			re := s.Require()
-			_, err := m.SetGCBarrier(tc.keyspaceID, "named", ts, time.Hour, now)
+			_, err := m.SetGCBarrier(s.T().Context(), tc.keyspaceID, "named", ts, time.Hour, now)
 			re.NoError(err)
 			if tc.compat {
-				_, _, err = m.CompatibleUpdateServiceGCSafePoint(tc.keyspaceID, "gc_worker", ts, math.MaxInt64, now)
+				_, _, err = m.CompatibleUpdateServiceGCSafePoint(s.T().Context(), tc.keyspaceID, "gc_worker", ts, math.MaxInt64, now)
 			} else {
-				_, err = m.AdvanceTxnSafePoint(tc.keyspaceID, ts, now)
+				_, err = m.AdvanceTxnSafePoint(s.T().Context(), tc.keyspaceID, ts, now)
 			}
 			re.NoError(err)
 			identity := "keyspace/" + strconv.FormatUint(uint64(tc.keyspaceID), 10) + "/named"
 			expected := map[string]string{identity: tc.keyspaceName, "global//global": ""}
 			re.Equal(expected, gatherBarrierMetricNames(s.T(), registry))
-			_, err = m.SetGCBarrier(tc.keyspaceID, "named", ts+1, time.Hour, now)
+			_, err = m.SetGCBarrier(s.T().Context(), tc.keyspaceID, "named", ts+1, time.Hour, now)
 			re.NoError(err)
 			re.Equal(expected, gatherBarrierMetricNames(s.T(), registry), "set preserves observed name")
-			_, err = m.DeleteGCBarrier(tc.keyspaceID, "named")
+			_, err = m.DeleteGCBarrier(s.T().Context(), tc.keyspaceID, "named")
 			re.NoError(err)
 			re.Equal(map[string]string{"global//global": ""}, gatherBarrierMetricNames(s.T(), registry))
-			_, err = m.SetGCBarrier(tc.keyspaceID, "named", ts, time.Hour, now)
+			_, err = m.SetGCBarrier(s.T().Context(), tc.keyspaceID, "named", ts, time.Hour, now)
 			re.NoError(err)
-			_, err = m.AdvanceTxnSafePoint(tc.keyspaceID, ts, now)
+			_, err = m.AdvanceTxnSafePoint(s.T().Context(), tc.keyspaceID, ts, now)
 			re.NoError(err)
 			re.Equal(expected, gatherBarrierMetricNames(s.T(), registry))
 			now = now.Add(time.Hour + time.Second)
@@ -488,6 +498,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsKeyspaceNames() {
 }
 
 func (s *gcStateManagerTestSuite) TestBarrierMetricsAdvancementAndWrites() {
+	ctx := s.T().Context()
 	re := s.Require()
 	now := time.Unix(2_000_000_000, 0)
 	s.manager.barrierMetrics.now = func() time.Time { return now }
@@ -495,74 +506,75 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsAdvancementAndWrites() {
 	registry.MustRegister(s.manager.barrierMetrics)
 	ts := func(age time.Duration) uint64 { return uint64(now.Add(-age).UnixMilli()) << 18 }
 	globalTS, oldTS, newerTS := ts(100*time.Hour), ts(90*time.Hour), ts(80*time.Hour)
-	_, err := s.manager.SetGlobalGCBarrier(context.Background(), "global", globalTS, time.Duration(math.MaxInt64), now)
+	_, err := s.manager.SetGlobalGCBarrier(ctx, "global", globalTS, time.Duration(math.MaxInt64), now)
 	re.NoError(err)
 	for id, stamp := range map[string]uint64{"oldest": oldTS, "hidden": newerTS} {
-		_, err = s.manager.SetGCBarrier(2, id, stamp, time.Duration(math.MaxInt64), now)
+		_, err = s.manager.SetGCBarrier(ctx, 2, id, stamp, time.Duration(math.MaxInt64), now)
 		re.NoError(err)
 	}
 	re.Empty(gatherBarrierMetrics(s.T(), registry), "set must not discover barriers")
-	counted := &barrierMetricsTestKV{Base: s.storage.Base}
+	counted := &gcStateTestKV{Base: s.storage.Base}
 	s.manager.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
-	result, err := s.manager.AdvanceTxnSafePoint(2, ts(0), now)
+	result, err := s.manager.AdvanceTxnSafePoint(ctx, 2, ts(0), now)
 	re.NoError(err)
 	re.Equal(globalTS, result.NewTxnSafePoint)
 	expected := map[string]float64{"global//global": float64(globalTS>>18) / 1000, "keyspace/2/oldest": float64(oldTS>>18) / 1000, "keyspace/2/hidden": float64(newerTS>>18) / 1000}
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
 	re.Equal(3, counted.loads, "revision and two safe points only")
 	re.Equal(3, counted.ranges, "local barriers, min start TS and global barriers only")
-	_, err = s.manager.AdvanceTxnSafePoint(2, globalTS, now)
+	_, err = s.manager.AdvanceTxnSafePoint(ctx, 2, globalTS, now)
 	re.NoError(err)
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry), "unchanged target still observes all barriers")
 	// A min start TS hides every barrier without suppressing observation.
 	re.NoError(s.storage.Save(keypath.CompatibleTiDBMinStartTSPrefix(2)+"tidb", strconv.FormatUint(ts(110*time.Hour), 10)))
-	_, err = s.manager.AdvanceTxnSafePoint(2, ts(0), now)
+	_, err = s.manager.AdvanceTxnSafePoint(ctx, 2, ts(0), now)
 	re.NoError(err)
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
 	counted.failWrites = true
-	_, err = s.manager.SetGCBarrier(2, "hidden", ts(time.Hour), time.Duration(math.MaxInt64), now)
+	_, err = s.manager.SetGCBarrier(ctx, 2, "hidden", ts(time.Hour), time.Duration(math.MaxInt64), now)
 	re.Error(err)
-	_, err = s.manager.DeleteGCBarrier(2, "oldest")
+	_, err = s.manager.DeleteGCBarrier(ctx, 2, "oldest")
 	re.Error(err)
-	_, err = s.manager.DeleteGlobalGCBarrier(context.Background(), "global")
+	_, err = s.manager.DeleteGlobalGCBarrier(ctx, "global")
 	re.Error(err)
-	_, err = s.manager.SetGlobalGCBarrier(context.Background(), "global", ts(time.Hour), time.Duration(math.MaxInt64), now)
+	_, err = s.manager.SetGlobalGCBarrier(ctx, "global", ts(time.Hour), time.Duration(math.MaxInt64), now)
 	re.Error(err)
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
 	// Storage changes visible to a failed advancement must not replace cached data.
-	re.NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error { return wb.DeleteGCBarrier(2, "hidden") }))
-	_, err = s.manager.AdvanceTxnSafePoint(2, ts(0), now)
+	re.NoError(s.provider.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error { return wb.DeleteGCBarrier(2, "hidden") }))
+	_, err = s.manager.AdvanceTxnSafePoint(ctx, 2, ts(0), now)
 	re.ErrorIs(err, errs.ErrEtcdTxnConflict)
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
 	counted.failWrites = false
-	_, err = s.manager.AdvanceTxnSafePoint(2, ts(0), now)
+	_, err = s.manager.AdvanceTxnSafePoint(ctx, 2, ts(0), now)
 	re.NoError(err)
 	delete(expected, "keyspace/2/hidden")
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
-	_, err = s.manager.SetGCBarrier(2, "oldest", ts(time.Hour), time.Duration(math.MaxInt64), now)
+	_, err = s.manager.SetGCBarrier(ctx, 2, "oldest", ts(time.Hour), time.Duration(math.MaxInt64), now)
 	re.NoError(err)
 	delete(expected, "keyspace/2/oldest")
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
-	_, err = s.manager.DeleteGlobalGCBarrier(context.Background(), "global")
+	_, err = s.manager.DeleteGlobalGCBarrier(ctx, "global")
 	re.NoError(err)
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
 	// Local compatibility and native global operations both publish observations.
-	_, err = s.manager.SetGlobalGCBarrier(context.Background(), "native_br", newerTS, time.Hour, now)
+	_, err = s.manager.SetGlobalGCBarrier(ctx, "native_br", newerTS, time.Hour, now)
 	re.NoError(err)
-	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(2, "compat", newerTS, 3600, now)
+	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, 2, "compat", newerTS, 3600, now)
 	re.NoError(err)
-	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(2, "gc_worker", ts(0), math.MaxInt64, now)
+	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, 2, "gc_worker", ts(0), math.MaxInt64, now)
 	re.NoError(err)
 	re.Len(gatherBarrierMetrics(s.T(), registry), 2)
-	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(2, "compat", ts(time.Hour), 3600, now)
+	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, 2, "compat", ts(time.Hour), 3600, now)
 	re.NoError(err)
 	re.Len(gatherBarrierMetrics(s.T(), registry), 1)
-	_, err = s.manager.DeleteGlobalGCBarrier(context.Background(), "native_br")
+	_, err = s.manager.DeleteGlobalGCBarrier(ctx, "native_br")
 	re.NoError(err)
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
 }
 
 func (s *gcStateManagerTestSuite) TestBarrierMetricsDisabledKeyspace() {
+	ctx := s.T().Context()
 	re := s.Require()
 	now := time.Unix(2_000_000_000, 0)
 	m := s.manager
@@ -572,15 +584,15 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsDisabledKeyspace() {
 	ts := uint64(now.Add(-80*time.Hour).UnixMilli()) << 18
 	_, err := m.keyspaceManager.UpdateKeyspaceStateByID(2, keyspacepb.KeyspaceState_DISABLED, now.Unix())
 	re.NoError(err)
-	_, err = m.SetGCBarrier(2, "old", ts, time.Duration(math.MaxInt64), now)
+	_, err = m.SetGCBarrier(ctx, 2, "old", ts, time.Duration(math.MaxInt64), now)
 	re.NoError(err)
-	_, err = m.SetGlobalGCBarrier(context.Background(), "global", ts, time.Duration(math.MaxInt64), now)
+	_, err = m.SetGlobalGCBarrier(ctx, "global", ts, time.Duration(math.MaxInt64), now)
 	re.NoError(err)
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
 	core, logs := observer.New(zapcore.WarnLevel)
 	restore := log.ReplaceGlobals(zap.New(core), nil)
 	defer restore()
-	counted := &barrierMetricsTestKV{Base: s.storage.Base}
+	counted := &gcStateTestKV{Base: s.storage.Base}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
 	// State changes after a successful commit, including another keyspace's,
 	// must not fence the observation. Changes before commit now conflict.
@@ -592,7 +604,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsDisabledKeyspace() {
 		_, err = m.keyspaceManager.UpdateKeyspaceStateByID(3, keyspacepb.KeyspaceState_DISABLED, now.Unix())
 		re.NoError(err)
 	}
-	_, err = m.AdvanceTxnSafePoint(2, ts, now)
+	_, err = m.AdvanceTxnSafePoint(ctx, 2, ts, now)
 	re.NoError(err)
 	expected := map[string]float64{"keyspace/2/old": float64(ts>>18) / 1000, "global//global": float64(ts>>18) / 1000}
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
@@ -600,13 +612,14 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsDisabledKeyspace() {
 	counted.afterCommit = nil
 	// Compatibility gc_worker advancement must discover the same disabled scope.
 	m.OnNodeBecomesLeader()
-	_, _, err = m.CompatibleUpdateServiceGCSafePoint(2, "gc_worker", ts, math.MaxInt64, now)
+	_, _, err = m.CompatibleUpdateServiceGCSafePoint(ctx, 2, "gc_worker", ts, math.MaxInt64, now)
 	re.NoError(err)
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
 	re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 4)
 }
 
 func (s *gcStateManagerTestSuite) TestBarrierMetricsWarningCommitAndTTL() {
+	ctx := s.T().Context()
 	re := s.Require()
 	now := time.Unix(2_000_000_000, 0)
 	m := s.manager
@@ -614,21 +627,21 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsWarningCommitAndTTL() {
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(m.barrierMetrics)
 	ts := uint64(now.Add(-80*time.Hour).Add(-time.Millisecond).UnixMilli())<<18 | 123
-	_, err := m.SetGCBarrier(2, "ttl", ts, time.Hour, now)
+	_, err := m.SetGCBarrier(ctx, 2, "ttl", ts, time.Hour, now)
 	re.NoError(err)
-	_, err = m.SetGlobalGCBarrier(context.Background(), "global", ts, time.Duration(math.MaxInt64), now)
+	_, err = m.SetGlobalGCBarrier(ctx, "global", ts, time.Duration(math.MaxInt64), now)
 	re.NoError(err)
 	core, logs := observer.New(zapcore.WarnLevel)
 	restore := log.ReplaceGlobals(zap.New(core), nil)
 	defer restore()
-	counted := &barrierMetricsTestKV{Base: s.storage.Base, failWrites: true}
+	counted := &gcStateTestKV{Base: s.storage.Base, failWrites: true}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
-	_, err = m.AdvanceTxnSafePoint(2, ts, now)
+	_, err = m.AdvanceTxnSafePoint(ctx, 2, ts, now)
 	re.ErrorIs(err, errs.ErrEtcdTxnConflict)
 	re.Empty(logs.FilterMessage("GC barrier timestamp is too old").All())
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
 	counted.failWrites = false
-	_, err = m.AdvanceTxnSafePoint(2, ts, now)
+	_, err = m.AdvanceTxnSafePoint(ctx, 2, ts, now)
 	re.NoError(err)
 	warnings := logs.FilterMessage("GC barrier timestamp is too old").All()
 	re.Len(warnings, 2)
@@ -645,16 +658,16 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsWarningCommitAndTTL() {
 			re.Equal(now.Add(time.Hour).UTC().Format(time.RFC3339Nano), fields["expiration-time"])
 		}
 	}
-	_, err = m.AdvanceTxnSafePoint(constant.NullKeyspaceID, ts, now)
+	_, err = m.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, ts, now)
 	re.NoError(err)
 	re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 2, "global warning limiter is independent of request keyspace")
 	now = now.Add(time.Minute)
-	_, err = m.SetGCBarrier(2, "ttl", ts+1, time.Hour, now)
+	_, err = m.SetGCBarrier(ctx, 2, "ttl", ts+1, time.Hour, now)
 	re.NoError(err)
-	_, err = m.AdvanceTxnSafePoint(2, ts, now)
+	_, err = m.AdvanceTxnSafePoint(ctx, 2, ts, now)
 	re.NoError(err)
 	re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 2, "old TS renewal preserves suppression")
-	_, err = m.DeleteGlobalGCBarrier(context.Background(), "global")
+	_, err = m.DeleteGlobalGCBarrier(ctx, "global")
 	re.NoError(err)
 	now = now.Add(time.Hour)
 	re.Len(gatherBarrierMetrics(s.T(), registry), 1, "equality at rounded expiry remains valid")
@@ -664,21 +677,22 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsWarningCommitAndTTL() {
 	re.Equal(beforeLoads, counted.loads)
 	re.Equal(beforeRanges, counted.ranges)
 	// Successful delete and young global update remove already reported samples.
-	_, err = m.SetGCBarrier(2, "delete", ts, time.Hour, now)
+	_, err = m.SetGCBarrier(ctx, 2, "delete", ts, time.Hour, now)
 	re.NoError(err)
-	_, err = m.SetGlobalGCBarrier(context.Background(), "global", ts, time.Hour, now)
+	_, err = m.SetGlobalGCBarrier(ctx, "global", ts, time.Hour, now)
 	re.NoError(err)
-	_, err = m.AdvanceTxnSafePoint(2, ts, now)
+	_, err = m.AdvanceTxnSafePoint(ctx, 2, ts, now)
 	re.NoError(err)
 	re.Len(gatherBarrierMetrics(s.T(), registry), 2)
-	_, err = m.DeleteGCBarrier(2, "delete")
+	_, err = m.DeleteGCBarrier(ctx, 2, "delete")
 	re.NoError(err)
-	_, err = m.SetGlobalGCBarrier(context.Background(), "global", uint64(now.UnixMilli())<<18, time.Hour, now)
+	_, err = m.SetGlobalGCBarrier(ctx, "global", uint64(now.UnixMilli())<<18, time.Hour, now)
 	re.NoError(err)
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
 }
 
 func (s *gcStateManagerTestSuite) TestBarrierMetricsForceDeleteServiceGCSafePoint() {
+	ctx := s.T().Context()
 	re := s.Require()
 	now := time.Unix(2_000_000_000, 0)
 	m := s.manager
@@ -689,66 +703,67 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsForceDeleteServiceGCSafePoin
 	core, logs := observer.New(zapcore.WarnLevel)
 	restore := log.ReplaceGlobals(zap.New(core), nil)
 	defer restore()
-	_, err := m.SetGCBarrier(constant.NullKeyspaceID, "force-delete", ts, time.Duration(math.MaxInt64), now)
+	_, err := m.SetGCBarrier(ctx, constant.NullKeyspaceID, "force-delete", ts, time.Duration(math.MaxInt64), now)
 	re.NoError(err)
-	_, err = m.AdvanceTxnSafePoint(constant.NullKeyspaceID, ts, now)
+	_, err = m.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, ts, now)
 	re.NoError(err)
 	expected := map[string]float64{"keyspace/4294967295/force-delete": 1_999_712_000}
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
 	re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 1)
 
-	counted := &barrierMetricsTestKV{Base: s.storage.Base, failWrites: true}
+	counted := &gcStateTestKV{Base: s.storage.Base, failWrites: true}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
-	re.Error(m.ForceDeleteServiceGCSafePoint("force-delete"))
+	re.Error(m.ForceDeleteServiceGCSafePoint(ctx, "force-delete"))
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry), "failed commit must retain the observation")
 	counted.failWrites = false
-	_, err = m.AdvanceTxnSafePoint(constant.NullKeyspaceID, ts, now)
+	_, err = m.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, ts, now)
 	re.NoError(err)
 	re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 1, "failed deletion must retain warning suppression")
 
 	beforeLoads, beforeRanges := counted.loads, counted.ranges
-	re.NoError(m.ForceDeleteServiceGCSafePoint("force-delete"))
+	re.NoError(m.ForceDeleteServiceGCSafePoint(ctx, "force-delete"))
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
 	re.Equal(beforeLoads+1, counted.loads, "force deletion only reads the transaction revision")
 	re.Equal(beforeRanges, counted.ranges)
-	re.NoError(m.ForceDeleteServiceGCSafePoint("force-delete"), "deleting an absent service is idempotent")
+	re.NoError(m.ForceDeleteServiceGCSafePoint(ctx, "force-delete"), "deleting an absent service is idempotent")
 	re.Nil(s.getGCBarrier(constant.NullKeyspaceID, "force-delete"))
 
-	_, err = m.SetGCBarrier(constant.NullKeyspaceID, "force-delete", ts, time.Duration(math.MaxInt64), now)
+	_, err = m.SetGCBarrier(ctx, constant.NullKeyspaceID, "force-delete", ts, time.Duration(math.MaxInt64), now)
 	re.NoError(err)
 	re.Empty(gatherBarrierMetrics(s.T(), registry), "recreation alone must not discover the barrier")
-	_, err = m.AdvanceTxnSafePoint(constant.NullKeyspaceID, ts, now)
+	_, err = m.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, ts, now)
 	re.NoError(err)
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
 	re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 2, "successful deletion must reset warning suppression")
 
 	// Cleanup must also succeed when storage no longer contains an observed barrier.
-	re.NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	re.NoError(s.provider.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
 		return wb.DeleteGCBarrier(constant.NullKeyspaceID, "force-delete")
 	}))
-	re.NoError(m.ForceDeleteServiceGCSafePoint("force-delete"))
+	re.NoError(m.ForceDeleteServiceGCSafePoint(ctx, "force-delete"))
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
 }
 
 func (s *gcStateManagerTestSuite) TestForceDeleteServiceGCSafePointCompatibility() {
+	ctx := s.T().Context()
 	re := s.Require()
 	const barrierID = keypath.GCWorkerServiceSafePointID
 	barrier := endpoint.NewGCBarrier(barrierID, 100, nil)
-	re.NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	re.NoError(s.provider.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
 		return wb.SetGCBarrier(constant.NullKeyspaceID, barrier)
 	}))
-	_, err := s.manager.DeleteGCBarrier(constant.NullKeyspaceID, barrierID)
+	_, err := s.manager.DeleteGCBarrier(ctx, constant.NullKeyspaceID, barrierID)
 	re.ErrorIs(err, errs.ErrReservedGCBarrierID)
-	stored, err := s.provider.LoadGCBarrier(constant.NullKeyspaceID, barrierID)
+	stored, err := s.provider.LoadGCBarrier(ctx, constant.NullKeyspaceID, barrierID)
 	re.NoError(err)
 	re.Equal(barrier, stored)
-	_, err = s.manager.DeleteGCBarrier(constant.NullKeyspaceID, "")
+	_, err = s.manager.DeleteGCBarrier(ctx, constant.NullKeyspaceID, "")
 	re.ErrorIs(err, errs.ErrInvalidArgument)
-	re.NoError(s.manager.ForceDeleteServiceGCSafePoint(barrierID))
-	stored, err = s.provider.LoadGCBarrier(constant.NullKeyspaceID, barrierID)
+	re.NoError(s.manager.ForceDeleteServiceGCSafePoint(ctx, barrierID))
+	stored, err = s.provider.LoadGCBarrier(ctx, constant.NullKeyspaceID, barrierID)
 	re.NoError(err)
 	re.Nil(stored)
-	re.NoError(s.manager.ForceDeleteServiceGCSafePoint(barrierID))
+	re.NoError(s.manager.ForceDeleteServiceGCSafePoint(ctx, barrierID))
 }
 
 func (s *gcStateManagerTestSuite) TestBarrierMetricsStateUpdatesPreserveObservations() {
@@ -758,7 +773,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsStateUpdatesPreserveObservat
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(m.barrierMetrics)
 	ts := uint64(now.Add(-80*time.Hour).UnixMilli()) << 18
-	_, err := m.SetGCBarrier(2, "old", ts, time.Duration(math.MaxInt64), now)
+	_, err := m.SetGCBarrier(s.T().Context(), 2, "old", ts, time.Duration(math.MaxInt64), now)
 	s.Require().NoError(err)
 	for _, byID := range []bool{true, false} {
 		name := "by-name"
@@ -774,7 +789,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsStateUpdatesPreserveObservat
 			core, logs := observer.New(zapcore.WarnLevel)
 			restore := log.ReplaceGlobals(zap.New(core), nil)
 			defer restore()
-			_, err = m.AdvanceTxnSafePoint(2, ts, now)
+			_, err = m.AdvanceTxnSafePoint(s.T().Context(), 2, ts, now)
 			re.NoError(err)
 			expected := gatherBarrierMetrics(t, registry)
 			re.Len(expected, 1)
@@ -791,7 +806,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsStateUpdatesPreserveObservat
 				}
 				re.NoError(err)
 				re.Equal(expected, gatherBarrierMetrics(t, registry), "state updates must preserve observations: %s", state)
-				_, err = m.AdvanceTxnSafePoint(2, ts, now)
+				_, err = m.AdvanceTxnSafePoint(s.T().Context(), 2, ts, now)
 				re.NoError(err)
 				re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 1, "state updates must preserve warning suppression: %s", state)
 			}
@@ -811,13 +826,13 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsGlobalGCWorkerIsRealBarrier(
 	re.NoError(err)
 	// Local gc_worker is the compatibility watermark; global gc_worker is an
 	// ordinary, API-accepted retention barrier and must remain observable.
-	re.NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	re.NoError(s.provider.RunInGCStateTransaction(s.T().Context(), func(wb *endpoint.GCStateWriteBatch) error {
 		return wb.SetGCBarrier(2, endpoint.NewGCBarrier("gc_worker", ts, nil))
 	}))
 	core, logs := observer.New(zapcore.WarnLevel)
 	restore := log.ReplaceGlobals(zap.New(core), nil)
 	defer restore()
-	_, err = m.AdvanceTxnSafePoint(2, ts, now)
+	_, err = m.AdvanceTxnSafePoint(s.T().Context(), 2, ts, now)
 	re.NoError(err)
 	re.Equal(map[string]float64{"global//gc_worker": 1_999_712_000}, gatherBarrierMetrics(s.T(), registry))
 	warnings := logs.FilterMessage("GC barrier timestamp is too old").All()
@@ -843,7 +858,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRejectedRequestsDoNotDiscove
 	re.NoError(s.storage.RunInTxn(context.Background(), func(txn kv.Txn) error {
 		return s.storage.SaveKeyspaceMeta(txn, meta)
 	}))
-	re.NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	re.NoError(s.provider.RunInGCStateTransaction(s.T().Context(), func(wb *endpoint.GCStateWriteBatch) error {
 		for _, id := range []uint32{2, 10000} {
 			if err := wb.SetGCBarrier(id, endpoint.NewGCBarrier("old", ts, nil)); err != nil {
 				return err
@@ -854,10 +869,10 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRejectedRequestsDoNotDiscove
 	core, logs := observer.New(zapcore.WarnLevel)
 	restore := log.ReplaceGlobals(zap.New(core), nil)
 	defer restore()
-	counted := &barrierMetricsTestKV{Base: s.storage.Base}
+	counted := &gcStateTestKV{Base: s.storage.Base}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
 	for _, id := range []uint32{2, 10000} {
-		_, err = m.AdvanceTxnSafePoint(id, ts, now)
+		_, err = m.AdvanceTxnSafePoint(s.T().Context(), id, ts, now)
 		re.Error(err)
 		re.Empty(gatherBarrierMetrics(s.T(), registry))
 		re.Empty(logs.FilterMessage("GC barrier timestamp is too old").All())
@@ -867,6 +882,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRejectedRequestsDoNotDiscove
 }
 
 func (s *gcStateManagerTestSuite) TestBarrierMetricsRemovalFencesInflightPublication() {
+	ctx := s.T().Context()
 	re := s.Require()
 	now := time.Unix(2_000_000_000, 0)
 	m := s.manager
@@ -875,11 +891,11 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRemovalFencesInflightPublica
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(m.barrierMetrics)
 	ts := uint64(now.Add(-80*time.Hour).UnixMilli()) << 18
-	_, err := m.SetGCBarrier(2, "old", ts, time.Duration(math.MaxInt64), now)
+	_, err := m.SetGCBarrier(ctx, 2, "old", ts, time.Duration(math.MaxInt64), now)
 	re.NoError(err)
-	_, err = m.SetGlobalGCBarrier(context.Background(), "global", ts, time.Duration(math.MaxInt64), now)
+	_, err = m.SetGlobalGCBarrier(ctx, "global", ts, time.Duration(math.MaxInt64), now)
 	re.NoError(err)
-	advance := func() { _, err := m.AdvanceTxnSafePoint(2, ts, now); re.NoError(err) }
+	advance := func() { _, err := m.AdvanceTxnSafePoint(ctx, 2, ts, now); re.NoError(err) }
 	advance()
 	expected := map[string]float64{"keyspace/2/old": 1_999_712_000, "global//global": 1_999_712_000}
 	for _, state := range []keyspacepb.KeyspaceState{keyspacepb.KeyspaceState_DISABLED, keyspacepb.KeyspaceState_ARCHIVED, keyspacepb.KeyspaceState_TOMBSTONE} {
@@ -897,7 +913,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRemovalFencesInflightPublica
 	groupManager := keyspace.NewKeyspaceGroupManager(context.Background(), s.storage, nil)
 	defer groupManager.Close()
 	re.NoError(groupManager.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: 101, UserKind: endpoint.Standard.String(), Keyspaces: []uint32{2}}}))
-	counted := &barrierMetricsTestKV{Base: s.storage.Base}
+	counted := &gcStateTestKV{Base: s.storage.Base}
 	m.gcMetaStorage = endpoint.NewStorageEndpoint(counted, nil).GetGCStateProvider()
 	// Remove metadata after the GC commit succeeds but before metrics publication.
 	// The successful advancement must not restore the removed sample.
@@ -914,6 +930,6 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRemovalFencesInflightPublica
 	re.Equal(map[string]float64{"global//global": 1_999_712_000}, gatherBarrierMetrics(s.T(), registry))
 	re.Empty(logs.FilterMessage("GC barrier timestamp is too old").All())
 	counted.afterCommit = nil
-	_, err = m.AdvanceTxnSafePoint(2, ts, now)
+	_, err = m.AdvanceTxnSafePoint(ctx, 2, ts, now)
 	re.Error(err)
 }

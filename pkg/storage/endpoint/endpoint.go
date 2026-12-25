@@ -66,14 +66,55 @@ func (se *StorageEndpoint) createRawTxnWithContext(ctx context.Context) (kv.RawT
 	return rawTxnCapable.CreateRawTxnWithContext(ctx), nil
 }
 
+// Keep point and prefix reads as etcd Range requests so they retain automatic
+// retries. Backends without context support can only check cancellation around I/O.
+func (se *StorageEndpoint) loadWithContext(ctx context.Context, key string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var value string
+	var err error
+	if reader, ok := se.Base.(kv.ReadWithContextCapable); ok {
+		value, err = reader.LoadWithContext(ctx, key)
+	} else {
+		value, err = se.Load(key)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	return value, err
+}
+
+func (se *StorageEndpoint) loadPrefixWithContext(ctx context.Context, prefix string, limit int) (keys, values []string, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	end := clientv3.GetPrefixRangeEnd(prefix)
+	if reader, ok := se.Base.(kv.ReadWithContextCapable); ok {
+		keys, values, err = reader.LoadRangeWithContext(ctx, prefix, end, limit)
+	} else {
+		keys, values, err = se.LoadRange(prefix, end, limit)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, nil, ctxErr
+	}
+	return keys, values, err
+}
+
 // loadValueWithRevision loads a key and its modification revision in one linearizable read.
 // Revision zero means the key is absent; an existing empty value retains its revision.
 func (se *StorageEndpoint) loadValueWithRevision(ctx context.Context, key string) (string, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	txn, err := se.createRawTxnWithContext(ctx)
 	if err != nil {
 		return "", 0, err
 	}
 	response, err := txn.Then(kv.RawTxnOp{Key: key, OpType: kv.RawTxnOpGet}).Commit()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", 0, ctxErr
+	}
 	if err != nil {
 		return "", 0, err
 	}
@@ -88,6 +129,15 @@ func (se *StorageEndpoint) loadValueWithRevision(ctx context.Context, key string
 		return "", 0, errs.ErrEtcdTxnResponse.GenWithStackByArgs("invalid key or revision for key " + key)
 	}
 	return pairs[0].Value, pairs[0].ModRevision, nil
+}
+
+// RunInTxnWithRevision returns the transaction revision without a follow-up read.
+func (se *StorageEndpoint) RunInTxnWithRevision(ctx context.Context, f func(kv.Txn) error) (int64, error) {
+	runner, ok := se.Base.(kv.RevisionTxnRunner)
+	if !ok {
+		return 0, errors.New("storage backend does not support transaction revisions")
+	}
+	return runner.RunInTxnWithRevision(ctx, f)
 }
 
 // RunInTxnWithConditions runs f in a transaction with additional etcd
@@ -108,30 +158,29 @@ func (se *StorageEndpoint) RunInTxnWithConditions(
 	return runner.RunInTxnWithConditions(ctx, conditions, f)
 }
 
-// loadJSON loads a specific key from the StorageEndpoint, and parses it as JSON into type T.
-func loadJSON[T any](se *StorageEndpoint, key string) (T, error) {
-	value, err := se.Load(key)
-	if err != nil {
+// loadJSON decodes a single key as JSON and returns the zero value for a missing or empty key.
+func loadJSON[T any](ctx context.Context, se *StorageEndpoint, key string) (T, error) {
+	value, err := se.loadWithContext(ctx, key)
+	if err != nil || value == "" {
 		var empty T
 		return empty, err
 	}
-	if value == "" {
-		var empty T
-		return empty, nil
-	}
+	return decodeJSON[T](value)
+}
+
+func decodeJSON[T any](value string) (T, error) {
 	var data T
-	if err = json.Unmarshal([]byte(value), &data); err != nil {
+	if err := json.Unmarshal([]byte(value), &data); err != nil {
 		return data, errs.ErrJSONUnmarshal.Wrap(err).GenWithStackByArgs()
 	}
 	return data, nil
 }
 
-// loadJSON loads keys with the given prefix from the StorageEndpoint, and parses them as JSON into type T.
+// loadJSONByPrefix loads keys with the given prefix from the StorageEndpoint, and parses them as JSON into type T.
 // Returns the loaded keys and the parsed values as type T.
 // If `limit` is non-zero, it at most returns `limit` items.
-func loadJSONByPrefix[T any](se *StorageEndpoint, prefix string, limit int) ([]string, []T, error) {
-	prefixEnd := clientv3.GetPrefixRangeEnd(prefix)
-	keys, values, err := se.LoadRange(prefix, prefixEnd, limit)
+func loadJSONByPrefix[T any](ctx context.Context, se *StorageEndpoint, prefix string, limit int) ([]string, []T, error) {
+	keys, values, err := se.loadPrefixWithContext(ctx, prefix, limit)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -140,10 +189,13 @@ func loadJSONByPrefix[T any](se *StorageEndpoint, prefix string, limit int) ([]s
 	}
 
 	data := make([]T, 0, len(keys))
-	for i := range keys {
-		var item T
-		if err := json.Unmarshal([]byte(values[i]), &item); err != nil {
-			return nil, nil, errs.ErrJSONUnmarshal.Wrap(err).GenWithStackByArgs()
+	for _, value := range values {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		item, err := decodeJSON[T](value)
+		if err != nil {
+			return nil, nil, err
 		}
 		data = append(data, item)
 	}

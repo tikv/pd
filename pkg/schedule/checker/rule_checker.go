@@ -304,18 +304,10 @@ func (c *RuleChecker) replaceUnexpectedRulePeer(region *core.RegionInfo, rf *pla
 	var newLeader *metapb.Peer
 	if region.GetLeader().GetId() == peer.GetId() {
 		minCount := uint64(math.MaxUint64)
+		rules := fit.GetRules()
 		for _, p := range region.GetPeers() {
 			count := c.record.getOfflineLeaderCount(p.GetStoreId())
-			checkPeerHealth := func() bool {
-				if p.GetId() == peer.GetId() {
-					return true
-				}
-				if region.GetDownPeer(p.GetId()) != nil || region.GetPendingPeer(p.GetId()) != nil {
-					return false
-				}
-				return c.allowLeader(fit, p)
-			}
-			if minCount > count && checkPeerHealth() {
+			if minCount > count && (p.GetId() == peer.GetId() || c.allowLeader(region, p, rules...)) {
 				minCount = count
 				newLeader = p
 			}
@@ -356,16 +348,17 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 	}
 	if region.GetLeader().GetId() != peer.GetId() && rf.Rule.Role == placement.Leader {
 		ruleCheckerFixLeaderRoleCounter.Inc()
-		if c.allowLeader(fit, peer) {
-			return operator.CreateTransferLeaderOperator("fix-leader-role", c.cluster, region, peer.GetStoreId(), []uint64{}, 0)
+		if target := c.findLeaderForRule(region, rf.Rule, peer); target != nil {
+			return operator.CreateTransferLeaderOperator("fix-leader-role", c.cluster, region, target.GetStoreId(), []uint64{}, 0)
 		}
 		ruleCheckerNotAllowLeaderCounter.Inc()
 		return nil, errs.ErrPeerCannotBeLeader
 	}
 	if region.GetLeader().GetId() == peer.GetId() && rf.Rule.Role == placement.Follower {
 		ruleCheckerFixFollowerRoleCounter.Inc()
+		rules := fit.GetRules()
 		for _, p := range region.GetPeers() {
-			if c.allowLeader(fit, p) {
+			if c.allowLeader(region, p, rules...) {
 				return operator.CreateTransferLeaderOperator("fix-follower-role", c.cluster, region, p.GetStoreId(), []uint64{}, 0)
 			}
 		}
@@ -406,8 +399,74 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 	return nil, nil
 }
 
-func (c *RuleChecker) allowLeader(fit *placement.RegionFit, peer *metapb.Peer) bool {
-	if core.IsLearner(peer) || core.IsWitness(peer) {
+func (c *RuleChecker) findLeaderForRule(region *core.RegionInfo, rule *placement.Rule, peer *metapb.Peer) *metapb.Peer {
+	if c.allowLeader(region, peer, rule) {
+		return peer
+	}
+
+	var baselineFit *placement.RegionFit
+	fitAfterTransfer := func(candidate *metapb.Peer) *placement.RegionFit {
+		if !c.allowLeader(region, candidate, rule) {
+			return nil
+		}
+		if baselineFit == nil {
+			baselineFit = c.ruleManager.FitRegionWithoutCache(c.cluster, region)
+		}
+		after := c.ruleManager.FitRegionWithoutCache(c.cluster, region.Clone(core.WithLeader(candidate)))
+		targetFit := after.GetRuleFit(candidate.GetId())
+		if targetFit == nil || targetFit.Rule != rule || !targetFit.IsSatisfied() || len(after.RuleFits) != len(baselineFit.RuleFits) {
+			return nil
+		}
+		earlierRule := true
+		for i, before := range baselineFit.RuleFits {
+			cur := after.RuleFits[i]
+			if cur.Rule != before.Rule || len(cur.Peers) < len(before.Peers) {
+				return nil
+			}
+			if cur.Rule == rule {
+				earlierRule = false
+			}
+			if earlierRule && len(cur.Peers)-len(cur.PeersWithDifferentRole) < len(before.Peers)-len(before.PeersWithDifferentRole) {
+				return nil
+			}
+		}
+		return after
+	}
+
+	// Prefer refits that leave unavailable peers unmatched for orphan cleanup.
+	var best *metapb.Peer
+	var fewestUnavailable int
+	for _, candidate := range region.GetVoters() {
+		if candidate.GetId() == peer.GetId() || candidate.GetId() == region.GetLeader().GetId() {
+			continue
+		}
+		after := fitAfterTransfer(candidate)
+		if after == nil {
+			continue
+		}
+		unavailable := 0
+		for _, rf := range after.RuleFits {
+			for _, matched := range rf.Peers {
+				store := c.cluster.GetStore(matched.GetStoreId())
+				if store == nil || !store.IsUp() || store.IsDisconnected() ||
+					region.GetDownPeer(matched.GetId()) != nil || region.GetPendingPeer(matched.GetId()) != nil {
+					unavailable++
+				}
+			}
+		}
+		if unavailable == 0 {
+			return candidate
+		}
+		if best == nil || unavailable < fewestUnavailable {
+			best, fewestUnavailable = candidate, unavailable
+		}
+	}
+	return best
+}
+
+func (c *RuleChecker) allowLeader(region *core.RegionInfo, peer *metapb.Peer, rules ...*placement.Rule) bool {
+	if !core.IsVoterOrIncomingVoter(peer) || core.IsWitness(peer) ||
+		region.GetDownPeer(peer.GetId()) != nil || region.GetPendingPeer(peer.GetId()) != nil {
 		return false
 	}
 	s := c.cluster.GetStore(peer.GetStoreId())
@@ -418,9 +477,9 @@ func (c *RuleChecker) allowLeader(fit *placement.RegionFit, peer *metapb.Peer) b
 	if !stateFilter.Target(c.cluster.GetCheckerConfig(), s).IsOK() {
 		return false
 	}
-	for _, rf := range fit.RuleFits {
-		if (rf.Rule.Role == placement.Leader || rf.Rule.Role == placement.Voter) &&
-			placement.MatchLabelConstraints(s, rf.Rule.LabelConstraints) {
+	for _, rule := range rules {
+		if (rule.Role == placement.Leader || rule.Role == placement.Voter) &&
+			placement.MatchLabelConstraints(s, rule.LabelConstraints) {
 			return true
 		}
 	}

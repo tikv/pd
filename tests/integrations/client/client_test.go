@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -65,6 +66,7 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mock/mockid"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -197,6 +199,10 @@ func TestLeaderTransferAndMoveCluster(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	})
+	defer func() {
+		close(quit)
+		wg.Wait()
+	}()
 
 	// Transfer leader.
 	for range 3 {
@@ -208,29 +214,55 @@ func TestLeaderTransferAndMoveCluster(t *testing.T) {
 	}
 
 	// ABC->ABCDEF
-	oldServers := cluster.GetServers()
+	oldServers := maps.Clone(cluster.GetServers())
 	oldLeaderName := cluster.WaitLeader()
+	var survivor *tests.TestServer
 	for range 3 {
+		// etcd requires five seconds of healthy peer connections before adding a voter.
 		time.Sleep(5 * time.Second)
+		servers := maps.Clone(cluster.GetServers())
 		newPD, err := cluster.Join(ctx)
 		re.NoError(err)
+		// Bootstrap can read any peer's local membership, so wait for every
+		// running peer to apply the addition before starting the new member.
+		testutil.Eventually(re, func() bool {
+			for _, srv := range servers {
+				members := srv.GetServer().GetMember().Etcd().Server.Cluster().Members()
+				if len(members) != len(servers)+1 {
+					return false
+				}
+			}
+			return true
+		})
 		re.NoError(newPD.Run())
+		if survivor == nil {
+			// Use the first surviving peer's local client for later removals.
+			// Its connections have passed the health window by the last join.
+			survivor = newPD
+		}
 		oldLeaderName = cluster.WaitLeader()
 	}
 
 	// ABCDEF->DEF
 	oldNames := make([]string, 0)
+	member := survivor.GetServer().GetMember()
 	for _, s := range oldServers {
 		oldNames = append(oldNames, s.GetServer().GetMemberInfo().GetName())
+		removedID := s.GetServer().GetMember().ID()
+		_, err = etcdutil.RemoveEtcdMember(member.Client(), removedID)
+		re.NoError(err)
 		err = s.Stop()
 		re.NoError(err)
+		cluster.DeleteServer(s.GetServer().GetMemberInfo().GetName())
+		testutil.Eventually(re, func() bool {
+			leader := member.GetEtcdLeader()
+			return leader != 0 && leader != removedID
+		})
 	}
 	newLeaderName := cluster.WaitLeader()
+	re.NotEmpty(newLeaderName)
 	re.NotEqual(oldLeaderName, newLeaderName)
 	re.NotContains(oldNames, newLeaderName)
-
-	close(quit)
-	wg.Wait()
 }
 
 func TestGetTSAfterTransferLeader(t *testing.T) {
@@ -2200,7 +2232,7 @@ func (s *clientStatefulTestSuite) testUpdateServiceGCSafePointImpl(keyspaceID ui
 	}
 
 	loadMinServiceGCSafePoint := func() *endpoint.ServiceSafePoint {
-		res, _, err := s.srv.GetGCStateManager().CompatibleUpdateServiceGCSafePoint(keyspaceID, "_", 0, 0, time.Now())
+		res, _, err := s.srv.GetGCStateManager().CompatibleUpdateServiceGCSafePoint(s.T().Context(), keyspaceID, "_", 0, 0, time.Now())
 		re.NoError(err)
 		return res
 	}
@@ -2566,7 +2598,7 @@ func (s *clientStatefulTestSuite) TestGCBarriers() {
 		s.waitForGCBarrierExpiring(re, b, b.TTL)
 		// Check the server's rounded expiration before attempting to advance the safe point.
 		testutil.Eventually(re, func() bool {
-			barrier, err := s.srv.GetStorage().GetGCStateProvider().LoadGCBarrier(keyspaceID, "b2")
+			barrier, err := s.srv.GetStorage().GetGCStateProvider().LoadGCBarrier(ctx, keyspaceID, "b2")
 			return err == nil && (barrier == nil || barrier.IsExpired(time.Now()))
 		})
 
@@ -2798,7 +2830,7 @@ func (s *clientStatefulTestSuite) TestGlobalGCBarriers() {
 
 	// Check the server's rounded expiration before attempting to advance the safe point.
 	testutil.Eventually(re, func() bool {
-		barrier, err := s.srv.GetStorage().GetGCStateProvider().LoadGlobalGCBarrier("b2")
+		barrier, err := s.srv.GetStorage().GetGCStateProvider().LoadGlobalGCBarrier(ctx, "b2")
 		return err == nil && (barrier == nil || barrier.IsExpired(time.Now()))
 	})
 

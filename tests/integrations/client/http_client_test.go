@@ -1237,12 +1237,12 @@ func (suite *httpClientTestSuite) TestGetGCSafePoint() {
 	gcStateManager := suite.cluster.GetLeaderServer().GetServer().GetGCStateManager()
 	// Skip writing "gc_worker".
 	for _, ssp := range list.ServiceGCSafepoints[:3] {
-		_, _, err := gcStateManager.CompatibleUpdateServiceGCSafePoint(constant.NullKeyspaceID, ssp.ServiceID, ssp.SafePoint, ssp.ExpiredAt-now.Unix(), now)
+		_, _, err := gcStateManager.CompatibleUpdateServiceGCSafePoint(ctx, constant.NullKeyspaceID, ssp.ServiceID, ssp.SafePoint, ssp.ExpiredAt-now.Unix(), now)
 		re.NoError(err)
 	}
-	_, err := gcStateManager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 1, now)
+	_, err := gcStateManager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, 1, now)
 	re.NoError(err)
-	_, _, err = gcStateManager.AdvanceGCSafePoint(constant.NullKeyspaceID, 1)
+	_, _, err = gcStateManager.AdvanceGCSafePoint(ctx, constant.NullKeyspaceID, 1)
 	re.NoError(err)
 
 	// get the safepoints and start testing
@@ -1306,9 +1306,9 @@ func (suite *httpClientTestSuite) TestGetGCSafePoint() {
 		const serviceID = "http-force-delete-observed"
 		now := time.Now()
 		ts := uint64(now.Add(-80*time.Hour).UnixMilli()) << 18
-		_, err := gcStateManager.SetGCBarrier(constant.NullKeyspaceID, serviceID, ts, time.Duration(math.MaxInt64), now)
+		_, err := gcStateManager.SetGCBarrier(ctx, constant.NullKeyspaceID, serviceID, ts, time.Duration(math.MaxInt64), now)
 		re.NoError(err)
-		_, err = gcStateManager.AdvanceTxnSafePoint(constant.NullKeyspaceID, ts, now)
+		_, err = gcStateManager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, ts, now)
 		re.NoError(err)
 		gather := func() []*dto.Metric {
 			families, err := prometheus.DefaultGatherer.Gather()
@@ -1407,18 +1407,8 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 
 	// Test 1: Create affinity groups
 	affinityGroups := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-1": {
-			{
-				StartKey: testKey1,
-				EndKey:   testKey2,
-			},
-		},
-		"test-group-2": {
-			{
-				StartKey: testKey3,
-				EndKey:   testKey4,
-			},
-		},
+		"test-group-1": {{StartKey: testKey1, EndKey: testKey2}},
+		"test-group-2": {{StartKey: testKey3, EndKey: testKey4}},
 	}
 
 	createResp, err := client.CreateAffinityGroups(ctx, affinityGroups)
@@ -1428,16 +1418,12 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 	re.Contains(createResp, "test-group-1")
 	re.Contains(createResp, "test-group-2")
 
-	// Verify the created groups
-	group1 := createResp["test-group-1"]
-	re.NotNil(group1)
-	re.Equal("test-group-1", group1.ID)
-	re.Equal(1, group1.RangeCount)
-
-	group2 := createResp["test-group-2"]
-	re.NotNil(group2)
-	re.Equal("test-group-2", group2.ID)
-	re.Equal(1, group2.RangeCount)
+	for _, id := range []string{"test-group-1", "test-group-2"} {
+		group := createResp[id]
+		re.NotNil(group)
+		re.Equal(id, group.ID)
+		re.Equal(1, group.RangeCount)
+	}
 
 	// Test 2: Get single affinity group
 	getGroup, err := client.GetAffinityGroup(ctx, "test-group-1")
@@ -1459,12 +1445,7 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 	testKey6 := testutil.TxnKeyspaceKey([]byte("test_key_6"))
 
 	addRanges := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-1": {
-			{
-				StartKey: testKey5,
-				EndKey:   testKey6,
-			},
-		},
+		"test-group-1": {{StartKey: testKey5, EndKey: testKey6}},
 	}
 
 	modifyResp, err := client.AddAffinityGroupKeyRanges(ctx, addRanges)
@@ -1482,16 +1463,7 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 	re.Equal([]uint64{1, 2, 3}, updatedGroup.VoterStoreIDs)
 
 	// Test 6: Remove key ranges from affinity groups
-	removeRanges := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-1": {
-			{
-				StartKey: testKey5,
-				EndKey:   testKey6,
-			},
-		},
-	}
-
-	removeResp, err := client.RemoveAffinityGroupKeyRanges(ctx, removeRanges)
+	removeResp, err := client.RemoveAffinityGroupKeyRanges(ctx, addRanges)
 	re.NoError(err)
 	re.NotNil(removeResp)
 	re.Contains(removeResp, "test-group-1")
@@ -1516,12 +1488,7 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 
 	// Test 9: Test force delete with non-empty group
 	affinityGroups2 := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-3": {
-			{
-				StartKey: testKey1,
-				EndKey:   testKey2,
-			},
-		},
+		"test-group-3": {{StartKey: testKey1, EndKey: testKey2}},
 	}
 
 	_, err = client.CreateAffinityGroups(ctx, affinityGroups2)

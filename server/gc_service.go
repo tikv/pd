@@ -51,6 +51,16 @@ type gcStateChangeReceiver interface {
 	CloseForSlowConsumer()
 }
 
+// Only a canceled request changes the RPC status. A storage timeout on a live
+// request keeps the API's existing error mapping, and an acknowledged write
+// must finish updating local state before we report cancellation to the caller.
+func gcRequestContextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
+	return nil
+}
+
 // UpdateGCSafePoint implements gRPC PDServer.
 //
 // Deprecated: Use AdvanceGCSafePoint instead. Note that it's only for use of GC internal.
@@ -88,7 +98,10 @@ func (s *GrpcServer) UpdateGCSafePoint(ctx context.Context, request *pdpb.Update
 	}
 
 	newSafePoint := request.GetSafePoint()
-	oldSafePoint, _, err := s.gcStateManager.CompatibleUpdateGCSafePoint(constant.NullKeyspaceID, newSafePoint)
+	oldSafePoint, _, err := s.gcStateManager.CompatibleUpdateGCSafePoint(ctx, constant.NullKeyspaceID, newSafePoint)
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +158,10 @@ func (s *GrpcServer) GetGCSafePoint(ctx context.Context, request *pdpb.GetGCSafe
 		return &pdpb.GetGCSafePointResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	safePoint, err := s.gcStateManager.CompatibleLoadGCSafePoint(constant.NullKeyspaceID)
+	safePoint, err := s.gcStateManager.CompatibleLoadGCSafePoint(ctx, constant.NullKeyspaceID)
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -207,6 +223,9 @@ func (s *GrpcServer) UpdateServiceGCSafePoint(ctx context.Context, request *pdpb
 	}
 	serviceID := string(request.ServiceId)
 	min, updated, err := s.gcStateManager.UpdateServiceSafePointV1(ctx, serviceID, request.GetSafePoint(), request.GetTTL(), time.Time{})
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -260,8 +279,10 @@ func (s *GrpcServer) GetGCSafePointV2(ctx context.Context, request *pdpb.GetGCSa
 		return &pdpb.GetGCSafePointV2Response{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	safePoint, err := s.gcStateManager.CompatibleLoadGCSafePoint(request.GetKeyspaceId())
-
+	safePoint, err := s.gcStateManager.CompatibleLoadGCSafePoint(ctx, request.GetKeyspaceId())
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return &pdpb.GetGCSafePointV2Response{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
@@ -311,7 +332,10 @@ func (s *GrpcServer) UpdateGCSafePointV2(ctx context.Context, request *pdpb.Upda
 	}
 
 	newSafePoint := request.GetSafePoint()
-	oldSafePoint, _, err := s.gcStateManager.CompatibleUpdateGCSafePoint(request.GetKeyspaceId(), newSafePoint)
+	oldSafePoint, _, err := s.gcStateManager.CompatibleUpdateGCSafePoint(ctx, request.GetKeyspaceId(), newSafePoint)
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +411,10 @@ func (s *GrpcServer) UpdateServiceSafePointV2(ctx context.Context, request *pdpb
 	}
 
 	serviceID := string(request.ServiceId)
-	min, _, err := s.gcStateManager.CompatibleUpdateServiceGCSafePoint(request.GetKeyspaceId(), serviceID, request.GetSafePoint(), request.GetTtl(), time.Time{})
+	min, _, err := s.gcStateManager.CompatibleUpdateServiceGCSafePoint(ctx, request.GetKeyspaceId(), serviceID, request.GetSafePoint(), request.GetTtl(), time.Time{})
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -446,6 +473,9 @@ func (s *GrpcServer) GetAllGCSafePointV2(ctx context.Context, request *pdpb.GetA
 	}
 
 	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx, true)
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		if errors.Is(err, errs.ErrNotLeader) {
 			return nil, errs.ErrNotLeader
@@ -457,6 +487,9 @@ func (s *GrpcServer) GetAllGCSafePointV2(ctx context.Context, request *pdpb.GetA
 
 	gcSafePoints := make([]*pdpb.GCSafePointV2, 0, len(gcStates))
 	for _, gcState := range gcStates {
+		if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if gcState.KeyspaceID == constant.NullKeyspaceID {
 			// The original GetAllGCSafePointV2 API doesn't return the null keyspace. To keep the behavior, we
 			// still exclude it.
@@ -710,7 +743,10 @@ func (s *GrpcServer) AdvanceGCSafePoint(ctx context.Context, request *pdpb.Advan
 	if rc == nil {
 		return &pdpb.AdvanceGCSafePointResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
-	oldGCSafePoint, newGCSafePoint, err := s.gcStateManager.AdvanceGCSafePoint(getKeyspaceID(request.GetKeyspaceScope()), request.GetTarget())
+	oldGCSafePoint, newGCSafePoint, err := s.gcStateManager.AdvanceGCSafePoint(ctx, getKeyspaceID(request.GetKeyspaceScope()), request.GetTarget())
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		if errors.Is(err, errs.ErrNotLeader) {
 			return nil, errs.ErrNotLeader
@@ -750,7 +786,10 @@ func (s *GrpcServer) AdvanceTxnSafePoint(ctx context.Context, request *pdpb.Adva
 		return &pdpb.AdvanceTxnSafePointResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	res, err := s.gcStateManager.AdvanceTxnSafePoint(getKeyspaceID(request.GetKeyspaceScope()), request.GetTarget(), time.Now())
+	res, err := s.gcStateManager.AdvanceTxnSafePoint(ctx, getKeyspaceID(request.GetKeyspaceScope()), request.GetTarget(), time.Now())
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		if errors.Is(err, errs.ErrNotLeader) {
 			return nil, errs.ErrNotLeader
@@ -796,7 +835,10 @@ func (s *GrpcServer) SetGCBarrier(ctx context.Context, request *pdpb.SetGCBarrie
 	barrierID := request.GetBarrierId()
 	barrierTS := request.GetBarrierTs()
 	ttl := typeutil.SaturatingStdDurationFromSeconds(request.GetTtlSeconds())
-	newBarrier, err := s.gcStateManager.SetGCBarrier(keyspaceID, barrierID, barrierTS, ttl, now)
+	newBarrier, err := s.gcStateManager.SetGCBarrier(ctx, keyspaceID, barrierID, barrierTS, ttl, now)
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		if errors.Is(err, errs.ErrNotLeader) {
 			return nil, errs.ErrNotLeader
@@ -837,7 +879,10 @@ func (s *GrpcServer) DeleteGCBarrier(ctx context.Context, request *pdpb.DeleteGC
 
 	now := time.Now()
 
-	deletedBarrier, err := s.gcStateManager.DeleteGCBarrier(getKeyspaceID(request.GetKeyspaceScope()), request.GetBarrierId())
+	deletedBarrier, err := s.gcStateManager.DeleteGCBarrier(ctx, getKeyspaceID(request.GetKeyspaceScope()), request.GetBarrierId())
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return &pdpb.DeleteGCBarrierResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
@@ -891,8 +936,8 @@ func (s *GrpcServer) GetGCState(ctx context.Context, request *pdpb.GetGCStateReq
 			request.GetExcludeGcBarriers(),
 		)
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, status.FromContextError(ctxErr).Err()
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
 	}
 	if err != nil {
 		if errors.Is(err, errs.ErrNotLeader) {
@@ -946,6 +991,9 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 	}
 
 	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx, request.GetExcludeGcBarriers())
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		if errors.Is(err, errs.ErrNotLeader) {
 			return nil, errs.ErrNotLeader
@@ -958,11 +1006,17 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 	gcStatesPb := make([]*pdpb.GCState, 0, len(gcStates))
 	for _, gcState := range gcStates {
 		gcStatesPb = append(gcStatesPb, gcStateToProto(gcState, now))
+		if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+			return nil, ctxErr
+		}
 	}
 
 	var gcBarriersPb []*pdpb.GlobalGCBarrierInfo
 	if !request.GetExcludeGlobalGcBarriers() {
-		globalBarriers, err := s.gcStateManager.LoadAllGlobalGCBarriers()
+		globalBarriers, err := s.gcStateManager.LoadAllGlobalGCBarriers(ctx)
+		if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if err != nil {
 			return &pdpb.GetAllKeyspacesGCStatesResponse{
 				Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
@@ -970,6 +1024,9 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 		}
 		gcBarriersPb = make([]*pdpb.GlobalGCBarrierInfo, 0, len(globalBarriers))
 		for _, barrier := range globalBarriers {
+			if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+				return nil, ctxErr
+			}
 			gcBarriersPb = append(gcBarriersPb, globalGCBarrierToProto(barrier, now))
 		}
 	}
@@ -1045,6 +1102,9 @@ func (s *GrpcServer) SetGlobalGCBarrier(ctx context.Context, request *pdpb.SetGl
 	barrierTS := request.GetBarrierTs()
 	ttl := typeutil.SaturatingStdDurationFromSeconds(request.GetTtlSeconds())
 	newBarrier, err := s.gcStateManager.SetGlobalGCBarrier(ctx, barrierID, barrierTS, ttl, time.Time{})
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return &pdpb.SetGlobalGCBarrierResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
@@ -1093,6 +1153,9 @@ func (s *GrpcServer) DeleteGlobalGCBarrier(ctx context.Context, request *pdpb.De
 
 	barrierID := request.GetBarrierId()
 	deletedBarrier, err := s.gcStateManager.DeleteGlobalGCBarrier(ctx, barrierID)
+	if ctxErr := gcRequestContextError(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return &pdpb.DeleteGlobalGCBarrierResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),

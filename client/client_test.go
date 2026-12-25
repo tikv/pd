@@ -16,15 +16,19 @@ package pd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -32,6 +36,7 @@ import (
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
@@ -42,13 +47,16 @@ import (
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/kvproto/pkg/routerpb"
 
+	"github.com/tikv/pd/client/clients/metastorage"
 	"github.com/tikv/pd/client/clients/router"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/caller"
 	"github.com/tikv/pd/client/pkg/utils/tsoutil"
+	sd "github.com/tikv/pd/client/servicediscovery"
 )
 
 func TestMain(m *testing.M) {
@@ -215,9 +223,10 @@ type mockCompatibilityPDServer struct {
 	member    *pdpb.Member
 	url       string
 
-	mu      sync.RWMutex
-	members []*pdpb.Member
-	leader  *pdpb.Member
+	mu          sync.RWMutex
+	members     []*pdpb.Member
+	leader      *pdpb.Member
+	serviceMode pdpb.ServiceMode
 
 	region  *metapb.Region
 	peer    *metapb.Peer
@@ -228,18 +237,21 @@ type mockCompatibilityPDServer struct {
 	queryRegionHook func(stream pdpb.PD_QueryRegionServer, req *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error)
 	unaryErr        error
 
+	getMembersCount       atomic.Uint64
 	getRegionCount        atomic.Int32
 	getPrevRegionCount    atomic.Int32
 	getRegionByIDCount    atomic.Int32
 	queryRegionOpenCount  atomic.Int32
 	queryRegionActive     atomic.Int32
 	queryRegionFrameCount atomic.Int32
+	externalTS            *atomic.Uint64
 }
 
 func startMockCompatibilityPDCluster(t *testing.T, supportedFlags ...bool) ([]*mockCompatibilityPDServer, func(leaderIdx int)) {
 	t.Helper()
 	re := require.New(t)
 	const clusterID = uint64(4242)
+	sharedExternalTS := &atomic.Uint64{}
 
 	servers := make([]*mockCompatibilityPDServer, 0, len(supportedFlags))
 	grpcServers := make([]*grpc.Server, 0, len(supportedFlags))
@@ -256,12 +268,14 @@ func startMockCompatibilityPDCluster(t *testing.T, supportedFlags ...bool) ([]*m
 			ClientUrls: []string{u},
 		}
 		srv := &mockCompatibilityPDServer{
-			clusterID: clusterID,
-			member:    m,
-			url:       u,
-			region:    &metapb.Region{Id: 2, StartKey: []byte("a"), EndKey: []byte("z")},
-			peer:      &metapb.Peer{Id: 3, StoreId: 4},
-			buckets:   &metapb.Buckets{RegionId: 2, Version: 7, Keys: [][]byte{[]byte("a"), []byte("z")}},
+			clusterID:   clusterID,
+			serviceMode: pdpb.ServiceMode_PD_SVC_MODE,
+			externalTS:  sharedExternalTS,
+			member:      m,
+			url:         u,
+			region:      &metapb.Region{Id: 2, StartKey: []byte("a"), EndKey: []byte("z")},
+			peer:        &metapb.Peer{Id: 3, StoreId: 4},
+			buckets:     &metapb.Buckets{RegionId: 2, Version: 7, Keys: [][]byte{[]byte("a"), []byte("z")}},
 		}
 		srv.queryRegionSupported.Store(supported)
 		servers = append(servers, srv)
@@ -303,6 +317,7 @@ func (s *mockCompatibilityPDServer) responseHeader() *pdpb.ResponseHeader {
 }
 
 func (s *mockCompatibilityPDServer) GetMembers(context.Context, *pdpb.GetMembersRequest) (*pdpb.GetMembersResponse, error) {
+	s.getMembersCount.Add(1)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return &pdpb.GetMembersResponse{
@@ -313,9 +328,11 @@ func (s *mockCompatibilityPDServer) GetMembers(context.Context, *pdpb.GetMembers
 }
 
 func (s *mockCompatibilityPDServer) GetClusterInfo(context.Context, *pdpb.GetClusterInfoRequest) (*pdpb.GetClusterInfoResponse, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return &pdpb.GetClusterInfoResponse{
 		Header:       s.responseHeader(),
-		ServiceModes: []pdpb.ServiceMode{pdpb.ServiceMode_PD_SVC_MODE},
+		ServiceModes: []pdpb.ServiceMode{s.serviceMode},
 	}, nil
 }
 
@@ -999,4 +1016,419 @@ func TestQueryRegionRecordsLegacyCmdFailedMetrics(t *testing.T) {
 			re.Equal(tc.delta(before, after), after, tc.name)
 		}
 	})
+}
+
+func (s *mockCompatibilityPDServer) isLeader() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.leader != nil && s.leader.GetMemberId() == s.member.GetMemberId()
+}
+
+func (s *mockCompatibilityPDServer) GetExternalTimestamp(context.Context, *pdpb.GetExternalTimestampRequest) (*pdpb.GetExternalTimestampResponse, error) {
+	if !s.isLeader() {
+		return nil, status.Error(codes.Unavailable, errs.NotLeaderErr)
+	}
+	return &pdpb.GetExternalTimestampResponse{
+		Header:    s.responseHeader(),
+		Timestamp: s.externalTS.Load(),
+	}, nil
+}
+
+func (s *mockCompatibilityPDServer) SetExternalTimestamp(_ context.Context, req *pdpb.SetExternalTimestampRequest) (*pdpb.SetExternalTimestampResponse, error) {
+	if !s.isLeader() {
+		return nil, status.Error(codes.Unavailable, errs.NotLeaderErr)
+	}
+	if req.GetTimestamp() <= s.externalTS.Load() {
+		return &pdpb.SetExternalTimestampResponse{
+			Header: &pdpb.ResponseHeader{
+				ClusterId: s.clusterID,
+				Error: &pdpb.Error{
+					Type:    pdpb.ErrorType_INVALID_VALUE,
+					Message: "the external timestamp should be larger than current external timestamp",
+				},
+			},
+		}, nil
+	}
+	s.externalTS.Store(req.GetTimestamp())
+	return &pdpb.SetExternalTimestampResponse{Header: s.responseHeader()}, nil
+}
+
+func TestExternalTimestampLeaderTransferRecovery(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	sampleCount := func(observer prometheus.Observer) uint64 {
+		m := &dto.Metric{}
+		re.NoError(observer.(prometheus.Metric).Write(m))
+		return m.GetHistogram().GetSampleCount()
+	}
+
+	servers, setLeader := startMockCompatibilityPDCluster(t, false, false)
+	// Keep TSO and router workers from scheduling unrelated member checks.
+	for _, srv := range servers {
+		srv.mu.Lock()
+		srv.serviceMode = pdpb.ServiceMode_UNKNOWN_SVC_MODE
+		srv.mu.Unlock()
+	}
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{servers[0].url, servers[1].url}, SecurityOption{}, opt.WithEnableRouterClient(false))
+	re.NoError(err)
+	t.Cleanup(cli.Close)
+	discovery := cli.GetServiceDiscovery()
+	getMembersCount := func() uint64 {
+		return servers[0].getMembersCount.Load() + servers[1].getMembersCount.Load()
+	}
+
+	getCmdBefore := sampleCount(metrics.CmdDurationGetExternalTimestamp)
+	getFailBefore := sampleCount(metrics.CmdFailedDurationGetExternalTimestamp)
+	setCmdBefore := sampleCount(metrics.CmdDurationSetExternalTimestamp)
+	setFailBefore := sampleCount(metrics.CmdFailedDurationSetExternalTimestamp)
+
+	re.NoError(cli.SetExternalTimestamp(ctx, 100))
+	ts, err := cli.GetExternalTimestamp(ctx)
+	re.NoError(err)
+	re.Equal(uint64(100), ts)
+	re.Equal(setCmdBefore+1, sampleCount(metrics.CmdDurationSetExternalTimestamp))
+	re.Equal(getCmdBefore+1, sampleCount(metrics.CmdDurationGetExternalTimestamp))
+	re.Equal(setFailBefore, sampleCount(metrics.CmdFailedDurationSetExternalTimestamp))
+	re.Equal(getFailBefore, sampleCount(metrics.CmdFailedDurationGetExternalTimestamp))
+
+	// Application header errors record failed duration without scheduling member discovery.
+	membersBefore := getMembersCount()
+	err = cli.SetExternalTimestamp(ctx, 50)
+	re.ErrorContains(err, "should be larger")
+	re.Equal(setFailBefore+1, sampleCount(metrics.CmdFailedDurationSetExternalTimestamp))
+	re.Never(func() bool {
+		return getMembersCount() != membersBefore
+	}, 100*time.Millisecond, 10*time.Millisecond, "INVALID_VALUE triggered member discovery")
+
+	// Switch leader pd-1 -> pd-2: GetExternalTimestamp hits NotLeader and schedules member discovery.
+	setLeader(1)
+	_, err = cli.GetExternalTimestamp(ctx)
+	re.Error(err)
+	re.Equal(codes.Unavailable, status.Code(err))
+	re.Equal(getFailBefore+1, sampleCount(metrics.CmdFailedDurationGetExternalTimestamp))
+	// Wait for the scheduled check without sending more RPCs to the old leader.
+	re.Eventually(func() bool {
+		return discovery.GetServingURL() == servers[1].url
+	}, 2*time.Second, 10*time.Millisecond)
+	ts, err = cli.GetExternalTimestamp(ctx)
+	re.NoError(err)
+	re.Equal(uint64(100), ts)
+
+	// Switch leader pd-2 -> pd-1: SetExternalTimestamp hits NotLeader and schedules member discovery.
+	setLeader(0)
+	err = cli.SetExternalTimestamp(ctx, 200)
+	re.Error(err)
+	re.Equal(codes.Unavailable, status.Code(err))
+	re.Equal(setFailBefore+2, sampleCount(metrics.CmdFailedDurationSetExternalTimestamp))
+	re.Eventually(func() bool {
+		return discovery.GetServingURL() == servers[0].url
+	}, 2*time.Second, 10*time.Millisecond)
+	re.NoError(cli.SetExternalTimestamp(ctx, 200))
+
+	ts, err = cli.GetExternalTimestamp(ctx)
+	re.NoError(err)
+	re.Equal(uint64(200), ts)
+}
+
+func TestRouterClientCallbackForwardingOnToggle(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	servers, setLeader := startMockCompatibilityPDCluster(t, true, true)
+	srv0, srv1 := servers[0], servers[1]
+
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv0.url, srv1.url}, SecurityOption{})
+	re.NoError(err)
+	t.Cleanup(cli.Close)
+
+	re.Eventually(func() bool {
+		r, callErr := cli.GetRegion(ctx, []byte("b"))
+		return callErr == nil && r.Meta.GetId() == 2 && srv0.queryRegionFrameCount.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Toggle EnableRouterClient repeatedly, waiting for each transition so
+	// EnableRouterClientCh coalescing cannot mask actual destroy/recreate cycles,
+	// and track destroyed instances with weak pointers to verify discovery callbacks
+	// do not retain closed router clients.
+	destroyed := make([]weak.Pointer[router.Cli], 0, 10)
+	for range 10 {
+		prev := cli.(*client).getRouterClient()
+		re.NotNil(prev)
+		destroyed = append(destroyed, weak.Make(prev))
+		re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
+		re.Eventually(func() bool {
+			return cli.(*client).getRouterClient() == nil
+		}, time.Second, 5*time.Millisecond)
+
+		re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
+		re.Eventually(func() bool {
+			cur := cli.(*client).getRouterClient()
+			return cur != nil && cur != prev
+		}, time.Second, 5*time.Millisecond)
+	}
+
+	re.Eventually(func() bool {
+		runtime.GC()
+		for _, wp := range destroyed {
+			if wp.Value() != nil {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 10*time.Millisecond, "closed router.Cli instances must not be retained by discovery callbacks")
+
+	// Recreate the router client behind a barrier so both startup passes
+	// (initial iteration + post-publish ScheduleUpdateConnection) finish before
+	// switching leaders.
+	recreateRouterClientWithBarrier(t, cli)
+
+	re.Eventually(func() bool {
+		return srv0.queryRegionActive.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+	re.Zero(srv1.queryRegionOpenCount.Load())
+
+	// Switch leader with no client traffic and verify innerClient callback
+	// forwarding proactively opens a stream on the new leader and closes the old one.
+	setLeader(1)
+	re.Eventually(func() bool {
+		return cli.GetServiceDiscovery().CheckMemberChanged() == nil &&
+			cli.GetServiceDiscovery().GetServingURL() == srv1.url
+	}, 2*time.Second, 10*time.Millisecond)
+	re.Eventually(func() bool {
+		return srv1.queryRegionOpenCount.Load() >= 1 &&
+			srv1.queryRegionActive.Load() >= 1 &&
+			srv0.queryRegionActive.Load() == 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	r, callErr := cli.GetRegion(ctx, []byte("b"))
+	re.NoError(callErr)
+	re.Equal(uint64(2), r.Meta.GetId())
+	re.GreaterOrEqual(srv1.queryRegionFrameCount.Load(), int32(1))
+}
+
+func TestRouterClientPDMembersChangedForwarding(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	servers, setLeader := startMockCompatibilityPDCluster(t, true, true)
+	srv0, srv1 := servers[0], servers[1]
+
+	// Start as a single-node cluster so adding srv1 later changes only the PD
+	// member list without switching leaders.
+	srv0.mu.Lock()
+	srv0.members = []*pdpb.Member{srv0.member}
+	srv0.mu.Unlock()
+
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv0.url}, SecurityOption{},
+		opt.WithEnableFollowerHandle(true))
+	re.NoError(err)
+	t.Cleanup(cli.Close)
+
+	recreateRouterClientWithBarrier(t, cli)
+
+	re.Eventually(func() bool {
+		return srv0.queryRegionActive.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+	re.Zero(srv1.queryRegionOpenCount.Load())
+
+	// Pre-seed srv1's gRPC conn to isolate callback forwarding from the
+	// pre-existing serviceDiscovery.updateMember ordering where updateURLs
+	// fires onMembersChanged before updateFollowers dials clientConns.
+	_, err = cli.GetServiceDiscovery().GetOrCreateGRPCConn(srv1.url)
+	re.NoError(err)
+
+	// Add srv1 as a follower while keeping srv0 as leader (so switchLeader is a
+	// no-op and only serviceDiscovery's member-change callback fires).
+	setLeader(0)
+	re.Eventually(func() bool {
+		return cli.GetServiceDiscovery().CheckMemberChanged() == nil &&
+			slices.Contains(cli.GetServiceDiscovery().GetServiceURLs(), srv1.url)
+	}, 2*time.Second, 10*time.Millisecond)
+
+	re.Eventually(func() bool {
+		return srv1.queryRegionOpenCount.Load() >= 1 && srv1.queryRegionActive.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+type mockRouterServiceServer struct {
+	routerpb.UnimplementedRouterServer
+	openCount atomic.Int32
+	active    atomic.Int32
+}
+
+func (s *mockRouterServiceServer) QueryRegion(stream routerpb.Router_QueryRegionServer) error {
+	s.openCount.Add(1)
+	s.active.Add(1)
+	defer s.active.Add(-1)
+	for {
+		_, err := stream.Recv()
+		if err != nil {
+			return nil
+		}
+	}
+}
+
+type msRegistryPDServer struct {
+	*mockCompatibilityPDServer
+	msMu    sync.RWMutex
+	msAddrs []string
+}
+
+func (s *msRegistryPDServer) Get(_ context.Context, _ *meta_storagepb.GetRequest) (*meta_storagepb.GetResponse, error) {
+	s.msMu.RLock()
+	addrs := append([]string(nil), s.msAddrs...)
+	s.msMu.RUnlock()
+	kvs := make([]*meta_storagepb.KeyValue, 0, len(addrs))
+	for i, addr := range addrs {
+		val, err := json.Marshal(metastorage.ServiceRegistryEntry{
+			Name:        fmt.Sprintf("router-%d", i),
+			ServiceAddr: addr,
+		})
+		if err != nil {
+			return nil, err
+		}
+		kvs = append(kvs, &meta_storagepb.KeyValue{
+			Key:   []byte(fmt.Sprintf("/ms/%d/router/registry/%s", s.clusterID, addr)),
+			Value: val,
+		})
+	}
+	return &meta_storagepb.GetResponse{
+		Header: &meta_storagepb.ResponseHeader{ClusterId: s.clusterID, Revision: 1},
+		Kvs:    kvs,
+	}, nil
+}
+
+// barrierMsDiscovery isolates msDiscovery callback wakeups during tests by
+// returning an always-empty map until the recreated router client's startup
+// connection passes have completed, selecting the map and counting calls under
+// the same mutex so a startup pass cannot race with enabling real connections.
+type barrierMsDiscovery struct {
+	sd.ServiceDiscovery
+	emptyConns sync.Map
+
+	mu        sync.Mutex
+	calls     int
+	allowReal bool
+}
+
+func (b *barrierMsDiscovery) GetClientConns() *sync.Map {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls++
+	if !b.allowReal {
+		return &b.emptyConns
+	}
+	return b.ServiceDiscovery.GetClientConns()
+}
+
+func (b *barrierMsDiscovery) callCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.calls
+}
+
+func (b *barrierMsDiscovery) enableRealConns() {
+	b.mu.Lock()
+	b.allowReal = true
+	b.mu.Unlock()
+}
+
+// recreateRouterClientWithBarrier disables and quiesces the current router
+// client, wraps inner.msDiscovery (preserving the callback registered by
+// inner.init on the original msDiscovery), re-enables the router client, and
+// waits for both startup passes (pass 1: initial connectionDaemon iteration,
+// pass 2: post-publish ScheduleUpdateConnection) to finish.
+func recreateRouterClientWithBarrier(t *testing.T, cli Client) (*barrierMsDiscovery, sd.ServiceDiscovery) {
+	t.Helper()
+	re := require.New(t)
+	inner := cli.(*client).inner
+	prev := cli.(*client).getRouterClient()
+	re.NotNil(prev)
+
+	re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
+	re.Eventually(func() bool {
+		return cli.(*client).getRouterClient() == nil
+	}, time.Second, 5*time.Millisecond)
+	prev.Close()
+
+	// Drain any pending follower-handle notification so the recreated daemon
+	// executes only its two deterministic startup passes.
+	select {
+	case <-inner.option.EnableFollowerHandleCh:
+	default:
+	}
+
+	oldMs := inner.msDiscovery
+	barrierMs := &barrierMsDiscovery{ServiceDiscovery: oldMs}
+	inner.Lock()
+	inner.msDiscovery = barrierMs
+	inner.Unlock()
+
+	re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
+	re.Eventually(func() bool {
+		cur := cli.(*client).getRouterClient()
+		return cur != nil && cur != prev && barrierMs.callCount() >= 2
+	}, 2*time.Second, 5*time.Millisecond)
+	return barrierMs, oldMs
+}
+
+func TestRouterClientMsDiscoveryMembersChangedForwarding(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	msListener, err := net.Listen("tcp", "127.0.0.1:0")
+	re.NoError(err)
+	msSrv := &mockRouterServiceServer{}
+	msGRPC := grpc.NewServer()
+	routerpb.RegisterRouterServer(msGRPC, msSrv)
+	healthpb.RegisterHealthServer(msGRPC, health.NewServer())
+	go func() { _ = msGRPC.Serve(msListener) }()
+	t.Cleanup(msGRPC.Stop)
+	msURL := "http://" + msListener.Addr().String()
+
+	pdListener, err := net.Listen("tcp", "127.0.0.1:0")
+	re.NoError(err)
+	pdURL := "http://" + pdListener.Addr().String()
+	m := &pdpb.Member{Name: "pd-1", MemberId: 1, ClientUrls: []string{pdURL}}
+	baseSrv := &mockCompatibilityPDServer{
+		clusterID: 4242,
+		member:    m,
+		url:       pdURL,
+		members:   []*pdpb.Member{m},
+		leader:    m,
+		region:    &metapb.Region{Id: 2, StartKey: []byte("a"), EndKey: []byte("z")},
+		peer:      &metapb.Peer{Id: 3, StoreId: 4},
+	}
+	baseSrv.queryRegionSupported.Store(true)
+	pdSrv := &msRegistryPDServer{mockCompatibilityPDServer: baseSrv}
+
+	pdGRPC := grpc.NewServer()
+	pdpb.RegisterPDServer(pdGRPC, pdSrv)
+	meta_storagepb.RegisterMetaStorageServer(pdGRPC, pdSrv)
+	healthpb.RegisterHealthServer(pdGRPC, health.NewServer())
+	go func() { _ = pdGRPC.Serve(pdListener) }()
+	t.Cleanup(pdGRPC.Stop)
+
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{pdURL}, SecurityOption{})
+	re.NoError(err)
+	t.Cleanup(cli.Close)
+
+	barrierMs, oldMs := recreateRouterClientWithBarrier(t, cli)
+	re.Zero(msSrv.openCount.Load())
+
+	// Pre-seed the gRPC conn on oldMs to isolate callback forwarding from the
+	// pre-existing routerServiceDiscovery.updateMember ordering where updateURLs
+	// fires onMembersChanged before updateNodes dials clientConns.
+	cc, err := grpc.NewClient(msListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	re.NoError(err)
+	// Ownership of cc is transferred to oldMs, whose Close() closes all clientConns.
+	oldMs.GetClientConns().Store(msURL, cc)
+	barrierMs.enableRealConns()
+
+	pdSrv.msMu.Lock()
+	pdSrv.msAddrs = []string{msURL}
+	pdSrv.msMu.Unlock()
+	re.NoError(oldMs.CheckMemberChanged())
+
+	re.Eventually(func() bool {
+		return msSrv.openCount.Load() >= 1 && msSrv.active.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
 }

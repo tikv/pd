@@ -411,8 +411,10 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestKeyspacesServedByDefaultKeysp
 	// a keyspace group before, will be served by the default keyspace group.
 	as := assert.New(suite.T())
 	re := suite.Require()
+	// Earlier tests may have assigned the fixed IDs to groups that were deleted.
+	keyspaceIDs := []uint32{constant.DefaultKeyspaceID, suite.allocID(), suite.allocID(), suite.allocID(), suite.allocID()}
 	testutil.Eventually(re, func() bool {
-		for _, keyspaceID := range []uint32{0, 1, 2} {
+		for _, keyspaceID := range keyspaceIDs[:3] {
 			served := false
 			for _, server := range suite.tsoCluster.GetServers() {
 				if server.IsKeyspaceServingByGroup(keyspaceID, constant.DefaultKeyspaceGroupID) {
@@ -441,7 +443,7 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestKeyspacesServedByDefaultKeysp
 		}
 		for _, keyspaceGroupID := range []uint32{1, 2, 3} {
 			re.False(server.IsKeyspaceServingByGroup(constant.DefaultKeyspaceID, keyspaceGroupID))
-			for _, keyspaceID := range []uint32{1, 2, 3} {
+			for _, keyspaceID := range keyspaceIDs[1:4] {
 				if server.IsKeyspaceServingByGroup(keyspaceID, keyspaceGroupID) {
 					tam, err := server.GetTSOAllocator(keyspaceGroupID)
 					re.NoError(err)
@@ -454,7 +456,6 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestKeyspacesServedByDefaultKeysp
 
 	// Create a client for each keyspace and make sure they can successfully discover the service
 	// provided by the default keyspace group.
-	keyspaceIDs := []uint32{0, 1, 2, 3, 1000}
 	clients := utils.WaitForMultiKeyspacesTSOAvailable(
 		suite.ctx, re, keyspaceIDs, []string{suite.pdLeaderServer.GetAddr()})
 	re.Len(keyspaceIDs, len(clients))

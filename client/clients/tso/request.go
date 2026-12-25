@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/errors"
 
+	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 )
 
@@ -62,6 +63,11 @@ func (req *Request) IsFrom(pool *sync.Pool) bool {
 
 // TryDone tries to send the result to the channel, it will not block.
 func (req *Request) TryDone(err error) {
+	// Classify cancellation when it completes so a later retirement cannot
+	// turn an unrelated cancellation into a retryable error.
+	if isCanceledErr(err) && errs.ErrClientTSOStreamClosed.Equal(context.Cause(req.clientCtx)) {
+		err = errs.ErrClientTSOStreamClosed
+	}
 	select {
 	case req.done <- err:
 	default:
@@ -81,24 +87,43 @@ func (req *Request) waitCtx(ctx context.Context) (physical int64, logical int64,
 	metrics.CmdDurationTSOAsyncWait.Observe(start.Sub(req.start).Seconds())
 	select {
 	case err = <-req.done:
-		defer req.pool.Put(req)
-		defer trace.StartRegion(req.requestCtx, "pdclient.tsoReqDone").End()
-		err = errors.WithStack(err)
-		now := time.Now()
-		if err != nil {
-			metrics.CmdFailedDurationTSOWait.Observe(now.Sub(start).Seconds())
-			metrics.CmdFailedDurationTSO.Observe(now.Sub(req.start).Seconds())
-			return 0, 0, err
-		}
-		physical, logical = req.physical, req.logical
-		metrics.CmdDurationTSOWait.Observe(now.Sub(start).Seconds())
-		metrics.CmdDurationTSO.Observe(now.Sub(req.start).Seconds())
-		return
 	case <-ctx.Done():
 		return 0, 0, errors.WithStack(ctx.Err())
 	case <-req.clientCtx.Done():
-		return 0, 0, errors.WithStack(req.clientCtx.Err())
+		if ctx.Err() != nil {
+			return 0, 0, errors.WithStack(ctx.Err())
+		}
+		// A completed request keeps its result even if the provider was retired
+		// before Wait was called.
+		select {
+		case err = <-req.done:
+		default:
+			return 0, 0, errors.WithStack(clientContextError(req.clientCtx))
+		}
 	}
+	defer req.pool.Put(req)
+	defer trace.StartRegion(req.requestCtx, "pdclient.tsoReqDone").End()
+	if err != nil && (isCanceledErr(err) || errs.ErrClientTSOStreamClosed.Equal(err)) && ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	err = errors.WithStack(err)
+	now := time.Now()
+	if err != nil {
+		metrics.CmdFailedDurationTSOWait.Observe(now.Sub(start).Seconds())
+		metrics.CmdFailedDurationTSO.Observe(now.Sub(req.start).Seconds())
+		return 0, 0, err
+	}
+	physical, logical = req.physical, req.logical
+	metrics.CmdDurationTSOWait.Observe(now.Sub(start).Seconds())
+	metrics.CmdDurationTSO.Observe(now.Sub(req.start).Seconds())
+	return
+}
+
+func clientContextError(ctx context.Context) error {
+	if errs.ErrClientTSOStreamClosed.Equal(context.Cause(ctx)) {
+		return errs.ErrClientTSOStreamClosed
+	}
+	return ctx.Err()
 }
 
 // waitTimeout waits for the TSO result for limited time. Currently only for test purposes.

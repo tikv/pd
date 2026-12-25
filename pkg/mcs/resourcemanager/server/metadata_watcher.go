@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,6 +56,82 @@ type resourceGroupWatchTarget struct {
 type metadataLoopWatcher interface {
 	StartWatchLoop()
 	WaitLoad() error
+	SetSnapshotCallbacks(func(), func(bool))
+}
+
+// metadataSnapshot keeps replacement groups private until their persisted state
+// has been loaded. previous also includes groups inserted locally, which need not
+// have been observed by LoopWatcher's deleted-key reconciliation.
+type metadataSnapshot struct {
+	puts     []*mvccpb.KeyValue
+	deletes  []*mvccpb.KeyValue
+	previous map[uint32]map[string]*ResourceGroup
+}
+
+func (m *Manager) newMetadataSnapshot() *metadataSnapshot {
+	snapshot := &metadataSnapshot{previous: make(map[uint32]map[string]*ResourceGroup)}
+	for _, krgm := range m.getKeyspaceResourceGroupManagers() {
+		krgm.RLock()
+		snapshot.previous[krgm.keyspaceID] = maps.Clone(krgm.groups)
+		krgm.RUnlock()
+	}
+	return snapshot
+}
+
+func (m *Manager) applyMetadataSnapshot(snapshot *metadataSnapshot) error {
+	// Parse and restore the complete snapshot before publishing replacements.
+	loaded := &Manager{
+		krgms: make(map[uint32]*keyspaceResourceGroupManager), storage: m.storage,
+		writeRole: m.writeRole, controllerConfig: m.GetControllerConfig(),
+	}
+	present := make(map[uint32]map[string]struct{})
+	for _, item := range snapshot.puts {
+		if err := loaded.handleMetadataWatchPut(item); err != nil {
+			return err
+		}
+		target, ok := parseResourceGroupWatchPath(string(item.Key))
+		if ok && target.entryType == resourceGroupWatchEntrySettings {
+			if present[target.keyspaceID] == nil {
+				present[target.keyspaceID] = make(map[string]struct{})
+			}
+			present[target.keyspaceID][target.groupName] = struct{}{}
+		}
+	}
+	for keyspaceID, names := range present {
+		krgm := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, false)
+		krgm.ensureReservedDefaultGroupInCache()
+		for name := range names {
+			group := loaded.krgms[keyspaceID].groups[name]
+			krgm.cacheResolvedGroup(name, groupSettings{
+				group:          group.IntoProtoResourceGroup(keyspaceID),
+				revision:       loaded.krgms[keyspaceID].settingsRevisions[name],
+				createRevision: group.settingsCreateRevision, state: group.GetGroupStates(),
+			})
+		}
+	}
+	for _, item := range snapshot.puts {
+		target, ok := parseResourceGroupWatchPath(string(item.Key))
+		if !ok || target.entryType == resourceGroupWatchEntrySettings || target.entryType == resourceGroupWatchEntryStates {
+			continue
+		}
+		if err := m.handleMetadataWatchPut(item); err != nil {
+			return err
+		}
+	}
+	for keyspaceID, previous := range snapshot.previous {
+		m.getKeyspaceResourceGroupManager(keyspaceID).reconcileResourceGroups(previous, present[keyspaceID])
+	}
+	for _, item := range snapshot.deletes {
+		key := string(item.Key)
+		target, ok := parseResourceGroupWatchPath(key)
+		if !ok || target.entryType == resourceGroupWatchEntrySettings {
+			continue // Settings deletions were reconciled against actual cache membership.
+		}
+		if err := m.handleMetadataWatchDelete(key, item.ModRevision); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var newMetadataLoopWatcher = func(
@@ -67,7 +144,7 @@ var newMetadataLoopWatcher = func(
 	postEventsFn func([]*clientv3.Event) error,
 	isWithPrefix bool,
 ) metadataLoopWatcher {
-	return etcdutil.NewLoopWatcher(
+	watcher := etcdutil.NewLoopWatcher(
 		ctx,
 		wg,
 		client,
@@ -79,6 +156,8 @@ var newMetadataLoopWatcher = func(
 		postEventsFn,
 		isWithPrefix,
 	)
+	watcher.SetReconcileDeletedKeys()
+	return watcher
 }
 
 func parseResourceGroupWatchPath(path string) (resourceGroupWatchTarget, bool) {
@@ -153,28 +232,58 @@ func parseKeyspaceIDWatchPath(path string, entryType resourceGroupWatchEntryType
 }
 
 func (m *Manager) initializeMetadataWatcher(ctx context.Context) error {
+	ctx, m.metadataWatcherCancel = context.WithCancel(ctx)
 	m.Lock()
 	m.krgms = make(map[uint32]*keyspaceResourceGroupManager)
 	m.Unlock()
 
+	var snapshot *metadataSnapshot
 	putFn := func(kv *mvccpb.KeyValue) error {
-		return m.handleMetadataWatchPut(string(kv.Key), string(kv.Value))
+		if snapshot != nil {
+			snapshot.puts = append(snapshot.puts, kv)
+			return nil
+		}
+		return m.handleMetadataWatchPut(kv)
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
-		return m.handleMetadataWatchDelete(string(kv.Key))
+		if snapshot != nil {
+			snapshot.deletes = append(snapshot.deletes, kv)
+			return nil
+		}
+		return m.handleMetadataWatchDelete(string(kv.Key), kv.ModRevision)
+	}
+	postEventsFn := func([]*clientv3.Event) error {
+		if snapshot == nil {
+			return nil
+		}
+		pending := snapshot
+		snapshot = nil
+		defer m.metadataSnapshotMu.Unlock()
+		return m.applyMetadataSnapshot(pending)
 	}
 	watcher := newMetadataLoopWatcher(
 		ctx,
-		&m.wg,
+		&m.metadataWatcherWG,
 		m.srv.GetClient(),
 		"resource-manager-metadata-watcher",
 		resourceGroupWatchPrefix,
 		func([]*clientv3.Event) error { return nil },
 		putFn,
 		deleteFn,
-		func([]*clientv3.Event) error { return nil },
+		postEventsFn,
 		true, /* withPrefix */
 	)
+	watcher.SetSnapshotCallbacks(func() {
+		// Local group mutations must finish before the snapshot is read or begin
+		// after publication, so replay cannot overwrite them or restore deleted groups.
+		m.metadataSnapshotMu.Lock()
+		snapshot = m.newMetadataSnapshot()
+	}, func(complete bool) {
+		if !complete {
+			snapshot = nil
+			m.metadataSnapshotMu.Unlock()
+		}
+	})
 	watcher.StartWatchLoop()
 	if err := watcher.WaitLoad(); err != nil {
 		return err
@@ -184,18 +293,19 @@ func (m *Manager) initializeMetadataWatcher(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) handleMetadataWatchPut(key, rawValue string) error {
-	target, ok := parseResourceGroupWatchPath(key)
+func (m *Manager) handleMetadataWatchPut(kv *mvccpb.KeyValue) error {
+	target, ok := parseResourceGroupWatchPath(string(kv.Key))
 	if !ok {
 		return nil
 	}
+	rawValue := string(kv.Value)
 	switch target.entryType {
 	case resourceGroupWatchEntryController:
 		return m.applyControllerConfigFromRaw(rawValue)
 	case resourceGroupWatchEntrySettings:
-		return m.applyResourceGroupSettingFromRaw(target.keyspaceID, target.groupName, rawValue)
+		return m.applyResourceGroupSettingFromRaw(target.keyspaceID, target.groupName, rawValue, kv.ModRevision, kv.CreateRevision)
 	case resourceGroupWatchEntryStates:
-		return m.applyResourceGroupStatesFromRaw(target.keyspaceID, target.groupName, rawValue)
+		return m.applyResourceGroupStatesFromRaw(target.keyspaceID, target.groupName, rawValue, kv.ModRevision)
 	case resourceGroupWatchEntryServiceLimit:
 		return m.applyServiceLimitFromRaw(target.keyspaceID, rawValue)
 	default:
@@ -203,7 +313,7 @@ func (m *Manager) handleMetadataWatchPut(key, rawValue string) error {
 	}
 }
 
-func (m *Manager) handleMetadataWatchDelete(key string) error {
+func (m *Manager) handleMetadataWatchDelete(key string, revision int64) error {
 	target, ok := parseResourceGroupWatchPath(key)
 	if !ok {
 		return nil
@@ -226,19 +336,8 @@ func (m *Manager) handleMetadataWatchDelete(key string) error {
 	if target.entryType != resourceGroupWatchEntrySettings {
 		return nil
 	}
-	// Keep the reserved group alive.
-	if target.groupName == DefaultResourceGroupName {
-		m.getOrCreateKeyspaceResourceGroupManager(target.keyspaceID, false).restoreDefaultResourceGroupFromReserved()
-		return nil
-	}
-	krgm := m.getKeyspaceResourceGroupManager(target.keyspaceID)
-	if krgm == nil {
-		log.Debug("skip deleting resource group without corresponding manager",
-			zap.String("key", key),
-			zap.Uint32("keyspace-id", target.keyspaceID),
-			zap.String("group-name", target.groupName))
-		return nil
-	}
-	krgm.deleteResourceGroupFromCache(target.groupName)
+	// An in-flight lookup can predate the creation of the keyspace cache.
+	krgm := m.getOrCreateKeyspaceResourceGroupManager(target.keyspaceID, false)
+	krgm.deleteResourceGroupFromCache(target.groupName, revision)
 	return nil
 }

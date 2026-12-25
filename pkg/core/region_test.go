@@ -98,23 +98,34 @@ func TestIsEmptyRegion(t *testing.T) {
 }
 
 func TestRegionFromHeartbeatIAKVSize(t *testing.T) {
-	re := require.New(t)
-	heartbeat := &pdpb.RegionHeartbeatRequest{
-		Region:              &metapb.Region{},
-		ApproximateKvSize:   100 * units.MiB,
-		ApproximateIaKvSize: 40 * units.MiB,
+	for _, size := range []uint64{0, 1, units.MiB - 1, units.MiB, 40 * units.MiB} {
+		for _, heartbeat := range []RegionHeartbeatRequest{
+			&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{}, ApproximateKvSize: 100 * units.MiB, ApproximateIaKvSize: size},
+			&schedulingpb.RegionHeartbeatRequest{Region: &metapb.Region{}, ApproximateIaKvSize: size},
+		} {
+			t.Run(fmt.Sprintf("%T/%d", heartbeat, size), func(t *testing.T) {
+				re := require.New(t)
+				region := RegionFromHeartbeat(heartbeat, 1)
+				re.Equal(int64(size/units.MiB), region.GetApproximateIAKvSize())
+				re.Equal(size > 0, region.HasIAData())
+				re.Equal(size > 0, region.Clone().HasIAData())
+				re.Equal(region.GetApproximateIAKvSize(), region.Clone().GetApproximateIAKvSize())
+				if _, ok := heartbeat.(*pdpb.RegionHeartbeatRequest); ok {
+					re.Equal(int64(100), region.GetApproximateKvSize())
+				}
+			})
+		}
 	}
 
-	region := RegionFromHeartbeat(heartbeat, 1)
-	re.Equal(int64(100), region.GetApproximateKvSize())
-	re.Equal(int64(40), region.GetApproximateIAKvSize())
-	re.Equal(int64(40), region.Clone().GetApproximateIAKvSize())
-
-	oldHeartbeat := &pdpb.RegionHeartbeatRequest{
-		Region:            &metapb.Region{},
-		ApproximateKvSize: 100 * units.MiB,
+	// A sub-MiB IA change must replace the cached region even when both
+	// rounded sizes remain zero.
+	guide := GenerateRegionGuideFunc(false)
+	standard := RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 1}}, 1)
+	ia := RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 1}, ApproximateIaKvSize: 1}, 1)
+	for _, pair := range [][2]*RegionInfo{{standard, ia}, {ia, standard}} {
+		_, saveCache, _, _ := guide(&MetaProcessContext{}, pair[0], pair[1])
+		require.True(t, saveCache)
 	}
-	re.Zero(RegionFromHeartbeat(oldHeartbeat, 1).GetApproximateIAKvSize())
 }
 
 func TestSortedEqual(t *testing.T) {
@@ -380,6 +391,44 @@ func TestInherit(t *testing.T) {
 		re.Equal(testCase.expectKeys, r.approximateKeys)
 	}
 
+	t.Run("IAStatistics", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			originExists bool
+			originIA     uint64
+			size, ia     uint64
+			expectIA     uint64
+		}{
+			{"no-origin-uninitialized", false, 0, 0, 0, 0},
+			{"no-origin-initialized", false, 0, 10 * units.MiB, 1, 1},
+			{"uninitialized-non-IA", true, 0, 0, 0, 0},
+			{"uninitialized-sub-MiB-IA", true, 1, 0, 0, 1},
+			{"uninitialized-IA", true, units.MiB + 1, 0, 0, units.MiB + 1},
+			{"initialized-zero-IA", true, units.MiB + 1, 10 * units.MiB, 0, 0},
+			{"initialized-new-IA", true, units.MiB + 1, 10 * units.MiB, 7, 7},
+			{"empty-region", true, units.MiB + 1, 1, 0, 0},
+		} {
+			for _, heartbeat := range []RegionHeartbeatRequest{
+				&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 100}, ApproximateSize: tc.size, ApproximateIaKvSize: tc.ia},
+				&schedulingpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 100}, ApproximateSize: tc.size, ApproximateIaKvSize: tc.ia},
+			} {
+				t.Run(fmt.Sprintf("%s/%T", tc.name, heartbeat), func(t *testing.T) {
+					var origin *RegionInfo
+					if tc.originExists {
+						origin = RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+							Region: &metapb.Region{Id: 100}, ApproximateSize: 10 * units.MiB, ApproximateIaKvSize: tc.originIA,
+						}, 1)
+					}
+					region := RegionFromHeartbeat(heartbeat, 1)
+					region.Inherit(origin, false)
+					require.Equal(t, tc.expectIA, region.approximateIAKvSize)
+					require.Equal(t, tc.expectIA > 0, region.HasIAData())
+					require.Equal(t, int64(tc.expectIA/units.MiB), region.GetApproximateIAKvSize())
+				})
+			}
+		}
+	})
+
 	// bucket
 	data := []struct {
 		originBuckets *metapb.Buckets
@@ -425,6 +474,22 @@ func TestInherit(t *testing.T) {
 	}))
 	new1.Inherit(origin, true)
 	re.Equal(uint64(1), new1.GetReportBuckets().Version)
+}
+
+func TestRegionFromHeartbeatCPUFields(t *testing.T) {
+	re := require.New(t)
+	peer := &metapb.Peer{Id: 11, StoreId: 1}
+	meta := &metapb.Region{Id: 100, Peers: []*metapb.Peer{peer}}
+	stats := &pdpb.CPUStats{UnifiedRead: 80, Scheduler: 20}
+	pd := &pdpb.RegionHeartbeatRequest{Region: meta, Leader: peer, CpuUsage: 100, CpuStats: stats}
+	scheduling := &schedulingpb.RegionHeartbeatRequest{Region: meta, Leader: peer, CpuStats: stats}
+
+	region := RegionFromHeartbeat(pd, 0)
+	re.Equal(uint64(100), region.GetCPUUsage())
+	re.Equal(uint64(80), region.GetReadCPUUsage())
+	region = RegionFromHeartbeat(scheduling, 0)
+	re.Zero(region.GetCPUUsage())
+	re.Equal(uint64(80), region.GetReadCPUUsage())
 }
 
 func TestRegionRoundingFlow(t *testing.T) {
@@ -551,6 +616,36 @@ func TestNeedSync(t *testing.T) {
 		regionB := region.Clone(testCase.optionsB...)
 		_, _, needSync, _ := RegionGuide(ContextTODO(), regionA, regionB)
 		re.Equal(testCase.needSync, needSync)
+	}
+
+	withCPUStats := func(read, scheduler uint64) RegionCreateOption {
+		return func(region *RegionInfo) {
+			region.cpuStats = &pdpb.CPUStats{UnifiedRead: read, Scheduler: scheduler}
+		}
+	}
+	legacyBefore, legacyAfter := []RegionCreateOption{SetCPUUsage(80)}, []RegionCreateOption{SetCPUUsage(100)}
+	readBefore, readAfter := []RegionCreateOption{withCPUStats(80, 20)}, []RegionCreateOption{withCPUStats(100, 20)}
+	pendingPeer := WithPendingPeers(meta.Peers[1:2])
+	downPeer := WithDownPeers([]*pdpb.PeerStats{{Peer: meta.Peers[1], DownSeconds: 600}})
+	for _, tc := range []struct {
+		name                string
+		before, after       []RegionCreateOption
+		saveCache, needSync bool
+	}{
+		{"legacy cpu_usage", legacyBefore, legacyAfter, false, false},
+		{"unified read cpu", readBefore, readAfter, true, false},
+		{"scheduler cpu only", readBefore, []RegionCreateOption{withCPUStats(80, 40)}, false, false},
+		{"cpu_stats and pending peer", readBefore, append(readAfter, pendingPeer), true, true},
+		{"cpu_stats and down peer", readBefore, append(readAfter, downPeer), true, true},
+		{"cpu_stats and flow", readBefore, append(readAfter, SetWrittenBytes(100000)), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin, incoming := region.Clone(tc.before...), region.Clone(tc.after...)
+			saveKV, saveCache, needSync, _ := RegionGuide(ContextTODO(), incoming, origin)
+			require.False(t, saveKV)
+			require.Equal(t, tc.saveCache, saveCache)
+			require.Equal(t, tc.needSync, needSync)
+		})
 	}
 }
 
@@ -807,6 +902,67 @@ func TestSetRegion(t *testing.T) {
 	re.Equal(float64(2), keysRate)
 }
 
+func TestCheckAndPutRegionInvalidBounds(t *testing.T) {
+	for _, bounds := range [][2]string{{"a", "a"}, {"a", "0"}, {"b", "a"}} {
+		t.Run(fmt.Sprintf("%s-%s", bounds[0], bounds[1]), func(t *testing.T) {
+			re := require.New(t)
+			regions := NewRegionsInfo()
+			old := NewTestRegionInfo(1, 1, []byte(bounds[0]), []byte(bounds[1]),
+				SetRegionVersion(5), SetApproximateSize(10), SetSource(Heartbeat),
+				SetWrittenBytes(50), SetWrittenKeys(25), SetReportInterval(0, 5))
+			re.Empty(regions.CheckAndPutRegion(old))
+			re.Equal(int32(2), old.GetRef())
+
+			region := NewTestRegionInfo(2, 2, []byte("a"), []byte("c"),
+				SetRegionVersion(4), SetApproximateSize(20), SetSource(Heartbeat),
+				SetWrittenBytes(100), SetWrittenKeys(50), SetReportInterval(0, 5))
+			t.Run("stale", func(t *testing.T) {
+				re := require.New(t)
+				_, _, err := regions.PreCheckPutRegion(region)
+				re.Error(err)
+				_, err = regions.CheckAndPutRootTree(ContextTODO(), region)
+				re.Error(err)
+				re.Equal([]*RegionInfo{region}, regions.CheckAndPutRegion(region))
+				re.Same(old, regions.GetRegion(1))
+				re.Nil(regions.GetRegion(2))
+				re.Equal(1, regions.TreeLen())
+				re.Equal(int64(10), regions.tree.TotalSize())
+				re.Equal(int32(2), old.GetRef())
+				re.Zero(region.GetRef())
+			})
+
+			t.Run("replacement", func(t *testing.T) {
+				re := require.New(t)
+				region := region.Clone(SetRegionVersion(6), SetSource(Heartbeat))
+				_, overlaps, err := regions.PreCheckPutRegion(region)
+				re.NoError(err)
+				re.Equal([]*RegionInfo{old}, overlaps)
+				overlaps, err = regions.CheckAndPutRootTree(ContextTODO(), region)
+				re.NoError(err)
+				re.Equal([]*RegionInfo{old}, overlaps)
+				regions.CheckAndPutSubTree(region)
+				re.Nil(regions.GetRegion(1))
+				re.Same(region, regions.GetRegion(2))
+				re.Len(regions.regions, 1)
+				re.Len(regions.subRegions, 1)
+				re.Equal(1, regions.TreeLen())
+				re.Zero(old.GetRef())
+				re.Equal(int32(2), region.GetRef())
+				for _, tree := range []*regionTree{regions.tree, regions.overlapTree, regions.leaders[2]} {
+					re.Equal(int64(20), tree.TotalSize())
+					bytesRate, keysRate := tree.TotalWriteRate()
+					re.Equal(float64(20), bytesRate)
+					re.Equal(float64(10), keysRate)
+					re.Equal(1, tree.notFromStorageRegionsCount())
+				}
+				re.Zero(regions.GetStoreRegionCount(1))
+				re.Equal(1, regions.GetStoreRegionCount(2))
+				checkRegions(re, regions)
+			})
+		})
+	}
+}
+
 func TestShouldRemoveFromSubTree(t *testing.T) {
 	re := require.New(t)
 	peer1 := &metapb.Peer{StoreId: uint64(1), Id: uint64(1)}
@@ -1009,6 +1165,44 @@ func TestGetRegionSizeByRange(t *testing.T) {
 		endKey := fmt.Sprintf("%20d", verifyNum)
 		totalSize := regions.GetRegionSizeByRange([]byte(""), []byte(endKey))
 		require.Equal(t, int64(verifyNum*10), totalSize)
+	}
+}
+
+func TestGetRegionSizeByRangeBoundedScan(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		count          int
+		endGap         int
+		trailingRegion bool
+		wantLocks      int64
+	}{
+		{name: "short", count: 3, wantLocks: 1},
+		{name: "short with end key beyond final region", count: 3, endGap: 1, wantLocks: 1},
+		{name: "short with trailing region", count: 3, trailingRegion: true, wantLocks: 1},
+		{name: "exact batch", count: ScanRegionLimit, trailingRegion: true, wantLocks: 1},
+		{name: "two batches", count: ScanRegionLimit + 1, trailingRegion: true, wantLocks: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			regions := NewRegionsInfo()
+			key := func(i int) []byte {
+				return fmt.Appendf(nil, "%05d", i)
+			}
+			var wantSize int64
+			for i := range tc.count {
+				size := int64(i%5 + 1)
+				regions.PutRegion(NewTestRegionInfo(uint64(i+1), 1, key(i), key(i+1), SetApproximateSize(size)))
+				wantSize += size
+			}
+			endKey := key(tc.count + tc.endGap)
+			if tc.trailingRegion {
+				regions.PutRegion(NewTestRegionInfo(uint64(tc.count+1), 1, endKey, key(tc.count+1), SetApproximateSize(100)))
+			}
+
+			before := regions.t.lockCount.Load()
+			size := regions.GetRegionSizeByRange(key(0), endKey)
+			require.Equal(t, tc.wantLocks, regions.t.lockCount.Load()-before)
+			require.Equal(t, wantSize, size)
+		})
 	}
 }
 
