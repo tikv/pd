@@ -39,17 +39,21 @@ import (
 
 func TestTimestampWindowRejectsReplacedLease(t *testing.T) {
 	for _, groupID := range []uint32{0, 1} {
-		for _, scenario := range []string{"replaced before read", "replaced before commit", "revoked lease", "concurrent window"} {
+		for _, scenario := range []string{
+			"replaced before read", "replaced before commit", "revoked lease", "concurrent window",
+			"successor before read", "concurrent window before read",
+		} {
 			t.Run(fmt.Sprintf("group-%d/%s", groupID, scenario), func(t *testing.T) {
 				re := require.New(t)
 				var inject atomic.Bool
 				var leadership *election.Leadership
 				upper := time.Now().Add(time.Minute)
+				savedUpper := upper
 				windowKey := keypath.TimestampPath(groupID)
 				client := newTestEtcdClientWithInterceptor(t, func(ctx context.Context, method string, req, reply any,
 					cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 					var trigger bool
-					if scenario == "replaced before read" {
+					if strings.HasSuffix(scenario, "before read") {
 						if request, ok := req.(*etcdserverpb.RangeRequest); ok {
 							key := string(request.Key)
 							trigger = key == "/test/tso-primary" || key == windowKey
@@ -69,7 +73,16 @@ func TestTimestampWindowRejectsReplacedLease(t *testing.T) {
 							_, err := leadership.GetClient().Revoke(ctx, leadership.GetLease().GetID())
 							re.NoError(err)
 						case "concurrent window":
-							value := typeutil.Uint64ToBytes(uint64(upper.Add(time.Second).UnixNano()))
+							savedUpper = upper.Add(time.Second)
+						case "successor before read":
+							leadership.Reset()
+							re.NoError(leadership.Campaign(10, "new-primary"))
+							savedUpper = upper.Add(2 * time.Minute)
+						case "concurrent window before read":
+							savedUpper = upper.Add(2 * time.Minute)
+						}
+						if !savedUpper.Equal(upper) {
+							value := typeutil.Uint64ToBytes(uint64(savedUpper.UnixNano()))
 							_, err := leadership.GetClient().Put(ctx, windowKey, string(value))
 							re.NoError(err)
 						}
@@ -85,24 +98,27 @@ func TestTimestampWindowRejectsReplacedLease(t *testing.T) {
 				inject.Store(true)
 				err := se.SaveTimestamp(t.Context(), groupID, upper.Add(time.Minute), leadership)
 				re.False(inject.Load(), "the write must reach the injected ownership or window change")
-				re.ErrorIs(err, errs.ErrEtcdTxnConflict)
-				if scenario == "concurrent window" {
+				if scenario == "successor before read" || scenario == "concurrent window before read" {
+					re.ErrorContains(err, "less than or equal to the previous one")
+				} else {
+					re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+				}
+				if strings.HasPrefix(scenario, "concurrent window") {
 					re.False(errs.IsLeaderChanged(err))
-					upper = upper.Add(time.Second)
 				} else {
 					re.True(errs.IsLeaderChanged(err))
 				}
-				if strings.HasPrefix(scenario, "replaced") {
+				if strings.HasPrefix(scenario, "replaced") || scenario == "successor before read" {
 					re.NotEqual(oldLease, leadership.GetLease().GetID())
 				}
 				saved, err := se.LoadTimestamp(groupID)
 				re.NoError(err)
-				re.True(saved.Equal(upper), "the rejected write must preserve the persisted window")
+				re.True(saved.Equal(savedUpper), "the rejected write must preserve the persisted window")
 				if scenario == "revoked lease" {
 					leadership.Reset()
 					re.NoError(leadership.Campaign(10, "same-primary"))
 				}
-				re.NoError(se.SaveTimestamp(t.Context(), groupID, upper.Add(time.Minute), leadership))
+				re.NoError(se.SaveTimestamp(t.Context(), groupID, savedUpper.Add(time.Minute), leadership))
 			})
 		}
 	}

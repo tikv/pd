@@ -106,7 +106,7 @@ func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts
 		data := typeutil.Uint64ToBytes(uint64(ts.UnixNano()))
 		return txn.Save(keypath.TimestampPath(groupID), string(data))
 	})
-	if errorspkg.Is(err, errs.ErrEtcdTxnConflict) {
+	if err != nil {
 		// Preserve the leader-change classification without treating a concurrent
 		// window update as leadership loss or adding a read to successful saves.
 		termErr := se.RunInTxnWithConditions(ctx, term.Comparisons(), func(kv.Txn) error { return nil })
