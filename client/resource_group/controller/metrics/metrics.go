@@ -393,7 +393,6 @@ func InitAndRegisterMetrics(constLabels prometheus.Labels) {
 			PagingPrechargeBytesCounter,
 			PagingActualBytesCounter,
 			PagingPredictionResidualBytes,
-			TokenConsumedByTypeCounter,
 			ActualGrantTokensCounter,
 			TokenBalanceGauge,
 			FillRateGauge,
@@ -402,9 +401,27 @@ func InitAndRegisterMetrics(constLabels prometheus.Labels) {
 			DemandRUPerSecGauge,
 			ThrottledGauge,
 			ReadByteCost,
-			WriteByteCost,
 			KVCPUCost,
 			SQLCPUCost,
 		)
+		// These vectors define "direction" themselves, so export a caller's
+		// constant label of that name under an alias instead of panicking.
+		prometheus.WrapRegistererWith(aliasConstLabel(constLabels, directionLabel), prometheus.DefaultRegisterer).
+			MustRegister(TokenConsumedByTypeCounter, WriteByteCost)
 	})
+}
+
+func aliasConstLabel(labels prometheus.Labels, name string) prometheus.Labels {
+	value, ok := labels[name]
+	if !ok {
+		return maps.Clone(labels)
+	}
+	labels = maps.Clone(labels)
+	delete(labels, name)
+	for ok {
+		name = "exported_" + name
+		_, ok = labels[name]
+	}
+	labels[name] = value
+	return labels
 }
