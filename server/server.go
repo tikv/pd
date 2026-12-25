@@ -180,6 +180,8 @@ type Server struct {
 	storage storage.Storage
 	// GC states manager
 	gcStateManager *gc.GCStateManager
+	// serializes SetExternalTS.
+	externalTSMu sync.Mutex
 	// keyspace manager
 	keyspaceManager *keyspace.Manager
 	// keyspace group manager
@@ -1645,6 +1647,9 @@ func (s *Server) SetPDServerConfig(cfg config.PDServerConfig) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	// Serialize barrier removal with external timestamp updates.
+	s.externalTSMu.Lock()
+	defer s.externalTSMu.Unlock()
 	old := s.persistOptions.GetPDServerConfig()
 	// See https://github.com/tikv/pd/issues/10114 for more details
 	if old.DashboardAddress != cfg.DashboardAddress {
@@ -1658,6 +1663,14 @@ func (s *Server) SetPDServerConfig(cfg config.PDServerConfig) error {
 			if !cluster.IsClientURL(cfg.DashboardAddress, s.client) {
 				return errors.Errorf("dashboard address %s is not the client url of any member", cfg.DashboardAddress)
 			}
+		}
+	}
+	if old.ExternalTSGCTTL.Duration > 0 && cfg.ExternalTSGCTTL.Duration == 0 {
+		failpoint.Inject("externalTSRemoveGCBarrierFail", func() {
+			failpoint.Return(errors.New("injected external ts GC barrier removal failure"))
+		})
+		if _, err := s.gcStateManager.DeleteGCBarrier(constant.NullKeyspaceID, ExternalTSGCBarrierID); err != nil {
+			return errors.Annotate(err, "failed to remove external ts GC barrier")
 		}
 	}
 	s.persistOptions.SetPDServerConfig(&cfg)
@@ -2202,6 +2215,7 @@ func (s *Server) campaignLeader() {
 	}
 	createRaftClusterDuration := time.Since(createRaftClusterStart)
 	log.Info("create raft cluster completed", zap.Duration("cost", createRaftClusterDuration))
+	s.deleteDisabledExternalTSGCBarrier()
 	failpoint.Inject("rebaseErr", func(val failpoint.Value) {
 		if memberFailpointEnabled(val, s.member.ID()) {
 			failpoint.Return()
@@ -2627,14 +2641,77 @@ func (s *Server) SetExternalTS(externalTS, globalTS uint64) error {
 	if c == nil {
 		return errs.ErrNotBootstrapped.FastGenByArgs()
 	}
+	// Concurrent setters must not move the external ts backwards or leave the GC barrier
+	// above it.
+	s.externalTSMu.Lock()
+	defer s.externalTSMu.Unlock()
 	currentExternalTS := c.GetExternalTS()
 	if tsoutil.CompareTimestampUint64(externalTS, currentExternalTS) != 1 {
 		desc := "the external timestamp should be larger than current external timestamp"
 		log.Error(desc, zap.Uint64("request", externalTS), zap.Uint64("current", currentExternalTS))
 		return errors.New(desc)
 	}
-
+	if err := s.setExternalTSGCBarrier(currentExternalTS, externalTS, globalTS); err != nil {
+		return err
+	}
 	return c.SetExternalTS(externalTS)
+}
+
+// ExternalTSGCBarrierID is the ID of the GC barrier set for the external timestamp.
+const ExternalTSGCBarrierID = "external_ts"
+
+// setExternalTSGCBarrier protects the current external timestamp before publishing the new one.
+func (s *Server) setExternalTSGCBarrier(currentExternalTS, newExternalTS, globalTS uint64) error {
+	ttl := s.persistOptions.GetPDServerConfig().ExternalTSGCTTL.Duration
+	if ttl <= 0 {
+		return nil
+	}
+	now, _ := tsoutil.ParseTS(globalTS)
+	// Set it at the current external ts, which readers may be using, so that it still protects
+	// them if saving the new one fails. Use the new one if the current one is unset or behind
+	// the txn safe point.
+	var err error
+	for _, barrierTS := range []uint64{currentExternalTS, newExternalTS} {
+		if barrierTS == 0 {
+			continue
+		}
+		_, err = s.gcStateManager.SetGCBarrier(
+			constant.NullKeyspaceID, ExternalTSGCBarrierID, barrierTS, ttl, now)
+		failpoint.Inject("externalTSGCBarrierFail", func() {
+			err = errors.New("injected external ts GC barrier failure")
+		})
+		if err == nil {
+			return nil
+		}
+		if !errs.ErrGCBarrierTSBehindTxnSafePoint.Equal(err) {
+			break
+		}
+	}
+	log.Error("failed to set GC barrier for the external timestamp, not advancing it",
+		zap.Uint64("current-external-ts", currentExternalTS),
+		zap.Uint64("new-external-ts", newExternalTS), zap.Duration("ttl", ttl), errs.ZapError(err))
+	return errors.Annotate(err, "failed to set GC barrier for the external timestamp")
+}
+
+// deleteDisabledExternalTSGCBarrier removes a stale barrier when the feature is disabled.
+func (s *Server) deleteDisabledExternalTSGCBarrier() {
+	s.externalTSMu.Lock()
+	defer s.externalTSMu.Unlock()
+	if s.persistOptions.GetPDServerConfig().ExternalTSGCTTL.Duration > 0 {
+		return
+	}
+	barrier, err := s.storage.GetGCStateProvider().LoadGCBarrier(
+		constant.NullKeyspaceID, ExternalTSGCBarrierID)
+	if err != nil {
+		log.Error("failed to load the external ts GC barrier", errs.ZapError(err))
+		return
+	}
+	if barrier == nil {
+		return
+	}
+	if _, err := s.gcStateManager.DeleteGCBarrier(constant.NullKeyspaceID, ExternalTSGCBarrierID); err != nil {
+		log.Error("failed to delete the disabled external ts GC barrier", errs.ZapError(err))
+	}
 }
 
 // GetMaxConcurrentTSOProxyStreamings returns the max concurrent TSO proxy streamings.
