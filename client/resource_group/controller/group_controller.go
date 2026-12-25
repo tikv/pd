@@ -229,7 +229,7 @@ type tokenCounter struct {
 	// demand per second sampled before Reserve() throttling takes effect.
 	demandRUPerSec       float64
 	demandRUPerSecLastRU float64
-	demandTotalRUScaled  atomic.Uint64
+	demandTotalRUBits    atomic.Uint64
 	demandAvgLastTime    time.Time
 
 	notify struct {
@@ -448,18 +448,24 @@ func (gc *groupCostController) calcAvgAndDemand(
 }
 
 func recordDemand(counter *tokenCounter, delta float64) {
-	if delta <= 0 {
+	if delta <= 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
 		return
 	}
 	counter.addDemandTotalRU(delta)
 }
 
 func (counter *tokenCounter) addDemandTotalRU(delta float64) {
-	counter.demandTotalRUScaled.Add(uint64(delta * demandRUScale))
+	for {
+		oldBits := counter.demandTotalRUBits.Load()
+		newBits := math.Float64bits(math.Float64frombits(oldBits) + delta)
+		if counter.demandTotalRUBits.CompareAndSwap(oldBits, newBits) {
+			return
+		}
+	}
 }
 
 func (counter *tokenCounter) getDemandTotalRU() float64 {
-	return float64(counter.demandTotalRUScaled.Load()) / demandRUScale
+	return math.Float64frombits(counter.demandTotalRUBits.Load())
 }
 
 func calcMovingAvgAt(now time.Time, avg *float64, lastRU *float64, lastTime *time.Time, new float64) bool {
@@ -786,6 +792,9 @@ retryLoop:
 			res = counter.limiter.Reserve(ctx, gc.mainCfg.LTBMaxWaitDuration, now, v)
 		}
 		if d, err = WaitReservations(ctx, now, []*Reservation{res}); err == nil || errs.ErrClientResourceGroupThrottled.NotEqual(err) {
+			if err != nil && d == 0 {
+				*waitDuration += time.Since(now)
+			}
 			break retryLoop
 		}
 		gc.metrics.requestRetryCounter.Inc()
