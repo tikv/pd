@@ -321,3 +321,82 @@ func TestRUTimelineLateArrivalVisibility(t *testing.T) {
 	_, ok = summaryAt()
 	re.False(ok)
 }
+
+func TestRUTimelineRebindOnResolvedReport(t *testing.T) {
+	re := require.New(t)
+	const (
+		start        = testTimelineStart
+		keyspaceID   = uint32(10921)
+		groupName    = "rebind_report_group"
+		resolvedName = "rebind-report-ks"
+		peakMetric   = "resource_manager_resource_unit_peak_per_second_rolling_60s"
+	)
+	fallbackName := fallbackKeyspaceName(keyspaceID)
+	timeline := newTestTimeline(t)
+
+	fallbackLabels := map[string]string{
+		newResourceGroupNameLabel: groupName,
+		keyspaceNameLabel:         fallbackName,
+	}
+	resolvedLabels := map[string]string{
+		newResourceGroupNameLabel: groupName,
+		keyspaceNameLabel:         resolvedName,
+	}
+
+	timeline.record(&consumptionItem{
+		clientUniqueID:    1,
+		keyspaceID:        keyspaceID,
+		keyspaceName:      fallbackName,
+		resourceGroupName: groupName,
+		Consumption: &rmpb.Consumption{
+			RuBySecond: &rmpb.RUConsumptionBySecond{
+				StartUnixSec: start + 5,
+				EndUnixSec:   start + 6,
+				Buckets:      []*rmpb.RUConsumptionBucket{{Rru: 9, Offset: 0}},
+			},
+		},
+	}, time.Unix(start+60, 0))
+	timeline.flush(time.Unix(start+90, 0)) // window [start, start+60)
+	re.True(hasMetric(peakMetric, fallbackLabels))
+	re.Equal(9.0, promtestutil.ToFloat64(ruPeakPerSec.WithLabelValues(groupName, fallbackName)))
+	re.False(hasMetric(peakMetric, resolvedLabels))
+
+	// A later resolved report of 1 moves the retained peak 9 to the resolved name.
+	timeline.record(&consumptionItem{
+		clientUniqueID:    1,
+		keyspaceID:        keyspaceID,
+		keyspaceName:      resolvedName,
+		resourceGroupName: groupName,
+		Consumption: &rmpb.Consumption{
+			RuBySecond: &rmpb.RUConsumptionBySecond{
+				StartUnixSec: start + 6,
+				EndUnixSec:   start + 7,
+				Buckets:      []*rmpb.RUConsumptionBucket{{Rru: 1, Offset: 0}},
+			},
+		},
+	}, time.Unix(start+61, 0))
+	re.False(hasMetric(peakMetric, fallbackLabels))
+	timeline.flush(time.Unix(start+91, 0)) // window [start+1, start+61)
+	re.False(hasMetric(peakMetric, fallbackLabels))
+	re.True(hasMetric(peakMetric, resolvedLabels))
+	re.Equal(9.0, promtestutil.ToFloat64(ruPeakPerSec.WithLabelValues(groupName, resolvedName)))
+
+	// A subsequent fallback report must not downgrade the resolved name.
+	timeline.record(&consumptionItem{
+		clientUniqueID:    1,
+		keyspaceID:        keyspaceID,
+		keyspaceName:      fallbackName,
+		resourceGroupName: groupName,
+		Consumption: &rmpb.Consumption{
+			RuBySecond: &rmpb.RUConsumptionBySecond{
+				StartUnixSec: start + 7,
+				EndUnixSec:   start + 8,
+				Buckets:      []*rmpb.RUConsumptionBucket{{Rru: 2, Offset: 0}},
+			},
+		},
+	}, time.Unix(start+62, 0))
+	timeline.flush(time.Unix(start+92, 0))
+	re.False(hasMetric(peakMetric, fallbackLabels))
+	re.True(hasMetric(peakMetric, resolvedLabels))
+	re.Equal(9.0, promtestutil.ToFloat64(ruPeakPerSec.WithLabelValues(groupName, resolvedName)))
+}

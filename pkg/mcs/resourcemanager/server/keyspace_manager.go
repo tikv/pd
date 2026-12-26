@@ -577,8 +577,8 @@ func (krgm *keyspaceResourceGroupManager) getServingGroup(keyspace *rmpb.Keyspac
 }
 
 func (krgm *keyspaceResourceGroupManager) getMutableResourceGroupList() []*ResourceGroup {
-	krgm.Lock()
-	defer krgm.Unlock()
+	krgm.RLock()
+	defer krgm.RUnlock()
 	res := make([]*ResourceGroup, 0, len(krgm.groups))
 	for _, group := range krgm.groups {
 		res = append(res, group)
