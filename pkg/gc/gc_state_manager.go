@@ -770,7 +770,7 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 		blockerDesc = blockingGlobalBarrier.String()
 		simulatedServiceID = blockingGlobalBarrier.BarrierID
 	} else if blockingMinStartTSOwner != nil {
-		blockerDesc = fmt.Sprintf("TiDBMinStartTS { Key: %+q, MinStartTS: %d }", *blockingMinStartTSOwner, newTxnSafePoint)
+		blockerDesc = fmt.Sprintf("TiDBMinStartTS { Key: %+q, MinStartTS: %d }", *blockingMinStartTSOwner, minBlocker)
 		simulatedServiceID = "tidb_min_start_ts_" + *blockingMinStartTSOwner
 	} else if blockingBarrier != nil {
 		blockerDesc = blockingBarrier.String()
