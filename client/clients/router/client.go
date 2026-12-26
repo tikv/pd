@@ -594,6 +594,34 @@ func (c *Cli) connectionDaemon() {
 	}
 }
 
+func openQueryRegionStream[S any](
+	ctx context.Context,
+	timeout time.Duration,
+	open func(context.Context, ...grpc.CallOption) (S, error),
+) (context.Context, context.CancelFunc, S, error) {
+	var zero S
+	cctx, cancel := context.WithCancel(ctx)
+	var dialTimer *time.Timer
+	if timeout > 0 {
+		dialTimer = time.AfterFunc(timeout, cancel)
+	}
+	stream, err := open(cctx)
+	if dialTimer != nil && !dialTimer.Stop() {
+		// The timeout fired or is firing concurrently; cancel synchronously
+		// and discard the stream so a canceled stream is never stored.
+		cancel()
+		if err == nil {
+			err = context.DeadlineExceeded
+		}
+		return nil, nil, zero, err
+	}
+	if err != nil {
+		cancel()
+		return nil, nil, zero, err
+	}
+	return cctx, cancel, stream, nil
+}
+
 func (c *Cli) updateMsConnection(ctx context.Context) {
 	if c.msDiscovery == nil {
 		return
@@ -609,11 +637,9 @@ func (c *Cli) updateMsConnection(ctx context.Context) {
 			log.Debug("[router] the router service remains unchanged", zap.String("url", url))
 			continue
 		}
-		cctx, cancel := context.WithCancel(ctx)
-		stream, err := routerpb.NewRouterClient(conn).QueryRegion(cctx)
+		cctx, cancel, stream, err := openQueryRegionStream(ctx, c.option.Timeout, routerpb.NewRouterClient(conn).QueryRegion)
 		if err != nil {
 			log.Warn("[router] failed to create the router service stream connection", errs.ZapError(err))
-			cancel()
 			continue
 		}
 		// Store the stream connection context if it is successfully created.
@@ -659,13 +685,11 @@ func (c *Cli) updateConnection(ctx context.Context) {
 	} else if c.conCtxMgr.Exist(url) {
 		log.Debug("[router] the router leader remains unchanged", zap.String("url", url))
 	} else {
-		cctx, cancel := context.WithCancel(ctx)
-		stream, err := pdpb.NewPDClient(cc).QueryRegion(cctx)
+		cctx, cancel, stream, err := openQueryRegionStream(ctx, c.option.Timeout, pdpb.NewPDClient(cc).QueryRegion)
 		if err != nil {
 			log.Error("[router] failed to create the leader router stream connection", errs.ZapError(err))
-		}
-		// Store the stream connection context if it is successfully created.
-		if stream != nil {
+		} else if stream != nil {
+			// Store the stream connection context if it is successfully created.
 			if !c.conCtxMgr.Store(cctx, cancel, url, stream) {
 				log.Info("[router] already exists leader router stream connection", zap.String("url", url))
 				cancel()
@@ -698,11 +722,9 @@ func (c *Cli) updateConnection(ctx context.Context) {
 				log.Debug("[router] the router node remains unchanged", zap.String("url", url))
 				continue
 			}
-			cctx, cancel := context.WithCancel(ctx)
-			stream, err := pdpb.NewPDClient(conn).QueryRegion(cctx)
+			cctx, cancel, stream, err := openQueryRegionStream(ctx, c.option.Timeout, pdpb.NewPDClient(conn).QueryRegion)
 			if err != nil {
 				log.Error("[router] failed to create the router stream connection", errs.ZapError(err))
-				cancel()
 				continue
 			}
 			// Store the stream connection context if it is successfully created.
@@ -872,7 +894,6 @@ batchLoop:
 		}
 
 		// Step 3: Dispatch the router requests to the stream connection.
-		// TODO: timeout handling if the stream takes too long to process the requests.
 		retryRequests, err := processQueryFunc()
 		if err != nil {
 			if !c.handleProcessRequestError(ctx, streamURL, isMsStream, err) {
@@ -948,6 +969,7 @@ func (c *Cli) sendToPD(ctx context.Context, forceLeader bool) (processFn, string
 		return c.processRequestsInner(
 			connectionCtx.Stream.Send,
 			connectionCtx.Stream.Recv,
+			connectionCtx.Cancel,
 			isFollower,
 			forceLeader,
 		)
@@ -979,7 +1001,7 @@ func (c *Cli) sendToMs(ctx context.Context) (processFn, string) {
 		c.updateMsConnection(ctx)
 		return nil, ""
 	}
-	streamCtx, streamURL, stream := connectionCtx.Ctx, connectionCtx.StreamURL, connectionCtx.Stream
+	streamCtx, streamCancel, streamURL, stream := connectionCtx.Ctx, connectionCtx.Cancel, connectionCtx.StreamURL, connectionCtx.Stream
 	select {
 	case <-streamCtx.Done():
 		log.Info("[router] router service stream connection is canceled", zap.String("stream-url", streamURL))
@@ -988,7 +1010,7 @@ func (c *Cli) sendToMs(ctx context.Context) (processFn, string) {
 	default:
 	}
 	return func() ([]*Request, error) {
-		return c.processRequestsInner(stream.Send, stream.Recv, false, false)
+		return c.processRequestsInner(stream.Send, stream.Recv, streamCancel, false, false)
 	}, streamURL
 }
 
@@ -1025,6 +1047,7 @@ func buildQueryRegionRequest(clusterID uint64, requests []*Request) *pdpb.QueryR
 func (c *Cli) processRequestsInner(
 	send sendFn,
 	recv recvFn,
+	cancelStream context.CancelFunc,
 	isFollower bool,
 	isLeaderRetryBatch bool,
 ) ([]*Request, error) {
@@ -1051,6 +1074,30 @@ func (c *Cli) processRequestsInner(
 
 	queryReq := buildQueryRegionRequest(c.svcDiscovery.GetClusterID(), requests)
 	start := time.Now()
+	var processTimer *time.Timer
+	if cancelStream != nil && c.option.Timeout > 0 {
+		processTimer = time.AfterFunc(c.option.Timeout, cancelStream)
+	}
+	stopProcessTimer := func() bool {
+		if processTimer == nil {
+			return false
+		}
+		if !processTimer.Stop() {
+			// Ensure stream cancellation is visible before the next batch can select this stream.
+			cancelStream()
+			return true
+		}
+		return false
+	}
+	classifyTimeoutErr := func(err error, timedOut bool) error {
+		if err == nil || !timedOut || (c.ctx != nil && c.ctx.Err() != nil) {
+			return err
+		}
+		if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
+			return errs.ErrClientRouterConnectionTimeout
+		}
+		return err
+	}
 	if err := send(queryReq); err != nil {
 		// When the server aborts the stream (e.g. QueryRegion is unimplemented),
 		// Send returns io.EOF and the actual gRPC status must be read via Recv.
@@ -1059,6 +1106,7 @@ func (c *Cli) processRequestsInner(
 				err = recvErr
 			}
 		}
+		err = classifyTimeoutErr(err, stopProcessTimer())
 		if !errs.IsUnimplemented(err) {
 			metrics.RequestFailedDurationQueryRegion.Observe(time.Since(start).Seconds())
 		}
@@ -1068,6 +1116,7 @@ func (c *Cli) processRequestsInner(
 		time.Since(c.batchController.GetExtraBatchingStartTime()).Seconds(),
 	)
 	resp, err := recv()
+	err = classifyTimeoutErr(err, stopProcessTimer())
 	if err != nil {
 		if !errs.IsUnimplemented(err) {
 			metrics.RequestFailedDurationQueryRegion.Observe(time.Since(start).Seconds())
