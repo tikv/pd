@@ -56,6 +56,8 @@ const (
 	OpWitness
 	// Initiated by internal split-scatter dispatcher.
 	OpSplitScatter
+	// OpIA identifies voluntary IA leader returns.
+	OpIA
 	opMax
 )
 
@@ -72,6 +74,7 @@ var flagToName = map[OpKind]string{
 	OpWitnessLeader: "witness-leader",
 	OpAffinity:      "affinity",
 	OpSplitScatter:  "split-scatter",
+	OpIA:            "ia",
 }
 
 var nameToFlag = map[string]OpKind{
@@ -86,6 +89,7 @@ var nameToFlag = map[string]OpKind{
 	"witness-leader": OpWitnessLeader,
 	"affinity":       OpAffinity,
 	"split-scatter":  OpSplitScatter,
+	"ia":             OpIA,
 }
 
 func (k OpKind) String() string {

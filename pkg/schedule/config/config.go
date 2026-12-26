@@ -296,6 +296,9 @@ type ScheduleConfig struct {
 	EnableRemoveExtraReplica bool `toml:"enable-remove-extra-replica" json:"enable-remove-extra-replica,string"`
 	// EnableLocationReplacement is the option to enable replica checker to move replica to a better location.
 	EnableLocationReplacement bool `toml:"enable-location-replacement" json:"enable-location-replacement,string"`
+	// EnableIAStickyLeader restores leader affinity for Regions reporting IA row data.
+	EnableIAStickyLeader bool `toml:"enable-ia-sticky-leader" json:"enable-ia-sticky-leader,string"`
+
 	// EnableDebugMetrics is the option to enable debug metrics.
 	EnableDebugMetrics bool `toml:"enable-debug-metrics" json:"enable-debug-metrics,string"`
 	// EnableJointConsensus is the option to enable using joint consensus as an operator step.

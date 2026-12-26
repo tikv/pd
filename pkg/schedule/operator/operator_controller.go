@@ -34,6 +34,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
+	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -147,6 +148,12 @@ func (oc *Controller) GetHBStreams() *hbstream.HeartbeatStreams {
 	return oc.hbStreams
 }
 
+// AllowLeaderBalance protects IA and unreported Regions from ordinary leader
+// balancing. Explicit range schedulers and administrative transfers take priority.
+func (oc *Controller) AllowLeaderBalance(name string, region *core.RegionInfo) bool {
+	return name != types.BalanceLeaderScheduler.String() || !oc.config.IsIAStickyLeaderEnabled() || region.IsNonIA()
+}
+
 // Dispatch is used to dispatch the operator of a region.
 func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpStepWithTTL func(regionID uint64)) {
 	// Check existed
@@ -166,10 +173,20 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 		switch op.Status() {
 		case STARTED:
 			operatorCounter.WithLabelValues(op.Desc(), "check").Inc()
+			if !oc.AllowLeaderBalance(op.Desc(), region) {
+				if oc.RemoveOperator(op, StaleStatus) {
+					oc.PromoteWaitingOperator()
+				}
+				return
+			}
 			if source == DispatchFromHeartBeat && oc.checkStaleOperator(op, step, region) {
 				return
 			}
-			oc.SendScheduleCommand(region, step, source)
+			// IA returns send once at creation. Keep tracking completion and
+			// timeout without retrying a transfer approved for an earlier election.
+			if op.SchedulerKind() != OpIA {
+				oc.SendScheduleCommand(region, step, source)
+			}
 		case SUCCESS:
 			if op.ContainNonWitnessStep() {
 				recordOpStepWithTTL(op.RegionID())
@@ -479,6 +496,10 @@ func (oc *Controller) checkAddOperator(isPromoting bool, ops ...*Operator) (bool
 			operatorCounter.WithLabelValues(op.Desc(), "epoch-not-match").Inc()
 			return false, EpochNotMatch
 		}
+		// Recheck queued leader moves before charging store tokens.
+		if !oc.AllowLeaderBalance(op.Desc(), region) {
+			return false, StaleStatus
+		}
 		if oldi, ok := oc.operators.Load(op.RegionID()); ok && oldi.(*Operator) != nil && !isHigherPriorityOperator(op, oldi.(*Operator)) {
 			old := oldi.(*Operator)
 			log.Debug("already have operator, cancel add operator",
@@ -627,6 +648,10 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 	var step OpStep
 	if region := oc.cluster.GetRegion(op.RegionID()); region != nil {
 		if step = op.Check(region); step != nil {
+			if !oc.AllowLeaderBalance(op.Desc(), region) {
+				oc.RemoveOperator(op, StaleStatus)
+				return false
+			}
 			oc.SendScheduleCommand(region, step, DispatchFromCreate)
 		}
 	}

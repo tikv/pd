@@ -164,6 +164,7 @@ const (
 	replicaChecker      = "replica_checker"
 	splitChecker        = "split_checker"
 	splitScatterChecker = "split_scatter_checker"
+	iaLeaderCheckerName = "ia_leader_checker"
 	affinityChecker     = "affinity_checker"
 )
 
@@ -208,6 +209,7 @@ func newCheckerControllerMetrics() *checkerControllerMetrics {
 		replicaChecker,
 		mergeChecker,
 		affinityChecker,
+		iaLeaderCheckerName,
 	}
 
 	m := &checkerControllerMetrics{
@@ -248,6 +250,17 @@ func splitScatterCheckerCounterWithEvent(event string) prometheus.Counter {
 
 // WithLabelValues is a heavy operation, define variable to avoid call it every time.
 var (
+	// Count one outcome per asynchronous IA check. Operator metrics track completion.
+	iaLeaderAddedCounter          = checkerCounter.WithLabelValues(iaLeaderCheckerName, "operator-added")
+	iaLeaderRejectedCounter       = checkerCounter.WithLabelValues(iaLeaderCheckerName, "operator-rejected")
+	iaLeaderRegionStateCounter    = checkerCounter.WithLabelValues(iaLeaderCheckerName, "region-state")
+	iaLeaderStoreStateCounter     = checkerCounter.WithLabelValues(iaLeaderCheckerName, "store-state")
+	iaLeaderHotCounter            = checkerCounter.WithLabelValues(iaLeaderCheckerName, "hot")
+	iaLeaderHotUnavailableCounter = checkerCounter.WithLabelValues(iaLeaderCheckerName, "hot-unavailable")
+	iaLeaderPlacementCounter      = checkerCounter.WithLabelValues(iaLeaderCheckerName, "placement")
+	iaLeaderPolicyCounter         = checkerCounter.WithLabelValues(iaLeaderCheckerName, "policy")
+	iaLeaderStaleCounter          = checkerCounter.WithLabelValues(iaLeaderCheckerName, "stale")
+
 	ruleCheckerCounter                            = ruleCheckerCounterWithEvent("check")
 	ruleCheckerPausedCounter                      = ruleCheckerCounterWithEvent("paused")
 	ruleCheckerRegionNoLeaderCounter              = ruleCheckerCounterWithEvent("region-no-leader")

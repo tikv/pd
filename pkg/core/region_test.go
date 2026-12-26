@@ -403,6 +403,8 @@ func TestInherit(t *testing.T) {
 			{"no-origin-initialized", false, 0, 10 * units.MiB, 1, 1},
 			{"uninitialized-non-IA", true, 0, 0, 0, 0},
 			{"uninitialized-sub-MiB-IA", true, 1, 0, 0, 1},
+			{"uninitialized-new-IA-marker", true, 0, 0, 1, 1},
+			{"uninitialized-existing-IA-marker", true, units.MiB, 0, 1, units.MiB},
 			{"uninitialized-IA", true, units.MiB + 1, 0, 0, units.MiB + 1},
 			{"initialized-zero-IA", true, units.MiB + 1, 10 * units.MiB, 0, 0},
 			{"initialized-new-IA", true, units.MiB + 1, 10 * units.MiB, 7, 7},
@@ -2251,4 +2253,37 @@ func TestValidateBatchSplitRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIAAffinityFromBothHeartbeatTypes(t *testing.T) {
+	voters := []*metapb.Peer{{Id: 10, StoreId: 1}, {Id: 20, StoreId: 2}, {Id: 30, StoreId: 3}}
+	meta := &metapb.Region{Id: 101, Peers: voters}
+	single := &pdpb.RegionHeartbeatRequest{Region: meta, Leader: voters[0]}
+	require.Zero(t, RegionFromHeartbeat(single, 0).PreferredIALeaderStore())
+	// Field 22 is already emitted by CSE TiKV. A sub-MiB Region still qualifies.
+	cold := RegionFromHeartbeat(single, 0)
+	synced := NewRegionInfo(meta, single.Leader, SetSource(Sync))
+	require.False(t, synced.Clone().IsNonIA())
+	require.True(t, cold.Clone().IsNonIA())
+	_, updateCache, _, _ := GenerateRegionGuideFunc(false)(ContextTODO(), cold, synced)
+	require.True(t, updateCache)
+	require.NoError(t, single.Unmarshal([]byte{0xb0, 0x01, 0x01}))
+	ia := RegionFromHeartbeat(single, 0)
+	ia.Inherit(cold, false)
+	_, update, _, _ := GenerateRegionGuideFunc(false)(ContextTODO(), ia, cold)
+	require.True(t, update)
+	home := ia.PreferredIALeaderStore()
+	require.NotZero(t, home)
+	// A new leader may have no statistics in its first heartbeat.
+	first := RegionFromHeartbeat(&schedulingpb.RegionHeartbeatRequest{Region: meta, Leader: voters[1]}, 0)
+	first.Inherit(ia, false)
+	require.False(t, first.IsNonIA())
+	require.Equal(t, home, first.PreferredIALeaderStore())
+	meta.Peers = []*metapb.Peer{voters[2], voters[0], voters[1], {Id: 40, StoreId: 4, IsWitness: true}, {Id: 50, StoreId: 5, Role: metapb.PeerRole_Learner}}
+	mcs := &schedulingpb.RegionHeartbeatRequest{Region: meta, Leader: voters[1], ApproximateIaKvSize: 1}
+	require.Equal(t, home, RegionFromHeartbeat(mcs, 0).Clone().PreferredIALeaderStore())
+	for _, p := range voters {
+		p.Id += 100
+	}
+	require.Equal(t, home, RegionFromHeartbeat(mcs, 0).PreferredIALeaderStore())
 }

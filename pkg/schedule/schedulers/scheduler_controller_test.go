@@ -22,6 +22,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/kvproto/pkg/metapb"
+
+	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -146,4 +149,50 @@ func TestRemoveSchedulerWaitsForLoopAndCleanup(t *testing.T) {
 		t.Fatal("timed out waiting for scheduler removal")
 	}
 	re.Nil(c.GetScheduler(name))
+}
+
+func TestIAReturnYieldsToActiveRangePolicies(t *testing.T) {
+	clean, _, tc, oc := prepareSchedulersTest(false)
+	defer clean()
+	// Keep the scheduler loops idle while exercising the actual registry.
+	tc.SetLeaderScheduleLimit(0)
+	tc.SetRegionScheduleLimit(0)
+	ctx, cancel := context.WithCancel(t.Context())
+	store := storage.NewStorageWithMemoryBackend()
+	c := NewController(ctx, tc, store, oc)
+	defer c.Wait()
+	defer cancel()
+	covered := func(start, end string) bool {
+		return c.IsRangeScheduling(core.NewRegionInfo(&metapb.Region{StartKey: []byte(start), EndKey: []byte(end)}, nil))
+	}
+
+	kind := types.ScatterRangeScheduler
+	scatter, err := CreateScheduler(kind, oc, store, ConfigSliceDecoder(kind, []string{"b", "d", "ia"}))
+	require.NoError(t, err)
+	require.NoError(t, c.AddScheduler(scatter))
+	require.True(t, covered("a", "c"))
+	require.False(t, covered("", "b"))
+	require.False(t, covered("d", ""))
+
+	kind = types.BalanceRangeScheduler
+	job, err := CreateScheduler(kind, oc, store, ConfigSliceDecoder(kind, []string{"leader-scatter", "tikv", "1h", "ia", "c", "e", "g", ""}))
+	require.NoError(t, err)
+	require.False(t, job.(*balanceRangeScheduler).coversRegion(core.NewRegionInfo(&metapb.Region{}, nil)))
+	require.NoError(t, job.(*balanceRangeScheduler).conf.beginLocked(0))
+	data, err := job.EncodeConfig()
+	require.NoError(t, err)
+	restored, err := CreateScheduler(kind, oc, store, ConfigJSONDecoderForRestore(data))
+	require.NoError(t, err)
+	require.NoError(t, c.AddScheduler(restored))
+	require.True(t, tc.GetKeyRangeManager().IsEmpty())
+	require.True(t, covered("d", "e"))
+	require.False(t, covered("e", "g"))
+	require.True(t, covered("h", ""))
+
+	// Removing one policy must leave the other's overlapping range protected.
+	require.NoError(t, c.RemoveScheduler(scatter.GetName()))
+	require.False(t, covered("a", "c"))
+	require.True(t, covered("c", "d"))
+	require.NoError(t, restored.(*balanceRangeScheduler).conf.deleteJob(0))
+	require.False(t, covered("", ""))
 }

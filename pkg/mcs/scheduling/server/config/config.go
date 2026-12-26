@@ -515,6 +515,11 @@ func (o *PersistConfig) GetStoresLimit() map[uint64]sc.StoreLimitConfig {
 
 // TTL related methods.
 
+// IsIAStickyLeaderEnabled reports whether PD should preserve and restore IA leader affinity.
+func (o *PersistConfig) IsIAStickyLeaderEnabled() bool {
+	return o.GetScheduleConfig().EnableIAStickyLeader
+}
+
 // GetLeaderScheduleLimit returns the limit for leader schedule.
 func (o *PersistConfig) GetLeaderScheduleLimit() uint64 {
 	return o.getTTLUintOr(sc.LeaderScheduleLimitKey, o.GetScheduleConfig().LeaderScheduleLimit)
