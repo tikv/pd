@@ -18,6 +18,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,11 +28,101 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 
+	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
+
+func TestTimestampWindowRejectsReplacedLease(t *testing.T) {
+	for _, groupID := range []uint32{0, 1} {
+		for _, scenario := range []string{
+			"replaced before read", "replaced before commit", "revoked lease", "concurrent window",
+			"successor before read", "concurrent window before read",
+		} {
+			t.Run(fmt.Sprintf("group-%d/%s", groupID, scenario), func(t *testing.T) {
+				re := require.New(t)
+				var inject atomic.Bool
+				var leadership *election.Leadership
+				upper := time.Now().Add(time.Minute)
+				savedUpper := upper
+				windowKey := keypath.TimestampPath(groupID)
+				client := newTestEtcdClientWithInterceptor(t, func(ctx context.Context, method string, req, reply any,
+					cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+					var trigger bool
+					if strings.HasSuffix(scenario, "before read") {
+						if request, ok := req.(*etcdserverpb.RangeRequest); ok {
+							key := string(request.Key)
+							trigger = key == "/test/tso-primary" || key == windowKey
+						}
+					} else if txn, ok := req.(*etcdserverpb.TxnRequest); ok && len(txn.Success) > 0 {
+						if put := txn.Success[0].GetRequestPut(); put != nil {
+							trigger = string(put.Key) == windowKey
+						}
+					}
+					if trigger && inject.CompareAndSwap(true, false) {
+						switch scenario {
+						case "replaced before read", "replaced before commit":
+							// The participant value stays the same across the new lease.
+							leadership.Reset()
+							re.NoError(leadership.Campaign(10, "same-primary"))
+						case "revoked lease":
+							_, err := leadership.GetClient().Revoke(ctx, leadership.GetLease().GetID())
+							re.NoError(err)
+						case "concurrent window":
+							savedUpper = upper.Add(time.Second)
+						case "successor before read":
+							leadership.Reset()
+							re.NoError(leadership.Campaign(10, "new-primary"))
+							savedUpper = upper.Add(2 * time.Minute)
+						case "concurrent window before read":
+							savedUpper = upper.Add(2 * time.Minute)
+						}
+						if !savedUpper.Equal(upper) {
+							value := typeutil.Uint64ToBytes(uint64(savedUpper.UnixNano()))
+							_, err := leadership.GetClient().Put(ctx, windowKey, string(value))
+							re.NoError(err)
+						}
+					}
+					return invoker(ctx, method, req, reply, cc, opts...)
+				})
+				leadership = election.NewLeadership(client, "/test/tso-primary", "test TSO", "primary")
+				re.NoError(leadership.Campaign(10, "same-primary"))
+				t.Cleanup(leadership.Reset)
+				se := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+				re.NoError(se.SaveTimestamp(t.Context(), groupID, upper, leadership))
+				oldLease := leadership.GetLease().GetID()
+				inject.Store(true)
+				err := se.SaveTimestamp(t.Context(), groupID, upper.Add(time.Minute), leadership)
+				re.False(inject.Load(), "the write must reach the injected ownership or window change")
+				if scenario == "successor before read" || scenario == "concurrent window before read" {
+					re.ErrorContains(err, "less than or equal to the previous one")
+				} else {
+					re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+				}
+				if strings.HasPrefix(scenario, "concurrent window") {
+					re.False(errs.IsLeaderChanged(err))
+				} else {
+					re.True(errs.IsLeaderChanged(err))
+				}
+				if strings.HasPrefix(scenario, "replaced") || scenario == "successor before read" {
+					re.NotEqual(oldLease, leadership.GetLease().GetID())
+				}
+				saved, err := se.LoadTimestamp(groupID)
+				re.NoError(err)
+				re.True(saved.Equal(savedUpper), "the rejected write must preserve the persisted window")
+				if scenario == "revoked lease" {
+					leadership.Reset()
+					re.NoError(leadership.Campaign(10, "same-primary"))
+				}
+				re.NoError(se.SaveTimestamp(t.Context(), groupID, savedUpper.Add(time.Minute), leadership))
+			})
+		}
+	}
+}
 
 func TestGlobalGCBarrierTSFloor(t *testing.T) {
 	re := require.New(t)
