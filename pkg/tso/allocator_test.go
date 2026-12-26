@@ -28,14 +28,83 @@ import (
 	"github.com/pingcap/failpoint"
 
 	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
 type staleUpdateElection struct {
 	mockElection
-	serving  atomic.Bool
-	resigned chan struct{}
+	leadership *election.Leadership
+	serving    atomic.Bool
+	resigned   chan struct{}
+}
+
+func newStaleUpdateElection() *staleUpdateElection {
+	leadership := election.NewLeadership(nil, "/test/primary", "test TSO", "primary")
+	leadership.SetLease(new(election.Lease))
+	return &staleUpdateElection{leadership: leadership, resigned: make(chan struct{})}
+}
+
+func (m *staleUpdateElection) GetLeadership() *election.Leadership { return m.leadership }
+
+type leaseCyclingElection struct {
+	*staleUpdateElection
+}
+
+func (m *leaseCyclingElection) IsServing() bool {
+	if m.leadership.GetLease() == nil {
+		// A campaign becomes serving after the request captures an empty lease.
+		m.leadership.SetLease(new(election.Lease))
+	} else {
+		// The oracle observes serving before resignation clears the lease.
+		m.leadership.SetLease(nil)
+	}
+	return true
+}
+
+func TestGenerateTSORejectsMissingLease(t *testing.T) {
+	re := require.New(t)
+	m := &leaseCyclingElection{newStaleUpdateElection()}
+	m.leadership.SetLease(nil)
+	a := NewAllocator(t.Context(), 0, m, &staleUpdateStorage{}, &TestServiceConfig{
+		TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: time.Hour,
+	})
+	t.Cleanup(a.Close)
+	re.NoError(a.Initialize())
+	ts, err := a.GenerateTSO(t.Context(), 1)
+	re.True(errs.IsLeaderChanged(err))
+	re.Empty(ts)
+}
+
+func TestGenerateTSORejectsChangedLease(t *testing.T) {
+	re := require.New(t)
+	m := newStaleUpdateElection()
+	m.serving.Store(true)
+	a := NewAllocator(t.Context(), 0, m, &staleUpdateStorage{}, &TestServiceConfig{
+		TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: time.Hour,
+	})
+	t.Cleanup(a.Close)
+	re.NoError(a.Initialize())
+	previous, err := a.GenerateTSO(t.Context(), 1)
+	re.NoError(err)
+
+	const hook = "github.com/tikv/pd/pkg/tso/afterGenerateTSOServingCheck"
+	var replaced bool
+	re.NoError(failpoint.EnableCall(hook, func() {
+		m.leadership.SetLease(new(election.Lease))
+		replaced = true
+	}))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(hook)) })
+	ts, err := a.GenerateTSO(t.Context(), 1)
+	re.True(replaced, "the request must cross a lease replacement while the member remains serving")
+	re.True(errs.IsLeaderChanged(err))
+	re.Empty(ts)
+	re.NoError(failpoint.Disable(hook))
+	current, err := a.GenerateTSO(t.Context(), 1)
+	re.NoError(err)
+	re.Positive(tsoutil.CompareTimestamp(&current, &previous))
 }
 
 func (m *staleUpdateElection) IsServing() bool { return m.serving.Load() }
@@ -120,9 +189,7 @@ func isSignaled(signal <-chan struct{}) bool {
 func TestAllocatorIgnoresStaleUpdateFailure(t *testing.T) {
 	re := require.New(t)
 
-	member := &staleUpdateElection{
-		resigned: make(chan struct{}),
-	}
+	member := newStaleUpdateElection()
 	member.serving.Store(true)
 	storage := &staleUpdateStorage{}
 	allocator := NewAllocator(context.Background(), 11086, member, storage, &TestServiceConfig{
@@ -167,7 +234,7 @@ func TestAllocatorIgnoresStaleUpdateFailure(t *testing.T) {
 func TestClosingAllocatorReturnsNotLeader(t *testing.T) {
 	re := require.New(t)
 	newAllocator := func() (*Allocator, *staleUpdateElection) {
-		member := &staleUpdateElection{resigned: make(chan struct{})}
+		member := newStaleUpdateElection()
 		member.serving.Store(true)
 		allocator := NewAllocator(context.Background(), 1, member, &staleUpdateStorage{}, &TestServiceConfig{
 			TSOUpdatePhysicalInterval: time.Millisecond,
