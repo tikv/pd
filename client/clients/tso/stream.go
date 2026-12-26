@@ -524,15 +524,16 @@ recvLoop:
 			break recvLoop
 		}
 
-		metrics.RequestDurationTSO.Observe(latencySeconds)
-		metrics.TSOBatchSize.Observe(float64(res.count))
-		updateEstimatedLatency(currentReq.startTime, latency)
-
 		if res.count != uint32(currentReq.count) {
+			metrics.RequestFailedDurationTSO.Observe(latencySeconds)
 			closeReason = "response_count_mismatch"
 			finishWithErr = errors.WithStack(errs.ErrTSOLength)
 			break recvLoop
 		}
+
+		metrics.RequestDurationTSO.Observe(latencySeconds)
+		metrics.TSOBatchSize.Observe(float64(res.count))
+		updateEstimatedLatency(currentReq.startTime, latency)
 
 		s.ongoingRequestCountGauge.Dec()
 		currentReq.callback(res, currentReq.reqKeyspaceGroupID, nil)

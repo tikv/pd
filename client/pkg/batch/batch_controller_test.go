@@ -147,6 +147,66 @@ func TestFetchPendingRequests(t *testing.T) {
 	<-requestCh
 }
 
+func TestFetchPendingRequestsFillsBatchBeforeToken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bc := NewController[int](testMaxBatchSize, nil, nil)
+		requestCh := make(chan int, testMaxBatchSize)
+		tokenCh := make(chan struct{}, 1)
+
+		// Use the same controller twice to verify that the timestamp is refreshed on reuse.
+		for range 2 {
+			for i := range testMaxBatchSize {
+				requestCh <- i
+			}
+			tokenReadyAt := time.Now().Add(time.Millisecond)
+			go func() {
+				// Fake time advances only after the collector fills the batch and blocks on the token.
+				time.Sleep(time.Millisecond)
+				tokenCh <- struct{}{}
+			}()
+
+			require.NoError(t, bc.FetchPendingRequests(t.Context(), requestCh, tokenCh, time.Hour))
+			require.Equal(t, testMaxBatchSize, bc.GetCollectedRequestCount())
+			require.Equal(t, tokenReadyAt, bc.GetExtraBatchingStartTime())
+			require.Equal(t, tokenReadyAt, time.Now(), "a full batch does not wait for the batching timer")
+			bc.FinishCollectedRequests(nil, nil)
+		}
+	})
+}
+
+func TestFetchPendingRequestsCancelsFullBatchBeforeToken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		requests := []*testRequest{{}, {}}
+		bc := NewController(len(requests), func(idx int, req *testRequest, err error) {
+			req.idx, req.err = idx, err
+		}, nil)
+		requestCh := make(chan *testRequest, len(requests))
+		for _, req := range requests {
+			requestCh <- req
+		}
+		tokenCh := make(chan struct{}, 1)
+		result := make(chan error, 1)
+		go func() {
+			result <- bc.FetchPendingRequests(ctx, requestCh, tokenCh, 0)
+		}()
+
+		synctest.Wait()
+		require.Equal(t, len(requests), bc.GetCollectedRequestCount())
+		require.Empty(t, result)
+
+		cancel()
+		require.ErrorIs(t, <-result, ctx.Err())
+		require.Zero(t, bc.GetCollectedRequestCount())
+		require.Empty(t, tokenCh)
+		for i, req := range requests {
+			require.Equal(t, i, req.idx)
+			require.ErrorIs(t, req.err, ctx.Err())
+		}
+	})
+}
+
 func TestFetchPendingRequestsWithFilter(t *testing.T) {
 	for _, withToken := range []bool{false, true} {
 		name := "without token"

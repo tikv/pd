@@ -390,6 +390,7 @@ func TestTSOStreamTestSuite(t *testing.T) {
 		run  func(*testTSOStreamSuite)
 	}{
 		{"TestTSOStreamBasic", (*testTSOStreamSuite).testTSOStreamBasic},
+		{"TestTSOStreamResponseCountMismatch", (*testTSOStreamSuite).testTSOStreamResponseCountMismatch},
 		{"TestTSOStreamBrokenWithEOFNoPendingReq", (*testTSOStreamSuite).testTSOStreamBrokenWithEOFNoPendingReq},
 		{"TestTSOStreamCanceledNoPendingReq", (*testTSOStreamSuite).testTSOStreamCanceledNoPendingReq},
 		{"TestTSOStreamBrokenWithEOFWithPendingReq", (*testTSOStreamSuite).testTSOStreamBrokenWithEOFWithPendingReq},
@@ -703,6 +704,27 @@ func (s *testTSOStreamSuite) testTSOStreamBasic() {
 	// new request anymore.
 	err := s.stream.processRequests(1, 2, 3, 1, time.Now(), func(tsoRequestResult, uint32, error) {})
 	s.re.ErrorIs(err, rpcErr)
+}
+
+func (s *testTSOStreamSuite) testTSOStreamResponseCountMismatch() {
+	sampleCount := func(observer prometheus.Observer) uint64 {
+		var metric dto.Metric
+		s.re.NoError(observer.(prometheus.Metric).Write(&metric))
+		return metric.GetHistogram().GetSampleCount()
+	}
+	successesBefore := sampleCount(metrics.RequestDurationTSO)
+	failuresBefore := sampleCount(metrics.RequestFailedDurationTSO)
+	batchSizesBefore := sampleCount(metrics.TSOBatchSize)
+
+	result := s.mustProcessRequestWithResultCh(1)
+	time.Sleep(time.Millisecond) // Ensure a recorded RTT would produce a nonzero estimate.
+	s.inner.returnResult(10, 2, 2)
+	s.stream.WaitForClosed()
+	s.re.ErrorIs(s.getResult(result).err, errs.ErrTSOLength)
+	s.re.Equal(successesBefore, sampleCount(metrics.RequestDurationTSO))
+	s.re.Equal(failuresBefore+1, sampleCount(metrics.RequestFailedDurationTSO))
+	s.re.Equal(batchSizesBefore, sampleCount(metrics.TSOBatchSize))
+	s.re.Zero(s.stream.estimatedLatencyMicros.Load())
 }
 
 func (s *testTSOStreamSuite) testTSOStreamBrokenImpl(err error, pendingRequests int) {
