@@ -856,11 +856,13 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepareFailureUndoneByCl
 	es2, ok := suite.es.(*evictSlowStoreScheduler)
 	re.True(ok)
 
-	// Store 5 is not in the cluster, so pausing and evicting it fails.
+	// Store 5 disappears between the restore lookup and the marks.
+	suite.tc.AddLeaderStore(5, 0)
+	cluster := &buryAfterEvictionStoreLookupCluster{SchedulerCluster: suite.tc, storeID: 5, deleteRecord: true}
 	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{1, 2}))
 	es2.conf.PausedNetworkSlowStores = []uint64{3, 5}
 	es2.conf.EvictedNetworkSlowStores = []uint64{5}
-	re.Error(suite.es.PrepareConfig(suite.tc))
+	re.Error(suite.es.PrepareConfig(cluster))
 	re.True(suite.tc.GetStore(1).EvictedAsSlowStore())
 	re.True(suite.tc.GetStore(2).EvictedAsSlowStore())
 	re.False(suite.tc.GetStore(3).AllowLeaderTransferIn())
@@ -874,11 +876,7 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepareFailureUndoneByCl
 	suite.tc.ResumeLeaderTransfer(3, constant.In)
 }
 
-// TestEvictSlowStoreCleanConfigReleasesMarksOnPersistFailure: the final cleanup releases
-// every disk-evicted mark even if the empty set cannot be persisted, because nothing runs
-// afterwards to retry. A cleanup during scheduling keeps the set and the marks instead, and
-// the next cycle retries.
-func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanConfigReleasesMarksOnPersistFailure() {
+func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanupAfterPersistFailure() {
 	re := suite.Require()
 	es2, ok := suite.es.(*evictSlowStoreScheduler)
 	re.True(ok)
@@ -886,9 +884,12 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanConfigReleasesMarks
 
 	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{999, 1, 2}))
 	re.NoError(failpoint.Enable(persistFail, "return(true)"))
-	// Pruning 999 cannot be persisted, so 999 stays in the set and prepare fails; 1 and 2
-	// are still marked and CleanConfig, as run by the controller, must release them.
-	re.Error(suite.es.PrepareConfig(suite.tc))
+	// Pruning 999 cannot be persisted, so only the in-memory list is pruned.
+	re.NoError(suite.es.PrepareConfig(suite.tc))
+	re.Equal([]uint64{1, 2}, es2.conf.evictedStores())
+	var unpruned evictSlowStoreSchedulerConfig
+	re.NoError(es2.conf.load(&unpruned))
+	re.Equal([]uint64{999, 1, 2}, unpruned.evictedStores())
 	re.True(suite.tc.GetStore(1).EvictedAsSlowStore())
 	re.True(suite.tc.GetStore(2).EvictedAsSlowStore())
 	suite.es.CleanConfig(suite.tc)
@@ -898,17 +899,22 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanConfigReleasesMarks
 	suite.es.CleanConfig(suite.tc)
 	requireSlowMarkCleared(re, suite.tc, 1, 2)
 	re.NoError(failpoint.Disable(persistFail))
+	re.ErrorIs(es2.conf.setEvictedStoresAndPersist([]uint64{1}), errSchedulerShuttingDown)
 
+	es2 = createTestEvictSlowStoreScheduler(re, suite.oc).(*evictSlowStoreScheduler)
 	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{1}))
-	re.NoError(suite.es.PrepareConfig(suite.tc))
+	re.NoError(es2.PrepareConfig(suite.tc))
 	re.NoError(failpoint.Enable(persistFail, "return(true)"))
-	es2.cleanupEvictLeader(suite.tc, false)
+	es2.cleanupEvictLeader(suite.tc)
 	re.Equal([]uint64{1}, es2.conf.evictedStores())
 	re.True(suite.tc.GetStore(1).EvictedAsSlowStore())
 	re.NoError(failpoint.Disable(persistFail))
-	es2.cleanupEvictLeader(suite.tc, false)
+	es2.cleanupEvictLeader(suite.tc)
 	re.Empty(es2.conf.evictedStores())
 	requireSlowMarkCleared(re, suite.tc, 1)
+	var persisted evictSlowStoreSchedulerConfig
+	re.NoError(es2.conf.load(&persisted))
+	re.Empty(persisted.evictedStores())
 }
 
 func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePersistFail() {
@@ -1935,7 +1941,7 @@ func TestEvictSlowStorePrepareDoesNotOverwriteConcurrentReload(t *testing.T) {
 	re.NoError(conf.load(&persisted))
 	re.Equal([]uint64{1, 3, 2}, persisted.evictedStoresLocked())
 
-	es.(*evictSlowStoreScheduler).cleanupEvictLeader(tc, true)
+	es.CleanConfig(tc)
 	requireSlowMarkCleared(re, tc, 1, 2, 3)
 }
 
@@ -1978,7 +1984,7 @@ func TestEvictSlowStoreReloadReconcilesSlowMarks(t *testing.T) {
 
 	// Reloading the same value changes nothing.
 	re.NoError(es.ReloadConfig())
-	es.(*evictSlowStoreScheduler).cleanupEvictLeader(tc, true)
+	es.CleanConfig(tc)
 	requireSlowMarkCleared(re, tc, 1, 2, 3)
 }
 

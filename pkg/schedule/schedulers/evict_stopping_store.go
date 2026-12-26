@@ -38,6 +38,7 @@ type evictStoppingStoreSchedulerConfig struct {
 	baseDefaultSchedulerConfig
 
 	cluster *core.BasicCluster
+	evictionConfigState
 	// EvictedStores stores the stopping stores that are being evicted
 	EvictedStores []uint64 `json:"evicted-stores"`
 	// Batch is used to generate multiple operators by one scheduling
@@ -89,26 +90,6 @@ func (conf *evictStoppingStoreSchedulerConfig) evictStore() uint64 {
 		return 0
 	}
 	return conf.EvictedStores[0]
-}
-
-func (conf *evictStoppingStoreSchedulerConfig) setStoreAndPersist(id uint64) error {
-	conf.Lock()
-	defer conf.Unlock()
-	return conf.persistLocked(func() {
-		conf.EvictedStores = []uint64{id}
-	})
-}
-
-func (conf *evictStoppingStoreSchedulerConfig) clearEvictedAndPersist() (oldID uint64, err error) {
-	oldID = conf.evictStore()
-	conf.Lock()
-	defer conf.Unlock()
-	if oldID > 0 {
-		err = conf.persistLocked(func() {
-			conf.EvictedStores = []uint64{}
-		})
-	}
-	return
 }
 
 type evictStoppingStoreHandler struct {
@@ -193,6 +174,9 @@ func (s *evictStoppingStoreScheduler) EncodeConfig() ([]byte, error) {
 func (s *evictStoppingStoreScheduler) ReloadConfig() error {
 	s.conf.Lock()
 	defer s.conf.Unlock()
+	if s.conf.closing {
+		return nil
+	}
 
 	newCfg := &evictStoppingStoreSchedulerConfig{}
 	if err := s.conf.load(newCfg); err != nil {
@@ -201,7 +185,11 @@ func (s *evictStoppingStoreScheduler) ReloadConfig() error {
 	if newCfg.Batch == 0 {
 		newCfg.Batch = EvictLeaderBatchSize
 	}
-
+	if cluster := s.conf.cluster; cluster != nil {
+		newCfg.EvictedStores = reloadEvictedStores(s.conf.EvictedStores, newCfg.EvictedStores,
+			func(id uint64) { releaseStoppingStore(cluster, id) },
+			func(id uint64) error { return markStoppingStore(cluster, id) })
+	}
 	s.conf.EvictedStores = newCfg.EvictedStores
 	s.conf.Batch = newCfg.Batch
 	return nil
@@ -209,54 +197,91 @@ func (s *evictStoppingStoreScheduler) ReloadConfig() error {
 
 // PrepareConfig implements the Scheduler interface.
 func (s *evictStoppingStoreScheduler) PrepareConfig(cluster sche.SchedulerCluster) error {
-	evictStore := s.conf.evictStore()
-	if evictStore != 0 {
-		if err := cluster.StoppingStoreEvicted(evictStore); err != nil {
-			return err
-		}
-	}
-	return nil
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	return restoreEvictedStores(cluster, &s.conf.EvictedStores,
+		func(id uint64) error { return markStoppingStore(cluster, id) }, s.conf.save)
 }
 
 // CleanConfig implements the Scheduler interface.
 func (s *evictStoppingStoreScheduler) CleanConfig(cluster sche.SchedulerCluster) {
-	s.cleanupEvictLeader(cluster)
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	if !s.conf.startCleanup() {
+		return
+	}
+	for _, id := range s.conf.EvictedStores {
+		cluster.StoppingStoreRecovered(id)
+		evictedStoppingStoreStatusGauge.DeleteLabelValues(strconv.FormatUint(id, 10))
+	}
+	s.conf.EvictedStores = nil
 }
 
 func (s *evictStoppingStoreScheduler) prepareEvictLeader(cluster sche.SchedulerCluster, storeID uint64) error {
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	if s.conf.closing {
+		return errSchedulerShuttingDown
+	}
+	if len(s.conf.EvictedStores) != 0 {
+		return nil // ReloadConfig already set the evicted stores.
+	}
 	if err := cluster.StoppingStoreEvicted(storeID); err != nil {
 		log.Info("failed to evict stopping store", zap.Uint64("store-id", storeID), zap.Error(err))
 		return err
 	}
 
-	if err := s.conf.setStoreAndPersist(storeID); err != nil {
+	if err := s.conf.persistLocked(func() {
+		s.conf.EvictedStores = []uint64{storeID}
+	}); err != nil {
 		log.Info("failed to persist evicted stopping store", zap.Uint64("store-id", storeID), zap.Error(err))
 		cluster.StoppingStoreRecovered(storeID)
 		return err
 	}
-
+	setEvictedStoppingStoreStatus(cluster, storeID, 1)
 	return nil
 }
 
-func (s *evictStoppingStoreScheduler) cleanupEvictLeader(cluster sche.SchedulerCluster) {
-	evictStoppingStore, err := s.conf.clearEvictedAndPersist()
-	if err != nil {
-		log.Warn("evict-stopping-store-scheduler persist config failed", zap.Uint64("store-id", evictStoppingStore))
+func markStoppingStore(cluster sche.BasicCluster, id uint64) error {
+	if err := cluster.StoppingStoreEvicted(id); err != nil {
+		return err
 	}
-	if evictStoppingStore == 0 {
-		return
-	}
-	cluster.StoppingStoreRecovered(evictStoppingStore)
-	storeIDStr := strconv.FormatUint(evictStoppingStore, 10)
-	if store := cluster.GetStore(evictStoppingStore); store == nil || store.IsRemoved() {
+	setEvictedStoppingStoreStatus(cluster, id, 1)
+	return nil
+}
+
+func setEvictedStoppingStoreStatus(cluster core.StoreSetInformer, storeID uint64, status float64) {
+	storeIDStr := strconv.FormatUint(storeID, 10)
+	if store := cluster.GetStore(storeID); store == nil || store.IsRemoved() {
 		evictedStoppingStoreStatusGauge.DeleteLabelValues(storeIDStr)
 		return
 	}
-	evictedStoppingStoreStatusGauge.WithLabelValues(storeIDStr).Set(0)
+	evictedStoppingStoreStatusGauge.WithLabelValues(storeIDStr).Set(status)
 	// Burial may have cleared the metrics after we read the live snapshot.
-	if store := cluster.GetStore(evictStoppingStore); store == nil || store.IsRemoved() {
+	if store := cluster.GetStore(storeID); store == nil || store.IsRemoved() {
 		evictedStoppingStoreStatusGauge.DeleteLabelValues(storeIDStr)
 	}
+}
+
+func (s *evictStoppingStoreScheduler) cleanupEvictLeader(cluster sche.SchedulerCluster, storeID uint64) {
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	ids := s.conf.EvictedStores
+	if len(ids) == 0 || ids[0] != storeID {
+		return
+	}
+	if err := s.conf.persistLocked(func() {
+		s.conf.EvictedStores = ids[1:]
+	}); err != nil {
+		log.Warn("evict-stopping-store-scheduler persist config failed", zap.Uint64("store-id", storeID), zap.Error(err))
+		return
+	}
+	releaseStoppingStore(cluster, storeID)
+}
+
+func releaseStoppingStore(cluster sche.BasicCluster, storeID uint64) {
+	cluster.StoppingStoreRecovered(storeID)
+	setEvictedStoppingStoreStatus(cluster, storeID, 0)
 }
 
 func (s *evictStoppingStoreScheduler) schedulerEvictLeader(cluster sche.SchedulerCluster) []*operator.Operator {
@@ -283,19 +308,19 @@ func (s *evictStoppingStoreScheduler) Schedule(cluster sche.SchedulerCluster, _ 
 }
 
 func (s *evictStoppingStoreScheduler) scheduleStoppingStore(cluster sche.SchedulerCluster) {
-	if s.conf.evictStore() != 0 {
-		store := cluster.GetStore(s.conf.evictStore())
+	if storeID := s.conf.evictStore(); storeID != 0 {
+		store := cluster.GetStore(storeID)
 		if store == nil || store.IsRemoved() {
 			// Previous stopping store had been removed, remove the scheduler and check next time.
-			log.Info("stopping store has been removed", zap.Uint64("store-id", s.conf.evictStore()))
-			s.cleanupEvictLeader(cluster)
+			log.Info("stopping store has been removed", zap.Uint64("store-id", storeID))
+			s.cleanupEvictLeader(cluster, storeID)
 			return
 		}
 
 		// recover stopping store if it's no longer in stopping state.
 		if !store.IsStopping() {
 			log.Info("stopping store has been recovered", zap.Uint64("store-id", store.GetID()))
-			s.cleanupEvictLeader(cluster)
+			s.cleanupEvictLeader(cluster, storeID)
 			return
 		}
 		return
@@ -327,17 +352,6 @@ func (s *evictStoppingStoreScheduler) scheduleStoppingStore(cluster sche.Schedul
 	err := s.prepareEvictLeader(cluster, stoppingStoreID)
 	if err != nil {
 		log.Info("prepare for evicting leader failed", zap.Error(err), zap.Uint64("store-id", stoppingStoreID))
-		return
-	}
-	// Record the stopping store evicted status.
-	if store := cluster.GetStore(stoppingStoreID); store == nil || store.IsRemoved() {
-		return
-	}
-	storeIDStr := strconv.FormatUint(stoppingStoreID, 10)
-	evictedStoppingStoreStatusGauge.WithLabelValues(storeIDStr).Set(1)
-	// Burial may have cleared the metrics after we read the live snapshot.
-	if store := cluster.GetStore(stoppingStoreID); store == nil || store.IsRemoved() {
-		evictedStoppingStoreStatusGauge.DeleteLabelValues(storeIDStr)
 	}
 }
 

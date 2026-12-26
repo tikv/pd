@@ -46,24 +46,39 @@ type grantLeaderSchedulerConfig struct {
 	StoreIDWithRanges map[uint64][]keyutil.KeyRange `json:"store-id-ranges"`
 	cluster           *core.BasicCluster
 	removeSchedulerCb func(name string) error
+	closing           bool
 }
 
-func (conf *grantLeaderSchedulerConfig) buildWithArgs(args []string) error {
-	if len(args) < 1 {
-		return errs.ErrSchedulerConfig.FastGenByArgs("id")
-	}
-
-	id, err := strconv.ParseUint(args[0], 10, 64)
-	if err != nil {
-		return errs.ErrStrconvParseUint.Wrap(err)
-	}
-	ranges, err := getKeyRanges(args[1:])
-	if err != nil {
-		return err
-	}
+func (conf *grantLeaderSchedulerConfig) applyStore(id uint64, ranges []keyutil.KeyRange) error {
 	conf.Lock()
 	defer conf.Unlock()
+	if conf.closing {
+		return errs.ErrSchedulerNotFound.FastGenByArgs()
+	}
+
+	previousRanges, exists := conf.StoreIDWithRanges[id]
+	if !exists {
+		if err := conf.cluster.PauseLeaderTransfer(id, constant.Out); err != nil {
+			return err
+		}
+	}
+
+	if ranges == nil {
+		ranges = previousRanges
+		if !exists {
+			ranges = []keyutil.KeyRange{keyutil.NewKeyRange("", "")}
+		}
+	}
 	conf.StoreIDWithRanges[id] = ranges
+	if err := conf.save(); err != nil {
+		if exists {
+			conf.StoreIDWithRanges[id] = previousRanges
+		} else {
+			delete(conf.StoreIDWithRanges, id)
+			conf.cluster.ResumeLeaderTransfer(id, constant.Out)
+		}
+		return err
+	}
 	return nil
 }
 
@@ -77,53 +92,36 @@ func (conf *grantLeaderSchedulerConfig) clone() *grantLeaderSchedulerConfig {
 	}
 }
 
-func (conf *grantLeaderSchedulerConfig) persist() error {
-	conf.RLock()
-	defer conf.RUnlock()
-	return conf.save()
-}
-
-func (conf *grantLeaderSchedulerConfig) getRanges(id uint64) []string {
-	conf.RLock()
-	defer conf.RUnlock()
-	ranges := conf.StoreIDWithRanges[id]
-	res := make([]string, 0, len(ranges)*2)
-	for index := range ranges {
-		res = append(res, (string)(ranges[index].StartKey), (string)(ranges[index].EndKey))
-	}
-	return res
-}
-
-func (conf *grantLeaderSchedulerConfig) removeStore(id uint64) (succ bool, last bool) {
+func (conf *grantLeaderSchedulerConfig) removeStore(id uint64) ([]keyutil.KeyRange, bool, error) {
 	conf.Lock()
 	defer conf.Unlock()
-	_, exists := conf.StoreIDWithRanges[id]
-	succ, last = false, false
-	if exists {
-		delete(conf.StoreIDWithRanges, id)
-		conf.cluster.ResumeLeaderTransfer(id, constant.Out)
-		succ = true
-		last = len(conf.StoreIDWithRanges) == 0
+	if conf.closing {
+		return nil, false, errs.ErrSchedulerNotFound.FastGenByArgs()
 	}
-	return succ, last
+	ranges, exists := conf.StoreIDWithRanges[id]
+	if !exists {
+		return nil, false, errs.ErrScheduleConfigNotExist.FastGenByArgs()
+	}
+	delete(conf.StoreIDWithRanges, id)
+	if err := conf.save(); err != nil {
+		conf.StoreIDWithRanges[id] = ranges
+		return nil, false, err
+	}
+	conf.cluster.ResumeLeaderTransfer(id, constant.Out)
+	return ranges, len(conf.StoreIDWithRanges) == 0, nil
 }
 
 func (conf *grantLeaderSchedulerConfig) resetStore(id uint64, keyRange []keyutil.KeyRange) {
 	conf.Lock()
 	defer conf.Unlock()
+	if _, exists := conf.StoreIDWithRanges[id]; conf.closing || exists {
+		return
+	}
 	if err := conf.cluster.PauseLeaderTransfer(id, constant.Out); err != nil {
 		log.Error("pause leader transfer failed", zap.Uint64("store-id", id), errs.ZapError(err))
+		return
 	}
 	conf.StoreIDWithRanges[id] = keyRange
-}
-
-func (conf *grantLeaderSchedulerConfig) getKeyRangesByID(id uint64) []keyutil.KeyRange {
-	conf.RLock()
-	defer conf.RUnlock()
-	if ranges, exist := conf.StoreIDWithRanges[id]; exist {
-		return ranges
-	}
-	return nil
 }
 
 func (conf *grantLeaderSchedulerConfig) getStoreIDWithRanges() map[uint64][]keyutil.KeyRange {
@@ -160,6 +158,8 @@ func (s *grantLeaderScheduler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 
 // EncodeConfig implements the Scheduler interface.
 func (s *grantLeaderScheduler) EncodeConfig() ([]byte, error) {
+	s.conf.RLock()
+	defer s.conf.RUnlock()
 	return EncodeConfig(s.conf)
 }
 
@@ -167,6 +167,9 @@ func (s *grantLeaderScheduler) EncodeConfig() ([]byte, error) {
 func (s *grantLeaderScheduler) ReloadConfig() error {
 	s.conf.Lock()
 	defer s.conf.Unlock()
+	if s.conf.closing {
+		return nil
+	}
 	newCfg := &grantLeaderSchedulerConfig{}
 	if err := s.conf.load(newCfg); err != nil {
 		return err
@@ -178,8 +181,11 @@ func (s *grantLeaderScheduler) ReloadConfig() error {
 
 // PrepareConfig implements the Scheduler interface.
 func (s *grantLeaderScheduler) PrepareConfig(cluster sche.SchedulerCluster) error {
-	s.conf.RLock()
-	defer s.conf.RUnlock()
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	if s.conf.closing {
+		return errs.ErrSchedulerNotFound.FastGenByArgs()
+	}
 	var res error
 	for id := range s.conf.StoreIDWithRanges {
 		if err := cluster.PauseLeaderTransfer(id, constant.Out); err != nil {
@@ -191,8 +197,12 @@ func (s *grantLeaderScheduler) PrepareConfig(cluster sche.SchedulerCluster) erro
 
 // CleanConfig implements the Scheduler interface.
 func (s *grantLeaderScheduler) CleanConfig(cluster sche.SchedulerCluster) {
-	s.conf.RLock()
-	defer s.conf.RUnlock()
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	if s.conf.closing {
+		return
+	}
+	s.conf.closing = true
 	for id := range s.conf.StoreIDWithRanges {
 		cluster.ResumeLeaderTransfer(id, constant.Out)
 	}
@@ -244,45 +254,35 @@ func (handler *grantLeaderHandler) updateConfig(w http.ResponseWriter, r *http.R
 	if err := apiutil.ReadJSONRespondError(handler.rd, w, r.Body, &input); err != nil {
 		return
 	}
-	var args []string
-	var exists bool
-	var id uint64
 	idFloat, ok := input["store_id"].(float64)
-	if ok {
-		id = (uint64)(idFloat)
-		handler.config.RLock()
-		if _, exists = handler.config.StoreIDWithRanges[id]; !exists {
-			if err := handler.config.cluster.PauseLeaderTransfer(id, constant.Out); err != nil {
-				handler.config.RUnlock()
-				handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
+	if !ok {
+		handler.rd.JSON(w, http.StatusBadRequest, errs.ErrSchedulerConfig.FastGenByArgs("id").Error())
+		return
+	}
+
+	var ranges []keyutil.KeyRange
+	if rawRanges, hasRanges := input["ranges"]; hasRanges && rawRanges != nil {
+		rangeArgs, ok := decodeStringSlice(rawRanges)
+		if !ok {
+			handler.rd.JSON(w, http.StatusBadRequest, "expected an array of strings for 'ranges'")
+			return
+		}
+		if len(rangeArgs) > 0 {
+			var err error
+			ranges, err = getKeyRanges(rangeArgs)
+			if err != nil {
+				handler.rd.JSON(w, http.StatusBadRequest, err.Error())
 				return
 			}
 		}
-		handler.config.RUnlock()
-		args = append(args, strconv.FormatUint(id, 10))
 	}
 
-	ranges, ok := (input["ranges"]).([]string)
-	if ok {
-		args = append(args, ranges...)
-	} else if exists {
-		args = append(args, handler.config.getRanges(id)...)
-	}
-
-	err := handler.config.buildWithArgs(args)
-	if err != nil {
-		log.Error("fail to build config", errs.ZapError(err))
-		handler.config.Lock()
-		handler.config.cluster.ResumeLeaderTransfer(id, constant.Out)
-		handler.config.Unlock()
-		handler.rd.JSON(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	err = handler.config.persist()
-	if err != nil {
-		log.Error("fail to persist config", errs.ZapError(err))
-		_, _ = handler.config.removeStore(id)
-		handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
+	if err := handler.config.applyStore(uint64(idFloat), ranges); err != nil {
+		status := http.StatusInternalServerError
+		if errors.ErrorEqual(err, errs.ErrSchedulerNotFound.FastGenByArgs()) {
+			status = http.StatusNotFound
+		}
+		handler.rd.JSON(w, status, err.Error())
 		return
 	}
 	handler.rd.JSON(w, http.StatusOK, "The scheduler has been applied to the store.")
@@ -301,33 +301,30 @@ func (handler *grantLeaderHandler) deleteConfig(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	var resp any
-	keyRanges := handler.config.getKeyRangesByID(id)
-	succ, last := handler.config.removeStore(id)
-	if succ {
-		err = handler.config.persist()
-		if err != nil {
-			handler.config.resetStore(id, keyRanges)
-			handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
-			return
+	keyRanges, last, err := handler.config.removeStore(id)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.ErrorEqual(err, errs.ErrSchedulerNotFound.FastGenByArgs()) || errors.ErrorEqual(err, errs.ErrScheduleConfigNotExist.FastGenByArgs()) {
+			status = http.StatusNotFound
 		}
-		if last {
-			if err := handler.config.removeSchedulerCb(types.GrantLeaderScheduler.String()); err != nil {
-				if errors.ErrorEqual(err, errs.ErrSchedulerNotFound.FastGenByArgs()) {
-					handler.rd.JSON(w, http.StatusNotFound, err.Error())
-				} else {
-					handler.config.resetStore(id, keyRanges)
-					handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
-				}
-				return
-			}
-			resp = lastStoreDeleteInfo
-		}
-		handler.rd.JSON(w, http.StatusOK, resp)
+		handler.rd.JSON(w, status, err.Error())
 		return
 	}
 
-	handler.rd.JSON(w, http.StatusNotFound, errs.ErrScheduleConfigNotExist.FastGenByArgs().Error())
+	var resp any
+	if last {
+		if err := handler.config.removeSchedulerCb(types.GrantLeaderScheduler.String()); err != nil {
+			if errors.ErrorEqual(err, errs.ErrSchedulerNotFound.FastGenByArgs()) {
+				handler.rd.JSON(w, http.StatusNotFound, err.Error())
+			} else {
+				handler.config.resetStore(id, keyRanges)
+				handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
+			}
+			return
+		}
+		resp = lastStoreDeleteInfo
+	}
+	handler.rd.JSON(w, http.StatusOK, resp)
 }
 
 func newGrantLeaderHandler(config *grantLeaderSchedulerConfig) http.Handler {
