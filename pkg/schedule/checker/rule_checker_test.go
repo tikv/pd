@@ -3047,3 +3047,241 @@ func (suite *ruleCheckerTestSuite) removeOrphanPeer(regionID uint64, remaining i
 	suite.cluster.PutRegion(region)
 	re.Len(suite.cluster.GetRegion(regionID).GetPeers(), remaining)
 }
+
+// TestReplaceOrphanRulePeer creates zones A, B and C, each with a tier=hot
+// store (1, 2, 3) and a tier=warm store (4, 5, 6), and moves a rule of three
+// voters from both tiers to tier=warm. See
+// https://github.com/tikv/pd/issues/11790: each hot orphan voter is replaced
+// by the warm voter in its zone in one joint change, so no zone ever holds two
+// of four voters. Otherwise the rule checker adds the voter first, as before.
+func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
+	const add, swap = "add-rule-peer", "replace-orphan-rule-peer"
+	withPeer := func(storeID uint64, role metapb.PeerRole) func(*core.RegionInfo) *core.RegionInfo {
+		return func(r *core.RegionInfo) *core.RegionInfo {
+			return r.Clone(core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: storeID, Role: role}))
+		}
+	}
+	testCases := []struct {
+		name     string
+		noJoint  bool
+		noLabels bool
+		oldTiers []string // hot and warm when nil
+		storeIDs []uint64 // the first one is the leader
+		setup    func()
+		prepare  func(*core.RegionInfo) *core.RegionInfo
+		descs    []string // the operators until the region is stable
+		voters   []uint64 // the voters at the end
+		learners int      // the learners at the end
+		// minVoters, if set, is the fewest voters allowed after any operator
+		minVoters int
+	}{
+		{name: "same zone orphans", storeIDs: []uint64{4, 2, 3},
+			descs: []string{swap, swap}, voters: []uint64{4, 5, 6}},
+		{name: "disjoint tiers", oldTiers: []string{"hot"}, storeIDs: []uint64{1, 2, 3},
+			descs: []string{swap, swap, swap}, voters: []uint64{4, 5, 6}},
+		// The leader moves to another voter before the joint change demotes it.
+		// Store 6 holds more regions, so the first swap replaces store 2.
+		{name: "orphan leader", storeIDs: []uint64{2, 4, 3}, setup: func() {
+			suite.cluster.AddLabelsStore(6, 10, map[string]string{"zone": "C", "tier": "warm"})
+		}, descs: []string{swap, swap}, voters: []uint64{4, 5, 6}},
+		// The warm voter goes to zone C, but the orphan is in zone A.
+		{name: "orphan in another zone", storeIDs: []uint64{4, 5, 1},
+			descs: []string{add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
+		{name: "unlabeled orphan", storeIDs: []uint64{4, 5, 7}, setup: func() {
+			suite.cluster.AddLabelsStore(7, 1, map[string]string{"tier": "hot"})
+		}, descs: []string{add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
+		{name: "without joint consensus", noJoint: true, storeIDs: []uint64{4, 2, 3},
+			descs: []string{add, "remove-orphan-peer", add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
+		// Without location labels there is no failure domain to keep.
+		{name: "no location labels", noLabels: true, storeIDs: []uint64{4, 5, 3},
+			descs: []string{add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
+		// Store 5 is a learner fitted to the rule, so the region has only two
+		// voters, and swapping store 3 for store 6 would keep it at two.
+		{name: "fitted learner", storeIDs: []uint64{4, 3}, prepare: withPeer(5, metapb.PeerRole_Learner),
+			descs: []string{add, "fix-peer-role", "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
+		{name: "no orphan peer", storeIDs: []uint64{4, 5}, descs: []string{add}, voters: []uint64{4, 5, 6}},
+		{name: "learner orphan", storeIDs: []uint64{4, 5}, prepare: withPeer(3, metapb.PeerRole_Learner),
+			descs: []string{add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
+		// An under-replicated region grows back to three voters first, even if
+		// the new voter is in the orphan's zone. Store 6 holds more regions, so
+		// store 5 is added first.
+		{name: "under-replicated", storeIDs: []uint64{4, 2}, setup: func() {
+			suite.cluster.AddLabelsStore(6, 10, map[string]string{"zone": "C", "tier": "warm"})
+		}, descs: []string{add, add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
+		// The orphan on store 3 is down, so the voter is added first, and then
+		// fixOrphanPeers removes the orphan.
+		{name: "sole down orphan", storeIDs: []uint64{4, 5, 3}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(3), DownSeconds: 600}}))
+		}, descs: []string{add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}},
+		// A down orphan is removed by fixOrphanPeers instead. Store 6 holds
+		// more regions, so store 5 is added first.
+		{name: "down orphan", storeIDs: []uint64{4, 2, 3}, setup: func() {
+			suite.cluster.AddLabelsStore(6, 10, map[string]string{"zone": "C", "tier": "warm"})
+		}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2), DownSeconds: 600}}))
+		}, descs: []string{"remove-unhealthy-orphan-peer", add, swap}, voters: []uint64{4, 5, 6}},
+		// A swap stopped after ChangePeerV2Leave left store 2 as a learner
+		// orphan while store 3 is still an orphan voter. The learner is removed
+		// first, so the region keeps three voters.
+		{name: "interrupted after leave", storeIDs: []uint64{4, 2, 3}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			hot := r.GetStorePeer(2)
+			return r.Clone(core.WithRemoveStorePeer(2),
+				core.WithAddPeer(&metapb.Peer{Id: hot.GetId(), StoreId: 2, Role: metapb.PeerRole_Learner}),
+				core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 5, Role: metapb.PeerRole_Voter}))
+		}, descs: []string{"remove-orphan-peer", swap}, voters: []uint64{4, 5, 6}, minVoters: 3},
+		// The same, but store 3 is disconnected, so fixOrphanPeers picks the
+		// orphan voter on it by default. The learner is still removed first. The
+		// orphan on a disconnected store is never swapped, so the voter on
+		// store 6 is added before it is removed, as before.
+		{name: "interrupted after leave, voter disconnected", storeIDs: []uint64{4, 2, 3}, setup: func() {
+			suite.cluster.SetStoreDisconnect(3)
+		}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			hot := r.GetStorePeer(2)
+			return r.Clone(core.WithRemoveStorePeer(2),
+				core.WithAddPeer(&metapb.Peer{Id: hot.GetId(), StoreId: 2, Role: metapb.PeerRole_Learner}),
+				core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 5, Role: metapb.PeerRole_Voter}))
+		}, descs: []string{"remove-orphan-peer", add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}, minVoters: 3},
+		// The same, but the region reports the orphan voter on store 3 as down.
+		// Removing it would leave two voters, so the learner goes first.
+		{name: "interrupted after leave, voter down", storeIDs: []uint64{4, 2, 3}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			hot := r.GetStorePeer(2)
+			r = r.Clone(core.WithRemoveStorePeer(2),
+				core.WithAddPeer(&metapb.Peer{Id: hot.GetId(), StoreId: 2, Role: metapb.PeerRole_Learner}),
+				core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 5, Role: metapb.PeerRole_Voter}))
+			return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(3), DownSeconds: 600}}))
+		}, descs: []string{"remove-orphan-peer", add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}, minVoters: 3},
+		// A down learner of another rule is not in the quorum either.
+		{name: "down learner", storeIDs: []uint64{4, 2, 3}, setup: func() {
+			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
+			suite.Require().NoError(suite.ruleManager.SetRule(&placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "cold-learner", Index: 101, Role: placement.Learner, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"cold"}}},
+			}))
+		}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			r = withPeer(7, metapb.PeerRole_Learner)(r)
+			return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(7), DownSeconds: 600}}))
+		}, descs: []string{swap, swap}, voters: []uint64{4, 5, 6}, learners: 1},
+		// A pending learner of another rule is not in the quorum, so it does
+		// not block the swap, but a pending voter does.
+		{name: "pending learner", storeIDs: []uint64{4, 2, 3}, setup: func() {
+			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
+			suite.Require().NoError(suite.ruleManager.SetRule(&placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "cold-learner", Index: 101, Role: placement.Learner, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"cold"}}},
+			}))
+		}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			r = withPeer(7, metapb.PeerRole_Learner)(r)
+			return r.Clone(core.WithPendingPeers([]*metapb.Peer{r.GetStorePeer(7)}))
+		}, descs: []string{swap, swap}, voters: []uint64{4, 5, 6}, learners: 1},
+		{name: "pending voter", storeIDs: []uint64{4, 5, 3}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			return r.Clone(core.WithPendingPeers([]*metapb.Peer{r.GetStorePeer(5)}))
+		}, descs: []string{add}},
+		// fixOrphanPeers keeps orphans while another rule is unsatisfied.
+		{name: "other rule unsatisfied", storeIDs: []uint64{4, 2, 3}, setup: func() {
+			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
+			suite.Require().NoError(suite.ruleManager.SetRule(&placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "cold-learner", Index: 101, Role: placement.Learner, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"cold"}}},
+			}))
+		}, prepare: withPeer(1, metapb.PeerRole_Learner), descs: []string{add}},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.TearDownTest()
+			suite.SetupTest()
+			suite.cluster.SetEnableUseJointConsensus(!tc.noJoint)
+			re := suite.Require()
+			for i, zone := range []string{"A", "B", "C"} {
+				suite.cluster.AddLabelsStore(uint64(i+1), 1, map[string]string{"zone": zone, "tier": "hot"})
+				suite.cluster.AddLabelsStore(uint64(i+4), 1, map[string]string{"zone": zone, "tier": "warm"})
+			}
+			if tc.setup != nil {
+				tc.setup()
+			}
+			suite.cluster.AddLeaderRegionWithRange(1, "", "", tc.storeIDs[0], tc.storeIDs[1:]...)
+			rule := &placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "tier", Index: 100, Override: true,
+				Role: placement.Voter, Count: 3, LocationLabels: []string{"zone"},
+				LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: tc.oldTiers}},
+			}
+			if tc.noLabels {
+				rule.LocationLabels = nil
+			}
+			if tc.oldTiers == nil {
+				rule.LabelConstraints[0].Values = []string{"hot", "warm"}
+			}
+			re.NoError(suite.ruleManager.SetRule(rule))
+			region := suite.cluster.GetRegion(1)
+			if tc.prepare != nil {
+				region = tc.prepare(region)
+			}
+			rule = rule.Clone()
+			rule.LabelConstraints[0].Values = []string{"warm"}
+			re.NoError(suite.ruleManager.SetRule(rule))
+
+			var descs []string
+			for range 10 {
+				suite.cluster.PutRegion(region)
+				op := suite.rc.Check(region)
+				if op == nil || len(descs) == len(tc.descs) {
+					break
+				}
+				descs = append(descs, op.Desc())
+				if op.Desc() == swap {
+					suite.checkReplaceOrphanSteps(region, op)
+				}
+				for op.Check(region) != nil {
+					region = operator.ApplyOperatorStep(region, op)
+				}
+				re.Equal(operator.SUCCESS, op.Status(), "%v", op)
+				re.GreaterOrEqual(len(region.GetVoters()), tc.minVoters, "after %s: %v", op.Desc(), region.GetPeers())
+				var down []*pdpb.PeerStats
+				for _, d := range region.GetDownPeers() {
+					if region.GetPeer(d.GetPeer().GetId()) != nil {
+						down = append(down, d)
+					}
+				}
+				region = region.Clone(core.WithDownPeers(down))
+			}
+			re.Equal(tc.descs, descs)
+			if tc.voters != nil {
+				re.Nil(suite.rc.Check(region))
+				re.Len(region.GetPeers(), len(tc.voters)+tc.learners)
+				for _, id := range tc.voters {
+					re.True(core.IsVoter(region.GetStorePeer(id)), "%v", region.GetPeers())
+				}
+			}
+		})
+	}
+}
+
+// checkReplaceOrphanSteps checks that op adds a learner, then promotes it and
+// demotes an orphan voter in the same zone in one joint change, and moves the
+// leader off the orphan before it leaves the joint state.
+func (suite *ruleCheckerTestSuite) checkReplaceOrphanSteps(region *core.RegionInfo, op *operator.Operator) {
+	re := suite.Require()
+	re.Equal(constant.High, op.GetPriorityLevel())
+	var added, removed uint64
+	leader := region.GetLeader().GetStoreId()
+	for i := range op.Len() {
+		switch s := op.Step(i).(type) {
+		case operator.AddLearner:
+			added = s.ToStore
+		case operator.ChangePeerV2Enter:
+			re.Len(s.PromoteLearners, 1, "%v", op)
+			re.Len(s.DemoteVoters, 1, "%v", op)
+			re.Equal(added, s.PromoteLearners[0].ToStore, "%v", op)
+			removed = s.DemoteVoters[0].ToStore
+		case operator.TransferLeader:
+			// Only the incoming voter may take the leadership in the joint
+			// state; an existing voter takes it before.
+			re.True(removed == 0 || s.ToStore == added, "%v", op)
+			leader = s.ToStore
+		case operator.ChangePeerV2Leave:
+			re.NotEqual(removed, leader, "%v", op)
+		}
+	}
+	re.NotZero(removed, "%v", op)
+	zoneOf := func(id uint64) string { return suite.cluster.GetStore(id).GetLabelValue("zone") }
+	re.Equal(zoneOf(added), zoneOf(removed), "%v", op)
+}
