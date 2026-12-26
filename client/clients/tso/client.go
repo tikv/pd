@@ -338,55 +338,42 @@ func (c *Cli) connectionCtxsUpdater() {
 	defer c.wg.Done()
 	log.Info("[tso] start tso connection contexts updater")
 
-	var updateTicker = &time.Ticker{}
-	setNewUpdateTicker := func(interval time.Duration) {
-		if updateTicker.C != nil {
-			updateTicker.Stop()
-		}
-		if interval == 0 {
-			updateTicker = &time.Ticker{}
-		} else {
-			updateTicker = time.NewTicker(interval)
-		}
-	}
-	// If the TSO Follower Proxy is enabled, set the update interval to the member update interval.
-	if c.isTSOFollowerProxyEnabled() {
-		setNewUpdateTicker(sd.MemberUpdateInterval)
-	}
-	// Set to nil before returning to ensure that the existing ticker can be GC.
-	defer setNewUpdateTicker(0)
-
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
-	// Replacement clients share the option channel. Leave its notifications
-	// for the PD provider that supports follower proxy.
-	var followerProxyUpdates <-chan struct{}
-	if c.supportsTSOFollowerProxy() {
-		followerProxyUpdates = c.option.EnableTSOFollowerProxyCh
-	}
+	var ticker *time.Ticker
+	var tick <-chan time.Time
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
 	for {
+		var changed <-chan struct{}
+		if c.supportsTSOFollowerProxy() {
+			// Subscribe before refreshing so a change during the refresh wakes us too.
+			var enabled bool
+			enabled, changed = c.option.WatchTSOFollowerProxy()
+			if enabled && ticker == nil {
+				interval := sd.MemberUpdateInterval
+				failpoint.Inject("speedUpTsoDispatcherUpdateInterval", func() {
+					interval = 10 * time.Millisecond
+				})
+				ticker = time.NewTicker(interval)
+				tick = ticker.C
+			} else if !enabled && ticker != nil {
+				ticker.Stop()
+				ticker, tick = nil, nil
+			}
+		}
 		c.updateConnectionCtxs(ctx)
 		select {
 		case <-ctx.Done():
 			log.Info("[tso] exit tso connection contexts updater")
 			return
-		case <-followerProxyUpdates:
-			enableTSOFollowerProxy := c.isTSOFollowerProxyEnabled()
+		case <-changed:
 			log.Info("[tso] tso follower proxy status changed",
-				zap.Bool("enable", enableTSOFollowerProxy))
-			if enableTSOFollowerProxy && updateTicker.C == nil {
-				// Because the TSO Follower Proxy is enabled,
-				// the periodic check needs to be performed.
-				setNewUpdateTicker(sd.MemberUpdateInterval)
-				failpoint.Inject("speedUpTsoDispatcherUpdateInterval", func() {
-					setNewUpdateTicker(10 * time.Millisecond)
-				})
-			} else if !enableTSOFollowerProxy && updateTicker.C != nil {
-				// Because the TSO Follower Proxy is disabled,
-				// the periodic check needs to be turned off.
-				setNewUpdateTicker(0)
-			}
-		case <-updateTicker.C:
+				zap.Bool("enable", c.isTSOFollowerProxyEnabled()))
+		case <-tick:
 			// Triggered periodically when the TSO Follower Proxy is enabled.
 		case <-c.updateConCtxsCh:
 			// Triggered by the leader/follower change.

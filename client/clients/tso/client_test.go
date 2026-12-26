@@ -622,6 +622,57 @@ func TestUpdateConnectionCtxsEmptyProxy(t *testing.T) {
 	re.False(cli.updateConnectionCtxs(t.Context()), "an empty proxy refresh must wait for publication or the retry interval")
 }
 
+type proxyRefreshDiscovery struct {
+	sd.ServiceDiscovery
+	refreshes atomic.Int32
+	dials     atomic.Int32
+}
+
+func (s *proxyRefreshDiscovery) GetOrCreateGRPCConn(string) (*grpc.ClientConn, error) {
+	s.dials.Add(1)
+	return nil, nil
+}
+
+func (s *proxyRefreshDiscovery) GetServiceURLs() []string {
+	s.refreshes.Add(1)
+	return nil
+}
+
+func TestTSOFollowerProxyOverlappingUpdaters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		option := opt.NewOption()
+		start := func() (*Cli, *proxyRefreshDiscovery) {
+			discovery := &proxyRefreshDiscovery{ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil)}
+			cli := NewClient(t.Context(), option, discovery, &PDStreamBuilderFactory{})
+			cli.leaderURL.Store("leader")
+			cli.wg.Add(1)
+			go cli.connectionCtxsUpdater()
+			t.Cleanup(cli.Close)
+			// Let the initial direct connection attempts finish before subscribing
+			// the next updater, so the old updater waits first.
+			synctest.Sleep(sd.MemberUpdateInterval)
+			synctest.Wait()
+			return cli, discovery
+		}
+		old, _ := start()
+		_, active := start()
+		option.SetEnableTSOFollowerProxy(true)
+		synctest.Wait()
+		old.Retire()
+		require.EqualValues(t, 1, active.refreshes.Load(), "the replacement must refresh immediately")
+		synctest.Sleep(sd.MemberUpdateInterval)
+		synctest.Wait()
+		require.EqualValues(t, 2, active.refreshes.Load(), "the replacement must refresh without a membership change")
+		option.SetEnableTSOFollowerProxy(false)
+		synctest.Sleep(sd.MemberUpdateInterval)
+		synctest.Wait()
+		dials := active.dials.Load()
+		synctest.Sleep(sd.MemberUpdateInterval)
+		synctest.Wait()
+		require.Equal(t, dials, active.dials.Load(), "disabling the proxy must stop periodic connection updates")
+	})
+}
+
 type failingTSODialDiscovery struct {
 	sd.ServiceDiscovery
 	err      error

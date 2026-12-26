@@ -672,15 +672,15 @@ func (c *client) GetLocalTS(ctx context.Context, _ string) (physical int64, logi
 func (c *client) GetMinTS(ctx context.Context) (physical int64, logical int64, err error) {
 	c.inner.RLock()
 	mode := c.inner.serviceMode
+	useClassicTSO := mode == pdpb.ServiceMode_PD_SVC_MODE && c.inner.tsoSvcDiscovery == nil
 	c.inner.RUnlock()
 	if mode == pdpb.ServiceMode_UNKNOWN_SVC_MODE {
 		return 0, 0, errs.ErrClientGetMinTSO.FastGenByArgs("unknown service mode")
 	}
 
-	// Handle compatibility issue in case of PD doesn't support GetMinTS API.
-	if c.inner.getTSOProvider() == tsoProviderPD {
-		// If the service mode is switched to API during GetTS() call, which happens during migration,
-		// returning the default timeline should be fine.
+	// Only classic mode has a single timeline. In API mode even a PD proxy
+	// must ask the leader for the minimum across keyspace groups.
+	if useClassicTSO {
 		return c.GetTS(ctx)
 	}
 

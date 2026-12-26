@@ -157,9 +157,17 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 		log.Warn("[pd] intend to switch to unknown service mode, just return")
 		return
 	}
+	oldMode := c.serviceMode
+	if newMode != oldMode {
+		// GetMinTS must follow the advertised mode even while the previous
+		// provider is serving requests during discovery.
+		c.Lock()
+		c.serviceMode = newMode
+		c.Unlock()
+	}
 	if !providerMatches {
 		maxRetryTimes := c.option.MaxRetryTimes
-		if c.serviceMode != pdpb.ServiceMode_UNKNOWN_SVC_MODE {
+		if oldMode != pdpb.ServiceMode_UNKNOWN_SVC_MODE {
 			// The mode polling loop owns runtime retries. Return after one attempt
 			// so it can observe a newer mode before trying the same provider again.
 			maxRetryTimes = 1
@@ -167,9 +175,12 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 		c.resetTSOClient(newMode, maxRetryTimes)
 	}
 	if c.ctx.Err() != nil {
+		c.Lock()
+		c.serviceMode = oldMode
+		c.Unlock()
 		return
 	}
-	if newMode != c.serviceMode {
+	if newMode != oldMode {
 		// Stop old callbacks before changing the RM route. RM discovery follows
 		// the advertised mode independently of TSO initialization.
 		if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
@@ -177,7 +188,6 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 		}
 		c.Lock()
 		c.resetResourceManagerDiscoveryLocked(newMode)
-		c.serviceMode = newMode
 		c.Unlock()
 		log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 	}

@@ -54,9 +54,10 @@ import (
 type serviceModeTestPD struct {
 	*tsoRetryTestServer
 	meta_storagepb.UnimplementedMetaStorageServer
-	url           string
-	unimplemented bool
-	tsoURLs       atomic.Pointer[[]string]
+	url              string
+	unimplemented    bool
+	tsoURLs          atomic.Pointer[[]string]
+	minTSUnavailable atomic.Bool
 }
 
 func (s *serviceModeTestPD) GetMembers(context.Context, *pdpb.GetMembersRequest) (*pdpb.GetMembersResponse, error) {
@@ -75,6 +76,15 @@ func (s *serviceModeTestPD) GetClusterInfo(context.Context, *pdpb.GetClusterInfo
 	return &pdpb.GetClusterInfoResponse{
 		Header: &pdpb.ResponseHeader{ClusterId: 1}, ServiceModes: []pdpb.ServiceMode{pdpb.ServiceMode_PD_SVC_MODE}, TsoUrls: tsoURLs,
 	}, nil
+}
+
+func (s *serviceModeTestPD) GetMinTS(context.Context, *pdpb.GetMinTSRequest) (*pdpb.GetMinTSResponse, error) {
+	if s.minTSUnavailable.Load() {
+		return &pdpb.GetMinTSResponse{Header: &pdpb.ResponseHeader{
+			Error: &pdpb.Error{Message: "TSO group unavailable"},
+		}}, nil
+	}
+	return &pdpb.GetMinTSResponse{Timestamp: &pdpb.Timestamp{Physical: 90}}, nil
 }
 
 func (*serviceModeTestPD) Get(context.Context, *meta_storagepb.GetRequest) (*meta_storagepb.GetResponse, error) {
@@ -186,7 +196,13 @@ func TestServiceModeSwitchRetriesFailedInitialization(t *testing.T) {
 	require.Greater(t, server.finds.Load(), finds, "the advertised mode must not suppress a failed TSO retry")
 	require.Same(t, oldClient, c.inner.getTSOClient())
 	require.Same(t, rmDiscovery, c.inner.getResourceManagerDiscovery(), "TSO retries must preserve RM discovery")
-	_, _, err := c.GetTS(t.Context())
+	minTS, _, err := c.GetMinTS(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 90, minTS)
+	server.pd.minTSUnavailable.Store(true)
+	_, _, err = c.GetMinTS(t.Context())
+	require.ErrorContains(t, err, "TSO group unavailable")
+	_, _, err = c.GetTS(t.Context())
 	require.NoError(t, err, "the old provider must remain usable")
 
 	server.failFind.Store(false)
@@ -200,8 +216,10 @@ func TestServiceModeSwitchRetriesFailedInitialization(t *testing.T) {
 	c.inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
 	require.Equal(t, tsoProviderPD, c.inner.getTSOProvider())
 	require.Nil(t, c.inner.getResourceManagerDiscovery())
-	_, _, err = c.GetTS(t.Context())
+	// Classic mode serves GetMinTS via GetTS even when the API RPC fails.
+	minTS, _, err = c.GetMinTS(t.Context())
 	require.NoError(t, err)
+	require.EqualValues(t, 100, minTS)
 }
 
 func TestServiceModeRecoveryWithUnavailableFirstTSOServer(t *testing.T) {
@@ -306,6 +324,15 @@ func (s *serviceModeRejectedTSOStream) RecvMsg(any) error {
 }
 
 func TestServiceModeFailedProbeCancelsMembershipRefresh(t *testing.T) {
+	checkMembershipRefreshOnShutdown(t, false)
+}
+
+func TestServiceModeRetireCancelsMembershipRefresh(t *testing.T) {
+	checkMembershipRefreshOnShutdown(t, true)
+}
+
+func checkMembershipRefreshOnShutdown(t *testing.T, retire bool) {
+	t.Helper()
 	var finds atomic.Int32
 	var candidateConnections sync.Map
 	refreshes := make(chan struct{}, 2)
@@ -348,7 +375,7 @@ func TestServiceModeFailedProbeCancelsMembershipRefresh(t *testing.T) {
 		select {
 		case <-closed:
 		case <-time.After(5 * time.Second):
-			t.Error("failed candidate did not stop after root cancellation")
+			t.Error("TSO provider did not stop after root cancellation")
 		}
 	})
 	// Leave a stream with a known leader error before probing the candidate.
@@ -376,15 +403,20 @@ func TestServiceModeFailedProbeCancelsMembershipRefresh(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	closeStarted = true
 	go func() {
-		discovery.Cancel()
-		candidate.Close()
+		if retire {
+			// Replacement retires the provider before closing its discovery.
+			candidate.Retire()
+		} else {
+			discovery.Cancel()
+			candidate.Close()
+		}
 		discovery.Close()
 		close(closed)
 	}()
 	select {
 	case <-closed:
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("failed candidate cleanup waited for membership retries")
+		t.Fatal("TSO provider cleanup waited for membership retries")
 	}
 	require.Same(t, oldClient, c.inner.getTSOClient())
 	require.False(t, oldClient.IsClosed())
@@ -618,10 +650,13 @@ func TestServiceModeSwitchCompatibility(t *testing.T) {
 		require.Equal(t, tsoProviderPD, c.inner.getTSOProvider())
 		require.NotNil(t, c.inner.getResourceManagerDiscovery())
 		require.Zero(t, server.finds.Load())
+		minTS, _, err := c.GetMinTS(t.Context())
+		require.NoError(t, err)
+		require.EqualValues(t, 90, minTS)
 		c.inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
 		require.Same(t, oldClient, c.inner.getTSOClient())
 		require.Nil(t, c.inner.getResourceManagerDiscovery())
-		_, _, err := c.GetTS(t.Context())
+		_, _, err = c.GetTS(t.Context())
 		require.NoError(t, err)
 	})
 	t.Run("unknown mode", func(t *testing.T) {
@@ -736,6 +771,9 @@ func TestServiceModePreparationKeepsForegroundAvailable(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("target discovery did not start")
 			}
+			minTS, _, err := c.GetMinTS(t.Context())
+			require.NoError(t, err)
+			require.EqualValues(t, 90, minTS)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			completed := make(chan error, 1)

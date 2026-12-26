@@ -453,7 +453,9 @@ func (td *tsoDispatcher) handleProcessRequestError(
 		}
 		// If the leader changed, we better call `CheckMemberChanged` blockingly to
 		// ensure the next round of TSO requests can be sent to the new leader.
-		if err := bo.Exec(ctx, svcDiscovery.CheckMemberChanged); err != nil {
+		if err := bo.Exec(ctx, func() error {
+			return sd.CheckMemberChangedWithContext(ctx, svcDiscovery)
+		}); err != nil && ctx.Err() == nil {
 			log.Error("[tso] check member changed error after the leader changed", zap.Error(err))
 		}
 	default:

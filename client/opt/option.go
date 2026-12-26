@@ -44,7 +44,7 @@ const (
 	// It is stored as time.Duration and should be between 0 and 10ms.
 	MaxTSOBatchWaitInterval DynamicOption = iota
 	// EnableTSOFollowerProxy is the TSO Follower Proxy option.
-	// It is stored as bool.
+	// Its value is a bool.
 	EnableTSOFollowerProxy
 	// EnableFollowerHandle is the follower handle option.
 	EnableFollowerHandle
@@ -90,7 +90,9 @@ func NewOption() *Option {
 	}
 
 	co.dynamicOptions[MaxTSOBatchWaitInterval].Store(defaultMaxTSOBatchWaitInterval)
-	co.dynamicOptions[EnableTSOFollowerProxy].Store(defaultEnableTSOFollowerProxy)
+	co.dynamicOptions[EnableTSOFollowerProxy].Store(followerProxyState{
+		enabled: defaultEnableTSOFollowerProxy, changed: make(chan struct{}),
+	})
 	co.dynamicOptions[EnableFollowerHandle].Store(defaultEnableFollowerHandle)
 	co.dynamicOptions[TSOClientRPCConcurrency].Store(defaultTSOClientRPCConcurrency)
 	co.dynamicOptions[EnableRouterClient].Store(defaultEnableRouterClient)
@@ -127,19 +129,41 @@ func (o *Option) GetMaxTSOBatchWaitInterval() time.Duration {
 	return o.dynamicOptions[MaxTSOBatchWaitInterval].Load().(time.Duration)
 }
 
+type followerProxyState struct {
+	enabled bool
+	changed chan struct{}
+}
+
 // SetEnableTSOFollowerProxy sets the TSO Follower Proxy option.
 func (o *Option) SetEnableTSOFollowerProxy(enable bool) {
-	if o.dynamicOptions[EnableTSOFollowerProxy].CompareAndSwap(!enable, enable) {
-		select {
-		case o.EnableTSOFollowerProxyCh <- struct{}{}:
-		default:
+	state := &o.dynamicOptions[EnableTSOFollowerProxy]
+	for {
+		old := state.Load().(followerProxyState)
+		if old.enabled == enable {
+			return
 		}
+		if state.CompareAndSwap(old, followerProxyState{enabled: enable, changed: make(chan struct{})}) {
+			close(old.changed)
+			break
+		}
+	}
+	// Preserve the existing buffered notification for external consumers.
+	select {
+	case o.EnableTSOFollowerProxyCh <- struct{}{}:
+	default:
 	}
 }
 
 // GetEnableTSOFollowerProxy gets the TSO Follower Proxy option.
 func (o *Option) GetEnableTSOFollowerProxy() bool {
-	return o.dynamicOptions[EnableTSOFollowerProxy].Load().(bool)
+	return o.dynamicOptions[EnableTSOFollowerProxy].Load().(followerProxyState).enabled
+}
+
+// WatchTSOFollowerProxy returns the current value and a channel closed on its
+// next change. Overlapping TSO clients must each observe the transition.
+func (o *Option) WatchTSOFollowerProxy() (bool, <-chan struct{}) {
+	state := o.dynamicOptions[EnableTSOFollowerProxy].Load().(followerProxyState)
+	return state.enabled, state.changed
 }
 
 // SetTSOClientRPCConcurrency sets the TSO client RPC concurrency option.
