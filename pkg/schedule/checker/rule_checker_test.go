@@ -2974,6 +2974,19 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 				core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 5, Role: metapb.PeerRole_Voter}))
 			return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(3), DownSeconds: 600}}))
 		}, descs: []string{"remove-orphan-peer", add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}, minVoters: 3},
+		// The same, but the learner left by the swap is reported down too. A
+		// learner is not in the quorum whatever its health, so it still goes
+		// first.
+		{name: "interrupted after leave, learner and voter down", storeIDs: []uint64{4, 2, 3}, prepare: func(r *core.RegionInfo) *core.RegionInfo {
+			hot := r.GetStorePeer(2)
+			r = r.Clone(core.WithRemoveStorePeer(2),
+				core.WithAddPeer(&metapb.Peer{Id: hot.GetId(), StoreId: 2, Role: metapb.PeerRole_Learner}),
+				core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 5, Role: metapb.PeerRole_Voter}))
+			return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{
+				{Peer: r.GetStorePeer(2), DownSeconds: 600},
+				{Peer: r.GetStorePeer(3), DownSeconds: 600},
+			}))
+		}, descs: []string{"remove-unhealthy-orphan-peer", add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}, minVoters: 3},
 		// A down learner of another rule is not in the quorum either.
 		{name: "down learner", storeIDs: []uint64{4, 2, 3}, setup: func() {
 			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
