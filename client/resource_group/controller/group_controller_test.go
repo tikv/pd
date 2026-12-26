@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1351,4 +1352,198 @@ func TestAcquireTokensCancelKeepsLastMonotonic(t *testing.T) {
 	}
 
 	re.False(counter.limiter.last.Before(tMid), "stale CancelAt rewound lim.last")
+}
+
+func TestResponseHotPathAllocations(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re)
+	gc.burstable.Store(true)
+	req := NewTestRequestInfo(false, 128, 1, AccessUnknown)
+	resp := NewTestResponseInfo(200, 50*time.Microsecond, true)
+	ctx := context.Background()
+
+	// Warm storeCounter entry.
+	_, _, _, _, err := gc.onRequestWaitImpl(ctx, req)
+	re.NoError(err)
+	_, err = gc.onResponseImpl(req, resp)
+	re.NoError(err)
+
+	// Only the returned delta *rmpb.Consumption should allocate; the temporary
+	// `count` consumption must stay on the stack.
+	re.Equal(float64(1), testing.AllocsPerRun(50, func() {
+		_, _ = gc.onResponseImpl(req, resp)
+	}))
+	re.Equal(float64(1), testing.AllocsPerRun(50, func() {
+		_, _, _ = gc.onResponseWaitImpl(ctx, req, resp)
+	}))
+}
+
+func TestOnRequestWaitBurstableAndThrottledAccounting(t *testing.T) {
+	re := require.New(t)
+	ctx := context.Background()
+
+	// Burstable path merges consumption and penalty updates under one gc.mu
+	// acquisition and still populates storeCounter, penalty, and ruTimeline.
+	gc := createTestGroupCostController(re)
+	gc.burstable.Store(true)
+	req1 := NewTestRequestInfo(false, 128, 1, AccessUnknown)
+	req2 := NewTestRequestInfo(false, 128, 2, AccessUnknown)
+	resp := NewTestResponseInfo(200, 50*time.Microsecond, true)
+
+	// Populate globalCounter via store 1 before store 2 appears so the test
+	// verifies that new storeCounter entries are seeded from globalCounter.
+	delta1, penalty1, _, _, err := gc.onRequestWaitImpl(ctx, req1)
+	re.NoError(err)
+	re.Zero(penalty1.RRU)
+	respDelta1, _, err := gc.onResponseWaitImpl(ctx, req1, resp)
+	re.NoError(err)
+
+	// First request to store 2 seeds storeCounter[2] = globalCounter with zero penalty.
+	delta2a, penalty2a, _, _, err := gc.onRequestWaitImpl(ctx, req2)
+	re.NoError(err)
+	re.Zero(penalty2a.RRU)
+
+	// A second request to store 2 with no intervening traffic on other stores must
+	// still observe zero penalty (fails if storeCounter[2] was not seeded).
+	delta2b, penalty2b, _, _, err := gc.onRequestWaitImpl(ctx, req2)
+	re.NoError(err)
+	re.Zero(penalty2b.RRU)
+
+	// Subsequent traffic on store 1 is reflected as penalty on store 2's next request.
+	delta1b, _, _, _, err := gc.onRequestWaitImpl(ctx, req1)
+	re.NoError(err)
+	respDelta1b, _, err := gc.onResponseWaitImpl(ctx, req1, resp)
+	re.NoError(err)
+
+	delta2c, penalty2c, _, _, err := gc.onRequestWaitImpl(ctx, req2)
+	re.NoError(err)
+	re.InDelta(delta1b.RRU+respDelta1b.RRU, penalty2c.RRU, 1e-9)
+
+	// Subsequent request to store 2 sees zero penalty because storeCounter[2] was reset.
+	delta2d, penalty2d, _, _, err := gc.onRequestWaitImpl(ctx, req2)
+	re.NoError(err)
+	re.Zero(penalty2d.RRU)
+
+	expectedRRU := delta1.RRU + respDelta1.RRU + delta2a.RRU + delta2b.RRU +
+		delta1b.RRU + respDelta1b.RRU + delta2c.RRU + delta2d.RRU
+	gc.mu.Lock()
+	gotConsumptionRRU := gc.mu.consumption.RRU
+	gc.mu.Unlock()
+	re.InDelta(expectedRRU, gotConsumptionRRU, 1e-9)
+	timelineRRU, _ := timelineTotals(gc)
+	re.InDelta(expectedRRU, timelineRRU, 1e-9)
+
+	// Non-burstable throttled path must roll back consumption and record nothing
+	// into storeCounter or ruTimeline.
+	throttledGC := createTestGroupCostController(re)
+	throttledGC.burstable.Store(false)
+	throttledGC.mainCfg.WaitRetryTimes = 1
+	throttledGC.mainCfg.WaitRetryInterval = time.Millisecond
+	bigWrite := NewTestRequestInfo(true, 10_000_000, 1, AccessUnknown)
+	_, _, _, _, err = throttledGC.onRequestWaitImpl(ctx, bigWrite)
+	re.Error(err)
+	re.True(errs.ErrClientResourceGroupThrottled.Equal(err))
+	throttledGC.mu.Lock()
+	re.Zero(throttledGC.mu.consumption.WRU)
+	re.Empty(throttledGC.mu.storeCounter)
+	throttledGC.mu.Unlock()
+	_, timelineWRU := timelineTotals(throttledGC)
+	re.Zero(timelineWRU)
+}
+
+func newBenchmarkResourceGroupsController(b *testing.B, burstable bool) *ResourceGroupsController {
+	b.Helper()
+	cfg := DefaultConfig()
+	ruCfg := GenerateRUConfig(cfg)
+	c := &ResourceGroupsController{
+		ruConfig:              ruCfg,
+		lowTokenNotifyChan:    make(chan notifyMsg, 16),
+		tokenBucketUpdateChan: make(chan *groupCostController, 16),
+	}
+	burst := int64(-1)
+	if !burstable {
+		burst = math.MaxInt32
+	}
+	group := &rmpb.ResourceGroup{
+		Name:     defaultResourceGroupName,
+		Mode:     rmpb.GroupMode_RUMode,
+		Priority: 8,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{
+					FillRate:   math.MaxInt32,
+					BurstLimit: burst,
+				},
+			},
+		},
+	}
+	gc, err := newGroupCostController(group, ruCfg, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+	if err != nil {
+		b.Fatal(err)
+	}
+	c.groupsController.Store(defaultResourceGroupName, gc)
+	return c
+}
+
+func BenchmarkGroupCostControllerKVHotPath(b *testing.B) {
+	cases := []struct {
+		name      string
+		burstable bool
+		parallel  bool
+	}{
+		{name: "Burstable/Serial", burstable: true, parallel: false},
+		{name: "Burstable/Parallel", burstable: true, parallel: true},
+		{name: "Limited/Serial", burstable: false, parallel: false},
+		{name: "Limited/Parallel", burstable: false, parallel: true},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			c := newBenchmarkResourceGroupsController(b, tc.burstable)
+			ctx := context.Background()
+			reqs := []*TestRequestInfo{
+				NewTestRequestInfo(false, 128, 1, AccessUnknown),
+				NewTestRequestInfo(false, 128, 2, AccessUnknown),
+				NewTestRequestInfo(false, 128, 3, AccessUnknown),
+			}
+			resp := NewTestResponseInfo(200, 50*time.Microsecond, true)
+			for _, r := range reqs {
+				_, _, _, _, err := c.OnRequestWait(ctx, defaultResourceGroupName, r)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_, _, err = c.OnResponseWait(ctx, defaultResourceGroupName, r, resp)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			if !tc.parallel {
+				for i := range b.N {
+					r := reqs[i%len(reqs)]
+					if _, _, _, _, err := c.OnRequestWait(ctx, defaultResourceGroupName, r); err != nil {
+						b.Fatal(err)
+					}
+					if _, _, err := c.OnResponseWait(ctx, defaultResourceGroupName, r, resp); err != nil {
+						b.Fatal(err)
+					}
+				}
+				return
+			}
+			var id atomic.Uint64
+			b.RunParallel(func(pb *testing.PB) {
+				idx := int(id.Add(1))
+				for pb.Next() {
+					r := reqs[idx%len(reqs)]
+					idx++
+					if _, _, _, _, err := c.OnRequestWait(ctx, defaultResourceGroupName, r); err != nil {
+						b.Fatal(err)
+					}
+					if _, _, err := c.OnResponseWait(ctx, defaultResourceGroupName, r, resp); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
 }
