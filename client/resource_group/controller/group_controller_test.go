@@ -1076,6 +1076,28 @@ func TestNoPreChargeWithoutPredictedReadBytes(t *testing.T) {
 		"AfterKVRequest should bill actual read cost only when nothing was pre-charged")
 }
 
+func TestImmediateGrantKeepsPendingTrickle(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re)
+	counter := gc.run.requestUnitTokens
+	defer initCounterNotify(counter)
+	now := gc.run.now
+	counter.limiter = NewLimiter(now, 0, 1000, 0, gc.lowRUNotifyChan)
+	grant := func(tokens float64, trickleTimeMs int64) {
+		gc.modifyTokenCounter(counter, &rmpb.TokenBucket{
+			Tokens:   tokens,
+			Settings: &rmpb.TokenLimitSettings{BurstLimit: 1000},
+		}, trickleTimeMs)
+	}
+
+	grant(5000, 5000)
+	// The second grant arrives when 4000 tokens of the first one are pending.
+	gc.run.now = now.Add(time.Second)
+	grant(500, 0)
+	re.True(counter.limiter.Reserve(t.Context(), 0, gc.run.now, 5500).reserved)
+	re.InDelta(0, counter.limiter.AvailableTokens(gc.run.now), 1e-6)
+}
+
 func TestHandleTokenBucketUpdateEventCanceledByInitCounterNotify(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
