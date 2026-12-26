@@ -957,7 +957,14 @@ func TestClientMetricsRegistration(t *testing.T) {
 		// regardless of which other client tests have already run.
 		executable, err := os.Executable()
 		require.NoError(t, err)
-		for _, mode := range []string{"default", "labeled", "reserved_le_label_client", "reserved_le_label_resource_group"} {
+		for _, mode := range []string{
+			"default",
+			"labeled",
+			"reserved_le_label_client",
+			"reserved_le_label_resource_group",
+			"direction_const_label",
+			"direction_and_exported_direction_const_label",
+		} {
 			t.Run(mode, func(t *testing.T) {
 				t.Setenv(env, mode)
 				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -978,6 +985,66 @@ func TestClientMetricsRegistration(t *testing.T) {
 		require.PanicsWithValue(t, want, func() {
 			register(prometheus.Labels{"le": "1"})
 		})
+		return
+	}
+	if mode == "direction_const_label" || mode == "direction_and_exported_direction_const_label" {
+		constLabels := prometheus.Labels{"direction": "inbound"}
+		wantAliasedLabels := prometheus.Labels{"exported_direction": "inbound"}
+		if mode == "direction_and_exported_direction_const_label" {
+			constLabels["exported_direction"] = "x"
+			wantAliasedLabels = prometheus.Labels{
+				"exported_direction":          "x",
+				"exported_exported_direction": "inbound",
+			}
+		}
+		orig := maps.Clone(constLabels)
+		require.NotPanics(t, func() {
+			metrics.InitAndRegisterMetrics(constLabels)
+		})
+		require.Equal(t, orig, constLabels, "InitAndRegisterMetrics must not mutate caller constLabels")
+
+		resourcegroupmetrics.TokenConsumedByTypeCounter.WithLabelValues("rg", "rru", "charge").Add(3)
+		resourcegroupmetrics.TokenConsumedByTypeCounter.WithLabelValues("rg", "wru", "refund").Add(2)
+		resourcegroupmetrics.WriteByteCost.WithLabelValues("rg", "charge").Add(10)
+		resourcegroupmetrics.WriteByteCost.WithLabelValues("rg", "refund").Add(4)
+		resourcegroupmetrics.ReadByteCost.WithLabelValues("rg").Add(7)
+
+		families, err := prometheus.DefaultGatherer.Gather()
+		require.NoError(t, err)
+		byName := make(map[string][]*dto.Metric, len(families))
+		for _, family := range families {
+			byName[family.GetName()] = family.GetMetric()
+		}
+		assertCounter := func(metricName string, wantLabels prometheus.Labels, wantVal float64) {
+			t.Helper()
+			for _, sample := range byName[metricName] {
+				got := make(prometheus.Labels, len(sample.GetLabel()))
+				for _, lp := range sample.GetLabel() {
+					got[lp.GetName()] = lp.GetValue()
+				}
+				if maps.Equal(got, wantLabels) {
+					require.InDelta(t, wantVal, sample.GetCounter().GetValue(), 0, metricName)
+					return
+				}
+			}
+			t.Fatalf("sample not found for %s with labels %v", metricName, wantLabels)
+		}
+
+		withLabels := func(base, extra prometheus.Labels) prometheus.Labels {
+			merged := maps.Clone(base)
+			maps.Copy(merged, extra)
+			return merged
+		}
+		assertCounter("resource_manager_client_resource_group_consume_by_type",
+			withLabels(wantAliasedLabels, prometheus.Labels{"resource_group": "rg", "type": "rru", "direction": "charge"}), 3)
+		assertCounter("resource_manager_client_resource_group_consume_by_type",
+			withLabels(wantAliasedLabels, prometheus.Labels{"resource_group": "rg", "type": "wru", "direction": "refund"}), 2)
+		assertCounter("resource_manager_client_resource_write_byte_sum",
+			withLabels(wantAliasedLabels, prometheus.Labels{"resource_group": "rg", "direction": "charge"}), 10)
+		assertCounter("resource_manager_client_resource_write_byte_sum",
+			withLabels(wantAliasedLabels, prometheus.Labels{"resource_group": "rg", "direction": "refund"}), 4)
+		assertCounter("resource_manager_client_resource_read_byte_sum",
+			withLabels(orig, prometheus.Labels{"resource_group": "rg"}), 7)
 		return
 	}
 

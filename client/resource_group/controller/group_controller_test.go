@@ -18,16 +18,24 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/pingcap/failpoint"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/resource_group/controller/metrics"
@@ -55,9 +63,17 @@ func histogramSampleCount(re *require.Assertions, h prometheus.Observer) uint64 
 	return histogram.GetSampleCount()
 }
 
-func createTestGroupCostController(re *require.Assertions) *groupCostController {
+func createTestGroupCostController(re *require.Assertions, names ...string) *groupCostController {
+	name := "test"
+	if len(names) > 0 {
+		name = names[0]
+	}
+	return createTestGroupCostControllerWithConfig(re, name, DefaultRUConfig())
+}
+
+func createTestGroupCostControllerWithConfig(re *require.Assertions, name string, cfg *RUConfig) *groupCostController {
 	group := &rmpb.ResourceGroup{
-		Name:     "test",
+		Name:     name,
 		Mode:     rmpb.GroupMode_RUMode,
 		Priority: 1,
 		RUSettings: &rmpb.GroupRequestUnitSettings{
@@ -73,19 +89,33 @@ func createTestGroupCostController(re *require.Assertions) *groupCostController 
 	}
 	ch1 := make(chan notifyMsg)
 	ch2 := make(chan *groupCostController)
-	gc, err := newGroupCostController(group, DefaultRUConfig(), ch1, ch2)
+	gc, err := newGroupCostController(group, 1001, cfg, ch1, ch2)
 	re.NoError(err)
 	return gc
 }
 
+func waitForNonZeroProcessCPUTime(re *require.Assertions) {
+	deadline := time.Now().Add(2 * time.Second)
+	var sink uint64
+	for getSQLProcessCPUTime(true) <= 0 && time.Now().Before(deadline) {
+		for i := range 100000 {
+			sink += uint64(i)
+		}
+	}
+	runtime.KeepAlive(sink)
+	re.Greater(getSQLProcessCPUTime(true), 0.0)
+}
+
 func TestGroupControlBurstable(t *testing.T) {
 	re := require.New(t)
-	gc := createTestGroupCostController(re)
+	gc := createTestGroupCostController(re, t.Name())
 	args := tokenBucketReconfigureArgs{
 		newFillRate: 1000,
 		newBurst:    -1,
 	}
 	gc.run.requestUnitTokens.limiter.Reconfigure(time.Now(), args)
+	gc.run.now = time.Now()
+	gc.run.requestUnitTokens.avgLastTime = gc.run.now.Add(-time.Second)
 	gc.updateAvgRequestResourcePerSec()
 	re.True(gc.burstable.Load())
 }
@@ -149,7 +179,7 @@ func TestDirectReportConsumptionReportsOnlyConsumption(t *testing.T) {
 
 func TestRequestAndResponseConsumption(t *testing.T) {
 	re := require.New(t)
-	gc := createTestGroupCostController(re)
+	gc := createTestGroupCostController(re, t.Name())
 	testCases := []struct {
 		req  *TestRequestInfo
 		resp *TestResponseInfo
@@ -391,7 +421,7 @@ func (r *ruCalculationCollectingRequest) CollectRUCalculation(calculation RUCalc
 
 func TestOnResponseWaitConsumption(t *testing.T) {
 	re := require.New(t)
-	gc := createTestGroupCostController(re)
+	gc := createTestGroupCostController(re, t.Name())
 
 	req := &TestRequestInfo{
 		isWrite: false,
@@ -1157,7 +1187,7 @@ func isClosed(ch <-chan struct{}) bool {
 
 func TestResourceGroupThrottledError(t *testing.T) {
 	re := require.New(t)
-	gc := createTestGroupCostController(re)
+	gc := createTestGroupCostController(re, t.Name())
 	req := &TestRequestInfo{
 		isWrite:    true,
 		writeBytes: 10000000,
@@ -1212,7 +1242,7 @@ func TestAcquireTokensSignalAwareWait(t *testing.T) {
 		cfg := DefaultRUConfig()
 		cfg.WaitRetryInterval = 5 * time.Second
 		cfg.WaitRetryTimes = 3
-		gc, err := newGroupCostController(group, cfg, notifyCh, make(chan *groupCostController, 1))
+		gc, err := newGroupCostController(group, 1001, cfg, notifyCh, make(chan *groupCostController, 1))
 		re.NoError(err)
 
 		// Set fillRate=0 so reservation always fails with InfDuration,
@@ -1265,7 +1295,7 @@ func TestAcquireTokensSignalAwareWait(t *testing.T) {
 func TestAcquireTokensFallbackToTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
-		gc := createTestGroupCostController(re)
+		gc := createTestGroupCostController(re, t.Name())
 		// Short retry interval so the test runs fast.
 		gc.mainCfg.WaitRetryInterval = 50 * time.Millisecond
 		gc.mainCfg.WaitRetryTimes = 3
@@ -1300,7 +1330,7 @@ func TestAcquireTokensFallbackToTimer(t *testing.T) {
 // now_B, not rewind to now_A.
 func TestAcquireTokensCancelKeepsLastMonotonic(t *testing.T) {
 	re := require.New(t)
-	gc := createTestGroupCostController(re)
+	gc := createTestGroupCostController(re, t.Name())
 	gc.mainCfg.LTBMaxWaitDuration = 30 * time.Second
 	gc.mainCfg.WaitRetryTimes = 1
 	counter := gc.run.requestUnitTokens
@@ -1351,4 +1381,660 @@ func TestAcquireTokensCancelKeepsLastMonotonic(t *testing.T) {
 	}
 
 	re.False(counter.limiter.last.Before(tMid), "stale CancelAt rewound lim.last")
+}
+
+func TestOnRequestWaitUpdatesDemandMetricOnThrottle(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+	gc.mainCfg.LTBMaxWaitDuration = 0
+	gc.mainCfg.WaitRetryTimes = 1
+	gc.mainCfg.WaitRetryInterval = 0
+
+	counter := gc.run.requestUnitTokens
+	counter.limiter.Reconfigure(time.Now(), tokenBucketReconfigureArgs{
+		newTokens:   0,
+		newFillRate: 1,
+		newBurst:    1,
+	})
+	now := time.Now()
+	counter.avgLastTime = now.Add(-time.Second)
+	counter.demandAvgLastTime = now.Add(-time.Second)
+	gc.run.now = now
+	gc.metrics.demandRUPerSecGauge.Set(0)
+
+	before := promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name))
+	_, _, _, _, err := gc.onRequestWaitImpl(context.Background(), &TestRequestInfo{
+		isWrite:    true,
+		writeBytes: 64 * 1024,
+	})
+	re.Error(err)
+	re.True(errs.ErrClientResourceGroupThrottled.Equal(err))
+	re.Equal(before, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name)))
+
+	gc.updateAvgRequestResourcePerSec()
+	re.Greater(promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name)), before)
+}
+
+func TestDemandMetricSamplesConsumptionPaths(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+	resetDemandMetric := func() {
+		now := time.Now()
+		counter := gc.run.requestUnitTokens
+		counter.avgMu.Lock()
+		counter.demandRUPerSec = 0
+		counter.demandRUPerSecLastRU = 0
+		counter.avgLastTime = now.Add(-time.Second)
+		counter.demandAvgLastTime = now.Add(-time.Second)
+		counter.avgMu.Unlock()
+		counter.demandTotalRUBits.Store(0)
+		gc.run.now = now
+		gc.metrics.demandRUPerSecGauge.Set(0)
+	}
+	requireDemandObserved := func() {
+		re.Equal(0.0, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name)))
+		gc.updateAvgRequestResourcePerSec()
+		re.Greater(promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name)), 0.0)
+	}
+
+	resetDemandMetric()
+	_, err := gc.onResponseImpl(&TestRequestInfo{}, &TestResponseInfo{
+		readBytes: 64 * 1024,
+		succeed:   true,
+	})
+	re.NoError(err)
+	requireDemandObserved()
+
+	resetDemandMetric()
+	gc.burstable.Store(true)
+	_, _, _, _, err = gc.onRequestWaitImpl(context.Background(), &TestRequestInfo{
+		isWrite:    true,
+		writeBytes: 64 * 1024,
+	})
+	re.NoError(err)
+	requireDemandObserved()
+
+	resetDemandMetric()
+	gc.burstable.Store(true)
+	_, _, err = gc.onResponseWaitImpl(context.Background(), &TestRequestInfo{}, &TestResponseInfo{
+		readBytes: 64 * 1024,
+		succeed:   true,
+	})
+	re.NoError(err)
+	requireDemandObserved()
+
+	resetDemandMetric()
+	gc.burstable.Store(false)
+	_, _, err = gc.onResponseWaitImpl(context.Background(), &TestRequestInfo{}, &TestResponseInfo{
+		readBytes: 64 * 1024,
+		succeed:   true,
+	})
+	re.NoError(err)
+	requireDemandObserved()
+
+	resetDemandMetric()
+	gc.addRUConsumption(&rmpb.Consumption{RRU: 3, WRU: 5})
+	requireDemandObserved()
+}
+
+func TestObserveDemandDoesNotUpdateDemandMetricImmediately(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+	counter := gc.run.requestUnitTokens
+	now := time.Now()
+	counter.avgLastTime = now.Add(-time.Second)
+	counter.demandAvgLastTime = now.Add(-time.Second)
+	gc.run.now = now
+	gc.metrics.demandRUPerSecGauge.Set(0)
+
+	before := promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name))
+	gc.observeDemand(&rmpb.Consumption{RRU: 100})
+	re.Equal(before, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name)))
+
+	gc.updateAvgRequestResourcePerSec()
+	re.Greater(promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name)), before)
+}
+
+func TestDemandMetricDecaysWithoutNewDemand(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+	counter := gc.run.requestUnitTokens
+
+	now := time.Now()
+	counter.avgLastTime = now.Add(-time.Second)
+	counter.demandAvgLastTime = now.Add(-time.Second)
+	gc.run.now = now
+	gc.observeDemand(&rmpb.Consumption{RRU: 100})
+	gc.updateAvgRequestResourcePerSec()
+	first := promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name))
+	re.Greater(first, 0.0)
+
+	now = now.Add(time.Second)
+	counter.avgLastTime = now.Add(-time.Second)
+	counter.demandAvgLastTime = now.Add(-time.Second)
+	gc.run.now = now
+	gc.updateAvgRequestResourcePerSec()
+	re.Less(promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name)), first)
+}
+
+func TestRecordDemandAccumulatesConcurrently(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+	counter := gc.run.requestUnitTokens
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 1000 {
+				gc.observeDemand(&rmpb.Consumption{RRU: 1})
+			}
+		})
+	}
+	wg.Wait()
+
+	re.Equal(16000.0, counter.getDemandTotalRU())
+}
+
+func TestRecordDemandPreservesSubRUDemand(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+
+	gc.observeDemand(&rmpb.Consumption{RRU: 0.25, WRU: 0.5})
+	re.Equal(0.75, gc.run.requestUnitTokens.getDemandTotalRU())
+
+	// Fractional demand below 0.01 RU must accumulate without truncation.
+	gc.run.requestUnitTokens.demandTotalRUBits.Store(0)
+	for range 128 {
+		gc.observeDemand(&rmpb.Consumption{RRU: 0.0078125})
+	}
+	re.Equal(1.0, gc.run.requestUnitTokens.getDemandTotalRU())
+
+	// Non-positive, NaN, and Inf deltas must be ignored.
+	recordDemand(gc.run.requestUnitTokens, 0)
+	recordDemand(gc.run.requestUnitTokens, -1)
+	recordDemand(gc.run.requestUnitTokens, math.NaN())
+	recordDemand(gc.run.requestUnitTokens, math.Inf(1))
+	recordDemand(gc.run.requestUnitTokens, math.Inf(-1))
+	re.Equal(1.0, gc.run.requestUnitTokens.getDemandTotalRU())
+}
+
+func TestAcquireTokensTracksWaitDurationOnContextCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		gc := createTestGroupCostController(re, t.Name())
+		gc.mainCfg.LTBMaxWaitDuration = 30 * time.Second
+		gc.mainCfg.WaitRetryTimes = 1
+		counter := gc.run.requestUnitTokens
+		counter.limiter.Reconfigure(time.Now(), tokenBucketReconfigureArgs{
+			newTokens:   0,
+			newFillRate: 1000,
+			newBurst:    0,
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		var waitDuration time.Duration
+		_, err := gc.acquireTokens(ctx, &rmpb.Consumption{RRU: 10000}, &waitDuration, false)
+		re.ErrorIs(err, context.DeadlineExceeded)
+		re.Equal(30*time.Millisecond, waitDuration)
+	})
+}
+
+func TestAcquireTokensTracksWaitDurationOnReservationCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		gc := createTestGroupCostController(re, t.Name())
+		gc.mainCfg.LTBMaxWaitDuration = 30 * time.Second
+		gc.mainCfg.WaitRetryTimes = 1
+		gc.run.requestUnitTokens.limiter.Reconfigure(time.Now(), tokenBucketReconfigureArgs{newFillRate: 1000})
+
+		// No deadline, so the reservation is accepted and the cancel lands in its wait.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		time.AfterFunc(30*time.Millisecond, cancel)
+		var waitDuration time.Duration
+		d, err := gc.acquireTokens(ctx, &rmpb.Consumption{RRU: 10000}, &waitDuration, false)
+		re.ErrorIs(err, context.Canceled)
+		re.Zero(d)
+		re.Equal(30*time.Millisecond, waitDuration)
+	})
+}
+
+func TestDemandStatsConcurrentLogFields(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+
+	counter := gc.run.requestUnitTokens
+	counter.demandAvgLastTime = time.Now().Add(-time.Second)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			<-start
+			for range 100 {
+				waitDuration := time.Duration(0)
+				gc.observeDemand(&rmpb.Consumption{RRU: 1})
+				_ = gc.logFields(waitDuration, nil)
+			}
+		})
+	}
+	// The event loop is the only writer of the averages that logFields reads.
+	wg.Go(func() {
+		<-start
+		for range 100 {
+			gc.updateRunState()
+			gc.updateAvgRequestResourcePerSec()
+		}
+	})
+	close(start)
+	wg.Wait()
+	re.Equal(800.0, counter.getDemandTotalRU())
+}
+
+func TestObserveConsumptionAndComponentMetrics(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+
+	rruBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "rru", chargeDirection))
+	wruBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", chargeDirection))
+	readBefore := promtestutil.ToFloat64(metrics.ReadByteCost.WithLabelValues(gc.name))
+	writeBefore := promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, chargeDirection))
+	kvBefore := promtestutil.ToFloat64(metrics.KVCPUCost.WithLabelValues(gc.name))
+	sqlBefore := promtestutil.ToFloat64(metrics.SQLCPUCost.WithLabelValues(gc.name))
+
+	gc.addRUConsumption(&rmpb.Consumption{
+		RRU:               3,
+		WRU:               5,
+		ReadBytes:         13,
+		WriteBytes:        17,
+		TotalCpuTimeMs:    11,
+		SqlLayerCpuTimeMs: 7,
+	})
+
+	re.Equal(rruBefore+3, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "rru", chargeDirection)))
+	re.Equal(wruBefore+5, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", chargeDirection)))
+	re.Equal(readBefore+13, promtestutil.ToFloat64(metrics.ReadByteCost.WithLabelValues(gc.name)))
+	re.Equal(writeBefore+17, promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, chargeDirection)))
+	re.Equal(kvBefore+4, promtestutil.ToFloat64(metrics.KVCPUCost.WithLabelValues(gc.name)))
+	re.Equal(sqlBefore+7, promtestutil.ToFloat64(metrics.SQLCPUCost.WithLabelValues(gc.name)))
+}
+
+func TestObserveConsumptionHistogramRequiresTraceLog(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+
+	const histogramName = "test_observe_consumption_histogram_requires_trace_log"
+	histogram := prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    histogramName,
+		Help:    "Test histogram.",
+		Buckets: []float64{1, 3},
+	})
+	gc.metrics.consumeTokenHistogram = histogram
+
+	originalTraceLog := enableControllerTraceLog.Load()
+	enableControllerTraceLog.Store(false)
+	t.Cleanup(func() {
+		enableControllerTraceLog.Store(originalTraceLog)
+	})
+
+	rruBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "rru", chargeDirection))
+
+	gc.observeConsumption(&rmpb.Consumption{RRU: 1})
+	re.NoError(promtestutil.CollectAndCompare(histogram, strings.NewReader(`
+# HELP test_observe_consumption_histogram_requires_trace_log Test histogram.
+# TYPE test_observe_consumption_histogram_requires_trace_log histogram
+test_observe_consumption_histogram_requires_trace_log_bucket{le="1"} 0
+test_observe_consumption_histogram_requires_trace_log_bucket{le="3"} 0
+test_observe_consumption_histogram_requires_trace_log_bucket{le="+Inf"} 0
+test_observe_consumption_histogram_requires_trace_log_sum 0
+test_observe_consumption_histogram_requires_trace_log_count 0
+`), histogramName))
+	re.Equal(rruBefore+1, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "rru", chargeDirection)))
+
+	enableControllerTraceLog.Store(true)
+	gc.observeConsumption(&rmpb.Consumption{RRU: 2})
+	re.NoError(promtestutil.CollectAndCompare(histogram, strings.NewReader(`
+# HELP test_observe_consumption_histogram_requires_trace_log Test histogram.
+# TYPE test_observe_consumption_histogram_requires_trace_log histogram
+test_observe_consumption_histogram_requires_trace_log_bucket{le="1"} 0
+test_observe_consumption_histogram_requires_trace_log_bucket{le="3"} 1
+test_observe_consumption_histogram_requires_trace_log_bucket{le="+Inf"} 1
+test_observe_consumption_histogram_requires_trace_log_sum 2
+test_observe_consumption_histogram_requires_trace_log_count 1
+`), histogramName))
+	re.Equal(rruBefore+3, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "rru", chargeDirection)))
+}
+
+func TestAddRUConsumptionIgnoresNilConsumption(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+
+	rruBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "rru", chargeDirection))
+	wruBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", chargeDirection))
+	readBefore := promtestutil.ToFloat64(metrics.ReadByteCost.WithLabelValues(gc.name))
+	writeBefore := promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, chargeDirection))
+
+	re.NotPanics(func() {
+		gc.addRUConsumption(nil)
+	})
+
+	re.Equal(rruBefore, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "rru", chargeDirection)))
+	re.Equal(wruBefore, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", chargeDirection)))
+	re.Equal(readBefore, promtestutil.ToFloat64(metrics.ReadByteCost.WithLabelValues(gc.name)))
+	re.Equal(writeBefore, promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, chargeDirection)))
+}
+
+func TestFailedWriteConsumptionRecordsRefundMetrics(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+	gc.burstable.Store(true)
+
+	req := &TestRequestInfo{
+		isWrite:     true,
+		writeBytes:  64 * 1024,
+		numReplicas: 3,
+	}
+	resp := &TestResponseInfo{succeed: false}
+
+	wruChargeBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", chargeDirection))
+	wruRefundBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", refundDirection))
+	writeChargeBefore := promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, chargeDirection))
+	writeRefundBefore := promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, refundDirection))
+
+	requestDelta, _, _, _, err := gc.onRequestWaitImpl(context.Background(), req)
+	re.NoError(err)
+
+	responseDelta, err := gc.onResponseImpl(req, resp)
+	re.NoError(err)
+	re.Negative(responseDelta.WRU)
+	re.Negative(responseDelta.WriteBytes)
+
+	re.Equal(wruChargeBefore+requestDelta.WRU, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", chargeDirection)))
+	re.Equal(wruRefundBefore-responseDelta.WRU, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", refundDirection)))
+	re.Equal(writeChargeBefore+requestDelta.WriteBytes, promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, chargeDirection)))
+	re.Equal(writeRefundBefore-responseDelta.WriteBytes, promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, refundDirection)))
+}
+
+func TestSuccessfulWriteConsumptionDoesNotRecordRefundMetrics(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+	gc.burstable.Store(true)
+
+	req := &TestRequestInfo{
+		isWrite:     true,
+		writeBytes:  64 * 1024,
+		numReplicas: 3,
+	}
+	resp := &TestResponseInfo{succeed: true}
+
+	wruRefundBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", refundDirection))
+	writeRefundBefore := promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, refundDirection))
+
+	_, _, _, _, err := gc.onRequestWaitImpl(context.Background(), req)
+	re.NoError(err)
+	responseDelta, err := gc.onResponseImpl(req, resp)
+	re.NoError(err)
+	re.Zero(responseDelta.WRU)
+	re.Zero(responseDelta.WriteBytes)
+
+	re.Equal(wruRefundBefore, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", refundDirection)))
+	re.Equal(writeRefundBefore, promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, refundDirection)))
+}
+
+func TestFailedWriteResponseWaitRecordsRefundMetrics(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+	gc.burstable.Store(true)
+
+	req := &TestRequestInfo{
+		isWrite:     true,
+		writeBytes:  64 * 1024,
+		numReplicas: 3,
+	}
+	resp := &TestResponseInfo{succeed: false}
+
+	wruRefundBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", refundDirection))
+	writeRefundBefore := promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, refundDirection))
+
+	_, _, _, _, err := gc.onRequestWaitImpl(context.Background(), req)
+	re.NoError(err)
+	responseDelta, _, err := gc.onResponseWaitImpl(context.Background(), req, resp)
+	re.NoError(err)
+	re.Negative(responseDelta.WRU)
+	re.Negative(responseDelta.WriteBytes)
+
+	re.Equal(wruRefundBefore-responseDelta.WRU, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(gc.name, "wru", refundDirection)))
+	re.Equal(writeRefundBefore-responseDelta.WriteBytes, promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(gc.name, refundDirection)))
+}
+
+func TestInitializesSQLCPUConsumptionBaseline(t *testing.T) {
+	re := require.New(t)
+	waitForNonZeroProcessCPUTime(re)
+	cfg := DefaultRUConfig()
+	cfg.isSingleGroupByKeyspace = true
+	gc := createTestGroupCostControllerWithConfig(re, t.Name(), cfg)
+
+	gc.mu.Lock()
+	consumption := *gc.mu.consumption
+	gc.mu.Unlock()
+
+	re.Greater(consumption.SqlLayerCpuTimeMs, 0.0)
+	re.Equal(consumption.SqlLayerCpuTimeMs, consumption.TotalCpuTimeMs)
+	re.Equal(consumption, *gc.run.consumption)
+	re.Equal(consumption, *gc.run.lastRequestConsumption)
+}
+
+func TestModifyTokenCounterUpdatesActualGrantMetric(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re, t.Name())
+	counter := gc.run.requestUnitTokens
+	gc.run.now = time.Now()
+	counter.lastDeadline = gc.run.now.Add(10 * time.Second)
+	counter.lastRate = 100
+	before := promtestutil.ToFloat64(metrics.ActualGrantTokensCounter.WithLabelValues(gc.name))
+
+	gc.modifyTokenCounter(counter, &rmpb.TokenBucket{
+		Tokens: 250,
+		Settings: &rmpb.TokenLimitSettings{
+			FillRate:   100,
+			BurstLimit: 1000,
+		},
+	}, 0)
+
+	re.Equal(before+250, promtestutil.ToFloat64(metrics.ActualGrantTokensCounter.WithLabelValues(gc.name)))
+}
+
+func TestDemandRateIgnoresLowTokenNotificationsAndUsesTimeWeightedDecay(t *testing.T) {
+	t.Run("low-token-notification-does-not-disturb-demand", func(t *testing.T) {
+		re := require.New(t)
+		gc := createTestGroupCostController(re, t.Name())
+		t.Cleanup(func() { deleteResourceGroupMetrics(gc, gc.name) })
+
+		counter := gc.run.requestUnitTokens
+		base := time.Now()
+		counter.avgLastTime = base
+		counter.demandAvgLastTime = base
+		gc.metrics.demandRUPerSecGauge.Set(0)
+
+		gc.observeDemand(&rmpb.Consumption{WRU: 101.7})
+
+		// An unrelated low-token notification 1ms later must only update avgRUPerSec.
+		gc.run.now = base.Add(time.Millisecond)
+		gc.updateAvgRUPerSec()
+		re.Zero(counter.demandRUPerSec)
+		re.Equal(base, counter.demandAvgLastTime)
+		re.Zero(promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name)))
+
+		// The periodic 1s tick should report half of the 101.7 RU/s rate (50.85 RU/s).
+		gc.run.now = base.Add(time.Second)
+		gc.updateAvgRequestResourcePerSec()
+		re.InDelta(50.85, counter.demandRUPerSec, 1e-9)
+		re.InDelta(50.85, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name)), 1e-9)
+
+		// The next idle 1s tick should decay by half (25.425 RU/s).
+		gc.run.now = base.Add(2 * time.Second)
+		gc.updateAvgRequestResourcePerSec()
+		re.InDelta(25.425, counter.demandRUPerSec, 1e-9)
+		re.InDelta(25.425, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name)), 1e-9)
+	})
+
+	t.Run("short-first-interval-and-delayed-decay", func(t *testing.T) {
+		re := require.New(t)
+		gc := createTestGroupCostController(re, t.Name())
+		t.Cleanup(func() { deleteResourceGroupMetrics(gc, gc.name) })
+
+		counter := gc.run.requestUnitTokens
+		base := time.Now()
+		counter.avgLastTime = base
+		counter.demandAvgLastTime = base
+		gc.metrics.demandRUPerSecGauge.Set(0)
+
+		gc.observeDemand(&rmpb.Consumption{WRU: 101.7})
+
+		// Sampling after only 1ms must be time-weighted (~70.47 RU/s, bounded by 101.7*ln(2)),
+		// rather than spiking to 50,850 RU/s.
+		gc.run.now = base.Add(time.Millisecond)
+		gc.updateAvgRequestResourcePerSec()
+		first := promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name))
+		re.InDelta(70.47, first, 0.01)
+		re.Less(first, 101.7*math.Ln2)
+
+		// Two idle seconds must decay demand to 1/4.
+		gc.run.now = base.Add(time.Millisecond + 2*time.Second)
+		gc.updateAvgRequestResourcePerSec()
+		afterIdle := promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(gc.name))
+		re.InDelta(first/4, afterIdle, 1e-9)
+	})
+}
+
+func TestFailedWaitWarnLogSuppressesContextCanceled(t *testing.T) {
+	core, observed := observer.New(zapcore.WarnLevel)
+	t.Cleanup(log.ReplaceGlobals(zap.New(core), nil))
+
+	newThrottledController := func(t *testing.T, fillRate float64, maxWait, retryInterval time.Duration) *groupCostController {
+		t.Helper()
+		re := require.New(t)
+		gc := createTestGroupCostController(re, t.Name())
+		t.Cleanup(func() { deleteResourceGroupMetrics(gc, gc.name) })
+		gc.burstable.Store(false)
+		gc.mainCfg.LTBMaxWaitDuration = maxWait
+		gc.mainCfg.WaitRetryInterval = retryInterval
+		gc.mainCfg.WaitRetryTimes = 1
+		now := time.Now()
+		limiter := gc.run.requestUnitTokens.limiter
+		limiter.RemoveTokens(now, limiter.AvailableTokens(now))
+		limiter.Reconfigure(now, tokenBucketReconfigureArgs{
+			newTokens:   0,
+			newFillRate: fillRate,
+			newBurst:    0,
+		})
+		return gc
+	}
+
+	writeReq := &TestRequestInfo{isWrite: true, writeBytes: 64 * 1024, numReplicas: 3}
+	bigReadResp := &TestResponseInfo{readBytes: bigRequestThreshold, succeed: true}
+
+	t.Run("request-wait-canceled-no-warn", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			re := require.New(t)
+			observed.TakeAll()
+			gc := newThrottledController(t, 1000, 30*time.Second, 20*time.Millisecond)
+			failedBefore := promtestutil.ToFloat64(metrics.FailedRequestCounter.WithLabelValues(gc.name, gc.name, "others"))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			time.AfterFunc(30*time.Millisecond, cancel)
+
+			_, _, waitDuration, _, err := gc.onRequestWaitImpl(ctx, writeReq)
+			re.ErrorIs(err, context.Canceled)
+			re.Equal(30*time.Millisecond, waitDuration)
+			re.Equal(failedBefore+1, promtestutil.ToFloat64(metrics.FailedRequestCounter.WithLabelValues(gc.name, gc.name, "others")))
+			re.Empty(observed.TakeAll())
+		})
+	})
+
+	t.Run("request-wait-deadline-exceeded-warns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			re := require.New(t)
+			observed.TakeAll()
+			gc := newThrottledController(t, 1000, 30*time.Second, 50*time.Millisecond)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			defer cancel()
+
+			_, _, waitDuration, _, err := gc.onRequestWaitImpl(ctx, writeReq)
+			re.ErrorIs(err, context.DeadlineExceeded)
+			re.Equal(30*time.Millisecond, waitDuration)
+			re.Equal(1, observed.FilterMessage("[resource group controller] wait for tokens failed").Len())
+		})
+	})
+
+	t.Run("request-wait-throttled-warns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			re := require.New(t)
+			observed.TakeAll()
+			gc := newThrottledController(t, 1000, 5*time.Millisecond, 20*time.Millisecond)
+			throttledBefore := promtestutil.ToFloat64(metrics.FailedRequestCounter.WithLabelValues(gc.name, gc.name, "throttled"))
+
+			_, _, waitDuration, _, err := gc.onRequestWaitImpl(context.Background(), writeReq)
+			re.True(errs.ErrClientResourceGroupThrottled.Equal(err))
+			re.Equal(20*time.Millisecond, waitDuration)
+			re.Equal(throttledBefore+1, promtestutil.ToFloat64(metrics.FailedRequestCounter.WithLabelValues(gc.name, gc.name, "throttled")))
+			re.Equal(1, observed.FilterMessage("[resource group controller] wait for tokens failed").Len())
+		})
+	})
+
+	t.Run("response-wait-canceled-no-warn", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			re := require.New(t)
+			observed.TakeAll()
+			gc := newThrottledController(t, 100, 30*time.Second, 20*time.Millisecond)
+			gc.isThrottled.Store(true)
+			failedBefore := promtestutil.ToFloat64(metrics.FailedRequestCounter.WithLabelValues(gc.name, gc.name, "others"))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			time.AfterFunc(30*time.Millisecond, cancel)
+
+			_, waitDuration, err := gc.onResponseWaitImpl(ctx, &TestRequestInfo{}, bigReadResp)
+			re.ErrorIs(err, context.Canceled)
+			re.Equal(30*time.Millisecond, waitDuration)
+			re.Equal(failedBefore+1, promtestutil.ToFloat64(metrics.FailedRequestCounter.WithLabelValues(gc.name, gc.name, "others")))
+			re.Empty(observed.TakeAll())
+		})
+	})
+
+	t.Run("response-wait-deadline-exceeded-warns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			re := require.New(t)
+			observed.TakeAll()
+			gc := newThrottledController(t, 100, 30*time.Second, 50*time.Millisecond)
+			gc.isThrottled.Store(true)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			defer cancel()
+
+			_, waitDuration, err := gc.onResponseWaitImpl(ctx, &TestRequestInfo{}, bigReadResp)
+			re.ErrorIs(err, context.DeadlineExceeded)
+			re.Equal(30*time.Millisecond, waitDuration)
+			re.Equal(1, observed.FilterMessage("[resource group controller] response wait for tokens failed").Len())
+		})
+	})
+
+	t.Run("response-wait-throttled-warns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			re := require.New(t)
+			observed.TakeAll()
+			gc := newThrottledController(t, 100, 5*time.Millisecond, 20*time.Millisecond)
+			gc.isThrottled.Store(true)
+			throttledBefore := promtestutil.ToFloat64(metrics.FailedRequestCounter.WithLabelValues(gc.name, gc.name, "throttled"))
+
+			_, waitDuration, err := gc.onResponseWaitImpl(context.Background(), &TestRequestInfo{}, bigReadResp)
+			re.True(errs.ErrClientResourceGroupThrottled.Equal(err))
+			re.Equal(20*time.Millisecond, waitDuration)
+			re.Equal(throttledBefore+1, promtestutil.ToFloat64(metrics.FailedRequestCounter.WithLabelValues(gc.name, gc.name, "throttled")))
+			re.Equal(1, observed.FilterMessage("[resource group controller] response wait for tokens failed").Len())
+		})
+	})
 }

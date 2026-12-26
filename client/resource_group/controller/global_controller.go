@@ -154,8 +154,11 @@ type ResourceGroupsController struct {
 	groupsController  sync.Map
 	groupMetaMu       *semaphore.Weighted // Lookups acquire one token; snapshot reloads acquire all tokens.
 	groupMetaRevision int64
-	ruConfig          *RUConfig
-	keyspaceID        uint32
+	// groupSeriesMu keeps a lookup from binding a new controller to metric series
+	// that an eviction is deleting. Never hold it across an RPC or groupMetaMu.Acquire.
+	groupSeriesMu sync.RWMutex
+	ruConfig      *RUConfig
+	keyspaceID    uint32
 
 	loopCtx    context.Context
 	loopCancel func()
@@ -452,7 +455,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 				c.run.currentRequests = nil
 			case notifyMsg := <-c.lowTokenNotifyChan:
 				c.executeOnAllGroups((*groupCostController).updateRunState)
-				c.executeOnAllGroups((*groupCostController).updateAvgRequestResourcePerSec)
+				c.executeOnAllGroups((*groupCostController).updateAvgRUPerSec)
 				c.collectTokenBucketRequests(c.loopCtx, FromLowRU, lowToken /* select low tokens resource group */, notifyMsg)
 				if c.IsDegraded() {
 					c.executeOnAllGroups((*groupCostController).applyDegradedMode)
@@ -527,7 +530,7 @@ func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceG
 		gc.metaRevision = max(gc.metaRevision, revision)
 		return
 	}
-	newGC, err := newGroupCostController(group, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+	newGC, err := newGroupCostController(group, c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 	if err != nil {
 		log.Warn("[resource group controller] re-create resource group cost controller for tombstone failed", zap.String("name", name), zap.Error(err))
 		return
@@ -659,7 +662,7 @@ func (c *ResourceGroupsController) applyResourceGroupSnapshot(snapshot *resource
 	if gc, ok := c.loadGroupController(defaultResourceGroupName); ok {
 		defaultGroup = gc.getMeta()
 	} else if defaultGroup != nil {
-		gc, err := newGroupCostController(defaultGroup, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+		gc, err := newGroupCostController(defaultGroup, c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 		if err != nil {
 			log.Warn("[resource group controller] create default resource group cost controller for snapshot failed", zap.Error(err))
 			defaultGroup = nil
@@ -859,13 +862,16 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 			continue
 		}
 		// Initialize the resource group controller.
+		c.groupSeriesMu.RLock()
 		gc, err = newGroupCostController(
 			group,
+			c.clientUniqueID,
 			c.GetConfig(),
 			c.lowTokenNotifyChan,
 			c.tokenBucketUpdateChan,
 		)
 		if err != nil {
+			c.groupSeriesMu.RUnlock()
 			c.groupMetaMu.Release(1)
 			return nil, err
 		}
@@ -874,13 +880,16 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 			gc.metaRevision = revision
 			// Check again to prevent initializing the same resource group concurrently.
 			gc, loaded = c.loadOrStoreGroupController(name, gc)
+			if !loaded {
+				metrics.ResourceGroupStatusGauge.WithLabelValues(name, group.Name).Set(1)
+			}
 		}
+		c.groupSeriesMu.RUnlock()
 		c.groupMetaMu.Release(1)
 		if loaded {
 			continue
 		}
 		if !isUseDegradedResourceGroup {
-			metrics.ResourceGroupStatusGauge.WithLabelValues(name, group.Name).Set(1)
 			log.Info("[resource group controller] create resource group cost controller", zap.String("name", name))
 		}
 		return gc, nil
@@ -912,34 +921,74 @@ func (c *ResourceGroupsController) tombstoneGroupCostController(name string, rev
 
 // applyResourceGroupTombstone only changes local state; callers resolve the default first.
 func (c *ResourceGroupsController) applyResourceGroupTombstone(name string, defaultGroup *rmpb.ResourceGroup, revision int64) {
-	gc, ok := c.loadGroupController(name)
-	if !ok || (revision > 0 && revision <= gc.metaRevision) {
+	oldGC, ok := c.loadGroupController(name)
+	if !ok || (revision > 0 && revision <= oldGC.metaRevision) {
 		return
 	}
-	revision = max(gc.metaRevision, revision)
+	revision = max(oldGC.metaRevision, revision)
 	if defaultGroup == nil {
 		// Directly delete the resource group controller if the default group is not available.
-		c.groupsController.Delete(name)
+		c.evictGroupController(name, oldGC)
 		return
 	}
 	// Create a default resource group controller for the tombstone resource group independently.
-	gc, err := newGroupCostController(defaultGroup, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+	gc, err := newGroupCostController(defaultGroup, c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 	if err != nil {
 		log.Warn("[resource group controller] create default resource group cost controller for tombstone failed",
 			zap.String("name", name), zap.Error(err))
 		// Directly delete the resource group controller if the default group controller cannot be created.
-		c.groupsController.Delete(name)
+		c.evictGroupController(name, oldGC)
 		return
 	}
+	// Keep gc.name as default for PD token requests, while binding metrics to the tombstoned group
+	// so periodic sampling does not overwrite the live default group's gauges.
+	gc.metrics = initMetrics(name, name)
 	gc.tombstone.Store(true)
 	gc.metaRevision = revision
 	// Tombstones do not report an RU timeline.
 	gc.ruTimeline = nil
+	c.groupSeriesMu.Lock()
 	c.groupsController.Store(name, gc)
 	// Its metrics will be deleted in the cleanup process.
 	metrics.ResourceGroupStatusGauge.WithLabelValues(name, name).Set(2)
+	c.groupSeriesMu.Unlock()
 	log.Info("[resource group controller] default resource group controller cost created for tombstone",
 		zap.String("name", name))
+}
+
+// evictGroupController removes the controller and its metric series in one step.
+func (c *ResourceGroupsController) evictGroupController(name string, gc *groupCostController) {
+	c.groupSeriesMu.Lock()
+	defer c.groupSeriesMu.Unlock()
+	if c.groupsController.CompareAndDelete(name, gc) {
+		deleteResourceGroupMetrics(gc, name)
+	}
+}
+
+func deleteResourceGroupMetrics(gc *groupCostController, resourceGroupName string) {
+	metrics.ResourceGroupStatusGauge.DeleteLabelValues(resourceGroupName, resourceGroupName)
+	var gmc *groupMetricsCollection
+	if gc != nil {
+		gmc = gc.metrics
+	}
+	gmc.deletePagingLabels(resourceGroupName)
+	metrics.TokenConsumedHistogram.DeleteLabelValues(resourceGroupName)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "rru", chargeDirection)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "rru", refundDirection)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "wru", chargeDirection)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "wru", refundDirection)
+	metrics.TokenBalanceGauge.DeleteLabelValues(resourceGroupName)
+	metrics.FillRateGauge.DeleteLabelValues(resourceGroupName)
+	metrics.BurstLimitGauge.DeleteLabelValues(resourceGroupName)
+	metrics.AvgRUPerSecGauge.DeleteLabelValues(resourceGroupName)
+	metrics.DemandRUPerSecGauge.DeleteLabelValues(resourceGroupName)
+	metrics.ActualGrantTokensCounter.DeleteLabelValues(resourceGroupName)
+	metrics.ThrottledGauge.DeleteLabelValues(resourceGroupName)
+	metrics.ReadByteCost.DeleteLabelValues(resourceGroupName)
+	metrics.WriteByteCost.DeleteLabelValues(resourceGroupName, chargeDirection)
+	metrics.WriteByteCost.DeleteLabelValues(resourceGroupName, refundDirection)
+	metrics.KVCPUCost.DeleteLabelValues(resourceGroupName)
+	metrics.SQLCPUCost.DeleteLabelValues(resourceGroupName)
 }
 
 func (c *ResourceGroupsController) cleanUpResourceGroup() {
@@ -954,9 +1003,7 @@ func (c *ResourceGroupsController) cleanUpResourceGroup() {
 		gc.mu.Unlock()
 		if equalRU(latestConsumption, gc.lastCleanupConsumption) {
 			if gc.inactive || gc.tombstone.Load() {
-				c.groupsController.Delete(resourceGroupName)
-				metrics.ResourceGroupStatusGauge.DeleteLabelValues(resourceGroupName, resourceGroupName)
-				gc.metrics.deletePagingLabels(resourceGroupName)
+				c.evictGroupController(resourceGroupName, gc)
 				return true
 			}
 			gc.inactive = true
@@ -1053,7 +1100,17 @@ func (c *ResourceGroupsController) sendTokenBucketRequests(ctx context.Context, 
 			}
 		}
 		if !notifyMsg.startTime.IsZero() && time.Since(notifyMsg.startTime) > slowNotifyFilterDuration {
-			log.Warn("[resource group controller] slow token bucket request", zap.String("source", source), zap.Duration("cost", time.Since(notifyMsg.startTime)))
+			groupNames := make([]string, 0, len(req.Requests))
+			for _, request := range req.Requests {
+				groupNames = append(groupNames, request.GetResourceGroupName())
+			}
+			log.Warn(
+				"[resource group controller] slow token bucket request",
+				zap.String("source", source),
+				zap.Duration("cost", time.Since(notifyMsg.startTime)),
+				zap.Uint64("client_unique_id", c.clientUniqueID),
+				zap.Strings("resource_groups", groupNames),
+			)
 		}
 		logControllerTrace("[resource group controller] token bucket response", zap.Time("now", time.Now()), zap.Any("resp", resp), zap.String("source", source), zap.Duration("latency", latency))
 		select {
