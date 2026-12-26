@@ -261,6 +261,32 @@ func TestFetchPendingRequestsBoundsRejectedRequests(t *testing.T) {
 	}
 }
 
+func TestFetchPendingRequestsRespectsSmallMaxBatchSize(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		bc := NewController[int](2, nil, nil)
+		bc.SetRequestFilter(func(req int) bool { return req > 0 })
+		requestCh := make(chan int, 6)
+		tokenCh := make(chan struct{}, 1)
+		tokenCh <- struct{}{}
+		resultCh := make(chan error, 1)
+		go func() { resultCh <- bc.FetchPendingRequests(t.Context(), requestCh, tokenCh, time.Second) }()
+		synctest.Wait()
+		re.Empty(tokenCh)
+
+		// Rejections exhaust the initial drain, so the timed wait collects the second request.
+		for _, req := range []int{1, -1, -2, 2, 3, 4} {
+			requestCh <- req
+		}
+		re.NoError(<-resultCh)
+		re.Equal([]int{1, 2}, bc.GetCollectedRequests())
+		re.Empty(tokenCh)
+		re.Len(requestCh, 2)
+		re.Equal(3, <-requestCh)
+		re.Equal(4, <-requestCh)
+	})
+}
+
 func TestFetchRequestsWithTimerFiltersRequests(t *testing.T) {
 	re := require.New(t)
 	bc := NewController[int](2, nil, nil)
