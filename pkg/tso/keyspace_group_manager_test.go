@@ -2001,6 +2001,30 @@ func (suite *keyspaceGroupManagerTestSuite) TestUpdateKeyspaceGroup() {
 	index++
 }
 
+// TestMergingCheckerFollowsAssignment checks that a node which gets a merge target during the
+// merge runs the merging checker, although it knew the merge before.
+func (suite *keyspaceGroupManagerTestSuite) TestMergingCheckerFollowsAssignment() {
+	re := suite.Require()
+	kgm := suite.newUniqueKeyspaceGroupManager(0)
+	defer kgm.Close()
+
+	update := func(address string, checking bool) {
+		kgm.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+			ID:         1,
+			Members:    []endpoint.KeyspaceGroupMember{{Address: address}},
+			MergeState: &endpoint.MergeState{MergeList: []uint32{2}},
+		})
+		_, loaded := kgm.mergeCheckerCancelMap.Load(uint32(1))
+		re.Equal(checking, loaded)
+	}
+	me := kgm.tsoServiceID.ServiceAddr
+	update("http://127.0.0.1:1", false)
+	update(me, true)
+	update(me, true)
+	update("http://127.0.0.1:1", false)
+	update(me, true)
+}
+
 func (suite *keyspaceGroupManagerTestSuite) TestStaleCache() {
 	re := suite.Require()
 	groupID := uint32(1)
