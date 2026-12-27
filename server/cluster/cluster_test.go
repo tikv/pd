@@ -6999,3 +6999,51 @@ func BenchmarkHandleRegionHeartbeat(b *testing.B) {
 		re.NoError(err)
 	}
 }
+
+type failOnceMinResolvedTSStorage struct {
+	storage.Storage
+	failed atomic.Bool
+}
+
+func (s *failOnceMinResolvedTSStorage) SaveMinResolvedTS(minResolvedTS uint64) error {
+	if s.failed.CompareAndSwap(false, true) {
+		return errors.New("failed to save")
+	}
+	return s.Storage.SaveMinResolvedTS(minResolvedTS)
+}
+
+func TestMinResolvedTSIsSavedAgainAfterFailure(t *testing.T) {
+	re := require.New(t)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cfg := opt.GetPDServerConfig().Clone()
+	cfg.MinResolvedTSPersistenceInterval = typeutil.NewDuration(10 * time.Millisecond)
+	opt.SetPDServerConfig(cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	store := &failOnceMinResolvedTSStorage{Storage: storage.NewStorageWithMemoryBackend()}
+	tc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, store)
+	tc.ctx = ctx
+	for _, store := range newTestStores(3, "6.0.0") {
+		re.NoError(tc.setStore(store))
+	}
+	for _, region := range newTestRegions(3, 4, 3)[1:] {
+		tc.PutRegion(region)
+	}
+	tc.UpdateAllStoreStatus()
+	for storeID := uint64(1); storeID <= 3; storeID++ {
+		re.NoError(tc.SetMinResolvedTS(storeID, 100))
+	}
+
+	tc.wg.Add(1)
+	go tc.runMinResolvedTSJob()
+	defer func() {
+		cancel()
+		tc.wg.Wait()
+	}()
+	// The resolved ts of the stores does not change after the failed save.
+	testutil.Eventually(re, func() bool {
+		saved, err := store.LoadMinResolvedTS()
+		return err == nil && saved == 100
+	}, testutil.WithWaitFor(5*time.Second))
+	re.True(store.failed.Load())
+}
