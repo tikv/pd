@@ -1507,6 +1507,8 @@ func (kgm *KeyspaceGroupManager) finishMergeKeyspaceGroup(id uint32) error {
 	newTargetGroup := *mergeTarget
 	newTargetGroup.MergeState = nil
 	kgm.kgs[id] = &newTargetGroup
+	// The watch event of the finished merge finds the merge state gone already, so it does not do this.
+	kgm.cancelMergingChecker(id)
 	kgm.metrics.finishMergeDuration.Observe(time.Since(start).Seconds())
 	return nil
 }
