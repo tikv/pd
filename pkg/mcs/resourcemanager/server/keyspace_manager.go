@@ -954,12 +954,17 @@ func (krgm *keyspaceResourceGroupManager) conciliateFillRates() {
 
 // useOriginalSettings removes the overrides of the resource group. If its original burst limit
 // is not set, the override burst limit is set to the remaining service limit.
+// It reads the setting and writes the override under one lock, so that an update of the settings
+// cannot come in between and lose the override that it needs.
 func (rg *ResourceGroup) useOriginalSettings(remainingServiceLimit float64) {
-	if rg.getBurstLimit(true) >= 0 {
-		rg.overrideFillRateAndBurstLimit(-1, -1)
-	} else {
-		rg.overrideFillRateAndBurstLimit(-1, int64(remainingServiceLimit))
+	rg.Lock()
+	defer rg.Unlock()
+	burstLimit := int64(-1)
+	if rg.getBurstLimitLocked(true) < 0 {
+		burstLimit = int64(remainingServiceLimit)
 	}
+	rg.overrideFillRateLocked(-1)
+	rg.overrideBurstLimitLocked(burstLimit)
 }
 
 func (krgm *keyspaceResourceGroupManager) getPriorityQueues() [][]*ResourceGroup {
