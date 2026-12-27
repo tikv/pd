@@ -86,6 +86,50 @@ func (suite *metaTestSuite) TearDownSuite() {
 	suite.cluster.Destroy()
 }
 
+func (suite *metaTestSuite) TestStoreWeightWatch() {
+	re := suite.Require()
+
+	putStore := func(id uint64) {
+		re.NoError(suite.getRaftCluster().PutMetaStore(
+			&metapb.Store{Id: id, Address: fmt.Sprintf("mock://tikv-%d:%d", id, id), State: metapb.StoreState_Up, NodeState: metapb.NodeState_Serving, LastHeartbeat: time.Now().UnixNano()},
+		))
+	}
+	checkWeight := func(cluster *core.BasicCluster, id uint64, leader, region float64) {
+		testutil.Eventually(re, func() bool {
+			s := cluster.GetStore(id)
+			return s != nil && s.GetLeaderWeight() == leader && s.GetRegionWeight() == region
+		})
+	}
+	const saved, changed, unset, late = 101, 102, 103, 104
+	for _, id := range []uint64{saved, changed, unset} {
+		putStore(id)
+	}
+	re.NoError(suite.getRaftCluster().SetStoreWeight(saved, 0.5, 2))
+
+	cluster := core.NewBasicCluster()
+	watcher, err := meta.NewWatcher(suite.ctx, suite.pdLeaderServer.GetEtcdClient(), cluster)
+	re.NoError(err)
+	defer watcher.Close()
+	// The weights from before the start are there as soon as the store is.
+	re.Equal(0.5, cluster.GetStore(saved).GetLeaderWeight())
+	re.Equal(2.0, cluster.GetStore(saved).GetRegionWeight())
+	checkWeight(cluster, unset, 1, 1)
+
+	re.NoError(suite.getRaftCluster().SetStoreWeight(changed, 3, 0))
+	checkWeight(cluster, changed, 3, 0)
+	// A change of the store keeps its weights.
+	re.NoError(suite.getRaftCluster().UpdateStoreLabels(changed, []*metapb.StoreLabel{{Key: "zone", Value: "z1"}}, false))
+	testutil.Eventually(re, func() bool {
+		return cluster.GetStore(changed).GetLabelValue("zone") == "z1"
+	})
+	checkWeight(cluster, changed, 3, 0)
+
+	// The weights are saved before the watcher hears of the store.
+	re.NoError(suite.pdLeaderServer.GetServer().GetStorage().SaveStoreWeight(late, 4, 5))
+	putStore(late)
+	checkWeight(cluster, late, 4, 5)
+}
+
 func (suite *metaTestSuite) TestStoreWatch() {
 	re := suite.Require()
 
