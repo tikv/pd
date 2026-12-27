@@ -94,7 +94,11 @@ func areStoreRegionsCollected(c *core.BasicCluster, factor float64) bool {
 		}
 		storeID := store.GetID()
 		collected := c.GetNotFromStorageRegionsCntByStore(storeID)
-		if float64(collected) < float64(store.GetStoreStats().GetRegionCount())*factor || float64(collected) < float64(c.GetStoreRegionCount(storeID))*factor {
+		if float64(collected) < float64(c.GetStoreRegionCount(storeID))*factor {
+			return false
+		}
+		// Regions leave a store that is down, so its last report may never be met.
+		if !store.IsDisconnected() && float64(collected) < float64(store.GetStoreStats().GetRegionCount())*factor {
 			return false
 		}
 	}
