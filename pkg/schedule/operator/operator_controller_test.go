@@ -275,6 +275,34 @@ func (suite *operatorControllerTestSuite) TestFastFailWithUnhealthyStore() {
 	re.True(oc.checkStaleOperator(op, steps[0], region))
 }
 
+func (suite *operatorControllerTestSuite) TestAddPeerToBuriedStore() {
+	re := suite.Require()
+	for _, step := range []OpStep{AddLearner{ToStore: 3, PeerID: 3}, AddPeer{ToStore: 3, PeerID: 3}} {
+		tc := mockcluster.NewCluster(suite.ctx, mockconfig.NewTestOptions())
+		stream := hbstream.NewTestHeartbeatStreams(suite.ctx, tc, false /* no need to run */)
+		oc := NewController(suite.ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+		for id := uint64(1); id <= 3; id++ {
+			tc.AddLeaderStore(id, 0)
+		}
+		region := tc.AddLeaderRegion(1, 1, 2)
+		op := NewTestOperator(1, region.GetRegionEpoch(), OpRegion, step)
+		re.True(oc.AddOperator(op))
+		re.Equal(1, stream.MsgLength())
+		// The operator goes on while the store is being removed.
+		tc.SetStoreOffline(3)
+		oc.Dispatch(region, DispatchFromHeartBeat, nil)
+		re.Equal(STARTED, op.Status())
+		re.Equal(2, stream.MsgLength())
+		// No known region has a peer on the store, so it becomes a tombstone.
+		re.NoError(tc.BuryStore(3, false))
+		oc.Dispatch(region, DispatchFromHeartBeat, nil)
+		re.Equal(CANCELED, op.Status())
+		re.Nil(oc.GetOperator(1))
+		re.Equal(2, stream.MsgLength())
+		stream.Close()
+	}
+}
+
 func (suite *operatorControllerTestSuite) TestTransferLeaderPendingRecovery() {
 	testCases := []struct {
 		name            string

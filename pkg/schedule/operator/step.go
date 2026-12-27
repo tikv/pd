@@ -1170,6 +1170,9 @@ func validateStore(ci *core.BasicCluster, config config.SharedConfigProvider, id
 	if store == nil {
 		return errors.New("target store does not exist")
 	}
+	if store.IsRemoved() {
+		return errors.New("target store is removed")
+	}
 	if needStoreHealthCheck && store.IsUnhealthy() {
 		return errors.New("target store is unhealthy")
 	}
