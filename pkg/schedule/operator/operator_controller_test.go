@@ -961,6 +961,38 @@ func (suite *operatorControllerTestSuite) TestDispatchOutdatedRegion() {
 	re.Equal(3, stream.MsgLength())
 }
 
+func (suite *operatorControllerTestSuite) TestPushStaleOperator() {
+	re := suite.Require()
+	cluster := mockcluster.NewCluster(suite.ctx, mockconfig.NewTestOptions())
+	stream := hbstream.NewTestHeartbeatStreams(suite.ctx, cluster, false /* no need to run */)
+	controller := NewController(suite.ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), stream)
+
+	cluster.AddLeaderStore(1, 1)
+	cluster.AddLeaderStore(2, 0)
+	cluster.AddLeaderStore(3, 0)
+	cluster.SetAllStoresLimit(storelimit.RemovePeer, 600)
+	cluster.PutRegion(cluster.MockRegionInfo(1, 1, []uint64{2}, []uint64{3},
+		&metapb.RegionEpoch{ConfVer: 3, Version: 1}))
+
+	// Remove the learner on store 3.
+	op := NewTestOperator(1, &metapb.RegionEpoch{ConfVer: 3, Version: 1}, OpRegion, RemovePeer{FromStore: 3})
+	re.True(controller.AddOperator(op))
+	re.Equal(1, stream.MsgLength())
+
+	// The learner is promoted by someone else before it is removed.
+	cluster.PutRegion(cluster.MockRegionInfo(1, 1, []uint64{2, 3}, nil,
+		&metapb.RegionEpoch{ConfVer: 4, Version: 1}))
+	item, ok := controller.opNotifierQueue.pop()
+	re.True(ok)
+	item.time = time.Now().Add(-time.Second)
+	controller.opNotifierQueue.push(item)
+	controller.PushOperators(nil)
+	re.Equal(CANCELED, op.Status())
+	re.Nil(controller.GetOperator(1))
+	// The voter on store 3 must not be removed.
+	re.Equal(1, stream.MsgLength())
+}
+
 func (suite *operatorControllerTestSuite) TestInfluenceOpt() {
 	re := suite.Require()
 	cluster := mockcluster.NewCluster(suite.ctx, mockconfig.NewTestOptions())
