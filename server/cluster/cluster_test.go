@@ -1355,11 +1355,60 @@ func TestRemovingProcess(t *testing.T) {
 	cluster.checkStores()
 	re.True(cluster.GetStore(storeID).IsRemoving())
 
+	// The store is not buried while key ranges belong to no region.
+	cluster.UpdateAllStoreStatus()
+	cluster.checkStores()
+	re.True(cluster.GetStore(storeID).IsRemoving())
+	peer := &metapb.Peer{Id: 1000, StoreId: 2}
+	cluster.PutRegion(core.NewRegionInfo(&metapb.Region{
+		Id: 1000, Peers: []*metapb.Peer{peer}, RegionEpoch: &metapb.RegionEpoch{ConfVer: 3, Version: 3},
+	}, peer))
 	cluster.UpdateAllStoreStatus()
 	cluster.checkStores()
 	re.True(cluster.GetStore(storeID).IsRemoved())
 	re.Zero(cluster.GetStore(storeID).GetRegionCount())
 	re.Zero(cluster.GetStore(storeID).GetRegionSize())
+}
+
+func TestRemovingStoreWithUnreportedSplit(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+	for _, store := range newTestStores(4, "5.0.0") {
+		re.NoError(cluster.PutMetaStore(store.GetMeta()))
+	}
+	putRegion := func(id uint64, startKey, endKey string, epoch *metapb.RegionEpoch, storeIDs ...uint64) {
+		meta := &metapb.Region{Id: id, StartKey: []byte(startKey), EndKey: []byte(endKey), RegionEpoch: epoch}
+		for _, storeID := range storeIDs {
+			meta.Peers = append(meta.Peers, &metapb.Peer{Id: id*10 + storeID, StoreId: storeID})
+		}
+		cluster.PutRegion(core.NewRegionInfo(meta, meta.Peers[1], core.SetSource(core.Heartbeat)))
+		cluster.UpdateAllStoreStatus()
+	}
+	putRegion(1, "", "", &metapb.RegionEpoch{Version: 1, ConfVer: 1}, 1, 2, 3)
+	re.NoError(cluster.RemoveStore(1, false))
+	cluster.checkStores()
+	re.True(cluster.GetStore(1).IsRemoving())
+
+	// Region 1 splits at "m". The left half replaces its peer on store 1, and
+	// PD hears of it before the right half, which still has a peer there.
+	putRegion(2, "", "m", &metapb.RegionEpoch{Version: 2, ConfVer: 3}, 4, 2, 3)
+	re.Zero(cluster.GetStoreRegionCount(1))
+	cluster.checkStores()
+	re.True(cluster.GetStore(1).IsRemoving())
+
+	putRegion(1, "m", "", &metapb.RegionEpoch{Version: 2, ConfVer: 1}, 1, 2, 3)
+	re.Equal(1, cluster.GetStoreRegionCount(1))
+	cluster.checkStores()
+	re.True(cluster.GetStore(1).IsRemoving())
+
+	// The store is buried once the right half has left it as well.
+	putRegion(1, "m", "", &metapb.RegionEpoch{Version: 2, ConfVer: 3}, 4, 2, 3)
+	cluster.checkStores()
+	re.True(cluster.GetStore(1).IsRemoved())
 }
 
 func TestDeleteStoreUpdatesClusterVersion(t *testing.T) {

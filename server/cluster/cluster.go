@@ -2411,6 +2411,17 @@ func (c *RaftCluster) checkStore(storeID uint64, regionSizes regionSizeCache) (i
 			needBury = false
 		})
 		if needBury {
+			// After a split, PD drops the old Region once either half is reported.
+			// Until the other half is reported too, its keys belong to no Region,
+			// and it may still have a peer on this store. The scan of the Region
+			// tree only runs for stores that look empty.
+			if holes := c.GetRangeHoles(); len(holes) > 0 {
+				log.Warn("store has no known region, but some key ranges belong to no region, wait to bury it",
+					zap.Uint64("store-id", storeID), zap.Int("range-holes", len(holes)))
+				needBury = false
+			}
+		}
+		if needBury {
 			if err := c.BuryStoreLocked(storeID, false); err != nil {
 				log.Error("bury store failed",
 					zap.Stringer("store", store.GetMeta()),
