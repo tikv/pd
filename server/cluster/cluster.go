@@ -3105,7 +3105,7 @@ func (c *RaftCluster) resetUnlimitedRemovePeerLocked(store *metapb.Store) error 
 	reset := false
 	err := c.opt.UpdateScheduleConfig(c.storage, func(_ *sc.ScheduleConfig, cfg *sc.ScheduleConfig) (bool, error) {
 		slc, ok := cfg.StoreLimit[storeID]
-		if !ok || slc.RemovePeer < storelimit.Unlimited {
+		if !ok || slc.RemovePeer != storelimit.Unlimited {
 			return false, nil
 		}
 		ratePerMin := defaultStoreLimit(cfg, store).RemovePeer

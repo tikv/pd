@@ -1300,7 +1300,7 @@ func TestUpStoreAfterLeaderChange(t *testing.T) {
 		return cluster
 	}
 	oldLeader := newLeader()
-	stores := newTestStores(6, "5.0.0")
+	stores := newTestStores(7, "5.0.0")
 	tiflash := stores[4].Clone(core.SetStoreLabels([]*metapb.StoreLabel{{Key: core.EngineKey, Value: core.EngineTiFlash}}))
 	stores[4] = tiflash
 	for _, s := range stores {
@@ -1310,12 +1310,13 @@ func TestUpStoreAfterLeaderChange(t *testing.T) {
 	tiflashLimit := sc.DefaultTiFlashStoreLimit.GetDefaultStoreLimit(storelimit.RemovePeer)
 	re.NotEqual(defaultLimit, tiflashLimit)
 
-	for _, id := range []uint64{1, 2, 5} {
+	for _, id := range []uint64{1, 2, 3, 5} {
 		re.NoError(oldLeader.RemoveStore(id, false))
 		re.Equal(storelimit.Unlimited, oldLeader.GetStoreLimitByType(id, storelimit.RemovePeer))
 	}
-	// The limit of store 2 is set by hand while the store is being removed.
+	// The limits of stores 2 and 3 are set by hand while the stores are being removed.
 	re.NoError(oldLeader.SetStoreLimit(2, storelimit.RemovePeer, 77))
+	re.NoError(oldLeader.SetStoreLimit(3, storelimit.RemovePeer, 2*storelimit.Unlimited))
 
 	// Another PD becomes the leader. It loads the stores and does not know the limits
 	// from before the removal.
@@ -1326,12 +1327,13 @@ func TestUpStoreAfterLeaderChange(t *testing.T) {
 	re.Error(cluster.UpStore(1))
 	re.True(cluster.GetStore(1).IsRemoving())
 	cluster.storage = store
-	for _, id := range []uint64{1, 2, 5} {
+	for _, id := range []uint64{1, 2, 3, 5} {
 		re.True(cluster.GetStore(id).IsRemoving())
 		re.NoError(cluster.UpStore(id))
 	}
 	re.Equal(defaultLimit, cluster.GetStoreLimitByType(1, storelimit.RemovePeer))
 	re.Equal(77.0, cluster.GetStoreLimitByType(2, storelimit.RemovePeer))
+	re.Equal(2*storelimit.Unlimited, cluster.GetStoreLimitByType(3, storelimit.RemovePeer))
 	re.Equal(tiflashLimit, cluster.GetStoreLimitByType(5, storelimit.RemovePeer))
 }
 
