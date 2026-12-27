@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -769,6 +770,43 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfig() {
 			re.ElementsMatch(keyspaces, group.Keyspaces)
 		}
 	}
+}
+
+func (suite *keyspaceTestSuite) TestMoveKeyspaceAfterSplitOrMerge() {
+	re := suite.Require()
+	manager, kgm := suite.manager, suite.manager.kgm
+	kind := endpoint.Standard.String()
+	members := make([]endpoint.KeyspaceGroupMember, mcs.DefaultKeyspaceGroupReplicaCount)
+	re.NoError(kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: 1, UserKind: kind, Members: members}}))
+	meta, err := manager.CreateKeyspace(&CreateKeyspaceRequest{Name: "moved_keyspace", Config: map[string]string{UserKindKey: kind}})
+	re.NoError(err)
+	re.Equal("1", meta.GetConfig()[TSOKeyspaceGroupIDKey])
+	re.NoError(kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+		{ID: 3, UserKind: kind, Members: members}, {ID: 4, UserKind: kind, Members: members},
+	}))
+	checkOnlyGroup := func(expected uint32) {
+		groups, err := kgm.GetKeyspaceGroups(0, 0)
+		re.NoError(err)
+		var ids []uint32
+		for _, group := range groups {
+			if slices.Contains(group.Keyspaces, meta.GetId()) {
+				ids = append(ids, group.ID)
+			}
+		}
+		re.Equal([]uint32{expected}, ids)
+	}
+
+	// The split moves the keyspace to group 2, its config still names group 1.
+	re.NoError(kgm.SplitKeyspaceGroupByID(1, 2, []uint32{meta.GetId()}))
+	re.NoError(kgm.FinishSplitKeyspaceByID(2))
+	re.NoError(suite.updateTSOGroup(meta.GetName(), "3"))
+	checkOnlyGroup(3)
+
+	// The merge moves the keyspace to group 4, its config names group 3, which is gone.
+	re.NoError(kgm.MergeKeyspaceGroups(4, []uint32{3}))
+	re.NoError(kgm.FinishMergeKeyspaceByID(4))
+	re.NoError(suite.updateTSOGroup(meta.GetName(), "1"))
+	checkOnlyGroup(1)
 }
 
 func (suite *keyspaceTestSuite) updateTSOGroup(name, groupID string) error {
