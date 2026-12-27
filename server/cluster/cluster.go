@@ -2109,6 +2109,9 @@ func (c *RaftCluster) UpStore(storeID uint64) error {
 			core.ResetStoreLimit(storelimit.AddPeer, limiter[storelimit.AddPeer]),
 			core.ResetStoreLimit(storelimit.RemovePeer, limiter[storelimit.RemovePeer]),
 		)
+	} else if err := c.resetUnlimitedRemovePeerLocked(store.GetMeta()); err != nil {
+		// The store is still offline, so the request can be sent again.
+		return err
 	}
 	newStore := store.Clone(options...)
 	log.Warn("store has been up",
@@ -2122,11 +2125,6 @@ func (c *RaftCluster) UpStore(storeID uint64) error {
 		// persist the store limit
 		_ = c.setStoreLimitLocked(storeID, storelimit.AddPeer, limiter[storelimit.AddPeer])
 		_ = c.setStoreLimitLocked(storeID, storelimit.RemovePeer, limiter[storelimit.RemovePeer])
-	} else if c.GetStoreLimitByType(storeID, storelimit.RemovePeer) >= storelimit.Unlimited {
-		// The store was removed by another PD leader, or before a restart, so the previous limit
-		// is unknown. Do not keep the "Unlimited" that RemoveStore has persisted.
-		slc := defaultStoreLimit(c.opt.GetScheduleConfig(), newStore.GetMeta())
-		_ = c.setStoreLimitLocked(storeID, storelimit.RemovePeer, slc.RemovePeer)
 	}
 	return nil
 }
@@ -3096,6 +3094,33 @@ func (c *RaftCluster) setStoreLimitLocked(storeID uint64, typ storelimit.Type, r
 	}
 	c.refreshStoreRateLimit(storeID, typ)
 	log.Info("store limit changed", zap.Uint64("store-id", storeID), zap.String("type", typ.String()), zap.Float64("rate-per-min", ratePerMin))
+	return nil
+}
+
+// resetUnlimitedRemovePeerLocked sets the default remove-peer limit for a store that still has the
+// "Unlimited" that RemoveStore has persisted. UpStore, which holds storeStateLock, calls it if the
+// store was removed by another PD leader or before a restart, so that the previous limit is unknown.
+func (c *RaftCluster) resetUnlimitedRemovePeerLocked(store *metapb.Store) error {
+	storeID := store.GetId()
+	reset := false
+	err := c.opt.UpdateScheduleConfig(c.storage, func(_ *sc.ScheduleConfig, cfg *sc.ScheduleConfig) (bool, error) {
+		slc, ok := cfg.StoreLimit[storeID]
+		if !ok || slc.RemovePeer < storelimit.Unlimited {
+			return false, nil
+		}
+		ratePerMin := defaultStoreLimit(cfg, store).RemovePeer
+		cfg.StoreLimit[storeID] = slc.SetLimit(storelimit.RemovePeer, ratePerMin)
+		reset = true
+		return true, nil
+	})
+	if err != nil {
+		log.Error("persist store limit meet error", errs.ZapError(err))
+		return err
+	}
+	if reset {
+		c.refreshStoreRateLimit(storeID, storelimit.RemovePeer)
+		log.Info("reset the unlimited remove-peer limit", zap.Uint64("store-id", storeID))
+	}
 	return nil
 }
 

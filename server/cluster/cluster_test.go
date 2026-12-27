@@ -1321,6 +1321,11 @@ func TestUpStoreAfterLeaderChange(t *testing.T) {
 	// from before the removal.
 	cluster := newLeader()
 	re.NoError(store.LoadStores(cluster.PutStore))
+	// The request can be sent again if the limit is not saved.
+	cluster.storage = &failingSaveConfigStorage{Storage: store}
+	re.Error(cluster.UpStore(1))
+	re.True(cluster.GetStore(1).IsRemoving())
+	cluster.storage = store
 	for _, id := range []uint64{1, 2, 5} {
 		re.True(cluster.GetStore(id).IsRemoving())
 		re.NoError(cluster.UpStore(id))
