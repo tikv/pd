@@ -2252,3 +2252,31 @@ func TestValidateBatchSplitRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestIsStoreEmpty(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+	put := func(id uint64, start, end string, version uint64, storeIDs ...uint64) {
+		meta := &metapb.Region{Id: id, StartKey: []byte(start), EndKey: []byte(end), RegionEpoch: &metapb.RegionEpoch{Version: version, ConfVer: version}}
+		for _, storeID := range storeIDs {
+			meta.Peers = append(meta.Peers, &metapb.Peer{Id: id*10 + storeID, StoreId: storeID})
+		}
+		regions.PutRegion(NewRegionInfo(meta, meta.Peers[0]))
+	}
+	put(1, "", "", 1, 2, 3, 1)
+	re.False(regions.IsStoreEmpty(1))
+	re.True(regions.IsStoreEmpty(4))
+	// Holes at the end, at the start and in between.
+	put(2, "", "c", 2, 2, 3, 4)
+	re.False(regions.IsStoreEmpty(1))
+	put(3, "f", "", 2, 2, 3, 4)
+	re.False(regions.IsStoreEmpty(1))
+	// The last part has a peer on the store.
+	put(1, "c", "f", 2, 2, 3, 1)
+	re.False(regions.IsStoreEmpty(1))
+	put(1, "c", "f", 3, 2, 3, 4)
+	re.True(regions.IsStoreEmpty(1))
+	re.False(regions.IsStoreEmpty(4))
+	put(2, "b", "c", 3, 2, 3, 4)
+	re.False(regions.IsStoreEmpty(1))
+}

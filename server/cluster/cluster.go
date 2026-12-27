@@ -2415,9 +2415,9 @@ func (c *RaftCluster) checkStore(storeID uint64, regionSizes regionSizeCache) (i
 			// Until the other half is reported too, its keys belong to no Region,
 			// and it may still have a peer on this store. The scan of the Region
 			// tree only runs for stores that look empty.
-			if holes := c.GetRangeHoles(); len(holes) > 0 {
-				log.Warn("store has no known region, but some key ranges belong to no region, wait to bury it",
-					zap.Uint64("store-id", storeID), zap.Int("range-holes", len(holes)))
+			if !c.IsStoreEmpty(storeID) {
+				log.Warn("store looks empty, but some key ranges belong to no region or it still has a peer, wait to bury it",
+					zap.Uint64("store-id", storeID))
 				needBury = false
 			}
 		}
