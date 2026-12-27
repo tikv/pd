@@ -659,6 +659,9 @@ func (s *SchedulingTestEnvironment) startCluster(m Env) {
 		testutil.Eventually(re, func() bool {
 			return cluster.GetLeaderServer().GetServer().IsServiceIndependent(constant.SchedulingServiceName)
 		})
+		testutil.Eventually(re, func() bool {
+			return tc.GetPrimaryServer().GetCluster().GetCoordinator().AreSchedulersInitialized()
+		})
 		s.clusters[MicroserviceEnv] = cluster
 	}
 }

@@ -240,7 +240,13 @@ func (h *Handler) RemoveScheduler(name string) error {
 			log.Info("remove scheduler handler successfully", zap.String("scheduler-name", name))
 		}
 	} else {
-		if err = c.RemoveScheduler(name); err != nil {
+		notLoaded := c.GetCoordinator().CheckSavedSchedulersLoaded()
+		err = c.RemoveScheduler(name)
+		if notLoaded != nil && errs.ErrSchedulerNotFound.Equal(err) {
+			// The scheduler may be saved, and run once it is loaded.
+			err = notLoaded
+		}
+		if err != nil {
 			log.Error("can not remove scheduler", zap.String("scheduler-name", name), errs.ZapError(err))
 		} else {
 			log.Info("remove scheduler successfully", zap.String("scheduler-name", name))
@@ -320,6 +326,12 @@ func (h *Handler) GetSchedulerConfigHandler() (http.Handler, error) {
 		return nil, err
 	}
 	mux := http.NewServeMux()
+	if notLoaded := c.GetCoordinator().CheckSavedSchedulersLoaded(); notLoaded != nil {
+		// Do not answer 404 for a scheduler that is saved but not loaded yet.
+		mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, notLoaded.Error(), http.StatusInternalServerError)
+		})
+	}
 	for name, handler := range c.GetSchedulerHandlers() {
 		prefix := path.Join(SchedulerConfigHandlerPath, name)
 		urlPath := prefix + "/"

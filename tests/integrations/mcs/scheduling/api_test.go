@@ -809,6 +809,10 @@ func (suite *schedulingForwardingTestSuite) SetupTest() {
 
 	suite.primary = suite.scheCluster.WaitForPrimaryServing(re)
 	re.NotNil(suite.primary)
+	suite.primary.GetCluster().SetPrepared()
+	testutil.Eventually(re, func() bool {
+		return suite.primary.GetCluster().GetCoordinator().AreSchedulersInitialized()
+	})
 	for _, srv := range suite.scheCluster.GetServers() {
 		if srv.GetAddr() != suite.primary.GetAddr() {
 			suite.follower = srv
