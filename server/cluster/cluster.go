@@ -2923,10 +2923,26 @@ func (c *RaftCluster) CheckAndUpdateMinResolvedTS() (uint64, bool) {
 	if !c.isInitialized() {
 		return math.MaxUint64, false
 	}
+	// Regions loaded from storage name no leader until they are reported, so a
+	// store without a known leader may still lead one of them. Check this before
+	// reading the leader counts, so that a leader reported in between is counted.
+	allLeadersKnown := c.IsRegionLeaderPrepared()
 	newMinResolvedTS := uint64(math.MaxUint64)
 	for _, s := range c.GetStores() {
 		if !core.IsAvailableForMinResolvedTS(s) {
-			continue
+			if s.IsRemoved() || !s.IsTiKV() {
+				continue
+			}
+			// The leader count in StoreInfo is refreshed asynchronously.
+			if c.GetStoreLeaderCount(s.GetID()) == 0 {
+				if allLeadersKnown {
+					continue
+				}
+				// The min resolved ts never goes back, so wait instead of
+				// passing the resolved ts of this store.
+				oldMinResolvedTS, _ := c.minResolvedTS.Load().(uint64)
+				return oldMinResolvedTS, false
+			}
 		}
 		if newMinResolvedTS > s.GetMinResolvedTS() {
 			newMinResolvedTS = s.GetMinResolvedTS()
