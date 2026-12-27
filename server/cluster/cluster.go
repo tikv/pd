@@ -2122,6 +2122,11 @@ func (c *RaftCluster) UpStore(storeID uint64) error {
 		// persist the store limit
 		_ = c.setStoreLimitLocked(storeID, storelimit.AddPeer, limiter[storelimit.AddPeer])
 		_ = c.setStoreLimitLocked(storeID, storelimit.RemovePeer, limiter[storelimit.RemovePeer])
+	} else if c.GetStoreLimitByType(storeID, storelimit.RemovePeer) >= storelimit.Unlimited {
+		// The store was removed by another PD leader, or before a restart, so the previous limit
+		// is unknown. Do not keep the "Unlimited" that RemoveStore has persisted.
+		slc := defaultStoreLimit(c.opt.GetScheduleConfig(), newStore.GetMeta())
+		_ = c.setStoreLimitLocked(storeID, storelimit.RemovePeer, slc.RemovePeer)
 	}
 	return nil
 }
@@ -2819,6 +2824,18 @@ func (c *RaftCluster) AddStoreLimit(store *metapb.Store) {
 	c.addStoreLimitInternal(store, false)
 }
 
+// defaultStoreLimit returns the store limit a new store with the given meta gets.
+func defaultStoreLimit(cfg *sc.ScheduleConfig, store *metapb.Store) sc.StoreLimitConfig {
+	if core.IsStoreContainLabel(store, core.EngineKey, core.EngineTiFlash) {
+		return sc.StoreLimitConfig{
+			AddPeer:          sc.DefaultTiFlashStoreLimit.GetDefaultStoreLimit(storelimit.AddPeer),
+			RemovePeer:       sc.DefaultTiFlashStoreLimit.GetDefaultStoreLimit(storelimit.RemovePeer),
+			TransferLeaderIn: sc.DefaultTiFlashStoreLimit.GetDefaultStoreLimit(storelimit.TransferLeaderIn),
+		}
+	}
+	return cfg.GetDefaultStoreLimit()
+}
+
 // addStoreLimitInternal is AddStoreLimit's implementation. When skipIfRemoved is
 // true, it re-checks the store's current tombstone state on every retry
 // attempt, from inside the same UpdateScheduleConfig closure that
@@ -2848,14 +2865,7 @@ func (c *RaftCluster) addStoreLimitInternal(store *metapb.Store, skipIfRemoved b
 				return false, nil
 			}
 
-			slc := cfg.GetDefaultStoreLimit()
-			if core.IsStoreContainLabel(store, core.EngineKey, core.EngineTiFlash) {
-				slc = sc.StoreLimitConfig{
-					AddPeer:          sc.DefaultTiFlashStoreLimit.GetDefaultStoreLimit(storelimit.AddPeer),
-					RemovePeer:       sc.DefaultTiFlashStoreLimit.GetDefaultStoreLimit(storelimit.RemovePeer),
-					TransferLeaderIn: sc.DefaultTiFlashStoreLimit.GetDefaultStoreLimit(storelimit.TransferLeaderIn),
-				}
-			}
+			slc := defaultStoreLimit(cfg, store)
 			cfg.StoreLimit[storeID] = slc
 			added = true
 			return true, nil
