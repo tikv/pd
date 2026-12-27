@@ -134,7 +134,12 @@ func (c *Coordinator) CheckSavedSchedulersLoaded() error {
 	if c.AreSchedulersInitialized() {
 		return nil
 	}
-	names, _, err := c.cluster.GetStorage().LoadAllSchedulerConfigs()
+	storage := c.cluster.GetStorage()
+	if storage == nil {
+		// The cluster has stopped.
+		return errs.ErrNotBootstrapped.GenWithStackByArgs()
+	}
+	names, _, err := storage.LoadAllSchedulerConfigs()
 	if err != nil {
 		return err
 	}
