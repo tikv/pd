@@ -41,6 +41,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/server/cluster"
 	"github.com/tikv/pd/server/config"
 )
@@ -111,7 +112,8 @@ func TestValidatePDForwardedHostWithoutLeader(t *testing.T) {
 	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
-func TestGetMinTSClassicAllocatorError(t *testing.T) {
+func newEmbeddedTSOTestMember(t *testing.T) (*member.Member, *clientv3.Client) {
+	t.Helper()
 	ctx := t.Context()
 	etcds, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	t.Cleanup(clean)
@@ -127,6 +129,12 @@ func TestGetMinTSClassicAllocatorError(t *testing.T) {
 	pdMember.InitMemberInfo(etcdConfig.AdvertiseClientUrls[0].String(), etcdConfig.AdvertisePeerUrls[0].String(), etcdConfig.Name)
 	require.NoError(t, pdMember.Campaign(ctx, 60))
 	t.Cleanup(pdMember.Resign)
+	return pdMember, client
+}
+
+func TestGetMinTSClassicAllocatorError(t *testing.T) {
+	ctx := t.Context()
+	pdMember, client := newEmbeddedTSOTestMember(t)
 	pdMember.PromoteSelf()
 
 	// PD is serving, but the embedded TSO member has no serving term.
@@ -144,13 +152,51 @@ func TestGetMinTSClassicAllocatorError(t *testing.T) {
 	grpcServer.isRunning.Store(1)
 
 	response, err := grpcServer.GetMinTS(ctx, &pdpb.GetMinTSRequest{
-		Header: &pdpb.RequestHeader{ClusterId: clusterID},
+		Header: &pdpb.RequestHeader{ClusterId: keypath.ClusterID()},
 	})
 	require.NoError(t, err)
 	headerErr := response.GetHeader().GetError()
 	require.NotNil(t, headerErr)
 	require.Equal(t, pdpb.ErrorType_UNKNOWN, headerErr.GetType())
 	require.Contains(t, headerErr.GetMessage(), "generate timestamp failed, requested pd "+errs.NotLeaderErr+" of cluster")
+}
+
+func TestEmbeddedTSOPTP(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	pd, client := newEmbeddedTSOTestMember(t)
+	m := &embeddedTSOMember{Member: pd}
+	a := tso.NewAllocator(ctx, 0, m, storage.NewStorageWithEtcdBackend(client), &tso.TestServiceConfig{
+		LeaderLease: 1, TSOSaveInterval: time.Second, TSOUpdatePhysicalInterval: time.Hour,
+		TSOPTP: config.TSOPTPConfig{
+			Enabled: true, DevicePath: t.TempDir() + "/missing",
+			SampleInterval: typeutil.NewDuration(time.Millisecond),
+			FenceThreshold: typeutil.NewDuration(300 * time.Millisecond),
+		},
+	})
+	t.Cleanup(a.Close)
+	lease := pd.GetLeadership().GetLease()
+	re.NoError(a.Initialize())
+	_, err := a.GenerateTSO(ctx, 1)
+	re.ErrorContains(err, "not leader")
+	m.beginTerm(lease)
+	re.False(pd.IsServing())
+	_, err = a.GenerateTSO(ctx, 1)
+	re.NoError(err)
+	// The original 60s lease remains locally valid. After the shorter TSO
+	// deadline the allocator must consult PD's election key, even before
+	// full PD promotion and with an unavailable PTP device.
+	start, _ := lease.Confirmation()
+	time.Sleep(time.Until(start.Add(400 * time.Millisecond)))
+	_, err = a.GenerateTSO(ctx, 1)
+	re.NoError(err)
+	_, err = client.Delete(ctx, pd.GetLeadership().GetLeaderKey())
+	re.NoError(err)
+	re.True(m.IsServing())
+	ts, err := a.GenerateTSO(ctx, 1)
+	re.ErrorContains(err, "not leader")
+	re.Zero(ts)
+	re.False(m.IsServing())
 }
 
 func TestIsSamePDClientURL(t *testing.T) {

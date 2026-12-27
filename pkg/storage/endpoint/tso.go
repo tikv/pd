@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
 	"github.com/pingcap/errors"
@@ -37,7 +38,7 @@ import (
 // TSOStorage is the interface for timestamp storage.
 type TSOStorage interface {
 	LoadTimestamp(groupID uint32) (time.Time, error)
-	SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership) error
+	SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, conditions ...clientv3.Cmp) error
 	DeleteTimestamp(ctx context.Context, groupID uint32) error
 }
 
@@ -72,7 +73,9 @@ func (se *StorageEndpoint) LoadTimestamp(groupID uint32) (time.Time, error) {
 
 // SaveTimestamp saves the timestamp to the storage. The leadership is used to check if the current server is leader
 // before saving the timestamp to ensure a strong consistency for persistence of the TSO timestamp window.
-func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership) error {
+func (se *StorageEndpoint) SaveTimestamp(
+	ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, conditions ...clientv3.Cmp,
+) error {
 	logFilds := []zap.Field{
 		zap.Uint32("group-id", groupID),
 		zap.Time("ts", ts),
@@ -85,7 +88,7 @@ func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts
 	if len(leadership.GetLeaderValue()) == 0 {
 		return errors.Errorf("%s due to leadership has not been granted yet", errs.NotLeaderErr)
 	}
-	return se.RunInTxn(ctx, func(txn kv.Txn) error {
+	return se.RunInTxnWithConditions(ctx, conditions, func(txn kv.Txn) error {
 		// Ensure the current server is leader by reading and comparing the leader value.
 		leaderValue, err := txn.Load(leadership.GetLeaderKey())
 		if err != nil {

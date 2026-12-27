@@ -18,12 +18,14 @@ import (
 	"time"
 
 	"github.com/tikv/pd/pkg/utils/grpcutil"
+	"github.com/tikv/pd/server/config"
 )
 
 var _ ServiceConfig = (*TestServiceConfig)(nil)
 
 // TestServiceConfig implements the ServiceConfig interface.
 type TestServiceConfig struct {
+	TSOPTP                    config.TSOPTPConfig
 	Name                      string              // Name of the service.
 	BackendEndpoints          string              // Backend endpoints of the service.
 	ListenAddr                string              // Address the service listens on.
@@ -33,6 +35,11 @@ type TestServiceConfig struct {
 	TSOSaveInterval           time.Duration       // Interval to save TSO to physical storage.
 	MaxResetTSGap             time.Duration       // Maximum gap to reset TSO.
 	TLSConfig                 *grpcutil.TLSConfig // TLS configuration.
+}
+
+// GetTSOPTPConfig returns the PTP monitor settings.
+func (c *TestServiceConfig) GetTSOPTPConfig() config.TSOPTPConfig {
+	return c.TSOPTP
 }
 
 // GetName returns the Name field of TestServiceConfig.

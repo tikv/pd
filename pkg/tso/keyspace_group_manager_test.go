@@ -32,6 +32,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -78,6 +79,62 @@ type keyspaceGroupManagerTestSuite struct {
 
 func TestKeyspaceGroupManagerTestSuite(t *testing.T) {
 	suite.Run(t, new(keyspaceGroupManagerTestSuite))
+}
+
+func TestPTPMinTS(t *testing.T) {
+	re := require.New(t)
+	kgm := newPTPGroups(t)
+	a := kgm.allocators[1]
+	before := func() {
+		kgm.fence.window.Store(nil)
+		kgm.fence.window.Store(&ptpWindow{since: time.Now()})
+	}
+	gate := beforeReadKV{KV: kgm.etcdClient.KV, before: func(context.Context) { before() }}
+	kgm.wg.Go(func() { kgm.fence.serveConfirmations(kgm.ctx, gate) })
+
+	// Group 0 uses its local grant. The fence closes and reopens while
+	// confirming group 1, so the old local result must be discarded.
+	a.timestampOracle.state.Load().grant.Store(nil)
+	ts, _, _, err := kgm.GetMinTS(kgm.ctx)
+	re.ErrorContains(err, "window changed")
+	re.Zero(ts)
+
+	// Both grants are now stale. The same transition is harmless when
+	// the read covers both groups.
+	ts, asked, total, err := kgm.GetMinTS(kgm.ctx)
+	re.NoError(err)
+	re.NotZero(ts)
+	re.Equal(uint32(2), asked)
+	re.Equal(total, asked)
+
+	check := func(change func()) {
+		t.Helper()
+		before = change
+		ts, _, _, err := kgm.GetMinTS(kgm.ctx)
+		re.ErrorContains(err, "ownership changed")
+		re.Zero(ts)
+	}
+	check(func() {
+		if assert.True(t, kgm.TryLock()) {
+			kgm.modRevision++
+			kgm.Unlock()
+		}
+	})
+	check(func() { assert.NoError(t, a.Initialize()) })
+	check(func() {
+		kgm.Lock()
+		kgm.kgs[1].SplitState = &endpoint.SplitState{SplitSource: 0}
+		kgm.Unlock()
+	})
+	kgm.Lock()
+	kgm.kgs[1].SplitState = nil
+	kgm.Unlock()
+	check(func() {
+		_, err := kgm.etcdClient.Delete(kgm.ctx, a.member.GetLeadership().GetLeaderKey())
+		assert.NoError(t, err)
+	})
+	re.False(a.isServing())
+	re.True(kgm.allocators[0].isServing())
 }
 
 func TestKeyspaceGroupPrimaryElectionPurposeIncludesGroupID(t *testing.T) {

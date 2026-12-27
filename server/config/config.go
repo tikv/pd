@@ -21,6 +21,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -98,6 +99,8 @@ type Config struct {
 	// This config is only valid in 1ms to 10s. If it's configured too long or too short, it will
 	// be automatically clamped to the range.
 	TSOUpdatePhysicalInterval typeutil.Duration `toml:"tso-update-physical-interval" json:"tso-update-physical-interval"`
+	// TSOPTP is local to the process that issues timestamps.
+	TSOPTP TSOPTPConfig `toml:"tso-ptp" json:"tso-ptp,omitzero"`
 
 	// Deprecated
 	EnableLocalTSO bool `toml:"enable-local-tso" json:"enable-local-tso"`
@@ -499,6 +502,12 @@ func (c *Config) AdjustWithMetadata(configMetaData *configutil.ConfigMetaData, r
 	}
 
 	c.Microservice.adjust(configMetaData.Child("micro-service"))
+	if err := c.Microservice.validateTSOSwitch(c.TSOPTP.Enabled); err != nil {
+		return err
+	}
+	if err := c.TSOPTP.Adjust(c.LeaderLease); err != nil {
+		return err
+	}
 
 	if err := c.Security.Adjust(configMetaData.Child("security")); err != nil {
 		return err
@@ -882,6 +891,36 @@ func (c *DRAutoSyncReplicationConfig) adjust(meta *configutil.ConfigMetaData) {
 	}
 }
 
+// TSOPTPConfig controls the local PTP clock monitor for embedded and standalone TSO.
+type TSOPTPConfig struct {
+	Enabled        bool              `toml:"enabled" json:"enabled"`
+	DevicePath     string            `toml:"device-path" json:"device-path"`
+	SampleInterval typeutil.Duration `toml:"sample-interval" json:"sample-interval"`
+	FenceThreshold typeutil.Duration `toml:"fence-threshold" json:"fence-threshold"`
+}
+
+// Adjust validates the startup-only PTP options. Device I/O belongs to the sampler.
+func (c *TSOPTPConfig) Adjust(leaseSeconds int64) error {
+	if !c.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(c.DevicePath) == "" || c.SampleInterval.Duration <= 0 {
+		return errors.New("tso-ptp requires device-path and a positive sample-interval")
+	}
+	if c.FenceThreshold.Duration == 0 {
+		c.FenceThreshold.Duration = 50 * time.Millisecond
+	}
+	// Reserve twice the threshold and leave time for the next keepalive.
+	if c.FenceThreshold.Duration <= c.SampleInterval.Duration ||
+		c.FenceThreshold.Duration >= time.Duration(leaseSeconds)*time.Second/3 {
+		return errors.New("tso-ptp.fence-threshold must exceed sample-interval and be less than one third of the lease")
+	}
+	if runtime.GOOS != "linux" {
+		return errors.New("tso-ptp requires a Linux PTP hardware clock")
+	}
+	return nil
+}
+
 // MicroserviceConfig is the configuration for microservice.
 type MicroserviceConfig struct {
 	EnableSchedulingFallback  bool `toml:"enable-scheduling-fallback" json:"enable-scheduling-fallback,string"`
@@ -918,6 +957,13 @@ func (c *MicroserviceConfig) IsSchedulingFallbackEnabled() bool {
 // IsTSODynamicSwitchingEnabled returns whether to enable TSO dynamic switching.
 func (c *MicroserviceConfig) IsTSODynamicSwitchingEnabled() bool {
 	return c.EnableTSODynamicSwitching
+}
+
+func (c *MicroserviceConfig) validateTSOSwitch(ptpEnabled bool) error {
+	if ptpEnabled && c.EnableTSODynamicSwitching {
+		return errors.New("micro-service.enable-tso-dynamic-switching is incompatible with tso-ptp.enabled")
+	}
+	return nil
 }
 
 // IsResourceManagerFallbackEnabled returns whether to enable resource manager service fallback to api service.

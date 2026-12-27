@@ -64,13 +64,13 @@ func TestGetTSRejectsInvalidCountWithoutChangingClock(t *testing.T) {
 				member:        &mockElection{},
 			}
 			saved := current.Add(time.Hour)
-			ts.lastSavedTime.Store(saved)
+			ts.tsoMux.saved = saved
 			_, err := ts.getTS(t.Context(), count)
 			require.Error(t, err)
 			physical, logical := ts.getTSO()
 			require.Equal(t, current, physical)
 			require.Equal(t, int64(42), logical)
-			require.Equal(t, saved, ts.lastSavedTime.Load())
+			require.Equal(t, saved, ts.tsoMux.saved)
 			valid, err := ts.getTS(t.Context(), 1)
 			require.NoError(t, err)
 			require.Equal(t, current.UnixMilli(), valid.GetPhysical())
@@ -149,7 +149,7 @@ func TestGenerateTSO(t *testing.T) {
 	re.Equal(current, physical)
 
 	// simulate the save to storage operation is done.
-	timestampOracle.lastSavedTime.Store(time.Now().Add(5 * time.Second))
+	timestampOracle.tsoMux.saved = time.Now().Add(5 * time.Second)
 	timestamp, err := timestampOracle.getTS(ctx, 2)
 	re.NoError(err)
 	re.Greater(timestamp.GetPhysical(), current.UnixMilli())
@@ -178,7 +178,7 @@ func TestCurrentGetTSO(t *testing.T) {
 	runCtx, runCancel := context.WithTimeout(ctx, runDuration-2*time.Second)
 	defer runCancel()
 
-	timestampOracle.lastSavedTime.Store(current.Add(runDuration))
+	timestampOracle.tsoMux.saved = current.Add(runDuration)
 
 	wg := &sync.WaitGroup{}
 	concurrency := 20

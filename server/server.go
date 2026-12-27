@@ -729,6 +729,11 @@ func (s *Server) Run() (retErr error) {
 	}
 
 	migrationCutoff, err := s.initClusterMetadata(s.ctx)
+	// Reject conflicting startup settings while the metadata failure path
+	// still owns cleanup of both clients and the embedded etcd server.
+	if err == nil && s.cfg.TSOPTP.Enabled {
+		err = s.persistOptions.Reload(storage.NewStorageWithEtcdBackend(s.client))
+	}
 	if err != nil {
 		s.serverLoopCancel()
 		s.closeEtcdClients()
@@ -1331,6 +1336,9 @@ func (s *Server) GetMicroserviceConfig() *config.MicroserviceConfig {
 
 // SetMicroserviceConfig sets the microservice config information.
 func (s *Server) SetMicroserviceConfig(cfg config.MicroserviceConfig) error {
+	if err := s.persistOptions.ValidateMicroserviceConfig(&cfg); err != nil {
+		return err
+	}
 	old := s.persistOptions.GetMicroserviceConfig()
 	s.persistOptions.SetMicroserviceConfig(&cfg)
 	if err := s.persistOptions.Persist(s.storage); err != nil {
@@ -2646,6 +2654,15 @@ func (s *Server) GetMaxConcurrentTSOProxyStreamings() int {
 // GetTSOProxyRecvFromClientTimeout returns timeout value for TSO proxy receiving from the client.
 func (s *Server) GetTSOProxyRecvFromClientTimeout() time.Duration {
 	return s.cfg.GetTSOProxyRecvFromClientTimeout()
+}
+
+// GetTSOPTPConfig returns this server's local TSO clock settings.
+func (s *Server) GetTSOPTPConfig() config.TSOPTPConfig {
+	// With dynamic switching disabled this process only proxies TSO requests.
+	if s.IsKeyspaceGroupEnabled() {
+		return config.TSOPTPConfig{}
+	}
+	return s.cfg.TSOPTP
 }
 
 // GetLease returns the leader lease.

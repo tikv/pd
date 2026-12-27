@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -42,6 +43,51 @@ import (
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
+func TestTSOPTPConfig(t *testing.T) {
+	re := require.New(t)
+	const options = `
+[tso-ptp]
+enabled = true
+device-path = "/dev/ptp-test"
+sample-interval = "10ms"`
+	cfg := NewConfig()
+	meta, err := toml.Decode(options, cfg)
+	re.NoError(err)
+	err = cfg.Adjust(&meta, false)
+	if runtime.GOOS == "linux" {
+		re.NoError(err)
+	} else {
+		re.ErrorContains(err, "Linux")
+	}
+	re.Equal(50*time.Millisecond, cfg.TSOPTP.FenceThreshold.Duration)
+	bad := cfg.TSOPTP
+	bad.SampleInterval = bad.FenceThreshold
+	re.ErrorContains(bad.Adjust(5), "fence-threshold")
+	bad.SampleInterval.Duration = 0
+	re.ErrorContains(bad.Adjust(5), "sample-interval")
+
+	const conflict = `
+[micro-service]
+enable-tso-dynamic-switching = true`
+	both := NewConfig()
+	meta, err = toml.Decode(options+conflict, both)
+	re.NoError(err)
+	re.ErrorContains(both.Adjust(&meta, false), "enable-tso-dynamic-switching")
+
+	// Persisting local PTP settings must not turn them into cluster options.
+	opt := NewPersistOptions(cfg)
+	store := storage.NewStorageWithMemoryBackend()
+	re.NoError(opt.Persist(store))
+	var saved map[string]any
+	_, err = store.LoadConfig(&saved)
+	re.NoError(err)
+	re.NotContains(saved, "tso-ptp")
+	re.ErrorContains(opt.ValidateMicroserviceConfig(&both.Microservice), "enable-tso-dynamic-switching")
+	re.NoError(store.SaveConfig(map[string]any{"micro-service": both.Microservice}))
+	re.ErrorContains(opt.Reload(store), "enable-tso-dynamic-switching")
+	re.False(opt.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled())
 }
 
 func TestRedactInfoLogDefault(t *testing.T) {

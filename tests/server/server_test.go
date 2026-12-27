@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,6 +43,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
@@ -91,7 +93,49 @@ func TestUpdateAdvertiseUrls(t *testing.T) {
 	}
 }
 
+func TestPTPConflictClosesEtcdOnRestart(t *testing.T) {
+	// Both starts must use the ID persisted in this cluster's own etcd.
+	keypath.ResetClusterID()
+	t.Cleanup(keypath.ResetClusterID)
+	re := require.New(t)
+	cluster, err := tests.NewTestCluster(t.Context(), 1)
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	leader := cluster.GetLeaderServer()
+	cfg := leader.GetConfig()
+	// Only the persisted settings should conflict with PTP on restart.
+	ms := cfg.Microservice
+	ms.EnableTSODynamicSwitching = true
+	re.NoError(leader.GetServer().SetMicroserviceConfig(ms))
+	re.NoError(leader.Stop())
+	keypath.ResetClusterID()
+
+	cfg.TSOPTP = config.TSOPTPConfig{
+		Enabled:        true,
+		DevicePath:     "/dev/ptp-test",
+		SampleInterval: typeutil.NewDuration(time.Millisecond),
+		FenceThreshold: typeutil.NewDuration(50 * time.Millisecond),
+	}
+	restarted, err := tests.NewTestServer(t.Context(), cfg, nil)
+	re.NoError(err)
+	defer restarted.GetServer().Close()
+	re.ErrorContains(restarted.Run(), "enable-tso-dynamic-switching")
+	m := restarted.GetServer().GetMember()
+	re.ErrorIs(restarted.GetEtcdClient().Ctx().Err(), context.Canceled)
+	re.ErrorIs(m.Client().Ctx().Err(), context.Canceled)
+	select {
+	case <-m.Etcd().Server.StopNotify():
+	default:
+		t.Fatal("embedded etcd is still running after startup failed")
+	}
+}
+
 func TestClusterID(t *testing.T) {
+	// A cached ID from another test skips the initial write to this cluster.
+	keypath.ResetClusterID()
+	t.Cleanup(keypath.ResetClusterID)
 	re := require.New(t)
 	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 3)
@@ -102,14 +146,15 @@ func TestClusterID(t *testing.T) {
 	re.NoError(err)
 
 	clusterID := keypath.ClusterID()
-	keypath.ResetClusterID()
 
 	// Restart all PDs.
 	re.NoError(cluster.StopAll())
+	keypath.ResetClusterID()
 	re.NoError(cluster.RunInitialServers())
 
 	// PD should have the same cluster ID as before.
 	re.Equal(clusterID, keypath.ClusterID())
+	re.NoError(cluster.StopAll())
 	keypath.ResetClusterID()
 
 	cluster2, err := tests.NewTestCluster(ctx, 3, func(conf *config.Config, _ string) { conf.InitialClusterToken = "foobar" })

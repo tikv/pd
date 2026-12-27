@@ -39,6 +39,13 @@ const (
 	slowRequestTime    = etcdutil.DefaultSlowRequestTime
 )
 
+// leaseWindow keeps the local start and deadline of the same successful RPC.
+// A nil window means the lease has not been granted or has been invalidated.
+type leaseWindow struct {
+	start  time.Time
+	expire time.Time
+}
+
 // Lease is used as the low-level mechanism for campaigning and renewing elected leadership.
 // The way to gain and maintain leadership is to update and keep the lease alive continuously.
 type Lease struct {
@@ -50,9 +57,11 @@ type Lease struct {
 	client *clientv3.Client
 	lease  clientv3.Lease
 	id     atomic.Value // store as clientv3.LeaseID
-	// leaseTimeout and expireTime are used to control the lease's lifetime
+	// The configured timeout controls the keepalive interval. etcd may grant a longer TTL.
 	leaseTimeout time.Duration
-	expireTime   atomic.Value
+	window       atomic.Pointer[leaseWindow]
+	// createRevision identifies the election key created with this lease.
+	createRevision atomic.Int64
 	// closed guards Close against being run more than once. A leadership can be
 	// resigned concurrently from more than one path (e.g. a transfer API call and the
 	// election loop stepping down), and a lease is single-use, so the second Close
@@ -129,7 +138,8 @@ func (l *Lease) Grant(leaseTimeout int64) error {
 		zap.String("purpose", l.purpose))
 	l.setID(leaseResp.ID)
 	l.leaseTimeout = time.Duration(leaseTimeout) * time.Second
-	l.expireTime.Store(start.Add(time.Duration(leaseResp.TTL) * time.Second))
+	l.createRevision.Store(0)
+	l.window.Store(&leaseWindow{start: start, expire: start.Add(time.Duration(leaseResp.TTL) * time.Second)})
 	localTTLRemaining.register(l)
 	// A lease may be re-granted after being closed; clear the close guard so the
 	// next Close revokes this new grant.
@@ -147,8 +157,7 @@ func (l *Lease) Close() error {
 		return nil
 	}
 	localTTLRemaining.unregister(l)
-	// Reset expire time.
-	l.expireTime.Store(typeutil.ZeroTime)
+	l.Invalidate()
 	failpoint.InjectCall("beforeRevokeLease", l)
 	// Everything below here talks to etcd or logs, so it can block for an
 	// unbounded time when the volume holding the data directory stops completing
@@ -194,17 +203,28 @@ func (l *Lease) IsExpired() bool {
 }
 
 func (l *Lease) loadExpireTime() time.Time {
-	if l == nil {
-		return typeutil.ZeroTime
-	}
-	expireTime, ok := l.expireTime.Load().(time.Time)
-	if !ok {
-		return typeutil.ZeroTime
-	}
-	return expireTime
+	_, expire := l.Confirmation()
+	return expire
 }
 
-// KeepAlive auto renews the lease and update expireTime.
+// Confirmation returns the start and local deadline of the latest successful
+// grant or keepalive. Both times are zero if the lease has no live window.
+func (l *Lease) Confirmation() (start, expire time.Time) {
+	if l != nil {
+		if w := l.window.Load(); w != nil {
+			return w.start, w.expire
+		}
+	}
+	return typeutil.ZeroTime, typeutil.ZeroTime
+}
+
+// Invalidate expires this lease locally after loss of ownership. Only Grant
+// can open a new window. Close still owns cleanup of the etcd lease.
+func (l *Lease) Invalidate() {
+	l.window.Store(nil)
+}
+
+// KeepAlive auto-renews the lease and updates its local window.
 func (l *Lease) KeepAlive(ctx context.Context) {
 	defer logutil.LogPanic()
 
@@ -216,10 +236,7 @@ func (l *Lease) KeepAlive(ctx context.Context) {
 	timeCh := l.keepAliveWorker(ctx, l.leaseTimeout/3)
 	defer log.Info("lease keep alive stopped", zap.String("purpose", l.purpose))
 
-	var (
-		maxExpire        time.Time
-		lastResponseTime time.Time
-	)
+	var lastResponseTime time.Time
 	timer := time.NewTimer(l.leaseTimeout)
 	defer timer.Stop()
 	for {
@@ -230,20 +247,24 @@ func (l *Lease) KeepAlive(ctx context.Context) {
 				l.metrics.responseInterval.Observe(now.Sub(lastResponseTime).Seconds())
 			}
 			lastResponseTime = now
-			if t.After(maxExpire) {
-				maxExpire = t
-				// Check again to make sure the `expireTime` still needs to be updated.
+			// Only this loop advances the lease. A close or a lost election
+			// clears the window and must also win against a delayed reply.
+			current := l.window.Load()
+			if current == nil {
+				return
+			}
+			if t.expire.After(current.expire) {
 				select {
 				case <-ctx.Done():
 					log.Info("lease keep alive canceled while applying keepalive response",
 						zap.String("purpose", l.purpose),
 						zap.Time("last-response-time", lastResponseTime),
-						zap.Time("max-expire", maxExpire),
+						zap.Time("max-expire", t.expire),
 						zap.Error(ctx.Err()))
 					l.metrics.contextCanceled.Inc()
 					return
 				default:
-					l.expireTime.Store(t)
+					l.window.CompareAndSwap(current, t)
 				}
 			}
 			timer.Reset(l.leaseTimeout)
@@ -278,8 +299,8 @@ func (l *Lease) KeepAlive(ctx context.Context) {
 }
 
 // Periodically call `lease.KeepAliveOnce` and post back latest received expire time into the channel.
-func (l *Lease) keepAliveWorker(ctx context.Context, interval time.Duration) <-chan time.Time {
-	ch := make(chan time.Time)
+func (l *Lease) keepAliveWorker(ctx context.Context, interval time.Duration) <-chan *leaseWindow {
+	ch := make(chan *leaseWindow)
 
 	go func() {
 		defer logutil.LogPanic()
@@ -353,7 +374,7 @@ func (l *Lease) keepAliveWorker(ctx context.Context, interval time.Duration) <-c
 				}
 				expire := start.Add(time.Duration(res.TTL) * time.Second)
 				select {
-				case ch <- expire:
+				case ch <- &leaseWindow{start: start, expire: expire}:
 				// Here we don't use `ctx1.Done()` because we want to make sure if the keep alive success, we can update the expire time.
 				case <-ctx.Done():
 					logger.Info("lease keep alive once exit",
