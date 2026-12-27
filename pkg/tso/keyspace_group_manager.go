@@ -796,10 +796,10 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 	if group.IsMergeTarget() && (!oldGroup.IsMergeTarget() || oldAM == nil) {
 		ctx, cancel := context.WithCancel(kgm.ctx)
 		kgm.mergeCheckerCancelMap.Store(group.ID, cancel)
-		kgm.wg.Add(1)
-		go kgm.mergingChecker(ctx, group.ID, group.MergeState.MergeList)
 		kgm.metrics.mergeTargetGauge.Inc()
 		kgm.metrics.mergeSourceGauge.Add(float64(len(group.MergeState.MergeList)))
+		kgm.wg.Add(1)
+		go kgm.mergingChecker(ctx, group.ID, group.MergeState.MergeList)
 	}
 	// If the merge state has been finished, cancel its merging checker.
 	if oldGroup.IsMergeTarget() && !group.IsMergeTarget() {
@@ -1521,6 +1521,11 @@ func (kgm *KeyspaceGroupManager) mergingChecker(ctx context.Context, mergeTarget
 		zap.Uint32s("merge-list", mergeList))
 	defer logutil.LogPanic()
 	defer kgm.wg.Done()
+	// The sources count until their primaries are gone or this checker stops.
+	uncountSources := sync.OnceFunc(func() {
+		kgm.metrics.mergeSourceGauge.Sub(float64(len(mergeList)))
+	})
+	defer uncountSources()
 
 	checkTicker := time.NewTicker(mergingCheckInterval)
 	defer checkTicker.Stop()
@@ -1586,7 +1591,7 @@ mergeLoop:
 		if len(mergeMap) > 0 {
 			continue
 		}
-		kgm.metrics.mergeSourceGauge.Add(-float64(len(mergeList)))
+		uncountSources()
 		log.Info("all the keyspace group primaries in the merge list are gone, "+
 			"start to calculate the newly merged TSO",
 			zap.String("member", kgm.tsoServiceID.ServiceAddr),

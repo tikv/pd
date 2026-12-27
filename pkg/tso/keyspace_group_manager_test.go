@@ -2008,6 +2008,12 @@ func (suite *keyspaceGroupManagerTestSuite) TestMergingCheckerFollowsAssignment(
 	kgm := suite.newUniqueKeyspaceGroupManager(0)
 	defer kgm.Close()
 
+	sources := func() float64 {
+		var m dto.Metric
+		re.NoError(kgm.metrics.mergeSourceGauge.Write(&m))
+		return m.GetGauge().GetValue()
+	}
+	before := sources()
 	update := func(address string, checking bool) {
 		kgm.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
 			ID:         1,
@@ -2016,6 +2022,10 @@ func (suite *keyspaceGroupManagerTestSuite) TestMergingCheckerFollowsAssignment(
 		})
 		_, loaded := kgm.mergeCheckerCancelMap.Load(uint32(1))
 		re.Equal(checking, loaded)
+		testutil.Eventually(re, func() bool {
+			// The stopped checker does not count its source any more.
+			return sources()-before == float64(typeutil.BoolToInt(checking))
+		})
 	}
 	me := kgm.tsoServiceID.ServiceAddr
 	update("http://127.0.0.1:1", false)
