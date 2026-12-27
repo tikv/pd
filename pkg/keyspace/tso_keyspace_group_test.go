@@ -16,6 +16,7 @@ package keyspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -389,7 +390,7 @@ func TestKeyspaceGroupReconcileWatcherTracksExternalChanges(t *testing.T) {
 	}))
 	re.Eventually(func() bool {
 		entry, ok := findEntry(group.ID)
-		return ok && entry.transitioning &&
+		return ok && entry.splitting &&
 			len(entry.members) == 1 && entry.members[0].Address == "http://tso-2"
 	}, 5*time.Second, 10*time.Millisecond)
 
@@ -448,6 +449,41 @@ func TestKeyspaceGroupReconcileStateIsTermLocal(t *testing.T) {
 	re.Equal(entry, got)
 }
 
+func TestAllocNodesForMergingKeyspaceGroup(t *testing.T) {
+	re := require.New(t)
+	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	manager := NewKeyspaceGroupManager(t.Context(), store, nil)
+	defer manager.Close()
+	manager.nodesBalancer.Put("http://tso-1")
+	manager.nodesBalancer.Put("http://tso-2")
+
+	// Group 2 is merged into group 1 before group 1 gets its nodes. Without a
+	// primary of group 1, nobody can finish the merge.
+	groups := []*endpoint.KeyspaceGroup{
+		{ID: 1, UserKind: endpoint.Standard.String(), Keyspaces: []uint32{41}},
+		{ID: 2, UserKind: endpoint.Standard.String(), Keyspaces: []uint32{42}},
+	}
+	re.NoError(manager.CreateKeyspaceGroups(groups))
+	re.NoError(manager.MergeKeyspaceGroups(1, []uint32{2}))
+	group, err := manager.GetKeyspaceGroupByID(1)
+	re.NoError(err)
+	re.True(group.IsMergeTarget())
+	re.Empty(group.Members)
+
+	manager.reconcileKeyspaceGroups(t.Context(), keyspaceGroupReconcileEntries([]*endpoint.KeyspaceGroup{group}))
+	group, err = manager.GetKeyspaceGroupByID(1)
+	re.NoError(err)
+	re.True(group.IsMergeTarget())
+	re.Len(group.Members, mcs.DefaultKeyspaceGroupReplicaCount)
+
+	// The entry from the watcher must not skip a merging group either.
+	value, err := json.Marshal(&endpoint.KeyspaceGroup{ID: 1, MergeState: &endpoint.MergeState{MergeList: []uint32{2}}, Members: []endpoint.KeyspaceGroupMember{}})
+	re.NoError(err)
+	entry, err := decodeKeyspaceGroupReconcileEntry(value)
+	re.NoError(err)
+	re.False(entry.splitting)
+}
+
 func TestDecodeKeyspaceGroupReconcileEntry(t *testing.T) {
 	re := require.New(t)
 	entry, err := decodeKeyspaceGroupReconcileEntry([]byte(
@@ -456,7 +492,7 @@ func TestDecodeKeyspaceGroupReconcileEntry(t *testing.T) {
 	re.NoError(err)
 	re.Equal(uint32(7), entry.id)
 	re.Equal([]endpoint.KeyspaceGroupMember{{Address: "http://tso-1", Priority: 1}}, entry.members)
-	re.False(entry.transitioning)
+	re.False(entry.splitting)
 }
 
 func TestKeyspaceGroupOverwriteDoesNotRecreateDeletedGroup(t *testing.T) {

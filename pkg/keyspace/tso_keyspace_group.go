@@ -110,9 +110,9 @@ type GroupManager struct {
 }
 
 type keyspaceGroupReconcileEntry struct {
-	id            uint32
-	members       []endpoint.KeyspaceGroupMember
-	transitioning bool
+	id        uint32
+	members   []endpoint.KeyspaceGroupMember
+	splitting bool
 }
 
 type keyspaceGroupReconcileState struct {
@@ -153,7 +153,7 @@ func (s *keyspaceGroupReconcileState) groupsNeedingAllocation(
 	defer s.RUnlock()
 	var groupIDs []uint32
 	for _, group := range s.groups {
-		if !group.transitioning && needsNodeAllocation(group.members, tsoNodes) {
+		if !group.splitting && needsNodeAllocation(group.members, tsoNodes) {
 			groupIDs = append(groupIDs, group.id)
 		}
 	}
@@ -327,7 +327,7 @@ func (m *GroupManager) allocNodesToAllKeyspaceGroups(ctx context.Context, state 
 func keyspaceGroupReconcileEntryFromGroup(group *endpoint.KeyspaceGroup) keyspaceGroupReconcileEntry {
 	return keyspaceGroupReconcileEntry{
 		id: group.ID, members: group.Members,
-		transitioning: group.IsSplitting() || group.IsMerging(),
+		splitting: group.IsSplitting(),
 	}
 }
 
@@ -347,7 +347,7 @@ func (m *GroupManager) reconcileKeyspaceGroups(ctx context.Context, groups []key
 
 	groupIDs := make([]uint32, 0, len(groups))
 	for _, group := range groups {
-		if !group.transitioning && needsNodeAllocation(group.members, tsoNodes) {
+		if !group.splitting && needsNodeAllocation(group.members, tsoNodes) {
 			groupIDs = append(groupIDs, group.id)
 		}
 	}
@@ -692,11 +692,7 @@ func decodeKeyspaceGroupReconcileEntry(value []byte) (keyspaceGroupReconcileEntr
 		case "split-state":
 			var state *endpoint.SplitState
 			err = decoder.Decode(&state)
-			entry.transitioning = entry.transitioning || state != nil
-		case "merge-state":
-			var state *endpoint.MergeState
-			err = decoder.Decode(&state)
-			entry.transitioning = entry.transitioning || state != nil
+			entry.splitting = state != nil
 		default:
 			var ignored json.RawMessage
 			err = decoder.Decode(&ignored)
@@ -1827,9 +1823,9 @@ func (m *GroupManager) allocNodesForKeyspaceGroupWithContext(
 		if kg.IsSplitting() {
 			return errs.ErrKeyspaceGroupInSplit.FastGenByArgs(id)
 		}
-		if kg.IsMerging() {
-			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(id)
-		}
+		// A merging group still gets nodes. Only the primary of the merge target
+		// can finish the merge, so a target without any alive node would never
+		// leave the merging state.
 		tsoNodes := uniqueTSONodes(m.nodesBalancer.GetAll())
 		if existMembers != nil && desiredReplicaCount > len(tsoNodes) {
 			return errs.ErrNoAvailableNode
