@@ -183,6 +183,80 @@ func (suite *rateLimitConfigTestSuite) TestUpdateRateLimitConfig() {
 	suite.env.RunTest(suite.checkConfigLimiterConfigByOriginAPI)
 }
 
+func (suite *rateLimitConfigTestSuite) TestPersistFailRollsBackLimiter() {
+	suite.env.RunTest(func(c *tests.TestCluster) { suite.checkPersistFailRollsBack(c, false) })
+	suite.env.RunTest(func(c *tests.TestCluster) { suite.checkPersistFailRollsBack(c, true) })
+}
+
+// checkPersistFailRollsBack verifies that when persisting the updated
+// rate-limit config fails, the handler returns 500 and rolls the live limiter
+// back to the stored config instead of leaving it on the new value, for an
+// existing label and a new label on the HTTP and gRPC paths.
+func (suite *rateLimitConfigTestSuite) checkPersistFailRollsBack(cluster *tests.TestCluster, grpc bool) {
+	re := suite.Require()
+	leader := cluster.GetLeaderServer()
+	const fp = "github.com/tikv/pd/server/config/persistServiceMiddlewareFail"
+	url := leader.GetAddr() + "/pd/api/v1/service-middleware/config/rate-limit"
+	limiter, name := leader.GetServer().GetServiceRateLimiter(), "Rate limiter"
+	label, newLabel := "GetHealthStatus", "GetClusterStatus"
+	stored := func() map[string]ratelimit.DimensionConfig {
+		return leader.GetServer().GetRateLimitConfig().LimiterConfig
+	}
+	if grpc {
+		url = leader.GetAddr() + "/pd/api/v1/service-middleware/config/grpc-rate-limit"
+		limiter, name = leader.GetServer().GetGRPCRateLimiter(), "gRPC limiter"
+		label, newLabel = "StoreHeartbeat", "GetRegion"
+		stored = func() map[string]ratelimit.DimensionConfig {
+			return leader.GetServer().GetGRPCRateLimitConfig().LimiterConfig
+		}
+	}
+	post := func(input map[string]any, checks ...func([]byte, int, http.Header)) {
+		if !grpc {
+			input["type"] = "label"
+		}
+		jsonBody, err := json.Marshal(input)
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody, checks...))
+	}
+	failPersist := func(input map[string]any) {
+		re.NoError(failpoint.Enable(fp, "return(true)"))
+		post(input, testutil.Status(re, http.StatusInternalServerError),
+			testutil.StringContain(re, "fail to persist"))
+		re.NoError(failpoint.Disable(fp))
+	}
+
+	// Existing label: seed a baseline config and live limiter first.
+	post(map[string]any{"label": label, "qps": 50},
+		testutil.StatusOK(re), testutil.StringContain(re, name+" is updated."))
+	limit, burst := limiter.GetQPSLimiterStatus(label)
+	re.InDelta(50, float64(limit), 1e-9)
+	re.Equal(50, burst)
+	// Clean up even if an assertion aborts the check, and never leave the
+	// failpoint enabled.
+	defer func() {
+		_ = failpoint.Disable(fp)
+		post(map[string]any{"label": label, "qps": 0},
+			testutil.StatusOK(re), testutil.StringContain(re, name+" is deleted."))
+	}()
+
+	// A failed persist must roll the live limiter back to the stored value.
+	failPersist(map[string]any{"label": label, "qps": 200})
+	limit, burst = limiter.GetQPSLimiterStatus(label)
+	re.InDelta(50, float64(limit), 1e-9)
+	re.Equal(50, burst)
+	re.Equal(50., stored()[label].QPS)
+
+	// A new label: a failed update must leave no limiter and no stored config.
+	failPersist(map[string]any{"label": newLabel, "qps": 10, "concurrency": 10})
+	limit, burst = limiter.GetQPSLimiterStatus(newLabel)
+	re.InDelta(0, float64(limit), 1e-9)
+	re.Equal(0, burst)
+	concurrencyLimit, _ := limiter.GetConcurrencyLimiterStatus(newLabel)
+	re.Equal(uint64(0), concurrencyLimit)
+	_, found := stored()[newLabel]
+	re.False(found)
+}
+
 func (suite *rateLimitConfigTestSuite) checkUpdateRateLimitConfig(cluster *tests.TestCluster) {
 	re := suite.Require()
 

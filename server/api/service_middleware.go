@@ -259,6 +259,15 @@ func (h *serviceMiddlewareHandler) setRateLimiter(w http.ResponseWriter, input m
 		return
 	}
 	if err := persist(key, label, cfg); err != nil {
+		// The live limiter already has the new config. Reapply the in-memory
+		// config, which was restored when the persist failed.
+		var stored ratelimit.DimensionConfig
+		if grpc {
+			stored = h.svr.GetGRPCRateLimitConfig().LimiterConfig[label]
+		} else {
+			stored = h.svr.GetRateLimitConfig().LimiterConfig[label]
+		}
+		update(label, ratelimit.UpdateDimensionConfig(&stored))
 		h.rd.Text(w, http.StatusInternalServerError, err.Error())
 	} else {
 		h.rd.Text(w, http.StatusOK, name+" is updated.")
