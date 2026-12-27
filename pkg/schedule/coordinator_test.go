@@ -15,7 +15,6 @@
 package schedule
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,8 +27,7 @@ import (
 
 func TestCheckSavedSchedulersLoadedAfterStop(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
 	co := NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, false))
 	re.NoError(co.CheckSavedSchedulersLoaded())
