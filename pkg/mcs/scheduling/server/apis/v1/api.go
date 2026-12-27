@@ -699,6 +699,11 @@ func getSchedulerConfigByName(c *gin.Context) {
 	handlers := sc.GetSchedulerHandlers()
 	name := c.Param("name")
 	if _, ok := handlers[name]; !ok {
+		// Do not answer 404 for a scheduler that is saved but not loaded yet.
+		if err := handler.GetCoordinator().CheckSavedSchedulersLoaded(); err != nil {
+			c.String(http.StatusInternalServerError, err.Error())
+			return
+		}
 		c.String(http.StatusNotFound, errs.ErrSchedulerNotFound.GenWithStackByArgs().Error())
 		return
 	}
