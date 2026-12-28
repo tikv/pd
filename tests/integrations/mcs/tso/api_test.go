@@ -110,7 +110,7 @@ func (suite *tsoAPITestSuite) TestGetKeyspaceGroupMembers() {
 	pdServer := suite.pdCluster.GetLeaderServer()
 	srv, ctx := pdServer.GetServer(), suite.T().Context()
 	kind := endpoint.Standard.String()
-	re.NoError(srv.GetKeyspaceGroupManager().CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: 7, UserKind: kind}}))
+	re.NoError(srv.GetKeyspaceGroupManager().CreateKeyspaceGroups(ctx, []*endpoint.KeyspaceGroup{{ID: 7, UserKind: kind}}, nil))
 	meta, err := srv.GetKeyspaceManager().CreateKeyspace(&keyspace.CreateKeyspaceRequest{
 		Name: "custom-group", Config: map[string]string{keyspace.UserKindKey: kind},
 	})

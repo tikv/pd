@@ -25,7 +25,11 @@ import (
 
 	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace/constant"
+	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
 const (
@@ -39,6 +43,9 @@ var defaultContext = context.Background()
 func prepare(t *testing.T) (storage Storage, clean func(), leadership *election.Leadership) {
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	storage = NewStorageWithEtcdBackend(client)
+	require.NoError(t, storage.RunInTxn(t.Context(), func(txn kv.Txn) error {
+		return storage.SaveKeyspaceGroup(txn, &endpoint.KeyspaceGroup{ID: testGroupID})
+	}))
 	leadership = election.NewLeadership(client, testLeaderKey, "storage_tso_test", "test_member")
 	err := leadership.Campaign(60, testLeaderValue)
 	require.NoError(t, err)
@@ -47,15 +54,16 @@ func prepare(t *testing.T) (storage Storage, clean func(), leadership *election.
 
 func TestSaveTimestampWithTimeout(t *testing.T) {
 	re := require.New(t)
+	storage, clean, leadership := prepare(t)
+	defer clean()
+
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/storage/kv/slowTxn", "return(true)"))
 	defer func() {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/storage/kv/slowTxn"))
 	}()
-	storage, clean, leadership := prepare(t)
-	defer clean()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := storage.SaveTimestamp(ctx, testGroupID, time.Now().Round(0), leadership)
+	err := storage.SaveTimestamp(ctx, testGroupID, 0, time.Now().Round(0), leadership)
 	re.ErrorIs(err, context.DeadlineExceeded)
 }
 
@@ -64,11 +72,31 @@ func TestSaveLoadTimestamp(t *testing.T) {
 	storage, clean, leadership := prepare(t)
 	defer clean()
 	expectedTS := time.Now().Round(0)
-	err := storage.SaveTimestamp(defaultContext, testGroupID, expectedTS, leadership)
+	err := storage.SaveTimestamp(defaultContext, testGroupID, 0, expectedTS, leadership)
 	re.NoError(err)
 	ts, err := storage.LoadTimestamp(testGroupID)
 	re.NoError(err)
 	re.Equal(expectedTS, ts)
+
+	ctx := t.Context()
+	re.NoError(storage.RunInTxn(ctx, func(txn kv.Txn) error {
+		return storage.DeleteKeyspaceGroup(txn, testGroupID)
+	}))
+	nextTS := expectedTS.Add(time.Second)
+	for id, window := range map[uint32]time.Time{testGroupID: expectedTS, testGroupID + 1: typeutil.ZeroTime} {
+		re.ErrorIs(storage.SaveTimestamp(ctx, id, 0, nextTS, leadership), errs.ErrEtcdTxnConflict)
+		ts, err := storage.LoadTimestamp(id)
+		re.NoError(err)
+		re.Equal(window, ts)
+	}
+
+	for _, revision := range []uint64{0, 1} {
+		re.NoError(storage.SaveTimestamp(ctx, constant.DefaultKeyspaceGroupID, revision, nextTS, leadership))
+		ts, err := storage.LoadTimestamp(constant.DefaultKeyspaceGroupID)
+		re.NoError(err)
+		re.Equal(nextTS, ts)
+		nextTS = nextTS.Add(time.Second)
+	}
 }
 
 func TestTimestampTxn(t *testing.T) {
@@ -76,11 +104,11 @@ func TestTimestampTxn(t *testing.T) {
 	storage, clean, leadership := prepare(t)
 	defer clean()
 	globalTS1 := time.Now().Round(0)
-	err := storage.SaveTimestamp(defaultContext, testGroupID, globalTS1, leadership)
+	err := storage.SaveTimestamp(defaultContext, testGroupID, 0, globalTS1, leadership)
 	re.NoError(err)
 
 	globalTS2 := globalTS1.Add(-time.Millisecond).Round(0)
-	err = storage.SaveTimestamp(defaultContext, testGroupID, globalTS2, leadership)
+	err = storage.SaveTimestamp(defaultContext, testGroupID, 0, globalTS2, leadership)
 	re.Error(err)
 
 	ts, err := storage.LoadTimestamp(testGroupID)
@@ -95,13 +123,13 @@ func TestSaveTimestampWithLeaderCheck(t *testing.T) {
 
 	// testLeaderKey -> testLeaderValue
 	globalTS := time.Now().Round(0)
-	err := storage.SaveTimestamp(defaultContext, testGroupID, globalTS, leadership)
+	err := storage.SaveTimestamp(defaultContext, testGroupID, 0, globalTS, leadership)
 	re.NoError(err)
 	ts, err := storage.LoadTimestamp(testGroupID)
 	re.NoError(err)
 	re.Equal(globalTS, ts)
 
-	err = storage.SaveTimestamp(context.Background(), testGroupID, globalTS.Add(time.Second), &election.Leadership{})
+	err = storage.SaveTimestamp(context.Background(), testGroupID, 0, globalTS.Add(time.Second), &election.Leadership{})
 	re.True(errs.IsLeaderChanged(err))
 	ts, err = storage.LoadTimestamp(testGroupID)
 	re.NoError(err)
@@ -110,7 +138,7 @@ func TestSaveTimestampWithLeaderCheck(t *testing.T) {
 	// testLeaderKey -> ""
 	err = storage.Save(leadership.GetLeaderKey(), "")
 	re.NoError(err)
-	err = storage.SaveTimestamp(defaultContext, testGroupID, globalTS.Add(time.Second), leadership)
+	err = storage.SaveTimestamp(defaultContext, testGroupID, 0, globalTS.Add(time.Second), leadership)
 	re.True(errs.IsLeaderChanged(err))
 	ts, err = storage.LoadTimestamp(testGroupID)
 	re.NoError(err)
@@ -119,7 +147,7 @@ func TestSaveTimestampWithLeaderCheck(t *testing.T) {
 	// testLeaderKey -> non-existent
 	err = storage.Remove(leadership.GetLeaderKey())
 	re.NoError(err)
-	err = storage.SaveTimestamp(defaultContext, testGroupID, globalTS.Add(time.Second), leadership)
+	err = storage.SaveTimestamp(defaultContext, testGroupID, 0, globalTS.Add(time.Second), leadership)
 	re.True(errs.IsLeaderChanged(err))
 	ts, err = storage.LoadTimestamp(testGroupID)
 	re.NoError(err)
@@ -129,7 +157,7 @@ func TestSaveTimestampWithLeaderCheck(t *testing.T) {
 	err = storage.Save(leadership.GetLeaderKey(), testLeaderValue)
 	re.NoError(err)
 	globalTS = globalTS.Add(time.Second)
-	err = storage.SaveTimestamp(defaultContext, testGroupID, globalTS, leadership)
+	err = storage.SaveTimestamp(defaultContext, testGroupID, 0, globalTS, leadership)
 	re.NoError(err)
 	ts, err = storage.LoadTimestamp(testGroupID)
 	re.NoError(err)

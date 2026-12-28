@@ -107,19 +107,19 @@ func TestRunKeyspaceAssignmentPatrol(t *testing.T) {
 		re.NoError(groups.Bootstrap(ctx))
 		manager := keyspace.NewKeyspaceManager(ctx, store, nil, nil, nil, groups, nil)
 		const source, orphan = uint32(1), uint32(111)
-		re.NoError(groups.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: source}}))
+		re.NoError(groups.CreateKeyspaceGroups(ctx, []*endpoint.KeyspaceGroup{{ID: source}}, nil))
 		re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error {
 			return store.SaveKeyspaceMeta(txn, &keyspacepb.KeyspaceMeta{
 				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: orphan}, Name: "orphan", State: keyspacepb.KeyspaceState_ENABLED,
 			})
 		}))
 		const target = keyspaceconstant.DefaultKeyspaceGroupID
-		re.NoError(groups.MergeKeyspaceGroups(target, []uint32{source}))
+		re.NoError(groups.MergeKeyspaceGroups(ctx, target, []uint32{source}, nil))
 		c := &RaftCluster{ctx: ctx}
 		c.wg.Add(1)
 		go c.runKeyspaceAssignmentPatrol(manager)
 		synctest.Wait()
-		re.NoError(groups.FinishMergeKeyspaceByID(target))
+		re.NoError(groups.FinishMergeKeyspaceByID(target, 0))
 		c.wg.Wait()
 		groupID, err := groups.GetGroupByKeyspaceID(orphan)
 		re.NoError(err)

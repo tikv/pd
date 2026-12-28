@@ -21,10 +21,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
 	"github.com/tikv/pd/pkg/keyspace"
@@ -213,36 +215,41 @@ func mustLoadKeyspaces(re *require.Assertions, server *tests.TestServer, name st
 
 // MustLoadKeyspaceGroups loads all keyspace groups from the server.
 func MustLoadKeyspaceGroups(re *require.Assertions, server *tests.TestServer, token, limit string) []*endpoint.KeyspaceGroup {
-	// Construct load range request.
-	httpReq, err := http.NewRequest(http.MethodGet, server.GetAddr()+keyspaceGroupsPrefix, http.NoBody)
+	query := url.Values{"page_token": {token}, "limit": {limit}}
+	status, body := keyspaceGroupRequest(re, server, http.MethodGet, "?"+query.Encode(), http.NoBody)
+	re.Equal(http.StatusOK, status, body)
+	var groups []*endpoint.KeyspaceGroup
+	re.NoError(json.Unmarshal([]byte(body), &groups))
+	return groups
+}
+
+func keyspaceGroupRequest(re *require.Assertions, server *tests.TestServer, method, path string, body io.Reader) (int, string) {
+	status, data, err := sendKeyspaceGroupRequest(server, method, path, body)
 	re.NoError(err)
-	query := httpReq.URL.Query()
-	query.Add("page_token", token)
-	query.Add("limit", limit)
-	httpReq.URL.RawQuery = query.Encode()
-	// Send request.
-	httpResp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer httpResp.Body.Close()
-	data, err := io.ReadAll(httpResp.Body)
-	re.NoError(err)
-	re.Equal(http.StatusOK, httpResp.StatusCode, string(data))
-	var resp []*endpoint.KeyspaceGroup
-	re.NoError(json.Unmarshal(data, &resp))
-	return resp
+	return status, data
+}
+
+func sendKeyspaceGroupRequest(server *tests.TestServer, method, path string, body io.Reader) (int, string, error) {
+	req, err := http.NewRequest(method, server.GetAddr()+keyspaceGroupsPrefix+path, body)
+	if err != nil {
+		return 0, "", err
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := tests.TestDialClient.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(data), err
 }
 
 func tryCreateKeyspaceGroup(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceGroupParams) (int, string) {
 	data, err := json.Marshal(request)
 	re.NoError(err)
-	httpReq, err := http.NewRequest(http.MethodPost, server.GetAddr()+keyspaceGroupsPrefix, bytes.NewBuffer(data))
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer resp.Body.Close()
-	data, err = io.ReadAll(resp.Body)
-	re.NoError(err)
-	return resp.StatusCode, string(data)
+	return keyspaceGroupRequest(re, server, http.MethodPost, "", bytes.NewReader(data))
 }
 
 // MustLoadKeyspaceGroupByID loads the keyspace group by ID with HTTP API.
@@ -260,20 +267,13 @@ func MustLoadKeyspaceGroupByID(re *require.Assertions, server *tests.TestServer,
 
 // TryLoadKeyspaceGroupByID loads the keyspace group by ID with HTTP API.
 func TryLoadKeyspaceGroupByID(re *require.Assertions, server *tests.TestServer, id uint32) (*endpoint.KeyspaceGroup, int) {
-	httpReq, err := http.NewRequest(http.MethodGet, server.GetAddr()+keyspaceGroupsPrefix+fmt.Sprintf("/%d", id), http.NoBody)
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	re.NoError(err)
-	if resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode
+	status, body := keyspaceGroupRequest(re, server, http.MethodGet, fmt.Sprintf("/%d", id), http.NoBody)
+	if status != http.StatusOK {
+		return nil, status
 	}
-
-	var kg endpoint.KeyspaceGroup
-	re.NoError(json.Unmarshal(data, &kg))
-	return &kg, resp.StatusCode
+	var group endpoint.KeyspaceGroup
+	re.NoError(json.Unmarshal([]byte(body), &group))
+	return &group, status
 }
 
 // MustCreateKeyspaceGroup creates a keyspace group with HTTP API.
@@ -282,66 +282,64 @@ func MustCreateKeyspaceGroup(re *require.Assertions, server *tests.TestServer, r
 	re.Equal(http.StatusOK, code, data)
 }
 
-// FailCreateKeyspaceGroupWithCode fails to create a keyspace group with HTTP API.
-func FailCreateKeyspaceGroupWithCode(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceGroupParams, expect int) {
-	code, data := tryCreateKeyspaceGroup(re, server, request)
-	re.Equal(expect, code, data)
+// MustCreateKeyspaceGroupsWithNewKeyspaces creates empty groups, then creates
+// new test keyspaces assigned to those groups.
+func MustCreateKeyspaceGroupsWithNewKeyspaces(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceGroupParams) {
+	emptyGroups := make([]*endpoint.KeyspaceGroup, len(request.KeyspaceGroups))
+	for i, group := range request.KeyspaceGroups {
+		emptyGroups[i] = &endpoint.KeyspaceGroup{ID: group.ID, UserKind: group.UserKind, Members: group.Members}
+	}
+	MustCreateKeyspaceGroup(re, server, &handlers.CreateKeyspaceGroupParams{KeyspaceGroups: emptyGroups})
+	for _, group := range request.KeyspaceGroups {
+		if len(group.Keyspaces) != 0 {
+			createKeyspacesWithTSOGroup(re, server, group.ID, group.UserKind, group.Keyspaces...)
+		}
+	}
+}
+
+func createKeyspacesWithTSOGroup(re *require.Assertions, server *tests.TestServer, groupID uint32, userKind string, ids ...uint32) []*keyspacepb.KeyspaceMeta {
+	const assignGroup = "github.com/tikv/pd/pkg/keyspace/assignToSpecificKeyspaceGroup"
+	const skipSplit = "github.com/tikv/pd/pkg/keyspace/skipSplitRegion"
+	re.NoError(failpoint.Enable(assignGroup, fmt.Sprintf("return(%d)", groupID)))
+	defer func() { re.NoError(failpoint.Disable(assignGroup)) }()
+	re.NoError(failpoint.Enable(skipSplit, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(skipSplit)) }()
+	metas := make([]*keyspacepb.KeyspaceMeta, 0, len(ids))
+	for _, id := range ids {
+		metas = append(metas, MustCreateKeyspaceByID(re, server, &handlers.CreateKeyspaceByIDParams{
+			ID: &id, Name: fmt.Sprintf("tso-fixture-%d", id), Config: map[string]string{keyspace.UserKindKey: userKind},
+		}))
+	}
+	return metas
 }
 
 // MustDeleteKeyspaceGroup deletes a keyspace group with HTTP API.
 func MustDeleteKeyspaceGroup(re *require.Assertions, server *tests.TestServer, id uint32) {
-	httpReq, err := http.NewRequest(http.MethodDelete, server.GetAddr()+keyspaceGroupsPrefix+fmt.Sprintf("/%d", id), http.NoBody)
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	re.NoError(err)
-	re.Equal(http.StatusOK, resp.StatusCode, string(data))
+	status, body := keyspaceGroupRequest(re, server, http.MethodDelete, fmt.Sprintf("/%d", id), http.NoBody)
+	re.Equal(http.StatusOK, status, body)
 }
 
 // MustSplitKeyspaceGroup splits a keyspace group with HTTP API.
 func MustSplitKeyspaceGroup(re *require.Assertions, server *tests.TestServer, id uint32, request *handlers.SplitKeyspaceGroupByIDParams) {
 	data, err := json.Marshal(request)
 	re.NoError(err)
-	httpReq, err := http.NewRequest(http.MethodPost, server.GetAddr()+keyspaceGroupsPrefix+fmt.Sprintf("/%d/split", id), bytes.NewBuffer(data))
-	re.NoError(err)
-	// Send request.
-	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer resp.Body.Close()
-	data, err = io.ReadAll(resp.Body)
-	re.NoError(err)
-	re.Equal(http.StatusOK, resp.StatusCode, string(data))
+	status, body := keyspaceGroupRequest(re, server, http.MethodPost, fmt.Sprintf("/%d/split", id), bytes.NewReader(data))
+	re.Equal(http.StatusOK, status, body)
 }
 
 // MustFinishSplitKeyspaceGroup finishes a keyspace group split with HTTP API.
 func MustFinishSplitKeyspaceGroup(re *require.Assertions, server *tests.TestServer, id uint32) {
+	path := fmt.Sprintf("/%d/split", id)
 	testutil.Eventually(re, func() bool {
-		httpReq, err := http.NewRequest(http.MethodDelete, server.GetAddr()+keyspaceGroupsPrefix+fmt.Sprintf("/%d/split", id), http.NoBody)
-		if err != nil {
+		status, body, err := sendKeyspaceGroupRequest(server, http.MethodDelete, path, http.NoBody)
+		if err != nil || status == http.StatusServiceUnavailable {
 			return false
 		}
-		// Send request.
-		resp, err := tests.TestDialClient.Do(httpReq)
-		if err != nil {
-			return false
-		}
-		defer resp.Body.Close()
-		data, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return false
-		}
-		if resp.StatusCode == http.StatusServiceUnavailable {
-			return false
-		}
-		if resp.StatusCode == http.StatusInternalServerError {
-			if !strings.Contains(string(data), "ErrKeyspaceGroupNotInSplit") {
+		if status == http.StatusInternalServerError || status == http.StatusBadRequest {
+			// A TSO server can finish the split before this request reaches PD.
+			if !strings.Contains(body, "ErrKeyspaceGroupNotInSplit") {
 				return false
 			}
-			// A TSO server can finish the split after this test observes that the
-			// target group is ready but before this request reaches PD. Treat that
-			// race as success only after verifying the intended final state.
 			manager := server.GetServer().GetKeyspaceGroupManager()
 			if manager == nil {
 				return false
@@ -349,7 +347,7 @@ func MustFinishSplitKeyspaceGroup(re *require.Assertions, server *tests.TestServ
 			group, err := manager.GetKeyspaceGroupByID(id)
 			return err == nil && group != nil && !group.IsSplitting()
 		}
-		re.Equal(http.StatusOK, resp.StatusCode, string(data))
+		re.Equal(http.StatusOK, status, body)
 		return true
 	})
 }
@@ -358,15 +356,8 @@ func MustFinishSplitKeyspaceGroup(re *require.Assertions, server *tests.TestServ
 func MustMergeKeyspaceGroup(re *require.Assertions, server *tests.TestServer, id uint32, request *handlers.MergeKeyspaceGroupsParams) {
 	data, err := json.Marshal(request)
 	re.NoError(err)
-	httpReq, err := http.NewRequest(http.MethodPost, server.GetAddr()+keyspaceGroupsPrefix+fmt.Sprintf("/%d/merge", id), bytes.NewBuffer(data))
-	re.NoError(err)
-	// Send request.
-	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer resp.Body.Close()
-	data, err = io.ReadAll(resp.Body)
-	re.NoError(err)
-	re.Equal(http.StatusOK, resp.StatusCode, string(data))
+	status, body := keyspaceGroupRequest(re, server, http.MethodPost, fmt.Sprintf("/%d/merge", id), bytes.NewReader(data))
+	re.Equal(http.StatusOK, status, body)
 }
 
 func mustLoadMetaServiceGroups(re *require.Assertions, server *tests.TestServer) []*handlers.MetaServiceGroupStatus {

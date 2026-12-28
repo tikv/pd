@@ -591,6 +591,11 @@ error = '''
 failed to unmarshal json
 '''
 
+["PD:keyspace:ErrCreateNonEmptyKeyspaceGroup"]
+error = '''
+create an empty keyspace group or use split to move existing keyspaces
+'''
+
 ["PD:keyspace:ErrExceedMaxEtcdTxnOps"]
 error = '''
 exceed max etcd txn operations
@@ -609,6 +614,11 @@ unknown operation
 ["PD:keyspace:ErrInvalidAssignmentCount"]
 error = '''
 assignment count must be non-negative
+'''
+
+["PD:keyspace:ErrInvalidKeyspaceGroupMergeList"]
+error = '''
+invalid keyspace group merge list: %s
 '''
 
 ["PD:keyspace:ErrKeyspaceConfigPreconditionFailed"]
@@ -654,6 +664,11 @@ keyspace group %v is in split state
 ["PD:keyspace:ErrKeyspaceGroupModRevisionStale"]
 error = '''
 keyspace group mod revision is stale
+'''
+
+["PD:keyspace:ErrKeyspaceGroupNotEmpty"]
+error = '''
+keyspace group %v still contains keyspaces
 '''
 
 ["PD:keyspace:ErrKeyspaceGroupNotEnoughReplicas"]
@@ -739,6 +754,11 @@ no available node
 ["PD:keyspace:ErrNodeNotInKeyspaceGroup"]
 error = '''
 the tso node is not in this keyspace group
+'''
+
+["PD:keyspace:ErrReadOnlyTSOGroupConfig"]
+error = '''
+keyspace config %s is read-only (use split or merge to move existing keyspaces)
 '''
 
 ["PD:keyspace:ErrRegionSplitFailed"]

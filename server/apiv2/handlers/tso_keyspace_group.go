@@ -17,6 +17,7 @@ package handlers
 import (
 	goerrors "errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -25,7 +26,9 @@ import (
 	"github.com/pingcap/errors"
 
 	"github.com/tikv/pd/pkg/audit"
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/slice"
@@ -60,14 +63,14 @@ func RegisterTSOKeyspaceGroup(r *gin.RouterGroup) {
 
 // CreateKeyspaceGroupParams defines the params for creating keyspace groups.
 type CreateKeyspaceGroupParams struct {
+	// KeyspaceGroups defines groups to create with empty keyspace lists.
 	KeyspaceGroups []*endpoint.KeyspaceGroup `json:"keyspace-groups"`
 }
 
-// CreateKeyspaceGroups creates keyspace groups.
+// CreateKeyspaceGroups creates empty keyspace groups.
 func CreateKeyspaceGroups(c *gin.Context) {
 	createParams := &CreateKeyspaceGroupParams{}
-	err := c.BindJSON(createParams)
-	if err != nil {
+	if err := c.BindJSON(createParams); err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
@@ -85,17 +88,12 @@ func CreateKeyspaceGroups(c *gin.Context) {
 	}
 
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	manager := svr.GetKeyspaceGroupManager()
+	manager := requireKeyspaceGroupManager(c, svr)
 	if manager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
-	err = manager.CreateKeyspaceGroups(createParams.KeyspaceGroups)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
-		return
-	}
-	c.JSON(http.StatusOK, nil)
+	err := manager.CreateKeyspaceGroups(c.Request.Context(), createParams.KeyspaceGroups, svr.GetMember().GetLeadership())
+	respondToKeyspaceGroupCreation(c, err)
 }
 
 // GetKeyspaceGroups gets keyspace groups from the start ID with limit.
@@ -120,9 +118,8 @@ func GetKeyspaceGroups(c *gin.Context) {
 	}
 
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	manager := svr.GetKeyspaceGroupManager()
+	manager := requireKeyspaceGroupManager(c, svr)
 	if manager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
 	keyspaceGroups, err := manager.GetKeyspaceGroups(scanStart, scanLimit)
@@ -174,16 +171,13 @@ type GetKeyspaceGroupPrimaryResponse struct {
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/tso/keyspace-groups/{id} [get]
 func GetKeyspaceGroupByID(c *gin.Context) {
-	id, err := validateKeyspaceGroupID(c)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
+	id, ok := validateKeyspaceGroupID(c)
+	if !ok {
 		return
 	}
-
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	manager := svr.GetKeyspaceGroupManager()
+	manager := requireKeyspaceGroupManager(c, svr)
 	if manager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
 
@@ -247,23 +241,32 @@ func hideKeyspaces(c *gin.Context) bool {
 	return strings.ToLower(c.Query(hideKeyspacesQueryName)) == "true"
 }
 
-// DeleteKeyspaceGroupByID deletes keyspace group by ID.
+// DeleteKeyspaceGroupByID deletes an empty, non-default keyspace group outside a split or merge.
+//
+//	@Tags		swagger,tso-keyspace-groups
+//	@Summary	Delete a keyspace group by ID.
+//	@Param		id	path	uint32	true	"Keyspace group ID."
+//	@Produce	json
+//	@Success	200	{object}	endpoint.KeyspaceGroup
+//	@Failure	400	{string}	string	"Invalid ID, default group, non-empty group, or split or merge in progress."
+//	@Failure	500	{string}	string	"PD server failed to delete the group."
+//	@Router		/tso/keyspace-groups/{id} [delete]
 func DeleteKeyspaceGroupByID(c *gin.Context) {
-	id, err := validateKeyspaceGroupID(c)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
+	id, ok := validateKeyspaceGroupID(c)
+	if !ok {
 		return
 	}
-
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	manager := svr.GetKeyspaceGroupManager()
+	manager := requireKeyspaceGroupManager(c, svr)
 	if manager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
-	kg, err := manager.DeleteKeyspaceGroupByID(id)
+	kg, err := manager.DeleteKeyspaceGroupByID(c.Request.Context(), id, svr.GetMember().GetLeadership())
 	if err != nil {
-		if errs.ErrModifyDefaultKeyspaceGroup.Equal(err) {
+		if errs.ErrModifyDefaultKeyspaceGroup.Equal(err) ||
+			errs.ErrKeyspaceGroupInSplit.Equal(err) ||
+			errs.ErrKeyspaceGroupInMerging.Equal(err) ||
+			errs.ErrKeyspaceGroupNotEmpty.Equal(err) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
 			return
 		}
@@ -285,14 +288,12 @@ type SplitKeyspaceGroupByIDParams struct {
 // SplitKeyspaceGroupByID splits keyspace group by ID into a new keyspace group with the given new ID.
 // And the keyspaces in the old keyspace group will be moved to the new keyspace group.
 func SplitKeyspaceGroupByID(c *gin.Context) {
-	id, err := validateKeyspaceGroupID(c)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
+	id, ok := validateKeyspaceGroupID(c)
+	if !ok {
 		return
 	}
 	splitParams := &SplitKeyspaceGroupByIDParams{}
-	err = c.BindJSON(splitParams)
-	if err != nil {
+	if err := c.BindJSON(splitParams); err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
@@ -316,9 +317,8 @@ func SplitKeyspaceGroupByID(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, managerUninitializedErr)
 		return
 	}
-	groupManager := svr.GetKeyspaceGroupManager()
+	groupManager := requireKeyspaceGroupManager(c, svr)
 	if groupManager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
 
@@ -327,37 +327,15 @@ func SplitKeyspaceGroupByID(c *gin.Context) {
 		return
 	}
 
-	// Split keyspace group.
-	err = groupManager.SplitKeyspaceGroupByID(
-		id, splitParams.NewID,
-		splitParams.Keyspaces, splitParams.StartKeyspaceID, splitParams.EndKeyspaceID)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
-		return
-	}
-	c.JSON(http.StatusOK, nil)
+	err := groupManager.SplitKeyspaceGroupByID(
+		c.Request.Context(), id, splitParams.NewID, splitParams.Keyspaces, svr.GetMember().GetLeadership(),
+		splitParams.StartKeyspaceID, splitParams.EndKeyspaceID)
+	respondToKeyspaceGroupCreation(c, err)
 }
 
 // FinishSplitKeyspaceByID finishes split keyspace group by ID.
 func FinishSplitKeyspaceByID(c *gin.Context) {
-	id, err := validateKeyspaceGroupID(c)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
-		return
-	}
-
-	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	manager := svr.GetKeyspaceGroupManager()
-	if manager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
-		return
-	}
-	err = manager.FinishSplitKeyspaceByID(id)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
-		return
-	}
-	c.JSON(http.StatusOK, nil)
+	finishKeyspaceGroupTransition(c, (*keyspace.GroupManager).FinishSplitKeyspaceByID)
 }
 
 // MergeKeyspaceGroupsParams defines the params for merging the keyspace groups.
@@ -368,14 +346,12 @@ type MergeKeyspaceGroupsParams struct {
 
 // MergeKeyspaceGroups merges the keyspace groups in the merge list into the target keyspace group.
 func MergeKeyspaceGroups(c *gin.Context) {
-	id, err := validateKeyspaceGroupID(c)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
+	id, ok := validateKeyspaceGroupID(c)
+	if !ok {
 		return
 	}
 	mergeParams := &MergeKeyspaceGroupsParams{}
-	err = c.BindJSON(mergeParams)
-	if err != nil {
+	if err := c.BindJSON(mergeParams); err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
@@ -387,24 +363,42 @@ func MergeKeyspaceGroups(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, "non-empty merge list when merge all into default")
 		return
 	}
+	if mergeParams.MergeAllIntoDefault && id != constant.DefaultKeyspaceGroupID {
+		c.AbortWithStatusJSON(http.StatusBadRequest, "merge all into default must target default keyspace group")
+		return
+	}
 	for _, mergeID := range mergeParams.MergeList {
 		if !isValid(mergeID) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
 			return
 		}
 	}
-
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	groupManager := svr.GetKeyspaceGroupManager()
-	if groupManager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
+	// A leader can hold the lease before its group cache is ready for merge-all.
+	if !svr.IsServing() {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, errs.NotLeaderErr)
 		return
 	}
-	// Merge keyspace group.
+	groupManager := requireKeyspaceGroupManager(c, svr)
+	if groupManager == nil {
+		return
+	}
+	leadership := svr.GetMember().GetLeadership()
+	var err error
 	if mergeParams.MergeAllIntoDefault {
-		err = groupManager.MergeAllIntoDefaultKeyspaceGroup()
+		err = groupManager.MergeAllIntoDefaultKeyspaceGroup(c.Request.Context(), leadership)
 	} else {
-		err = groupManager.MergeKeyspaceGroups(id, mergeParams.MergeList)
+		err = groupManager.MergeKeyspaceGroups(c.Request.Context(), id, mergeParams.MergeList, leadership)
+	}
+	if goerrors.Is(err, errs.ErrKeyspaceGroupNotEnoughReplicas) ||
+		goerrors.Is(err, errs.ErrInvalidKeyspaceGroupMergeList) ||
+		goerrors.Is(err, errs.ErrExceedMaxEtcdTxnOps) ||
+		goerrors.Is(err, errs.ErrKeyspaceGroupInMerging) ||
+		goerrors.Is(err, errs.ErrKeyspaceGroupInSplit) ||
+		goerrors.Is(err, errs.ErrKeyspaceGroupNotExists) ||
+		goerrors.Is(err, errs.ErrModifyDefaultKeyspaceGroup) {
+		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+		return
 	}
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
@@ -415,19 +409,33 @@ func MergeKeyspaceGroups(c *gin.Context) {
 
 // FinishMergeKeyspaceByID finishes merging keyspace group by ID.
 func FinishMergeKeyspaceByID(c *gin.Context) {
-	id, err := validateKeyspaceGroupID(c)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
-		return
-	}
+	finishKeyspaceGroupTransition(c, (*keyspace.GroupManager).FinishMergeKeyspaceByID)
+}
 
-	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	manager := svr.GetKeyspaceGroupManager()
-	if manager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
+func finishKeyspaceGroupTransition(
+	c *gin.Context,
+	finish func(*keyspace.GroupManager, uint32, uint64, ...*election.Leadership) error,
+) {
+	id, ok := validateKeyspaceGroupID(c)
+	if !ok {
 		return
 	}
-	err = manager.FinishMergeKeyspaceByID(id)
+	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
+	manager := requireKeyspaceGroupManager(c, svr)
+	if manager == nil {
+		return
+	}
+	expectedModRevision, ok := parseOptionalModRevision(c)
+	if !ok {
+		return
+	}
+	err := finish(manager, id, expectedModRevision, svr.GetMember().GetLeadership())
+	if goerrors.Is(err, errs.ErrKeyspaceGroupModRevisionStale) ||
+		goerrors.Is(err, errs.ErrKeyspaceGroupNotInMerging) ||
+		goerrors.Is(err, errs.ErrKeyspaceGroupNotInSplit) {
+		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
@@ -442,20 +450,17 @@ type AllocNodesForKeyspaceGroupParams struct {
 
 // AllocNodesForKeyspaceGroup allocates nodes for keyspace group.
 func AllocNodesForKeyspaceGroup(c *gin.Context) {
-	id, err := validateKeyspaceGroupID(c)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
+	id, ok := validateKeyspaceGroupID(c)
+	if !ok {
 		return
 	}
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	manager := svr.GetKeyspaceGroupManager()
+	manager := requireKeyspaceGroupManager(c, svr)
 	if manager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
 	allocParams := &AllocNodesForKeyspaceGroupParams{}
-	err = c.BindJSON(allocParams)
-	if err != nil {
+	if err := c.BindJSON(allocParams); err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
@@ -463,9 +468,8 @@ func AllocNodesForKeyspaceGroup(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid replica, should be in [2, nodes_num]")
 		return
 	}
-	keyspaceGroup, err := manager.GetKeyspaceGroupByID(id)
-	if err != nil || keyspaceGroup == nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "keyspace group does not exist")
+	keyspaceGroup := requireExistingKeyspaceGroup(c, manager, id)
+	if keyspaceGroup == nil {
 		return
 	}
 	if len(keyspaceGroup.Members) >= allocParams.Replica {
@@ -497,27 +501,21 @@ type SetNodesForKeyspaceGroupParams struct {
 
 // SetNodesForKeyspaceGroup sets nodes for keyspace group.
 func SetNodesForKeyspaceGroup(c *gin.Context) {
-	id, err := validateKeyspaceGroupID(c)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
+	id, ok := validateKeyspaceGroupID(c)
+	if !ok {
 		return
 	}
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	manager := svr.GetKeyspaceGroupManager()
+	manager := requireKeyspaceGroupManager(c, svr)
 	if manager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
 	setParams := &SetNodesForKeyspaceGroupParams{}
-	err = c.BindJSON(setParams)
-	if err != nil {
+	if err := c.BindJSON(setParams); err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
-	// check if keyspace group exists
-	keyspaceGroup, err := manager.GetKeyspaceGroupByID(id)
-	if err != nil || keyspaceGroup == nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "keyspace group does not exist")
+	if requireExistingKeyspaceGroup(c, manager, id) == nil {
 		return
 	}
 	// check if node exists
@@ -528,8 +526,7 @@ func SetNodesForKeyspaceGroup(c *gin.Context) {
 		}
 	}
 	// set nodes
-	err = manager.SetNodesForKeyspaceGroup(id, setParams.Nodes)
-	if err != nil {
+	if err := manager.SetNodesForKeyspaceGroup(id, setParams.Nodes); err != nil {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -543,9 +540,8 @@ type SetPriorityForKeyspaceGroupParams struct {
 
 // SetPriorityForKeyspaceGroup sets priority of tso node for the keyspace group.
 func SetPriorityForKeyspaceGroup(c *gin.Context) {
-	id, err := validateKeyspaceGroupID(c)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
+	id, ok := validateKeyspaceGroupID(c)
+	if !ok {
 		return
 	}
 	node, err := parseNodeAddress(c)
@@ -554,9 +550,8 @@ func SetPriorityForKeyspaceGroup(c *gin.Context) {
 		return
 	}
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	manager := svr.GetKeyspaceGroupManager()
+	manager := requireKeyspaceGroupManager(c, svr)
 	if manager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
 	setParams := &SetPriorityForKeyspaceGroupParams{}
@@ -565,10 +560,8 @@ func SetPriorityForKeyspaceGroup(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
-	// check if keyspace group exists
-	kg, err := manager.GetKeyspaceGroupByID(id)
-	if err != nil || kg == nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "keyspace group does not exist")
+	kg := requireExistingKeyspaceGroup(c, manager, id)
+	if kg == nil {
 		return
 	}
 	// check if node exists
@@ -587,15 +580,59 @@ func SetPriorityForKeyspaceGroup(c *gin.Context) {
 	c.JSON(http.StatusOK, nil)
 }
 
-func validateKeyspaceGroupID(c *gin.Context) (uint32, error) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil {
-		return 0, err
+func respondToKeyspaceGroupCreation(c *gin.Context, err error) {
+	switch {
+	case err == nil:
+		c.JSON(http.StatusOK, nil)
+	case errs.ErrCreateNonEmptyKeyspaceGroup.Equal(err), errs.ErrKeyspaceGroupInMerging.Equal(err):
+		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+	case goerrors.Is(err, errs.ErrEtcdTxnConflict):
+		c.AbortWithStatusJSON(http.StatusConflict, err.Error())
+	default:
+		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 	}
-	if !isValid(uint32(id)) {
-		return 0, errors.Errorf("invalid keyspace group id: %d", id)
+}
+
+func requireKeyspaceGroupManager(c *gin.Context, svr *server.Server) *keyspace.GroupManager {
+	manager := svr.GetKeyspaceGroupManager()
+	if manager == nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 	}
-	return uint32(id), nil
+	return manager
+}
+
+func requireExistingKeyspaceGroup(c *gin.Context, manager *keyspace.GroupManager, id uint32) *endpoint.KeyspaceGroup {
+	group, err := manager.GetKeyspaceGroupByID(id)
+	if err != nil || group == nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, "keyspace group does not exist")
+		return nil
+	}
+	return group
+}
+
+func validateKeyspaceGroupID(c *gin.Context) (uint32, bool) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil || !isValid(uint32(id)) {
+		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
+		return 0, false
+	}
+	return uint32(id), true
+}
+
+func parseOptionalModRevision(c *gin.Context) (uint64, bool) {
+	query, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err == nil {
+		switch revisions := query["mod_revision"]; len(revisions) {
+		case 0:
+			return 0, true
+		case 1:
+			if rev, err := strconv.ParseUint(revisions[0], 10, 64); err == nil && rev > 0 {
+				return rev, true
+			}
+		}
+	}
+	c.AbortWithStatusJSON(http.StatusBadRequest, "invalid mod_revision")
+	return 0, false
 }
 
 func parseNodeAddress(c *gin.Context) (string, error) {
@@ -612,7 +649,7 @@ func parseNodeAddress(c *gin.Context) (string, error) {
 }
 
 func isValid(id uint32) bool {
-	return id >= constant.DefaultKeyspaceGroupID && id <= mcs.MaxKeyspaceGroupCountInUse
+	return id < mcs.MaxKeyspaceGroupCountInUse
 }
 
 // RemoveKeyspacesFromGroupParams defines the params for removing keyspaces from a keyspace group.
@@ -624,9 +661,8 @@ type RemoveKeyspacesFromGroupParams struct {
 // Keyspaces in archived or tombstone state will be removed. Keyspaces not in the group will be skipped.
 func RemoveKeyspacesFromGroup(c *gin.Context) {
 	// Parse and validate group ID
-	groupID, err := validateKeyspaceGroupID(c)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
+	groupID, ok := validateKeyspaceGroupID(c)
+	if !ok {
 		return
 	}
 
@@ -649,12 +685,10 @@ func RemoveKeyspacesFromGroup(c *gin.Context) {
 		return
 	}
 
-	groupManager := svr.GetKeyspaceGroupManager()
+	groupManager := requireKeyspaceGroupManager(c, svr)
 	if groupManager == nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, GroupManagerUninitializedErr)
 		return
 	}
-
 	// The group manager filters state and membership inside each bounded
 	// transaction, avoiding a separate etcd transaction per requested keyspace.
 	kg, err := groupManager.RemoveKeyspacesFromGroup(
