@@ -22,9 +22,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -61,6 +64,28 @@ func newMockResourceGroupProvider() *MockResourceGroupProvider {
 	mockProvider.On("LoadResourceGroups", mock.Anything).Return([]*rmpb.ResourceGroup{}, int64(0), nil)
 	mockProvider.On("Watch", mock.Anything, mock.Anything, mock.Anything).Return(make(chan *metastorage.WatchResponse), nil)
 	return mockProvider
+}
+
+func testResourceGroup(name string, priority uint32, fillRate uint64) *rmpb.ResourceGroup {
+	return &rmpb.ResourceGroup{
+		Name:     name,
+		Mode:     rmpb.GroupMode_RUMode,
+		Priority: priority,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{
+					FillRate: fillRate,
+				},
+			},
+		},
+	}
+}
+
+func requireCachedGroup(t *testing.T, controller *ResourceGroupsController, name string) *groupCostController {
+	t.Helper()
+	gc, ok := controller.loadGroupController(name)
+	require.True(t, ok, "resource group %q must be cached", name)
+	return gc
 }
 
 func (m *MockResourceGroupProvider) GetResourceGroup(ctx context.Context, resourceGroupName string, opts ...pd.GetResourceGroupOption) (*rmpb.ResourceGroup, error) {
@@ -1110,6 +1135,9 @@ func TestRUVersionWatchViaControllerConfig(t *testing.T) {
 	controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, 42)
 	re.NoError(err)
 	controller.Start(ctx)
+	t.Cleanup(func() {
+		re.NoError(controller.Stop())
+	})
 
 	// Case 1: Config with RUVersionPolicy containing override for keyspace 42
 	configWithPolicy := &Config{
@@ -1140,5 +1168,377 @@ func TestRUVersionWatchViaControllerConfig(t *testing.T) {
 	}
 	testutil.Eventually(re, func() bool {
 		return controller.GetRUVersion() == 1 // Reset to default
+	})
+}
+
+func TestEvictGroupControllerSeriesSync(t *testing.T) {
+	newGroup := func(name string) *rmpb.ResourceGroup {
+		return &rmpb.ResourceGroup{
+			Name: name,
+			Mode: rmpb.GroupMode_RUMode,
+			RUSettings: &rmpb.GroupRequestUnitSettings{
+				RU: &rmpb.TokenBucket{
+					Settings: &rmpb.TokenLimitSettings{
+						FillRate:   1000,
+						BurstLimit: 1000,
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("concurrent-eviction-and-lookup-preserves-metric-series", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+
+		mockProvider := newMockResourceGroupProvider()
+		controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
+		re.NoError(err)
+
+		for i := range 50 {
+			groupName := fmt.Sprintf("evict-series-race-%d", i)
+			group := newGroup(groupName)
+			mockProvider.On("GetResourceGroup", mock.Anything, groupName, mock.Anything).
+				Return(group, nil)
+
+			oldGC, err := controller.tryGetResourceGroupController(ctx, groupName, false)
+			re.NoError(err)
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				<-start
+				controller.evictGroupController(groupName, oldGC)
+			})
+			for range 4 {
+				wg.Go(func() {
+					<-start
+					_, _ = controller.tryGetResourceGroupController(ctx, groupName, false)
+				})
+			}
+			close(start)
+			wg.Wait()
+
+			gc, err := controller.tryGetResourceGroupController(ctx, groupName, false)
+			re.NoError(err)
+			re.NotNil(gc)
+
+			// Verify status gauge and response RU recording are still attached to live series.
+			re.Equal(1.0, promtestutil.ToFloat64(metrics.ResourceGroupStatusGauge.WithLabelValues(groupName, groupName)))
+
+			rruBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(groupName, "rru", chargeDirection))
+			readBefore := promtestutil.ToFloat64(metrics.ReadByteCost.WithLabelValues(groupName))
+			respDelta, err := gc.onResponseImpl(&TestRequestInfo{}, &TestResponseInfo{
+				readBytes: 64 * 1024,
+				succeed:   true,
+			})
+			re.NoError(err)
+			re.Positive(respDelta.RRU)
+			re.Equal(rruBefore+respDelta.RRU, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(groupName, "rru", chargeDirection)))
+			re.Equal(readBefore+respDelta.ReadBytes, promtestutil.ToFloat64(metrics.ReadByteCost.WithLabelValues(groupName)))
+
+			// Verify every cached metric handle deleted by deleteResourceGroupMetrics
+			// still points to the live series in the corresponding vector.
+			prechargeBefore := promtestutil.ToFloat64(metrics.CopReadPrechargeCounter.WithLabelValues(groupName))
+			gc.metrics.prechargeCounter.Add(1)
+			re.Equal(prechargeBefore+1, promtestutil.ToFloat64(metrics.CopReadPrechargeCounter.WithLabelValues(groupName)))
+
+			noPrechargeBefore := promtestutil.ToFloat64(metrics.CopReadNoPrechargeCounter.WithLabelValues(groupName))
+			gc.metrics.noPrechargeCounter.Add(1)
+			re.Equal(noPrechargeBefore+1, promtestutil.ToFloat64(metrics.CopReadNoPrechargeCounter.WithLabelValues(groupName)))
+
+			prechargeBytesBefore := promtestutil.ToFloat64(metrics.PagingPrechargeBytesCounter.WithLabelValues(groupName))
+			gc.metrics.prechargeBytesCounter.Add(16)
+			re.Equal(prechargeBytesBefore+16, promtestutil.ToFloat64(metrics.PagingPrechargeBytesCounter.WithLabelValues(groupName)))
+
+			actualBytesBefore := promtestutil.ToFloat64(metrics.PagingActualBytesCounter.WithLabelValues(groupName))
+			gc.metrics.actualBytesCounter.Add(32)
+			re.Equal(actualBytesBefore+32, promtestutil.ToFloat64(metrics.PagingActualBytesCounter.WithLabelValues(groupName)))
+
+			residualBefore := histogramSampleCount(re, metrics.PagingPredictionResidualBytes.WithLabelValues(groupName))
+			gc.metrics.predictionResidualBytes.Observe(16)
+			re.Equal(residualBefore+1, histogramSampleCount(re, metrics.PagingPredictionResidualBytes.WithLabelValues(groupName)))
+
+			histBefore := histogramSampleCount(re, metrics.TokenConsumedHistogram.WithLabelValues(groupName))
+			gc.metrics.consumeTokenHistogram.Observe(3)
+			re.Equal(histBefore+1, histogramSampleCount(re, metrics.TokenConsumedHistogram.WithLabelValues(groupName)))
+
+			rruRefundBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(groupName, "rru", refundDirection))
+			gc.metrics.refundTokenByTypeRRU.Add(2)
+			re.Equal(rruRefundBefore+2, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(groupName, "rru", refundDirection)))
+
+			wruChargeBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(groupName, "wru", chargeDirection))
+			gc.metrics.chargeTokenByTypeWRU.Add(3)
+			re.Equal(wruChargeBefore+3, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(groupName, "wru", chargeDirection)))
+
+			wruRefundBefore := promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(groupName, "wru", refundDirection))
+			gc.metrics.refundTokenByTypeWRU.Add(4)
+			re.Equal(wruRefundBefore+4, promtestutil.ToFloat64(metrics.TokenConsumedByTypeCounter.WithLabelValues(groupName, "wru", refundDirection)))
+
+			gc.metrics.tokenBalanceGauge.Set(11)
+			re.Equal(11.0, promtestutil.ToFloat64(metrics.TokenBalanceGauge.WithLabelValues(groupName)))
+
+			gc.metrics.fillRateGauge.Set(12)
+			re.Equal(12.0, promtestutil.ToFloat64(metrics.FillRateGauge.WithLabelValues(groupName)))
+
+			gc.metrics.burstLimitGauge.Set(13)
+			re.Equal(13.0, promtestutil.ToFloat64(metrics.BurstLimitGauge.WithLabelValues(groupName)))
+
+			gc.metrics.avgRUPerSecGauge.Set(14)
+			re.Equal(14.0, promtestutil.ToFloat64(metrics.AvgRUPerSecGauge.WithLabelValues(groupName)))
+
+			gc.metrics.demandRUPerSecGauge.Set(15)
+			re.Equal(15.0, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(groupName)))
+
+			grantBefore := promtestutil.ToFloat64(metrics.ActualGrantTokensCounter.WithLabelValues(groupName))
+			gc.metrics.actualGrantTokensCounter.Add(5)
+			re.Equal(grantBefore+5, promtestutil.ToFloat64(metrics.ActualGrantTokensCounter.WithLabelValues(groupName)))
+
+			gc.metrics.throttledGauge.Set(1)
+			re.Equal(1.0, promtestutil.ToFloat64(metrics.ThrottledGauge.WithLabelValues(groupName)))
+
+			writeChargeBefore := promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(groupName, chargeDirection))
+			gc.metrics.chargeWriteByteCostCounter.Add(6)
+			re.Equal(writeChargeBefore+6, promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(groupName, chargeDirection)))
+
+			writeRefundBefore := promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(groupName, refundDirection))
+			gc.metrics.refundWriteByteCostCounter.Add(7)
+			re.Equal(writeRefundBefore+7, promtestutil.ToFloat64(metrics.WriteByteCost.WithLabelValues(groupName, refundDirection)))
+
+			kvBefore := promtestutil.ToFloat64(metrics.KVCPUCost.WithLabelValues(groupName))
+			gc.metrics.kvCPUCostCounter.Add(8)
+			re.Equal(kvBefore+8, promtestutil.ToFloat64(metrics.KVCPUCost.WithLabelValues(groupName)))
+
+			sqlBefore := promtestutil.ToFloat64(metrics.SQLCPUCost.WithLabelValues(groupName))
+			gc.metrics.sqlCPUCostCounter.Add(9)
+			re.Equal(sqlBefore+9, promtestutil.ToFloat64(metrics.SQLCPUCost.WithLabelValues(groupName)))
+
+			controller.evictGroupController(groupName, gc)
+		}
+	})
+
+	t.Run("eviction-does-not-stall-during-slow-lookup-rpc", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+
+		mockProvider := newMockResourceGroupProvider()
+		controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
+		re.NoError(err)
+
+		groupName := "evict-during-slow-lookup"
+		slowGroupName := "slow-lookup-group"
+		mockProvider.On("GetResourceGroup", mock.Anything, groupName, mock.Anything).
+			Return(newGroup(groupName), nil)
+
+		gc, err := controller.tryGetResourceGroupController(ctx, groupName, false)
+		re.NoError(err)
+
+		lookupStarted := make(chan struct{})
+		releaseLookup := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseLookup) })
+		t.Cleanup(release)
+
+		mockProvider.On("GetResourceGroup", mock.Anything, slowGroupName, mock.Anything).Run(func(mock.Arguments) {
+			close(lookupStarted)
+			<-releaseLookup
+		}).Return(newGroup(slowGroupName), nil).Once()
+
+		lookupDone := make(chan error, 1)
+		go func() {
+			_, err := controller.tryGetResourceGroupController(ctx, slowGroupName, false)
+			lookupDone <- err
+		}()
+
+		select {
+		case <-lookupStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("lookup RPC did not start")
+		}
+
+		// tryGetResourceGroupController must not hold groupSeriesMu across GetResourceGroup,
+		// so evictGroupController must still complete without stalling.
+		evictDone := make(chan struct{})
+		go func() {
+			controller.evictGroupController(groupName, gc)
+			close(evictDone)
+		}()
+		select {
+		case <-evictDone:
+		case <-time.After(time.Second):
+			t.Fatal("evictGroupController stalled during slow lookup RPC")
+		}
+
+		_, ok := controller.loadGroupController(groupName)
+		re.False(ok)
+		re.False(metrics.ResourceGroupStatusGauge.DeleteLabelValues(groupName, groupName))
+
+		release()
+		select {
+		case err := <-lookupDone:
+			re.NoError(err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("lookup RPC did not finish")
+		}
+		if slowGC, ok := controller.loadGroupController(slowGroupName); ok {
+			controller.evictGroupController(slowGroupName, slowGC)
+		}
+	})
+
+	t.Run("tombstone-swap-serialized-with-lookup", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+
+		mockProvider := newMockResourceGroupProvider()
+		controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
+		re.NoError(err)
+		controller.loopCtx = ctx
+
+		defaultGroup := newGroup(defaultResourceGroupName)
+		groupName := "tombstone-status-serialized"
+		group := newGroup(groupName)
+		mockProvider.On("GetResourceGroup", mock.Anything, defaultResourceGroupName, mock.Anything).
+			Return(defaultGroup, nil)
+		mockProvider.On("GetResourceGroup", mock.Anything, groupName, mock.Anything).
+			Return(group, nil)
+
+		oldGC, err := controller.tryGetResourceGroupController(ctx, groupName, false)
+		re.NoError(err)
+		t.Cleanup(func() {
+			if gc, ok := controller.loadGroupController(groupName); ok {
+				controller.evictGroupController(groupName, gc)
+			}
+			if gc, ok := controller.loadGroupController(defaultResourceGroupName); ok {
+				controller.evictGroupController(defaultResourceGroupName, gc)
+			}
+		})
+
+		controller.groupSeriesMu.RLock()
+		release := sync.OnceFunc(controller.groupSeriesMu.RUnlock)
+		t.Cleanup(release)
+		swapped := make(chan struct{})
+		go func() {
+			controller.tombstoneGroupCostController(groupName)
+			close(swapped)
+		}()
+		re.Never(func() bool {
+			gc, _ := controller.loadGroupController(groupName)
+			return gc != oldGC
+		}, 50*time.Millisecond, time.Millisecond)
+		release()
+		<-swapped
+
+		re.True(requireCachedGroup(t, controller, groupName).tombstone.Load())
+		re.Equal(2.0, promtestutil.ToFloat64(metrics.ResourceGroupStatusGauge.WithLabelValues(groupName, groupName)))
+	})
+}
+
+// TestGroupSeriesMuForcedInterleavings pins each critical section at a known point
+// instead of relying on scheduling, so a missing lock fails every time.
+func TestGroupSeriesMuForcedInterleavings(t *testing.T) {
+	setup := func(t *testing.T) (*ResourceGroupsController, string) {
+		name := t.Name()
+		provider := newMockResourceGroupProvider()
+		provider.On("GetResourceGroup", mock.Anything, name, mock.Anything).
+			Return(testResourceGroup(name, 1, 1000), nil)
+		c, err := NewResourceGroupController(t.Context(), 1, provider, nil, constants.NullKeyspaceID)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			if gc, ok := c.loadGroupController(name); ok {
+				c.evictGroupController(name, gc)
+			}
+		})
+		return c, name
+	}
+	// parkScrape holds the status vector's read lock until the returned function runs.
+	parkScrape := func(t *testing.T) func() {
+		for _, s := range []string{"parked-1", "parked-2"} {
+			metrics.ResourceGroupStatusGauge.WithLabelValues(s, s).Set(1)
+			t.Cleanup(func() { metrics.ResourceGroupStatusGauge.DeleteLabelValues(s, s) })
+		}
+		ch := make(chan prometheus.Metric)
+		go func() {
+			metrics.ResourceGroupStatusGauge.Collect(ch)
+			close(ch)
+		}()
+		<-ch
+		drain := sync.OnceFunc(func() {
+			for range ch {
+			}
+		})
+		t.Cleanup(drain)
+		return drain
+	}
+	cached := func(c *ResourceGroupsController, name string) func() bool {
+		return func() bool { _, ok := c.loadGroupController(name); return ok }
+	}
+
+	t.Run("lookup-waits-for-series-deletion", func(t *testing.T) {
+		re := require.New(t)
+		c, name := setup(t)
+		oldGC, err := c.tryGetResourceGroupController(t.Context(), name, false)
+		re.NoError(err)
+		drain := parkScrape(t)
+		evicted := make(chan struct{})
+		go func() { c.evictGroupController(name, oldGC); close(evicted) }()
+		re.Eventually(func() bool { return !cached(c, name)() }, 5*time.Second, time.Millisecond)
+		looked := make(chan *groupCostController, 1)
+		go func() {
+			gc, _ := c.tryGetResourceGroupController(t.Context(), name, false)
+			looked <- gc
+		}()
+		re.Never(cached(c, name), 50*time.Millisecond, time.Millisecond)
+		drain()
+		<-evicted
+		gc := <-looked
+		re.NotNil(gc)
+		gc.metrics.demandRUPerSecGauge.Set(15)
+		re.Equal(15.0, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(name)))
+	})
+
+	t.Run("lookup-sets-status-under-lock", func(t *testing.T) {
+		re := require.New(t)
+		c, name := setup(t)
+		drain := parkScrape(t)
+		looked := make(chan struct{})
+		go func() { _, _ = c.tryGetResourceGroupController(t.Context(), name, false); close(looked) }()
+		re.Eventually(cached(c, name), 5*time.Second, time.Millisecond)
+		// The lookup is published and parked in Set(1), so it must still hold the read lock.
+		time.Sleep(20 * time.Millisecond)
+		locked := c.groupSeriesMu.TryLock()
+		if locked {
+			c.groupSeriesMu.Unlock()
+		}
+		re.False(locked)
+		drain()
+		<-looked
+	})
+}
+
+func TestLowTokenNotificationSkipsDemandSample(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		name := t.Name()
+		provider := newMockResourceGroupProvider()
+		provider.On("GetResourceGroup", mock.Anything, name, mock.Anything).
+			Return(testResourceGroup(name, 1, 1000000), nil)
+		provider.On("AcquireTokenBuckets", mock.Anything, mock.Anything).Return([]*rmpb.TokenBucketResponse{}, nil)
+		c, err := NewResourceGroupController(t.Context(), 1, provider, nil, constants.NullKeyspaceID)
+		re.NoError(err)
+		gc, err := c.tryGetResourceGroupController(t.Context(), name, false)
+		re.NoError(err)
+		t.Cleanup(func() { deleteResourceGroupMetrics(gc, name) })
+		c.Start(t.Context())
+		synctest.Wait()
+		gc.observeDemand(&rmpb.Consumption{WRU: 101.7})
+		time.Sleep(time.Millisecond)
+		c.lowTokenNotifyChan <- notifyMsg{}
+		synctest.Wait()
+		_, demand := gc.run.requestUnitTokens.getAvgStats()
+		re.Zero(demand)
+		time.Sleep(999 * time.Millisecond)
+		synctest.Wait()
+		_, demand = gc.run.requestUnitTokens.getAvgStats()
+		re.InDelta(50.85, demand, 1e-9)
+		re.NoError(c.Stop())
 	})
 }

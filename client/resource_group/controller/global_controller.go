@@ -150,8 +150,11 @@ type ResourceGroupsController struct {
 	clientUniqueID   uint64
 	provider         ResourceGroupProvider
 	groupsController sync.Map
-	ruConfig         *RUConfig
-	keyspaceID       uint32
+	// groupSeriesMu keeps a lookup from binding a new controller to metric series
+	// that an eviction is deleting. Never hold it across an RPC.
+	groupSeriesMu sync.RWMutex
+	ruConfig      *RUConfig
+	keyspaceID    uint32
 
 	loopCtx    context.Context
 	loopCancel func()
@@ -402,7 +405,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 				c.run.currentRequests = nil
 			case notifyMsg := <-c.lowTokenNotifyChan:
 				c.executeOnAllGroups((*groupCostController).updateRunState)
-				c.executeOnAllGroups((*groupCostController).updateAvgRequestResourcePerSec)
+				c.executeOnAllGroups((*groupCostController).updateAvgRUPerSec)
 				c.collectTokenBucketRequests(c.loopCtx, FromLowRU, lowToken /* select low tokens resource group */, notifyMsg)
 				if c.IsDegraded() {
 					c.executeOnAllGroups((*groupCostController).applyDegradedMode)
@@ -632,17 +635,23 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 		return gc, nil
 	}
 	// Initialize the resource group controller.
+	c.groupSeriesMu.RLock()
 	gc, err = newGroupCostController(group, c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 	if err != nil {
+		c.groupSeriesMu.RUnlock()
 		return nil, err
 	}
+	var loaded bool
 	if !isUseDegradedResourceGroup {
 		// Check again to prevent initializing the same resource group concurrently.
-		_, loaded := c.loadOrStoreGroupController(name, gc)
+		_, loaded = c.loadOrStoreGroupController(name, gc)
 		if !loaded {
 			metrics.ResourceGroupStatusGauge.WithLabelValues(name, group.Name).Set(1)
-			log.Info("[resource group controller] create resource group cost controller", zap.String("name", name))
 		}
+	}
+	c.groupSeriesMu.RUnlock()
+	if !isUseDegradedResourceGroup && !loaded {
+		log.Info("[resource group controller] create resource group cost controller", zap.String("name", name))
 	}
 	return gc, nil
 }
@@ -664,8 +673,7 @@ func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
 		log.Warn("[resource group controller] get default resource group meta for tombstone failed",
 			zap.String("name", name), zap.Error(err))
 		// Directly delete the resource group controller if the default group is not available.
-		c.groupsController.Delete(name)
-		deleteResourceGroupMetrics(oldGC, name)
+		c.evictGroupController(name, oldGC)
 		return
 	}
 	// Create a default resource group controller for the tombstone resource group independently.
@@ -674,19 +682,29 @@ func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
 		log.Warn("[resource group controller] create default resource group cost controller for tombstone failed",
 			zap.String("name", name), zap.Error(err))
 		// Directly delete the resource group controller if the default group controller cannot be created.
-		c.groupsController.Delete(name)
-		deleteResourceGroupMetrics(oldGC, name)
+		c.evictGroupController(name, oldGC)
 		return
 	}
 	// Keep gc.name as default for PD token requests, while binding metrics to the tombstoned group
 	// so periodic sampling does not overwrite the live default group's gauges.
 	gc.metrics = initMetrics(name, name)
 	gc.tombstone.Store(true)
+	c.groupSeriesMu.Lock()
 	c.groupsController.Store(name, gc)
 	// Its metrics will be deleted in the cleanup process.
 	metrics.ResourceGroupStatusGauge.WithLabelValues(name, name).Set(2)
+	c.groupSeriesMu.Unlock()
 	log.Info("[resource group controller] default resource group controller cost created for tombstone",
 		zap.String("name", name))
+}
+
+// evictGroupController removes the controller and its metric series in one step.
+func (c *ResourceGroupsController) evictGroupController(name string, gc *groupCostController) {
+	c.groupSeriesMu.Lock()
+	defer c.groupSeriesMu.Unlock()
+	if c.groupsController.CompareAndDelete(name, gc) {
+		deleteResourceGroupMetrics(gc, name)
+	}
 }
 
 func deleteResourceGroupMetrics(gc *groupCostController, resourceGroupName string) {
@@ -725,8 +743,7 @@ func (c *ResourceGroupsController) cleanUpResourceGroup() {
 		gc.mu.Unlock()
 		if equalRU(latestConsumption, *gc.run.consumption) {
 			if gc.inactive || gc.tombstone.Load() {
-				c.groupsController.Delete(resourceGroupName)
-				deleteResourceGroupMetrics(gc, resourceGroupName)
+				c.evictGroupController(resourceGroupName, gc)
 				return true
 			}
 			gc.inactive = true

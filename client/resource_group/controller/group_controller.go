@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -385,18 +386,23 @@ func (gc *groupCostController) updateRunState() {
 	}
 }
 
+// updateAvgRequestResourcePerSec runs on the periodic tick. Low-token notifications
+// only call updateAvgRUPerSec, so other groups cannot change this group's demand samples.
 func (gc *groupCostController) updateAvgRequestResourcePerSec() {
+	gc.updateAvgRUPerSec()
+	if demandRUPerSec, ok := gc.run.requestUnitTokens.updateDemand(gc.run.now); ok {
+		gc.metrics.demandRUPerSecGauge.Set(demandRUPerSec)
+	}
+}
+
+func (gc *groupCostController) updateAvgRUPerSec() {
 	isBurstable := true
 	counter := gc.run.requestUnitTokens
 	if counter.limiter.GetBurst() >= 0 {
 		isBurstable = false
 	}
 	gc.burstable.Store(isBurstable)
-	avgRUPerSec, demandRUPerSec, avgOK, demandOK := gc.calcAvgAndDemand(counter, getRUValueFromConsumption(gc.run.consumption))
-	if demandOK {
-		gc.metrics.demandRUPerSecGauge.Set(demandRUPerSec)
-	}
-	if avgOK {
+	if avgRUPerSec, ok := gc.calcAvg(counter, getRUValueFromConsumption(gc.run.consumption)); ok {
 		gc.metrics.avgRUPerSecGauge.Set(avgRUPerSec)
 		logControllerTrace("[resource group controller] update avg ru per sec", zap.String("name", gc.name), zap.Float64("avg-ru-per-sec", avgRUPerSec), zap.Bool("is-throttled", gc.isThrottled.Load()))
 	}
@@ -436,15 +442,29 @@ func (gc *groupCostController) handleTokenBucketUpdateEvent(ctx context.Context)
 	}
 }
 
-func (gc *groupCostController) calcAvgAndDemand(
-	counter *tokenCounter, new float64,
-) (avgRUPerSec, demandRUPerSec float64, avgOK, demandOK bool) {
-	demandTotalRU := counter.getDemandTotalRU()
+func (gc *groupCostController) calcAvg(counter *tokenCounter, new float64) (float64, bool) {
 	counter.avgMu.Lock()
 	defer counter.avgMu.Unlock()
-	avgOK = calcMovingAvgAt(gc.run.now, &counter.avgRUPerSec, &counter.avgRUPerSecLastRU, &counter.avgLastTime, new)
-	demandOK = calcMovingAvgAt(gc.run.now, &counter.demandRUPerSec, &counter.demandRUPerSecLastRU, &counter.demandAvgLastTime, demandTotalRU)
-	return counter.avgRUPerSec, counter.demandRUPerSec, avgOK, demandOK
+	ok := calcMovingAvgAt(gc.run.now, &counter.avgRUPerSec, &counter.avgRUPerSecLastRU, &counter.avgLastTime, new)
+	return counter.avgRUPerSec, ok
+}
+
+// updateDemand weights the new sample by elapsed time, because the first sample
+// after creation or a delayed tick can cover much less than one interval.
+func (counter *tokenCounter) updateDemand(now time.Time) (float64, bool) {
+	totalRU := counter.getDemandTotalRU()
+	counter.avgMu.Lock()
+	defer counter.avgMu.Unlock()
+	elapsed := now.Sub(counter.demandAvgLastTime)
+	if elapsed <= 0 {
+		return counter.demandRUPerSec, false
+	}
+	rate := (totalRU - counter.demandRUPerSecLastRU) / elapsed.Seconds()
+	decay := math.Pow(movingAvgFactor, elapsed.Seconds()/defaultGroupStateUpdateInterval.Seconds())
+	counter.demandRUPerSec = decay*counter.demandRUPerSec + (1-decay)*rate
+	counter.demandRUPerSecLastRU = totalRU
+	counter.demandAvgLastTime = now
+	return counter.demandRUPerSec, true
 }
 
 func recordDemand(counter *tokenCounter, delta float64) {
@@ -831,7 +851,8 @@ func (gc *groupCostController) onRequestWaitImpl(
 	delta = &rmpb.Consumption{}
 	calculateBeforeKVRequest(gc.calculators, delta, detail, info)
 	reportedDelta := reportedRequestConsumption(gc.calculators, info, delta)
-	gc.observeDemand(delta)
+	// Paging estimates reserve tokens. The response supplies the actual read demand.
+	gc.observeDemand(reportedDelta)
 
 	gc.mu.Lock()
 	add(gc.mu.consumption, reportedDelta)
@@ -852,7 +873,7 @@ func (gc *groupCostController) onRequestWaitImpl(
 			failpoint.Inject("triggerUpdate", func() {
 				gc.lowRUNotifyChan <- notifyMsg{}
 			})
-			if waitDuration > slowNotifyFilterDuration {
+			if waitDuration > slowNotifyFilterDuration && !errors.Is(err, context.Canceled) {
 				log.Warn("[resource group controller] wait for tokens failed", gc.logFields(waitDuration, err)...)
 			}
 			return nil, nil, waitDuration, 0, err
@@ -899,7 +920,7 @@ func (gc *groupCostController) onResponseImpl(
 	if isPagingRead {
 		gc.metrics.observePagingResponse(bytesForEst, resp.ReadBytes())
 	}
-	gc.observeDemand(delta)
+	gc.observeDemand(reportedDelta)
 	if !gc.burstable.Load() {
 		counter := gc.run.requestUnitTokens
 		if v := getRUValueFromConsumption(delta); v > 0 {
@@ -935,7 +956,7 @@ func (gc *groupCostController) onResponseWaitImpl(
 	*count = *delta
 	calculateBeforeKVRequest(gc.calculators, count, nil, req)
 	bytesForEst, isPagingRead := pagingReadEstimate(req)
-	gc.observeDemand(delta)
+	gc.observeDemand(reportedDelta)
 	var waitDuration time.Duration
 	if !gc.burstable.Load() {
 		v := getRUValueFromConsumption(delta)
@@ -956,7 +977,7 @@ func (gc *groupCostController) onResponseWaitImpl(
 				} else {
 					gc.metrics.failedRequestCounterWithOthers.Inc()
 				}
-				if waitDuration > slowNotifyFilterDuration {
+				if waitDuration > slowNotifyFilterDuration && !errors.Is(err, context.Canceled) {
 					log.Warn("[resource group controller] response wait for tokens failed", gc.logFields(waitDuration, err)...)
 				}
 				return nil, waitDuration, err
