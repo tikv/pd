@@ -425,9 +425,14 @@ func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
 	}
 	t.tsoMux.Lock()
 	defer t.tsoMux.Unlock()
-	// Both reset and reinitialization replace the state observed above.
-	// A late save belongs to the old clock even if the same lease still serves.
-	if t.state.Load() != state {
+	// Never advance a different initialization with an old physical tick.
+	if current := t.state.Load(); current != state {
+		// A same-term reinitialization can reuse the old window before its
+		// extension commits. Remember that durable bound, without advancing
+		// the new clock or publishing the previous allocation identity.
+		if current != nil && current.term == state.term && !save.IsZero() && t.tsoMux.saved.Equal(saved) {
+			t.recordSavedTime(save)
+		}
 		return false, nil
 	}
 	if !save.IsZero() {

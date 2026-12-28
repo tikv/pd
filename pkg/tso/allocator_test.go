@@ -37,6 +37,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
@@ -320,15 +321,15 @@ func TestPTPStaleWindowSave(t *testing.T) {
 	a := kgm.allocators[0]
 	clock := a.timestampOracle
 	old := clock.state.Load()
-	physical, _ := clock.getTSO()
 	saved, err := kgm.storage.LoadTimestamp(0)
 	re.NoError(err)
 
-	// Reinitialize under the same lease before an in-flight window extension commits.
-	const advance = "github.com/tikv/pd/pkg/tso/fallBackUpdate"
+	// The next logical tick needs a window extension while physical time
+	// is ahead of the wall clock. Retrying that tick will choose the same bound.
+	next := saved.Add(-updateTimestampGuard - time.Nanosecond).UnixMilli()
+	re.NoError(a.SetTSO(tsoutil.ComposeTS(next, maxLogical/2+1), false, true))
+	physical, _ := clock.getTSO()
 	const commit = "github.com/tikv/pd/pkg/storage/kv/beforeTxnCommit"
-	re.NoError(failpoint.Enable(advance, "return(true)"))
-	defer func() { re.NoError(failpoint.Disable(advance)) }()
 	reinitializing := false
 	re.NoError(failpoint.EnableCall(commit, func([]clientv3.Op) {
 		re.False(reinitializing, "the same term should reuse the persisted window")
@@ -341,12 +342,14 @@ func TestPTPStaleWindowSave(t *testing.T) {
 	re.NotSame(old, clock.state.Load())
 	re.Same(old.term.lease, clock.state.Load().term.lease)
 
-	// The successful write belongs to the old clock.
+	// Only the persisted bound carries over. The new clock advances on its own tick.
 	persisted, err := kgm.storage.LoadTimestamp(0)
 	re.NoError(err)
 	re.True(persisted.After(saved))
-	clock.tsoMux.RLock()
-	defer clock.tsoMux.RUnlock()
-	re.Equal(physical, clock.tsoMux.physical)
-	re.True(saved.Equal(clock.tsoMux.saved))
+	current, _ := clock.getTSO()
+	re.Equal(physical, current)
+	_, err = clock.updateTimestamp(intervalUpdate)
+	re.NoError(err)
+	current, _ = clock.getTSO()
+	re.Equal(physical.Add(time.Millisecond), current)
 }
