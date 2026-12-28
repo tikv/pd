@@ -430,7 +430,7 @@ func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
 		// A same-term reinitialization can reuse the old window before its
 		// extension commits. Remember that durable bound, without advancing
 		// the new clock or publishing the previous allocation identity.
-		if current != nil && current.term == state.term && !save.IsZero() && t.tsoMux.saved.Equal(saved) {
+		if current != nil && current.term == state.term && !save.IsZero() {
 			t.recordSavedTime(save)
 		}
 		return false, nil
