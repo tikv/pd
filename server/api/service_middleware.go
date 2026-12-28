@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/unrolled/render"
 
@@ -35,6 +36,8 @@ import (
 )
 
 type serviceMiddlewareHandler struct {
+	// mu serializes config updates: each one reads, modifies and saves the whole config.
+	mu  sync.Mutex
 	svr *server.Server
 	rd  *render.Render
 }
@@ -69,7 +72,6 @@ func (h *serviceMiddlewareHandler) GetServiceMiddlewareConfig(w http.ResponseWri
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/service-middleware/config [post]
 func (h *serviceMiddlewareHandler) SetServiceMiddlewareConfig(w http.ResponseWriter, r *http.Request) {
-	cfg := h.svr.GetServiceMiddlewareConfig()
 	data, err := io.ReadAll(r.Body)
 	r.Body.Close()
 	if err != nil {
@@ -87,6 +89,9 @@ func (h *serviceMiddlewareHandler) SetServiceMiddlewareConfig(w http.ResponseWri
 		h.rd.Text(w, http.StatusOK, "The input is empty.")
 	}
 
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cfg := h.svr.GetServiceMiddlewareConfig()
 	for k, v := range conf {
 		if s := strings.Split(k, "."); len(s) > 1 {
 			if err := h.updateServiceMiddlewareConfig(cfg, k, v); err != nil {
@@ -223,6 +228,8 @@ func (h *serviceMiddlewareHandler) SetGRPCRateLimitConfig(w http.ResponseWriter,
 }
 
 func (h *serviceMiddlewareHandler) setRateLimiter(w http.ResponseWriter, input map[string]any, label string, grpc bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	var old ratelimit.DimensionConfig
 	update := h.svr.UpdateServiceRateLimiter
 	persist := h.svr.UpdateRateLimitConfig

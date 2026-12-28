@@ -16,12 +16,14 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -598,4 +600,37 @@ func (suite *rateLimitConfigTestSuite) checkConfigLimiterConfigByOriginAPI(clust
 	sc := &config.ServiceMiddlewareConfig{}
 	re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, url, sc))
 	re.Equal(1., sc.RateLimitConfig.LimiterConfig["CreateOperator"].QPS)
+}
+
+func (suite *rateLimitConfigTestSuite) TestConcurrentRateLimitPersistence() {
+	suite.env.RunTest(suite.checkConcurrentRateLimitPersistence)
+}
+
+func (suite *rateLimitConfigTestSuite) checkConcurrentRateLimitPersistence(cluster *tests.TestCluster) {
+	re := suite.Require()
+	svr := cluster.GetLeaderServer().GetServer()
+	url := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1/service-middleware/config/grpc-rate-limit"
+	labels := []string{"GetMembers", "Tso", "Bootstrap", "IsBootstrapped", "AllocID", "GetStore", "PutStore", "GetAllStores", "StoreHeartbeat", "RegionHeartbeat"}
+	post := func(qps int) {
+		var wg sync.WaitGroup
+		for _, label := range labels {
+			wg.Go(func() {
+				resp, err := tests.TestDialClient.Post(url, "application/json",
+					bytes.NewReader(fmt.Appendf(nil, `{"label":%q,"qps":%d}`, label, qps)))
+				if suite.NoError(err) {
+					suite.Equal(http.StatusOK, resp.StatusCode)
+					suite.NoError(resp.Body.Close())
+				}
+			})
+		}
+		wg.Wait()
+	}
+	post(100)
+	cfg := config.NewServiceMiddlewareConfig()
+	_, err := svr.GetStorage().LoadServiceMiddlewareConfig(cfg)
+	re.NoError(err)
+	for _, label := range labels {
+		re.Equal(100., cfg.GRPCRateLimitConfig.LimiterConfig[label].QPS, label)
+	}
+	post(0)
 }
