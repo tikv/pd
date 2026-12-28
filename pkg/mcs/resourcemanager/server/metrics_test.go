@@ -371,6 +371,7 @@ func TestMetricsResetAll(t *testing.T) {
 					// A gauge or request metric can retain the previous name while consumption uses the new name.
 					gm := m.getGaugeMetrics(505, oldKeyspaceName, groupName)
 					gm.availableRUCounter.Set(1)
+					gm.createSlotSeries()
 					gm.activeSlotCountGauge.Set(1)
 					gm.tokenLoanGauge.Set(2)
 					gm.slotCreatedCounter.Add(1)
@@ -386,6 +387,7 @@ func TestMetricsResetAll(t *testing.T) {
 				} else {
 					gm := m.getGaugeMetrics(505, keyspaceName, groupName)
 					gm.availableRUCounter.Set(1)
+					gm.createSlotSeries()
 					gm.activeSlotCountGauge.Set(1)
 					gm.tokenLoanGauge.Set(2)
 					gm.slotCreatedCounter.Add(1)
@@ -402,6 +404,7 @@ func TestMetricsResetAll(t *testing.T) {
 			case "gauge-only":
 				gm := m.getGaugeMetrics(505, keyspaceName, groupName)
 				gm.availableRUCounter.Set(1)
+				gm.createSlotSeries()
 				gm.activeSlotCountGauge.Set(1)
 				gm.tokenLoanGauge.Set(2)
 				gm.slotCreatedCounter.Add(1)
@@ -1703,15 +1706,17 @@ func TestMetricsTermGuardRejectsStaleAndCanceledTerms(t *testing.T) {
 	})
 
 	ctx := t.Context()
-	re.True(m.beginTerm(ctx))
-	term1 := m.currentTerm()
+	term1, err := m.beginTerm(ctx)
+	re.NoError(err)
+	re.Equal(term1, m.currentTerm())
 	re.NotZero(term1)
 
 	// Start a new term after ending term 1; an RPC carrying term 1 must not write into term 2.
-	m.endTerm()
+	m.endTerm(term1)
 	re.Zero(m.currentTerm())
-	re.True(m.beginTerm(ctx))
-	term2 := m.currentTerm()
+	term2, err := m.beginTerm(ctx)
+	re.NoError(err)
+	re.Equal(term2, m.currentTerm())
 	re.Greater(term2, term1)
 
 	now := time.Now()
@@ -1733,19 +1738,28 @@ func TestMetricsTermGuardRejectsStaleAndCanceledTerms(t *testing.T) {
 		keyspaceNameLabel:         keyspaceName,
 	}))
 
-	// Calling beginTerm with an already-canceled context resets metrics and keeps activeTerm == 0.
+	// A previous flusher ending late must not revoke term 2's request series.
+	m.endTerm(term1)
+	re.Equal(term2, m.currentTerm())
+	re.Same(rm2, m.getRequestMetrics(term2, keyspaceID, keyspaceName, groupName, now))
+	re.Len(m.consumptionRecordMap, 1)
+
+	// Calling beginTerm with an already-canceled context resets request metrics and keeps activeTerm == 0.
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	re.False(m.beginTerm(canceledCtx))
+	canceledTerm, err := m.beginTerm(canceledCtx)
+	re.ErrorIs(err, context.Canceled)
+	re.Zero(canceledTerm)
 	re.Zero(m.currentTerm())
 	re.Empty(m.requestMetricsMap)
-	re.Empty(m.consumptionRecordMap)
 	re.Empty(m.seriesRefs)
 	re.Nil(m.getRequestMetrics(term2, keyspaceID, keyspaceName, groupName, now))
 	re.False(hasMetric(grantedMetric, map[string]string{
 		newResourceGroupNameLabel: groupName,
 		keyspaceNameLabel:         keyspaceName,
 	}))
+	m.endTerm(term2)
+	re.Empty(m.consumptionRecordMap)
 }
 
 func TestPushRUGathererFiltersFallbackKeyspace(t *testing.T) {

@@ -210,6 +210,8 @@ func (rg *ResourceGroup) overrideFillRateAndBurstLimit(fillRate float64, burstLi
 
 // SlotMetrics holds a snapshot of the token slot state for metrics reporting.
 type SlotMetrics struct {
+	// Used reports whether the group has ever had slot state or events.
+	Used      bool
 	SlotCount int
 	TokenLoan float64
 }
@@ -221,9 +223,12 @@ func (rg *ResourceGroup) GetSlotMetrics() SlotMetrics {
 	if rg.RUSettings == nil || rg.RUSettings.RU == nil {
 		return SlotMetrics{}
 	}
+	ru := rg.RUSettings.RU
+	loan := ru.getTokenLoan()
 	return SlotMetrics{
-		SlotCount: len(rg.RUSettings.RU.tokenSlots),
-		TokenLoan: rg.RUSettings.RU.getTokenLoan(),
+		Used:      ru.slotUsed || len(ru.tokenSlots) > 0 || loan != 0 || ru.slotsCreated != 0 || ru.slotsDeleted != 0 || ru.slotsExpired != 0,
+		SlotCount: len(ru.tokenSlots),
+		TokenLoan: loan,
 	}
 }
 

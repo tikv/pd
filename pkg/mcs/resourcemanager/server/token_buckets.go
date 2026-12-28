@@ -196,6 +196,8 @@ type GroupTokenBucketState struct {
 	// settingChanged is used to avoid that the number of tokens returned is jitter because of changing fill rate.
 	settingChanged bool
 
+	// slotUsed is set once the bucket has had a token slot.
+	slotUsed bool
 	// Slot event accumulators for metrics reporting.
 	slotsCreated uint64
 	slotsDeleted uint64
@@ -228,6 +230,7 @@ func (gts *GroupTokenBucketState) clone() *GroupTokenBucketState {
 		tokenSlots:         tokenSlots,
 		overrideFillRate:   gts.overrideFillRate,
 		overrideBurstLimit: gts.overrideBurstLimit,
+		slotUsed:           gts.slotUsed,
 		slotsCreated:       gts.slotsCreated,
 		slotsDeleted:       gts.slotsDeleted,
 		slotsExpired:       gts.slotsExpired,
@@ -297,6 +300,7 @@ func (gtb *GroupTokenBucket) balanceSlotTokens(
 			zap.Float64("required-token", requiredToken),
 			zap.Int("slot-len", len(gtb.tokenSlots)),
 		)
+		gtb.slotUsed = true
 		gtb.slotsCreated++
 	} else if exist && requiredToken != 0 {
 		// Update the existing slot.

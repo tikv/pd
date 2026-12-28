@@ -400,3 +400,34 @@ func TestRUTimelineRebindOnResolvedReport(t *testing.T) {
 	re.True(hasMetric(peakMetric, resolvedLabels))
 	re.Equal(9.0, promtestutil.ToFloat64(ruPeakPerSec.WithLabelValues(groupName, resolvedName)))
 }
+
+func TestRUTimelineSharedLabelExpiresTogether(t *testing.T) {
+	re := require.New(t)
+	const (
+		start      = testTimelineStart
+		name       = "shared-peak-ks"
+		group      = "shared_peak_group"
+		peakMetric = "resource_manager_resource_unit_peak_per_second_rolling_60s"
+	)
+	labels := map[string]string{newResourceGroupNameLabel: group, keyspaceNameLabel: name}
+	timeline := newTestTimeline(t)
+	for _, id := range []uint32{1, 2} {
+		timeline.record(&consumptionItem{
+			clientUniqueID:    uint64(id),
+			keyspaceID:        id,
+			keyspaceName:      name,
+			resourceGroupName: group,
+			Consumption: &rmpb.Consumption{RuBySecond: &rmpb.RUConsumptionBySecond{
+				StartUnixSec: start + 5,
+				EndUnixSec:   start + 6,
+				Buckets:      []*rmpb.RUConsumptionBucket{{Rru: 9}},
+			}},
+		}, time.Unix(start+60, 0))
+	}
+	timeline.flush(time.Unix(start+90, 0))
+	re.True(hasMetric(peakMetric, labels))
+	timeline.flush(time.Unix(start+200, 0))
+	re.Empty(timeline.groups)
+	re.Empty(timeline.labelRefs)
+	re.False(hasMetric(peakMetric, labels))
+}

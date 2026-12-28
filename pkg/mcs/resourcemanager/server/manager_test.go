@@ -572,8 +572,10 @@ func TestConsumptionWorkerSkipsDefaultInit(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}
+		term, err := m.metrics.beginTerm(ctx)
+		re.NoError(err)
 		m.wg.Add(1)
-		go m.backgroundMetricsFlush(ctx)
+		go m.backgroundMetricsFlush(ctx, term, nil)
 		defer m.wg.Wait()
 		defer cancel()
 		synctest.Wait()
@@ -593,8 +595,10 @@ func TestBackgroundMetricsFlushResetsRUTimeline(t *testing.T) {
 		m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		term, err := m.metrics.beginTerm(ctx)
+		re.NoError(err)
 		m.wg.Add(1)
-		go m.backgroundMetricsFlush(ctx)
+		go m.backgroundMetricsFlush(ctx, term, nil)
 		synctest.Wait()
 
 		timeline := m.metrics.ruTimeline
@@ -621,10 +625,12 @@ func TestBackgroundMetricsFlushLeavesQueueAfterCancel(t *testing.T) {
 	for range 100 {
 		re.NoError(m.dispatchConsumption(1, DefaultResourceGroupName, &rmpb.TokenBucketRequest{}))
 	}
+	term, err := m.metrics.beginTerm(t.Context())
+	re.NoError(err)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	m.wg.Add(1)
-	m.backgroundMetricsFlush(ctx)
+	m.backgroundMetricsFlush(ctx, term, nil)
 	re.Len(m.consumptionDispatcher, 100)
 }
 
@@ -2067,7 +2073,7 @@ func TestLateTokenRPCAfterEndTermDoesNotRecreateRequestMetrics(t *testing.T) {
 	}))
 
 	// End the current metric term before a late token RPC arrives.
-	m.metrics.endTerm()
+	m.metrics.endTerm(m.metrics.currentTerm())
 	re.Zero(m.metrics.currentTerm())
 
 	stream := &singleTokenStream{
@@ -2099,10 +2105,12 @@ func TestLateTokenRPCAfterEndTermDoesNotRecreateRequestMetrics(t *testing.T) {
 		keyspaceNameLabel:         keyspaceName,
 	}))
 
-	// A late-canceled backgroundMetricsFlush must leave activeTerm at 0 and return immediately.
+	// A flusher whose context is already canceled must end its own term and return immediately.
+	term, err := m.metrics.beginTerm(t.Context())
+	re.NoError(err)
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 	m.wg.Add(1)
-	m.backgroundMetricsFlush(canceledCtx)
+	m.backgroundMetricsFlush(canceledCtx, term, nil)
 	re.Zero(m.metrics.currentTerm())
 }

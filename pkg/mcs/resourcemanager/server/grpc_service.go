@@ -280,7 +280,7 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 			if reportOnly {
 				continue
 			}
-			keyspaceName := s.manager.getCachedKeyspaceNameForMetrics(keyspaceID)
+			keyspaceName, displaced, lookupRev := s.manager.getCachedKeyspaceMetricsLabel(keyspaceID)
 			now := time.Now()
 			resp := &rmpb.TokenBucketResponse{
 				ResourceGroupName: resourceGroupName,
@@ -298,7 +298,12 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 						// Sample the latest RU demand.
 						grt := krgm.getOrCreateGroupRUTracker(rg.Name)
 						grt.sample(clientUniqueID, now, requiredToken)
-						metrics := s.manager.metrics.getRequestMetrics(metricsTerm, keyspaceID, keyspaceName, rg.Name, now)
+						metrics := s.manager.metrics.getRequestMetricsResolved(
+							metricsTerm, keyspaceID, rg.Name, now,
+							keyspaceName, displaced, lookupRev,
+							s.manager.getCachedKeyspaceMetricsLabel,
+							s.manager.keyspaceLookupRev.Load,
+						)
 						// Request the tokens from the resource group.
 						tokens = rg.RequestRU(now, requiredToken, targetPeriodMs, clientUniqueID, keyspaceName, grt, krgm.getServiceLimiter(), metrics)
 					}
