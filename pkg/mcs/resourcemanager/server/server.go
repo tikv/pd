@@ -158,6 +158,7 @@ func (s *Server) primaryElectionLoop() {
 			// Watch will keep looping and never return unless the primary/leader has changed.
 			primary.Watch(s.serverLoopCtx)
 			log.Info("the resource manager primary has changed, try to re-campaign a primary")
+			continue
 		}
 
 		s.campaignLeader()
