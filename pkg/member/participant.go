@@ -186,23 +186,23 @@ func (p *Participant) Campaign(_ context.Context, leaseTimeout int64) error {
 }
 
 // getPersistentPrimary gets the corresponding primary from etcd by given electionPath (as the key).
-func (p *Participant) getPersistentPrimary() (participant, int64, error) {
-	primary := NewParticipantByService(p.ServiceName)
-	ok, rev, err := etcdutil.GetProtoMsgWithModRev(p.client, p.GetElectionPath(), primary)
+func (p *Participant) getPersistentPrimary() (primary participant, modRev, headerRev int64, err error) {
+	primary = NewParticipantByService(p.ServiceName)
+	ok, modRev, headerRev, err := etcdutil.GetProtoMsgWithRevs(p.client, p.GetElectionPath(), primary)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	if !ok {
-		return nil, 0, nil
+		return nil, 0, 0, nil
 	}
 
-	return primary, rev, nil
+	return primary, modRev, headerRev, nil
 }
 
 // CheckPrimary checks if someone else is taking the leadership. If yes, returns the primary;
 // otherwise returns a bool which indicates if it is needed to check later.
 func (p *Participant) CheckPrimary() (*Primary, bool) {
-	primary, revision, err := p.getPersistentPrimary()
+	primary, modRev, headerRev, err := p.getPersistentPrimary()
 	if err != nil {
 		log.Error("getting the primary meets error", errs.ZapError(err))
 		time.Sleep(200 * time.Millisecond)
@@ -218,7 +218,11 @@ func (p *Participant) CheckPrimary() (*Primary, bool) {
 		// in previous Campaign. We should delete the leadership and campaign again.
 		log.Warn("the primary has not changed, delete and campaign again", zap.Stringer("old-primary", primary))
 		// Delete the primary itself and let others start a new election again.
+<<<<<<< HEAD
 		if err = p.leadership.DeleteLeaderKey(); err != nil {
+=======
+		if err = p.leadership.DeleteLeaderKeyByRevision(modRev); err != nil {
+>>>>>>> ef26a3149e (election, member: exit stale leader watch on channel close or compaction (#11976))
 			log.Error("deleting the primary key meets error", errs.ZapError(err))
 			time.Sleep(200 * time.Millisecond)
 			return nil, true
@@ -227,10 +231,13 @@ func (p *Participant) CheckPrimary() (*Primary, bool) {
 		return nil, false
 	}
 
+	// Watch starting after the linearizable read Header.Revision so an already-compacted
+	// ModRevision does not immediately fail with CompactRevision.
 	return &Primary{
-		wrapper:     p,
-		participant: primary,
-		revision:    revision,
+		wrapper:       p,
+		participant:   primary,
+		modRevision:   modRev,
+		watchRevision: headerRev + 1,
 	}, false
 }
 
@@ -300,9 +307,10 @@ func NewParticipantByService(serviceName string) (p participant) {
 // Primary is the primary in the election group backed by the etcd, but it's
 // decoupled from the embedded etcd.
 type Primary struct {
-	wrapper     *Participant
-	participant participant
-	revision    int64
+	wrapper       *Participant
+	participant   participant
+	modRevision   int64
+	watchRevision int64
 }
 
 // GetListenUrls returns current primary's client urls
@@ -312,7 +320,7 @@ func (l *Primary) GetListenUrls() []string {
 
 // GetRevision the revision of the primary in etcd
 func (l *Primary) GetRevision() int64 {
-	return l.revision
+	return l.modRevision
 }
 
 // String declares fmt.Stringer
@@ -322,5 +330,5 @@ func (l *Primary) String() string {
 
 // Watch on the primary
 func (l *Primary) Watch(ctx context.Context) {
-	l.wrapper.WatchLeader(ctx, l.participant, l.revision)
+	l.wrapper.WatchLeader(ctx, l.participant, l.watchRevision)
 }
