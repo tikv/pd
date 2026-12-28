@@ -29,6 +29,7 @@
 
 ## Optional, Linux only. Restart each embedded PD or standalone TSO issuer to
 ## apply. Keep micro-service.enable-tso-dynamic-switching off on all PD nodes.
+## Use standalone TSO with the default keyspace group (0) only.
 ## A device read failure reduces detection coverage and preserves the current
 ## lease policy. Monitor pd_tso_ptp_events_total for successful comparisons.
 ## The interval is per process. Share the PHC read budget with other users.

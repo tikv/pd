@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/tikv/pd/pkg/utils/grpcutil"
-	"github.com/tikv/pd/server/config"
 )
 
 // ServiceConfig defines the configuration interface for the TSO service.
@@ -37,8 +36,6 @@ type ServiceConfig interface {
 
 // Config is used to provide TSO configuration.
 type Config interface {
-	// GetTSOPTPConfig returns the local PTP monitor settings.
-	GetTSOPTPConfig() config.TSOPTPConfig
 	// GetLease returns the lease.
 	GetLease() int64
 	// GetTSOUpdatePhysicalInterval returns TSO update physical interval.

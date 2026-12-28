@@ -52,6 +52,9 @@ var (
 		Help:    "Time spent on each linearizable etcd read for TSO confirmation.",
 		Buckets: prometheus.ExponentialBuckets(0.0005, 2, 13),
 	})
+	registerPTPMetrics = sync.OnceFunc(func() {
+		prometheus.MustRegister(ptpEvents, ptpWindowOpen, ptpConfirmDuration)
+	})
 
 	// TSO metrics
 	tsoCounter = prometheus.NewCounterVec(
@@ -127,7 +130,6 @@ var (
 )
 
 func init() {
-	prometheus.MustRegister(ptpEvents, ptpWindowOpen, ptpConfirmDuration)
 	prometheus.MustRegister(tsoCounter)
 	prometheus.MustRegister(tsoGauge)
 	prometheus.MustRegister(tsoGap)

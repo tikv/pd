@@ -68,14 +68,6 @@ sample-interval = "10ms"`
 	bad.SampleInterval.Duration = 0
 	re.ErrorContains(bad.Adjust(5), "sample-interval")
 
-	const conflict = `
-[micro-service]
-enable-tso-dynamic-switching = true`
-	both := NewConfig()
-	meta, err = toml.Decode(options+conflict, both)
-	re.NoError(err)
-	re.ErrorContains(both.Adjust(&meta, false), "enable-tso-dynamic-switching")
-
 	// Persisting local PTP settings must not turn them into cluster options.
 	opt := NewPersistOptions(cfg)
 	store := storage.NewStorageWithMemoryBackend()
@@ -84,10 +76,6 @@ enable-tso-dynamic-switching = true`
 	_, err = store.LoadConfig(&saved)
 	re.NoError(err)
 	re.NotContains(saved, "tso-ptp")
-	re.ErrorContains(opt.ValidateMicroserviceConfig(&both.Microservice), "enable-tso-dynamic-switching")
-	re.NoError(store.SaveConfig(map[string]any{"micro-service": both.Microservice}))
-	re.ErrorContains(opt.Reload(store), "enable-tso-dynamic-switching")
-	re.False(opt.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled())
 }
 
 func TestRedactInfoLogDefault(t *testing.T) {

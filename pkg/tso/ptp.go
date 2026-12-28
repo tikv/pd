@@ -18,11 +18,9 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"slices"
 	"sync/atomic"
 	"time"
 
-	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
@@ -30,7 +28,7 @@ import (
 
 	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
 // A nil window forces quorum confirmation. Reopening publishes a different
@@ -39,22 +37,25 @@ type ptpWindow struct {
 	since time.Time
 }
 
-// ptpFence is shared by all allocators of one service. Only the sampler
-// changes the window. Each allocator obtains its own grant within that window.
+// The sampler spans elections. Only a successful confirmation for the
+// current initialization can restore its grant after the window reopens.
 type ptpFence struct {
 	window    atomic.Pointer[ptpWindow]
 	maxLease  time.Duration
 	threshold time.Duration
-	requests  chan *confirmation
-	done      <-chan struct{}
+	client    clientv3.KV
+	waiters   chan struct{}
 }
 
-func newPTPFence(ctx context.Context, lease, threshold time.Duration) *ptpFence {
+// Bound both the read in progress and callers waiting for the next round.
+const maxPendingConfirmations = 2 * 1024
+
+func newPTPFence(client clientv3.KV, lease, threshold time.Duration) *ptpFence {
 	f := &ptpFence{
 		maxLease:  lease,
 		threshold: threshold,
-		requests:  make(chan *confirmation, maxPendingConfirmations),
-		done:      ctx.Done(),
+		client:    client,
+		waiters:   make(chan struct{}, maxPendingConfirmations),
 	}
 	// At startup a successful campaign is sufficient, even if the first
 	// device sample is delayed.
@@ -62,25 +63,39 @@ func newPTPFence(ctx context.Context, lease, threshold time.Duration) *ptpFence 
 	return f
 }
 
+// An election is identified by one key and the revision that installed it.
+// Keep its local lease to invalidate only the election being checked.
+type electionTerm struct {
+	key      string
+	revision int64
+	lease    *election.Lease
+}
+
 // Each initialization has its own identity. The grant belongs to a sampling
 // window and can survive reinitialization only within the same election.
 type timestampState struct {
-	term  election.LeadershipTerm
-	grant atomic.Pointer[ptpWindow]
+	term          electionTerm
+	grant         atomic.Pointer[ptpWindow]
+	confirmations *syncutil.OrderedSingleFlight[bool]
 }
 
-func (f *ptpFence) bind(ls *election.Leadership, prev *timestampState) *timestampState {
-	if f == nil {
+func (a *Allocator) newTimestampState() *timestampState {
+	if a.fence == nil {
 		return &timestampState{}
 	}
-	term, ok := ls.CaptureTerm()
-	if !ok || term.Lease() == nil || term.Lease().IsExpired() {
+	ls := a.member.GetLeadership()
+	lease := ls.GetLease()
+	if lease == nil || lease.IsExpired() {
 		return nil
 	}
-	state := &timestampState{term: term}
-	if w := f.window.Load(); w != nil && w.since.IsZero() {
+	term := electionTerm{key: ls.GetLeaderKey(), lease: lease, revision: lease.CampaignRevision()}
+	if term.revision == 0 {
+		return nil
+	}
+	state := &timestampState{term: term, confirmations: syncutil.NewOrderedSingleFlight[bool]()}
+	if w := a.fence.window.Load(); w != nil && w.since.IsZero() {
 		state.grant.Store(w)
-	} else if prev != nil && prev.term == term {
+	} else if prev := a.timestampOracle.state.Load(); prev != nil && prev.term == term {
 		state.grant.Store(prev.grant.Load())
 	}
 	return state
@@ -92,130 +107,75 @@ func (f *ptpFence) deadline(s *timestampState, window *ptpWindow) time.Time {
 	if window == nil {
 		return time.Time{}
 	}
-	start, expire := s.term.Lease().Confirmation()
+	start, expire := s.term.lease.Confirmation()
 	if !start.After(window.since) {
 		return time.Time{}
 	}
 	return start.Add(min(expire.Sub(start), f.maxLease) - 2*f.threshold)
 }
 
-// The queue is local to one issuing process. A request joins only after
-// reserving its range. Once drained it cannot share an earlier etcd read.
-const maxPendingConfirmations = 1024
-
-type confirmation struct {
-	states   []*timestampState
-	canceled <-chan struct{}
-	result   chan error
-}
-
-// confirm reads the election keys for already reserved ranges. A read failure
-// rejects the batch. A lost election invalidates just that lease, so each
-// caller must still check that its own allocator is serving before returning.
-func (f *ptpFence) confirm(ctx context.Context, states ...*timestampState) error {
+// confirm runs after reserving a range. OrderedSingleFlight seals a round
+// before starting its read. Later reservations wait for a new read, and a
+// different initialization never shares this one.
+func (a *Allocator) confirm(ctx context.Context, s *timestampState) error {
 	ptpConfirmations.Inc()
-	req := &confirmation{states: states, canceled: ctx.Done(), result: make(chan error, 1)}
+	f := a.fence
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-f.done:
-		return context.Canceled
-	case f.requests <- req:
+	case f.waiters <- struct{}{}:
+		defer func() { <-f.waiters }()
 	default:
 		ptpOverloaded.Inc()
-		return errs.ErrGenerateTimestamp.FastGenByArgs("TSO " + errs.NotServedErr + ": confirmation queue full")
+		return errs.ErrGenerateTimestamp.FastGenByArgs("TSO " + errs.NotServedErr + ": too many pending confirmations")
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-f.done:
-		return context.Canceled
-	case err := <-req.result:
-		if err != nil {
-			return err
-		}
-		return ctx.Err()
-	}
-}
 
-func (f *ptpFence) serveConfirmations(ctx context.Context, client clientv3.KV) {
-	var batch []*confirmation
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case first := <-f.requests:
-			batch = append(batch[:0], first)
-			// Freeze this round before issuing a read. There is one consumer.
-			for range len(f.requests) {
-				batch = append(batch, <-f.requests)
-			}
-			err := f.confirmBatch(ctx, client, batch)
-			for _, req := range batch {
-				req.result <- err
-			}
-			clear(batch)
-		}
-	}
-}
-
-// All claims are captured before the first read. A new keepalive cannot
-// retroactively authorize a range whose confirmation was already in flight.
-func (f *ptpFence) confirmBatch(ctx context.Context, client clientv3.KV, batch []*confirmation) error {
-	window := f.window.Load()
-	deadlines := make(map[*timestampState]time.Time)
-	keys := make(map[string]*mvccpb.KeyValue)
-	var ops []clientv3.Op
-	for _, r := range batch {
-		select {
-		case <-r.canceled:
-			continue
-		default:
-		}
-		for _, s := range r.states {
-			if _, ok := deadlines[s]; ok {
-				continue
-			}
-			deadlines[s] = f.deadline(s, window)
-			key := s.term.LeaderKey()
-			if _, ok := keys[key]; !ok {
-				keys[key] = nil
-				ops = append(ops, clientv3.OpGet(key))
-			}
-		}
-	}
-	// Use explicit linearizable reads even for absent keys. No partial
-	// results may affect leadership if a later chunk fails.
-	if len(ops) == 0 {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	// Cancel just this waiter on request cancellation, and all waiters on
+	// allocator shutdown. The last waiter cancels the shared read.
+	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	for chunk := range slices.Chunk(ops, etcdutil.MaxEtcdTxnOps) {
-		start := time.Now()
-		resp, err := client.Txn(ctx).Then(chunk...).Commit()
-		ptpConfirmDuration.Observe(time.Since(start).Seconds())
-		if err != nil {
-			ptpConfirmFailures.Inc()
-			return fmt.Errorf("TSO %s: confirming election keys: %w", errs.NotServedErr, err)
-		}
-		for _, r := range resp.Responses {
-			for _, kv := range r.GetResponseRange().Kvs {
-				keys[string(kv.Key)] = kv
-			}
-		}
+	stop := context.AfterFunc(a.ctx, cancel)
+	defer stop()
+	valid, err := s.confirmations.Do(waitCtx, func(ctx context.Context) (bool, error) {
+		return f.confirmTerm(ctx, s)
+	})
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	for s, until := range deadlines {
-		if !s.term.Matches(keys[s.term.LeaderKey()]) {
-			s.term.Lease().Invalidate()
-			ptpTermLost.Inc()
-			continue
-		}
-		if time.Until(until) > 0 && f.window.Load() == window && s.grant.Swap(window) != window {
-			ptpRecovered.Inc()
-		}
+	if a.ctx.Err() != nil {
+		return a.notLeaderErr()
+	}
+	if err != nil {
+		return err
+	}
+	if !valid || !a.isServing() || !a.ownsTimestampState(s) {
+		return a.notLeaderErr()
 	}
 	return nil
+}
+
+func (f *ptpFence) confirmTerm(ctx context.Context, s *timestampState) (bool, error) {
+	// Capture the renewal at the start of this round. A later keepalive
+	// cannot retroactively authorize the return to local allocation.
+	window := f.window.Load()
+	until := f.deadline(s, window)
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	start := time.Now()
+	// A single-key Get is linearizable by default, including for a missing key.
+	resp, err := f.client.Get(ctx, s.term.key, clientv3.WithKeysOnly())
+	ptpConfirmDuration.Observe(time.Since(start).Seconds())
+	if err != nil {
+		ptpConfirmFailures.Inc()
+		return false, fmt.Errorf("TSO %s: confirming election key: %w", errs.NotServedErr, err)
+	}
+	if len(resp.Kvs) == 0 || resp.Kvs[0].ModRevision != s.term.revision {
+		s.term.lease.Invalidate()
+		ptpTermLost.Inc()
+		return false, nil
+	}
+	if time.Until(until) > 0 && f.window.Load() == window && s.grant.Swap(window) != window {
+		ptpRecovered.Inc()
+	}
+	return true, nil
 }
 
 type ptpOffset struct {

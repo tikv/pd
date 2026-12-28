@@ -502,9 +502,6 @@ func (c *Config) AdjustWithMetadata(configMetaData *configutil.ConfigMetaData, r
 	}
 
 	c.Microservice.adjust(configMetaData.Child("micro-service"))
-	if err := c.Microservice.validateTSOSwitch(c.TSOPTP.Enabled); err != nil {
-		return err
-	}
 	if err := c.TSOPTP.Adjust(c.LeaderLease); err != nil {
 		return err
 	}
@@ -957,13 +954,6 @@ func (c *MicroserviceConfig) IsSchedulingFallbackEnabled() bool {
 // IsTSODynamicSwitchingEnabled returns whether to enable TSO dynamic switching.
 func (c *MicroserviceConfig) IsTSODynamicSwitchingEnabled() bool {
 	return c.EnableTSODynamicSwitching
-}
-
-func (c *MicroserviceConfig) validateTSOSwitch(ptpEnabled bool) error {
-	if ptpEnabled && c.EnableTSODynamicSwitching {
-		return errors.New("micro-service.enable-tso-dynamic-switching is incompatible with tso-ptp.enabled")
-	}
-	return nil
 }
 
 // IsResourceManagerFallbackEnabled returns whether to enable resource manager service fallback to api service.

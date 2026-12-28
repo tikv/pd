@@ -84,11 +84,9 @@ type Leadership struct {
 
 // LeadershipTerm is an immutable snapshot of one granted leadership term.
 type LeadershipTerm struct {
-	leaderKey      string
-	leaderValue    string
-	leaseID        clientv3.LeaseID
-	lease          *Lease
-	createRevision int64
+	leaderKey   string
+	leaderValue string
+	leaseID     clientv3.LeaseID
 }
 
 // NewLeadership creates a new Leadership for the named member.
@@ -155,47 +153,17 @@ func (ls *Leadership) CaptureTerm() (LeadershipTerm, bool) {
 	if ls == nil {
 		return LeadershipTerm{}, false
 	}
-	ls.mu.Lock()
-	defer ls.mu.Unlock()
 	lease := ls.GetLease()
 	if lease == nil {
 		return LeadershipTerm{}, false
 	}
 	term := LeadershipTerm{
-		leaderKey:      ls.GetLeaderKey(),
-		leaderValue:    ls.GetLeaderValue(),
-		leaseID:        lease.GetID(),
-		lease:          lease,
-		createRevision: lease.createRevision.Load(),
+		leaderKey:   ls.GetLeaderKey(),
+		leaderValue: ls.GetLeaderValue(),
+		leaseID:     lease.GetID(),
 	}
 	return term, term.leaderKey != "" && term.leaderValue != "" && term.leaseID != 0
 }
-
-// Lease returns the lease captured with the election key. A successful
-// campaign records its creation revision before the term can issue TSOs.
-func (term LeadershipTerm) Lease() *Lease {
-	if term.createRevision == 0 {
-		return nil
-	}
-	return term.lease
-}
-
-// Matches checks a point read against the exact election that created the key.
-func (term LeadershipTerm) Matches(kv *mvccpb.KeyValue) bool {
-	return kv != nil &&
-		kv.CreateRevision == term.createRevision &&
-		kv.Lease == int64(term.leaseID) &&
-		string(kv.Key) == term.leaderKey &&
-		string(kv.Value) == term.leaderValue
-}
-
-// ExactComparisons also rejects a key recreated with the same value and lease.
-func (term LeadershipTerm) ExactComparisons() []clientv3.Cmp {
-	return append(term.Comparisons(), clientv3.Compare(clientv3.CreateRevision(term.leaderKey), "=", term.createRevision))
-}
-
-// LeaderKey returns the election key of the captured term.
-func (term LeadershipTerm) LeaderKey() string { return term.leaderKey }
 
 // Comparisons returns the etcd comparisons that fence a transaction to the
 // captured leadership term.
@@ -293,7 +261,9 @@ func (ls *Leadership) Campaign(leaseTimeout int64, leaderData string, cmps ...cl
 		newLease.Close()
 		return errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
-	newLease.createRevision.Store(resp.Header.Revision)
+	// This transaction writes only the election key. KeepAlive renews the
+	// lease without rewriting the key, so its ModRevision identifies this win.
+	newLease.campaignRevision.Store(resp.Header.Revision)
 	log.Info("write leaderData to leaderPath ok", zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
 	return nil
 }

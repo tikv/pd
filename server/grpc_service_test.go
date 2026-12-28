@@ -166,13 +166,12 @@ func TestEmbeddedTSOPTP(t *testing.T) {
 	ctx := t.Context()
 	pd, client := newEmbeddedTSOTestMember(t)
 	m := &embeddedTSOMember{Member: pd}
-	a := tso.NewAllocator(ctx, 0, m, storage.NewStorageWithEtcdBackend(client), &tso.TestServiceConfig{
+	a := tso.NewEmbeddedAllocator(ctx, m, storage.NewStorageWithEtcdBackend(client), &tso.TestServiceConfig{
 		LeaderLease: 1, TSOSaveInterval: time.Second, TSOUpdatePhysicalInterval: time.Hour,
-		TSOPTP: config.TSOPTPConfig{
-			Enabled: true, DevicePath: t.TempDir() + "/missing",
-			SampleInterval: typeutil.NewDuration(time.Millisecond),
-			FenceThreshold: typeutil.NewDuration(300 * time.Millisecond),
-		},
+	}, config.TSOPTPConfig{
+		Enabled: true, DevicePath: t.TempDir() + "/missing",
+		SampleInterval: typeutil.NewDuration(time.Millisecond),
+		FenceThreshold: typeutil.NewDuration(300 * time.Millisecond),
 	})
 	t.Cleanup(a.Close)
 	lease := pd.GetLeadership().GetLease()

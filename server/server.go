@@ -547,7 +547,12 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 	s.pdProtoFactory = &tsoutil.PDProtoFactory{}
 	tsoStorage := storage.NewStorageWithEtcdBackend(s.electionClient)
 	s.tsoMember = &embeddedTSOMember{Member: s.member}
-	s.tsoAllocator = tso.NewAllocator(s.ctx, constant.DefaultKeyspaceGroupID, s.tsoMember, tsoStorage, s)
+	// With dynamic switching disabled, API servers only proxy TSO requests.
+	var ptp config.TSOPTPConfig
+	if !s.IsKeyspaceGroupEnabled() {
+		ptp = s.cfg.TSOPTP
+	}
+	s.tsoAllocator = tso.NewEmbeddedAllocator(s.serverLoopCtx, s.tsoMember, tsoStorage, s, ptp)
 	s.basicCluster = core.NewBasicCluster()
 	s.cluster = cluster.NewRaftCluster(ctx, s.GetMember(), s.GetBasicCluster(), s.GetStorage(), syncer.NewRegionSyncer(s), s.client, s.httpClient, s.tsoAllocator)
 	s.cluster.SetTSOReadyCallback(func(lease *election.Lease) {
@@ -729,11 +734,6 @@ func (s *Server) Run() (retErr error) {
 	}
 
 	migrationCutoff, err := s.initClusterMetadata(s.ctx)
-	// Reject conflicting startup settings while the metadata failure path
-	// still owns cleanup of both clients and the embedded etcd server.
-	if err == nil && s.cfg.TSOPTP.Enabled {
-		err = s.persistOptions.Reload(storage.NewStorageWithEtcdBackend(s.client))
-	}
 	if err != nil {
 		s.serverLoopCancel()
 		s.closeEtcdClients()
@@ -1336,9 +1336,6 @@ func (s *Server) GetMicroserviceConfig() *config.MicroserviceConfig {
 
 // SetMicroserviceConfig sets the microservice config information.
 func (s *Server) SetMicroserviceConfig(cfg config.MicroserviceConfig) error {
-	if err := s.persistOptions.ValidateMicroserviceConfig(&cfg); err != nil {
-		return err
-	}
 	old := s.persistOptions.GetMicroserviceConfig()
 	s.persistOptions.SetMicroserviceConfig(&cfg)
 	if err := s.persistOptions.Persist(s.storage); err != nil {
@@ -2654,15 +2651,6 @@ func (s *Server) GetMaxConcurrentTSOProxyStreamings() int {
 // GetTSOProxyRecvFromClientTimeout returns timeout value for TSO proxy receiving from the client.
 func (s *Server) GetTSOProxyRecvFromClientTimeout() time.Duration {
 	return s.cfg.GetTSOProxyRecvFromClientTimeout()
-}
-
-// GetTSOPTPConfig returns this server's local TSO clock settings.
-func (s *Server) GetTSOPTPConfig() config.TSOPTPConfig {
-	// With dynamic switching disabled this process only proxies TSO requests.
-	if s.IsKeyspaceGroupEnabled() {
-		return config.TSOPTPConfig{}
-	}
-	return s.cfg.TSOPTP
 }
 
 // GetLease returns the leader lease.

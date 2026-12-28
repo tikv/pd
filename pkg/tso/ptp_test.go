@@ -25,15 +25,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
-
-	"github.com/tikv/pd/pkg/election"
-	"github.com/tikv/pd/pkg/utils/etcdutil"
 )
 
 func TestPTPSampling(t *testing.T) {
 	re := require.New(t)
 	const ms = time.Millisecond
-	f := newPTPFence(t.Context(), 5*time.Second, 50*ms)
+	f := newPTPFence(nil, 5*time.Second, 50*ms)
 	initial := f.window.Load()
 	s := ptpSampler{ptpFence: f}
 	sample := func(local, phc, cost time.Duration) {
@@ -71,7 +68,7 @@ func TestPTPSampling(t *testing.T) {
 
 func TestPTPReadErrorPreservesWindow(t *testing.T) {
 	for _, window := range []*ptpWindow{{}, nil} {
-		f := newPTPFence(t.Context(), 5*time.Second, 50*time.Millisecond)
+		f := newPTPFence(nil, 5*time.Second, 50*time.Millisecond)
 		f.window.Store(window)
 		s := ptpSampler{ptpFence: f, hasSample: true, lastPHC: 123}
 		before := promtestutil.ToFloat64(ptpErrors)
@@ -87,68 +84,68 @@ func TestPTPReadErrorPreservesWindow(t *testing.T) {
 	}
 }
 
-// beforeReadKV runs the test action after the batch is sealed.
-type beforeReadKV struct {
+// afterReadKV pauses a sealed round before its result is applied.
+type afterReadKV struct {
 	clientv3.KV
-	before func(context.Context)
+	after func()
 }
 
-func (kv beforeReadKV) Txn(ctx context.Context) clientv3.Txn {
-	kv.before(ctx)
-	return kv.KV.Txn(ctx)
+func (kv afterReadKV) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	resp, err := kv.KV.Get(ctx, key, opts...)
+	kv.after()
+	return resp, err
 }
 
 func TestPTPConfirmationRounds(t *testing.T) {
 	re := require.New(t)
-	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
-	t.Cleanup(clean)
-	ls := election.NewLeadership(client, "/test-primary", "tso", "test")
-	re.NoError(ls.Campaign(10, "primary"))
-	t.Cleanup(ls.Reset)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	kgm := newPTPGroup(t)
+	ctx, cancel := context.WithTimeout(kgm.ctx, 5*time.Second)
 	defer cancel()
-	f := newPTPFence(ctx, 10*time.Second, 50*time.Millisecond)
-	state := f.bind(ls, nil)
+	a, f := kgm.allocators[0], kgm.fence
+	state := a.timestampOracle.state.Load()
 	re.NotNil(state)
 	window := &ptpWindow{since: time.Now()}
 	f.window.Store(window)
-	// The worker is the only reader. Enqueue two requests after it has
-	// sealed the first batch, then withdraw ownership before the second read.
+	// Two later requests must wait for the next round, even if one cancels.
+	// Only the second round can use the new keepalive to restore the grant.
 	last := make(chan error, 1)
 	first := true
-	gate := beforeReadKV{KV: client.KV, before: func(readCtx context.Context) {
+	f.client = afterReadKV{KV: kgm.etcdClient.KV, after: func() {
 		if !first {
 			assert.NotSame(t, window, state.grant.Load())
-			_, err := client.Delete(readCtx, ls.GetLeaderKey())
-			assert.NoError(t, err)
 			return
 		}
 		first = false
-		// This keepalive started after the read began. It can authorize
-		// the next batch only.
-		ls.Keep(ctx)
+		a.member.GetLeadership().Keep(ctx)
 		assert.Eventually(t, func() bool {
-			start, _ := state.term.Lease().Confirmation()
+			start, _ := state.term.lease.Confirmation()
 			return start.After(window.since)
 		}, time.Second, time.Millisecond)
 
 		canceled, stop := context.WithCancel(ctx)
 		waiter := make(chan error, 1)
-		go func() { waiter <- f.confirm(canceled, state) }()
-		go func() { last <- f.confirm(ctx, state) }()
-		assert.Eventually(t, func() bool { return len(f.requests) == 2 }, time.Second, time.Millisecond)
+		go func() { _, err := a.GenerateTSO(canceled, 1); waiter <- err }()
+		go func() { _, err := a.GenerateTSO(ctx, 1); last <- err }()
+		assert.Eventually(t, func() bool { return len(f.waiters) == 3 }, time.Second, time.Millisecond)
 		stop()
 		assert.ErrorIs(t, <-waiter, context.Canceled)
 	}}
-	var wg sync.WaitGroup
-	wg.Go(func() { f.serveConfirmations(ctx, gate) })
-	t.Cleanup(wg.Wait)
-	re.NoError(f.confirm(ctx, state))
+	_, err := a.GenerateTSO(ctx, 1)
+	re.NoError(err)
 	select {
 	case err := <-last:
 		re.NoError(err)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	re.False(ls.Check())
+	re.Same(window, state.grant.Load())
+	re.Equal(int64(2), state.confirmations.ExecCount())
+
+	// Shutdown is retryable for a live caller. A canceled caller above
+	// receives its own context error instead.
+	f.window.Store(nil)
+	f.client = afterReadKV{KV: kgm.etcdClient.KV, after: kgm.cancel}
+	ts, err := a.GenerateTSO(t.Context(), 1)
+	re.ErrorContains(err, "not leader")
+	re.Zero(ts)
 }

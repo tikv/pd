@@ -32,12 +32,14 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
+	keyspace "github.com/tikv/pd/pkg/keyspace/constant"
 	mcsutils "github.com/tikv/pd/pkg/mcs/utils"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/logutil"
+	"github.com/tikv/pd/server/config"
 )
 
 const (
@@ -62,8 +64,10 @@ type Allocator struct {
 	member          member.Election
 	timestampOracle *timestampOracle
 	fence           *ptpFence
-	// Serializes initialization and reset. Each successful initialization
-	// publishes a new timestampState, even within one leadership term.
+	// timestampStateMu serializes timestamp initialization and reset.
+	// Each successful initialization publishes a new timestampState, even within
+	// one term. Reset clears the state. Both operations change its identity
+	// so an UpdateTSO failure can only reset the state it started with.
 	timestampStateMu sync.Mutex
 
 	// observability
@@ -79,22 +83,35 @@ func NewAllocator(
 	storage endpoint.TSOStorage,
 	cfg Config,
 ) *Allocator {
-	return newAllocatorWithFence(ctx, keyspaceGroupID, member, storage, cfg, nil)
+	return newUnstartedAllocator(ctx, keyspaceGroupID, member, storage, cfg).start(nil)
 }
 
-func newAllocatorWithFence(
+// NewEmbeddedAllocator creates PD's default group allocator. When enabled,
+// its PTP monitor runs across successive PD leader terms.
+func NewEmbeddedAllocator(
+	ctx context.Context, member member.Election, storage endpoint.TSOStorage,
+	cfg Config, ptp config.TSOPTPConfig,
+) *Allocator {
+	a := newUnstartedAllocator(ctx, keyspace.DefaultKeyspaceGroupID, member, storage, cfg)
+	var fence *ptpFence
+	if ptp.Enabled {
+		fence = startPTPFence(a.ctx, &a.wg, member.Client(), cfg.GetLease(), ptp)
+	}
+	return a.start(fence)
+}
+
+func newUnstartedAllocator(
 	ctx context.Context, keyspaceGroupID uint32, member member.Election,
-	storage endpoint.TSOStorage, cfg Config, fence *ptpFence,
+	storage endpoint.TSOStorage, cfg Config,
 ) *Allocator {
 	ctx, cancel := context.WithCancel(ctx)
 	keyspaceGroupIDStr := strconv.FormatUint(uint64(keyspaceGroupID), 10)
-	a := &Allocator{
+	return &Allocator{
 		ctx:             ctx,
 		cancel:          cancel,
 		cfg:             cfg,
 		keyspaceGroupID: keyspaceGroupID,
 		member:          member,
-		fence:           fence,
 		timestampOracle: &timestampOracle{
 			keyspaceGroupID:        keyspaceGroupID,
 			member:                 member,
@@ -112,26 +129,24 @@ func newAllocatorWithFence(
 			zap.Uint64("id", member.ID()),
 		},
 	}
+}
 
-	if a.fence == nil {
-		a.fence = startPTPFence(ctx, &a.wg, member.Client(), cfg)
-	}
+// The issuer has already decided whether to enable PTP. A nil fence means off.
+func (a *Allocator) start(fence *ptpFence) *Allocator {
+	a.fence = fence
 	a.wg.Add(1)
 	go a.allocatorUpdater()
-
 	return a
 }
 
-// All groups in a standalone service share one sampler and one confirmation queue.
-func startPTPFence(ctx context.Context, wg *sync.WaitGroup, client *clientv3.Client, cfg Config) *ptpFence {
-	opts := cfg.GetTSOPTPConfig()
-	if !opts.Enabled {
-		return nil
-	}
-	f := newPTPFence(ctx, time.Duration(cfg.GetLease())*time.Second, opts.FenceThreshold.Duration)
+// The sampler belongs to the issuing process and survives leader changes.
+func startPTPFence(
+	ctx context.Context, wg *sync.WaitGroup, client *clientv3.Client, leaseSeconds int64, opts config.TSOPTPConfig,
+) *ptpFence {
+	registerPTPMetrics()
+	f := newPTPFence(client, time.Duration(leaseSeconds)*time.Second, opts.FenceThreshold.Duration)
 	sampler := ptpSampler{ptpFence: f}
 	wg.Go(func() { sampler.run(ctx, opts.DevicePath, opts.SampleInterval.Duration) })
-	wg.Go(func() { f.serveConfirmations(ctx, client) })
 	return f
 }
 
@@ -150,6 +165,7 @@ func (a *Allocator) allocatorUpdater() {
 	for {
 		select {
 		case <-tsTicker.C:
+			// Only try to update when the member is serving and the allocator is initialized.
 			state := a.timestampOracle.state.Load()
 			if state == nil || !a.isServing() {
 				continue
@@ -184,7 +200,7 @@ func (a *Allocator) Initialize() error {
 	if a.ctx.Err() != nil {
 		return a.notLeaderErr()
 	}
-	state := a.fence.bind(a.member.GetLeadership(), a.timestampOracle.state.Load())
+	state := a.newTimestampState()
 	if state == nil {
 		return a.notLeaderErr()
 	}
@@ -193,11 +209,12 @@ func (a *Allocator) Initialize() error {
 }
 
 func (a *Allocator) ownsTimestampState(s *timestampState) bool {
-	return a.timestampOracle.state.Load() == s && a.member.GetLeadership().GetLease() == s.term.Lease() &&
+	return a.timestampOracle.state.Load() == s && a.member.GetLeadership().GetLease() == s.term.lease &&
 		a.ctx.Err() == nil
 }
 
 // IsInitialize reports whether the allocator has an initialized clock.
+// The state is nil before the first sync and after resetTimestamp.
 func (a *Allocator) IsInitialize() bool {
 	return a.timestampOracle.state.Load() != nil
 }
@@ -246,28 +263,10 @@ func (a *Allocator) SetTSO(tso uint64, ignoreSmaller, skipUpperBoundCheck bool) 
 // GenerateTSO is used to generate the given number of TSOs. Make sure you have initialized the TSO allocator before calling this method.
 func (a *Allocator) GenerateTSO(ctx context.Context, count uint32) (pdpb.Timestamp, error) {
 	defer trace.StartRegion(ctx, "Allocator.GenerateTSO").End()
-	ts, pending, err := a.prepareTSO(ctx, count)
-	if err != nil || pending == nil {
-		return ts, err
-	}
-	if err := a.fence.confirm(ctx, pending); err != nil {
-		return pdpb.Timestamp{}, err
-	}
-	// A mismatch invalidates the lease without detaching it. Check the role
-	// first so a re-election observed by isServing fails the identity check.
-	if !a.isServing() || !a.ownsTimestampState(pending) {
-		return pdpb.Timestamp{}, a.notLeaderErr()
-	}
-	return ts, nil
-}
-
-// prepareTSO returns a non-nil state only if the allocated range needs
-// confirmation. GetMinTS can confirm multiple groups in one read.
-func (a *Allocator) prepareTSO(ctx context.Context, count uint32) (pdpb.Timestamp, *timestampState, error) {
 	// A closing allocator resets its timestamp before it resigns, so treat it as not serving
 	// once it starts to close, and let the clients look for the new primary.
 	if !a.isServing() || a.ctx.Err() != nil {
-		return pdpb.Timestamp{}, nil, a.notLeaderErr()
+		return pdpb.Timestamp{}, a.notLeaderErr()
 	}
 	var state *timestampState
 	var grant *ptpWindow
@@ -275,7 +274,7 @@ func (a *Allocator) prepareTSO(ctx context.Context, count uint32) (pdpb.Timestam
 	if a.fence != nil {
 		state = a.timestampOracle.state.Load()
 		if state == nil {
-			return pdpb.Timestamp{}, nil, a.notLeaderErr()
+			return pdpb.Timestamp{}, a.notLeaderErr()
 		}
 		grant = state.grant.Load()
 		deadline = a.fence.deadline(state, grant)
@@ -284,21 +283,24 @@ func (a *Allocator) prepareTSO(ctx context.Context, count uint32) (pdpb.Timestam
 	ts, err := a.timestampOracle.getTS(ctx, count)
 	// The allocator may also start to close while generating the TSO.
 	if err != nil && a.ctx.Err() != nil {
-		return pdpb.Timestamp{}, nil, a.notLeaderErr()
+		return pdpb.Timestamp{}, a.notLeaderErr()
 	}
-	if err == nil && state != nil {
-		if err := ctx.Err(); err != nil {
-			return pdpb.Timestamp{}, nil, err
-		}
-		if !a.ownsTimestampState(state) {
-			return pdpb.Timestamp{}, nil, a.notLeaderErr()
-		}
-		// A later keepalive or a reopened window cannot authorize this range.
-		if a.fence.window.Load() != grant || time.Until(deadline) <= 0 {
-			return ts, state, nil
+	if err != nil || state == nil {
+		return ts, err
+	}
+	if err := ctx.Err(); err != nil {
+		return pdpb.Timestamp{}, err
+	}
+	if !a.ownsTimestampState(state) {
+		return pdpb.Timestamp{}, a.notLeaderErr()
+	}
+	// A later keepalive or a reopened window cannot authorize this range.
+	if a.fence.window.Load() != grant || time.Until(deadline) <= 0 {
+		if err := a.confirm(ctx, state); err != nil {
+			return pdpb.Timestamp{}, err
 		}
 	}
-	return ts, nil, err
+	return ts, nil
 }
 
 // notLeaderErr returns the leader-change error, which makes the clients look for the new primary.

@@ -196,7 +196,7 @@ func (s *Service) FindGroupByKeyspaceID(
 // GetMinTS gets the minimum timestamp across all keyspace groups served by the TSO server
 // who receives and handles the request.
 func (s *Service) GetMinTS(
-	ctx context.Context, request *tsopb.GetMinTSRequest,
+	_ context.Context, request *tsopb.GetMinTSRequest,
 ) (*tsopb.GetMinTSResponse, error) {
 	if s.IsClosed() {
 		return nil, errs.ErrNotStarted
@@ -208,7 +208,7 @@ func (s *Service) GetMinTS(
 		}, nil
 	}
 
-	minTS, kgAskedCount, kgTotalCount, err := s.keyspaceGroupManager.GetMinTS(ctx)
+	minTS, kgAskedCount, kgTotalCount, err := s.keyspaceGroupManager.GetMinTS()
 	if err != nil {
 		return &tsopb.GetMinTSResponse{
 			Header: wrapErrorToHeader(

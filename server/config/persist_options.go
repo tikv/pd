@@ -49,8 +49,6 @@ import (
 // allows to access them safely.
 type PersistOptions struct {
 	persistMu sync.Mutex
-	// Local startup policy used to validate the persisted switching option.
-	ptpEnabled bool
 
 	// configuration -> ttl value
 	ttl             *cache.TTLString
@@ -67,7 +65,7 @@ type PersistOptions struct {
 
 // NewPersistOptions creates a new PersistOptions instance.
 func NewPersistOptions(cfg *Config) *PersistOptions {
-	o := &PersistOptions{ptpEnabled: cfg.TSOPTP.Enabled}
+	o := &PersistOptions{}
 	o.schedule.Store(&cfg.Schedule)
 	o.replication.Store(&cfg.Replication)
 	o.pdServerConfig.Store(&cfg.PDServerCfg)
@@ -198,11 +196,6 @@ func (o *PersistOptions) CASKeyspaceConfig(oldCfg, newCfg *KeyspaceConfig) bool 
 // GetMicroserviceConfig returns the microservice configuration.
 func (o *PersistOptions) GetMicroserviceConfig() *MicroserviceConfig {
 	return o.microservice.Load().(*MicroserviceConfig)
-}
-
-// ValidateMicroserviceConfig checks the settings against the local startup options.
-func (o *PersistOptions) ValidateMicroserviceConfig(cfg *MicroserviceConfig) error {
-	return cfg.validateTSOSwitch(o.ptpEnabled)
 }
 
 // SetMicroserviceConfig sets the microservice configuration.
@@ -902,9 +895,6 @@ func (o *PersistOptions) Reload(storage endpoint.ConfigStorage) error {
 		return err
 	}
 	if err := cfg.PDServerCfg.validateGCStateCacheWarmupConcurrency(); err != nil {
-		return err
-	}
-	if err := o.ValidateMicroserviceConfig(&cfg.Microservice); err != nil {
 		return err
 	}
 	adjustScheduleCfg(&cfg.Schedule)

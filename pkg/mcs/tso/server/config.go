@@ -61,7 +61,7 @@ type Config struct {
 	// in etcd, otherwise etcd will expire the leader key and other servers can campaign
 	// the primary/leader again. Etcd only supports seconds TTL, so here is second too.
 	LeaderLease int64                 `toml:"lease" json:"lease"`
-	TSOPTP      pdconfig.TSOPTPConfig `toml:"tso-ptp" json:"tso-ptp"`
+	TSOPTP      pdconfig.TSOPTPConfig `toml:"tso-ptp" json:"tso-ptp,omitzero"`
 
 	// Deprecated
 	EnableLocalTSO bool `toml:"enable-local-tso" json:"enable-local-tso"`
@@ -96,11 +96,6 @@ type Config struct {
 // NewConfig creates a new config.
 func NewConfig() *Config {
 	return &Config{}
-}
-
-// GetTSOPTPConfig returns the clock settings shared by this server's groups.
-func (c *Config) GetTSOPTPConfig() pdconfig.TSOPTPConfig {
-	return c.TSOPTP
 }
 
 // GetName returns the Name

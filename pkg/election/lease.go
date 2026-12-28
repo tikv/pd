@@ -60,8 +60,8 @@ type Lease struct {
 	// The configured timeout controls the keepalive interval. etcd may grant a longer TTL.
 	leaseTimeout time.Duration
 	window       atomic.Pointer[leaseWindow]
-	// createRevision identifies the election key created with this lease.
-	createRevision atomic.Int64
+	// campaignRevision identifies the election key created with this lease.
+	campaignRevision atomic.Int64
 	// closed guards Close against being run more than once. A leadership can be
 	// resigned concurrently from more than one path (e.g. a transfer API call and the
 	// election loop stepping down), and a lease is single-use, so the second Close
@@ -116,6 +116,7 @@ func (l *Lease) GetID() clientv3.LeaseID {
 }
 
 // Grant uses `lease.Grant` to initialize the lease and expireTime.
+// The local window records the start of the RPC and that expiration together.
 func (l *Lease) Grant(leaseTimeout int64) error {
 	if l == nil {
 		return errs.ErrEtcdGrantLease.GenWithStackByCause("lease is nil")
@@ -138,7 +139,7 @@ func (l *Lease) Grant(leaseTimeout int64) error {
 		zap.String("purpose", l.purpose))
 	l.setID(leaseResp.ID)
 	l.leaseTimeout = time.Duration(leaseTimeout) * time.Second
-	l.createRevision.Store(0)
+	l.campaignRevision.Store(0)
 	l.window.Store(&leaseWindow{start: start, expire: start.Add(time.Duration(leaseResp.TTL) * time.Second)})
 	localTTLRemaining.register(l)
 	// A lease may be re-granted after being closed; clear the close guard so the
@@ -157,6 +158,7 @@ func (l *Lease) Close() error {
 		return nil
 	}
 	localTTLRemaining.unregister(l)
+	// Reset expire time.
 	l.Invalidate()
 	failpoint.InjectCall("beforeRevokeLease", l)
 	// Everything below here talks to etcd or logs, so it can block for an
@@ -207,8 +209,12 @@ func (l *Lease) loadExpireTime() time.Time {
 	return expire
 }
 
+// CampaignRevision returns the revision that installed the election key,
+// or zero if this lease has not won an election.
+func (l *Lease) CampaignRevision() int64 { return l.campaignRevision.Load() }
+
 // Confirmation returns the start and local deadline of the latest successful
-// grant or keepalive. Both times are zero if the lease has no live window.
+// grant or keepalive. Both times are zero before a grant or after invalidation.
 func (l *Lease) Confirmation() (start, expire time.Time) {
 	if l != nil {
 		if w := l.window.Load(); w != nil {
@@ -247,6 +253,7 @@ func (l *Lease) KeepAlive(ctx context.Context) {
 				l.metrics.responseInterval.Observe(now.Sub(lastResponseTime).Seconds())
 			}
 			lastResponseTime = now
+			// Check again to make sure the expiration still needs to be updated.
 			// Only this loop advances the lease. A close or a lost election
 			// clears the window and must also win against a delayed reply.
 			current := l.window.Load()

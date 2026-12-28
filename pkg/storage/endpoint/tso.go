@@ -20,7 +20,6 @@ import (
 	"strings"
 	"time"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
 	"github.com/pingcap/errors"
@@ -38,7 +37,7 @@ import (
 // TSOStorage is the interface for timestamp storage.
 type TSOStorage interface {
 	LoadTimestamp(groupID uint32) (time.Time, error)
-	SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, conditions ...clientv3.Cmp) error
+	SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, campaignRevision int64) error
 	DeleteTimestamp(ctx context.Context, groupID uint32) error
 }
 
@@ -73,8 +72,10 @@ func (se *StorageEndpoint) LoadTimestamp(groupID uint32) (time.Time, error) {
 
 // SaveTimestamp saves the timestamp to the storage. The leadership is used to check if the current server is leader
 // before saving the timestamp to ensure a strong consistency for persistence of the TSO timestamp window.
+// A nonzero campaignRevision pins both the read and the commit to the
+// exact election that initialized the clock.
 func (se *StorageEndpoint) SaveTimestamp(
-	ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, conditions ...clientv3.Cmp,
+	ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, campaignRevision int64,
 ) error {
 	logFilds := []zap.Field{
 		zap.Uint32("group-id", groupID),
@@ -88,9 +89,20 @@ func (se *StorageEndpoint) SaveTimestamp(
 	if len(leadership.GetLeaderValue()) == 0 {
 		return errors.Errorf("%s due to leadership has not been granted yet", errs.NotLeaderErr)
 	}
-	return se.RunInTxnWithConditions(ctx, conditions, func(txn kv.Txn) error {
+	return se.RunInTxn(ctx, func(txn kv.Txn) error {
 		// Ensure the current server is leader by reading and comparing the leader value.
-		leaderValue, err := txn.Load(leadership.GetLeaderKey())
+		var leaderValue string
+		var err error
+		if campaignRevision != 0 {
+			// The same read also guards the commit against a later rewrite.
+			var revision int64
+			leaderValue, revision, err = kv.LoadWithRevision(txn, leadership.GetLeaderKey())
+			if err == nil && revision != campaignRevision {
+				return errors.Errorf("%s due to election revision change", errs.NotLeaderErr)
+			}
+		} else {
+			leaderValue, err = txn.Load(leadership.GetLeaderKey())
+		}
 		if err != nil {
 			return err
 		}

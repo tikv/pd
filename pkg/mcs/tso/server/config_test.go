@@ -101,8 +101,8 @@ sample-interval = "10ms"
 	re.Equal(time.Duration(10)*time.Second, cfg.TSOSaveInterval.Duration)
 	re.Equal(time.Duration(100)*time.Millisecond, cfg.TSOUpdatePhysicalInterval.Duration)
 	re.Equal(time.Duration(1)*time.Hour, cfg.MaxResetTSGap.Duration)
-	re.Equal("/dev/ptp-test", cfg.GetTSOPTPConfig().DevicePath)
-	re.Equal(10*time.Millisecond, cfg.GetTSOPTPConfig().SampleInterval.Duration)
+	re.Equal("/dev/ptp-test", cfg.TSOPTP.DevicePath)
+	re.Equal(10*time.Millisecond, cfg.TSOPTP.SampleInterval.Duration)
 	cfg.TSOPTP.Enabled = true
 	cfg.TSOPTP.SampleInterval.Duration = 0
 	re.ErrorContains(cfg.Adjust(&meta), "sample-interval")

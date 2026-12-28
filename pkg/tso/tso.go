@@ -21,7 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
 	"github.com/pingcap/failpoint"
@@ -57,7 +56,8 @@ type tsoObject struct {
 	syncutil.RWMutex
 	physical time.Time
 	logical  int64
-	// Persisted upper bound for physical, protected by the same lock.
+	// saved is the last timestamp window stored in etcd for this clock.
+	// It is protected by the same lock as physical and logical.
 	saved time.Time
 }
 
@@ -90,11 +90,7 @@ func (t *timestampOracle) getStorageTimeout() time.Duration {
 func (t *timestampOracle) saveTimestamp(ts time.Time, state *timestampState) error {
 	ctx, cancel := context.WithTimeout(context.Background(), t.getStorageTimeout())
 	defer cancel()
-	var conditions []clientv3.Cmp
-	if state != nil && state.term.Lease() != nil {
-		conditions = state.term.ExactComparisons()
-	}
-	return t.storage.SaveTimestamp(ctx, t.keyspaceGroupID, ts, t.member.GetLeadership(), conditions...)
+	return t.storage.SaveTimestamp(ctx, t.keyspaceGroupID, ts, t.member.GetLeadership(), state.term.revision)
 }
 
 // setTSOCondition is the condition for updating physical time.
@@ -182,9 +178,17 @@ func (t *timestampOracle) syncTimestamp(state *timestampState) error {
 	if err != nil {
 		return err
 	}
-	// The first request of a group can reinitialize the same term. Reuse the
-	// clock if the persisted bound still matches, but publish a fresh identity
-	// so in-flight operations from the previous initialization cannot update it.
+	// We could skip the synchronization if the following conditions are met:
+	//   1. The timestamp in memory has been initialized.
+	//   2. The last saved timestamp in etcd is not zero.
+	//   3. The last saved timestamp in memory is not zero.
+	//   4. The last saved timestamp in etcd is equal to the last saved timestamp in memory.
+	//   5. With PTP enabled, the clock still belongs to the same election term.
+	//
+	// The first check ensures the clock is initialized. The remaining checks
+	// ensure the saved window can be reused. Even when the first request of
+	// a group reuses the clock, publish a fresh identity so in-flight updates
+	// from the previous initialization cannot change it.
 	t.tsoMux.Lock()
 	lastSavedTime, prev := t.tsoMux.saved, t.state.Load()
 	if prev != nil && prev.term == state.term && !last.IsZero() && !lastSavedTime.IsZero() &&
@@ -259,6 +263,7 @@ func (t *timestampOracle) resetUserTimestamp(tso uint64, ignoreSmaller, skipUppe
 		logicalDifference         = int64(nextLogical) - t.tsoMux.logical
 		physicalDifference        = typeutil.SubTSOPhysicalByWallClock(nextPhysical, t.tsoMux.physical)
 	)
+	// check if the TSO is initialized.
 	state := t.state.Load()
 	if state == nil {
 		return errs.ErrResetUserTimestamp.FastGenByArgs("timestamp in memory has not been initialized")
