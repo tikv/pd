@@ -203,20 +203,6 @@ func (s *testSchedulingHeartbeatServer) RegionHeartbeat(stream schedulingpb.Sche
 	}
 }
 
-type testSchedulingHeartbeatClient struct {
-	schedulingpb.Scheduling_RegionHeartbeatClient
-	response *schedulingpb.RegionHeartbeatResponse
-}
-
-func (s *testSchedulingHeartbeatClient) Recv() (*schedulingpb.RegionHeartbeatResponse, error) {
-	if s.response == nil {
-		return nil, io.EOF
-	}
-	response := s.response
-	s.response = nil
-	return response, nil
-}
-
 type testPDHeartbeatServer struct {
 	pdpb.PD_RegionHeartbeatServer
 	ctx       context.Context
