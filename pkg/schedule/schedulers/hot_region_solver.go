@@ -1525,6 +1525,44 @@ func isBucketLoadDimSupported(dim int) bool {
 	return dim == utils.ByteDim || dim == utils.KeyDim || dim == utils.QueryDim
 }
 
+// bucketLoadStat selects the highest-priority bucket-supported dimension that
+// has non-zero load across stats, returning the RegionStatKind and its total
+// load. If all candidate dimensions have zero load, it returns bucketFirstStat()
+// and 0.
+func (bs *balanceSolver) bucketLoadStat(stats []*buckets.BucketStat) (utils.RegionStatKind, uint64) {
+	regionStats := bs.rwTy.RegionStats()
+	candidates := [4]int{bs.firstPriority, bs.secondPriority, utils.ByteDim, utils.KeyDim}
+	var seen [4]int
+	seenLen := 0
+	for _, dim := range candidates {
+		if !isBucketLoadDimSupported(dim) {
+			continue
+		}
+		dup := false
+		for i := range seenLen {
+			if seen[i] == dim {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		seen[seenLen] = dim
+		seenLen++
+
+		statKind := regionStats[dim]
+		total := uint64(0)
+		for _, stat := range stats {
+			total += stat.Loads[statKind]
+		}
+		if total > 0 {
+			return statKind, total
+		}
+	}
+	return bs.bucketFirstStat(), 0
+}
+
 func (bs *balanceSolver) splitBucketsOperator(region *core.RegionInfo, keys [][]byte) *operator.Operator {
 	splitKeys := make([][]byte, 0, len(keys))
 	for _, key := range keys {
@@ -1573,11 +1611,7 @@ func (bs *balanceSolver) splitBucketsByLoad(region *core.RegionInfo, bucketStats
 		hotSchedulerOnlyOneBucketsHotCounter.Inc()
 		return nil
 	}
-	totalLoads := uint64(0)
-	dim := bs.bucketFirstStat()
-	for _, stat := range stats {
-		totalLoads += stat.Loads[dim]
-	}
+	dim, totalLoads := bs.bucketLoadStat(stats)
 
 	// find the half point of the total loads.
 	acc, splitIdx := uint64(0), 0
