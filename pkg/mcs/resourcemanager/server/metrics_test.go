@@ -350,7 +350,7 @@ func TestMaxPerSecCostTracker(t *testing.T) {
 
 func TestMetricsResetAll(t *testing.T) {
 	const groupName = "reset-group"
-	for _, kind := range []string{"consumption", "keyspace-id-reused", "gauge-only", "tracker-only", "request-only", "service-limit-only"} {
+	for _, kind := range []string{"consumption", "keyspace-id-reused", "gauge-only", "tracker-only", "request-only", "service-limit-only", "service-limit-shared"} {
 		t.Run(kind, func(t *testing.T) {
 			re := require.New(t)
 			keyspaceName := "reset-" + kind
@@ -417,7 +417,12 @@ func TestMetricsResetAll(t *testing.T) {
 					groupTrickled:   true,
 				})
 			case "service-limit-only":
-				m.setServiceLimitMetric(keyspaceName, 100)
+				m.setOrRemoveServiceLimitMetrics(505, keyspaceName, 100)
+			case "service-limit-shared":
+				// Two keyspace IDs with the same name hold two references to one series.
+				m.setOrRemoveServiceLimitMetrics(505, keyspaceName, 100)
+				m.setOrRemoveServiceLimitMetrics(507, keyspaceName, 200)
+				re.Equal(2, m.seriesRefs[seriesKey{kind: serviceLimitSeries, keyspaceName: keyspaceName}])
 			}
 
 			other := newMetrics()
@@ -430,6 +435,7 @@ func TestMetricsResetAll(t *testing.T) {
 				grantedTokens:  4,
 				serviceLimited: true,
 			})
+			other.setOrRemoveServiceLimitMetrics(506, "keep-keyspace", 300)
 			registry := prometheus.NewRegistry()
 			registry.MustRegister(readRequestUnitCost, writeRequestUnitCost, activeRequestUnitCost, requestUnitV2Cost,
 				tikvRequestUnitV2Cost, tidbRequestUnitV2Cost, tiflashRequestUnitV2Cost, sqlLayerRequestUnitCost,
@@ -462,11 +468,12 @@ func TestMetricsResetAll(t *testing.T) {
 			re.Empty(m.maxPerSecTrackerMap)
 			re.Empty(m.requestMetricsMap)
 			re.Empty(m.serviceLimitMetricsMap)
-			re.Empty(m.serviceLimitNameSet)
+			re.Empty(m.seriesRefs)
 			re.False(hasSeries())
 			re.Equal(2.0, testutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, "keep-keyspace")))
 			re.Equal(3.0, testutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(groupName, priorityLabel, "keep-keyspace")))
 			re.Equal(1.0, testutil.ToFloat64(requestCauseCounter.WithLabelValues(groupName, "keep-keyspace", throttleKindLabel, serviceLimitCauseLabel)))
+			re.Equal(300.0, testutil.ToFloat64(serviceLimit.WithLabelValues("keep-keyspace")))
 			re.Zero(testutil.ToFloat64(m.getCounterMetrics(505, keyspaceName, groupName, defaultTypeLabel).RRUMetrics))
 		})
 	}
@@ -1490,7 +1497,6 @@ func TestServiceLimitSeriesRefCounting(t *testing.T) {
 	re.False(hasMetric(metricName, labelFor(ksA)))
 	re.Empty(m.seriesRefs)
 	re.Empty(m.serviceLimitMetricsMap)
-	re.Empty(m.serviceLimitNameSet)
 
 	// Two keyspace IDs sharing a name keep the series until the last ID drops it.
 	m.setOrRemoveServiceLimitMetrics(id1, ksShared, 100)
@@ -1506,7 +1512,7 @@ func TestServiceLimitSeriesRefCounting(t *testing.T) {
 	m.setOrRemoveServiceLimitMetrics(id1, ksShared, 0)
 	re.True(hasMetric(metricName, labelFor(ksShared)))
 	re.Equal(1, m.seriesRefs[seriesKey{kind: serviceLimitSeries, keyspaceName: ksShared}])
-	re.Contains(m.serviceLimitNameSet, ksShared)
+	re.Equal(map[uint32]string{id2: ksShared}, m.serviceLimitMetricsMap)
 
 	// Renaming the last tracked ID moves the series to the new name.
 	m.setOrRemoveServiceLimitMetrics(id2, ksB, 300)
@@ -1519,14 +1525,24 @@ func TestServiceLimitSeriesRefCounting(t *testing.T) {
 	re.False(hasMetric(metricName, labelFor(ksB)))
 	re.Empty(m.seriesRefs)
 	re.Empty(m.serviceLimitMetricsMap)
-	re.Empty(m.serviceLimitNameSet)
 
-	// resetAll also clears seriesRefs.
+	// Reset both owners of a shared label without deleting another manager's label.
+	other := newMetrics()
+	t.Cleanup(other.resetAll)
+	other.setOrRemoveServiceLimitMetrics(id3, ksB, 200)
 	m.setOrRemoveServiceLimitMetrics(id1, ksA, 50)
-	re.NotEmpty(m.seriesRefs)
+	m.setOrRemoveServiceLimitMetrics(id1, ksA, 100)
+	re.Equal(1, m.seriesRefs[seriesKey{kind: serviceLimitSeries, keyspaceName: ksA}])
+	m.setOrRemoveServiceLimitMetrics(id2, ksA, 100)
+	re.Equal(2, m.seriesRefs[seriesKey{kind: serviceLimitSeries, keyspaceName: ksA}])
+	re.True(hasMetric(metricName, labelFor(ksA)))
+	re.True(hasMetric(metricName, labelFor(ksB)))
+
 	m.resetAll()
+	re.Empty(m.serviceLimitMetricsMap)
 	re.Empty(m.seriesRefs)
 	re.False(hasMetric(metricName, labelFor(ksA)))
+	re.True(hasMetric(metricName, labelFor(ksB)))
 }
 
 func TestSeriesRefsBalancedAcrossRebindAndCleanup(t *testing.T) {

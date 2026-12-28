@@ -300,8 +300,6 @@ type metrics struct {
 	requestMetricsMap map[requestMetricsKey]*requestMetrics
 	// cached service limit metric labels for each keyspace.
 	serviceLimitMetricsMap map[uint32]string
-	// Service-limit labels registered by this manager.
-	serviceLimitNameSet map[string]struct{}
 	// seriesRefs counts the cached metrics that share the same label values.
 	seriesRefs map[seriesKey]int
 	// activeTerm identifies the term that owns the series, and is 0 between
@@ -411,7 +409,6 @@ func newMetrics() *metrics {
 		gaugeMetricsMap:        make(map[metricsKey]*gaugeMetrics),
 		requestMetricsMap:      make(map[requestMetricsKey]*requestMetrics),
 		serviceLimitMetricsMap: make(map[uint32]string),
-		serviceLimitNameSet:    make(map[string]struct{}),
 		seriesRefs:             make(map[seriesKey]int),
 		activeTerm:             1,
 		lastTerm:               1,
@@ -670,16 +667,12 @@ func (m *metrics) resetAllLocked() {
 	for _, keyspaceName := range m.serviceLimitMetricsMap {
 		serviceLimit.DeleteLabelValues(keyspaceName)
 	}
-	for keyspaceName := range m.serviceLimitNameSet {
-		serviceLimit.DeleteLabelValues(keyspaceName)
-	}
 	m.consumptionRecordMap = make(map[consumptionRecordKey]time.Time)
 	m.counterMetricsMap = make(map[metricsKey]*counterMetrics)
 	m.gaugeMetricsMap = make(map[metricsKey]*gaugeMetrics)
 	m.maxPerSecTrackerMap = make(map[trackerKey]*maxPerSecCostTracker)
 	m.requestMetricsMap = make(map[requestMetricsKey]*requestMetrics)
 	m.serviceLimitMetricsMap = make(map[uint32]string)
-	m.serviceLimitNameSet = make(map[string]struct{})
 	m.seriesRefs = make(map[seriesKey]int)
 }
 
@@ -1066,7 +1059,6 @@ func (m *metrics) setOrRemoveServiceLimitMetrics(keyspaceID uint32, keyspaceName
 		delete(m.serviceLimitMetricsMap, keyspaceID)
 		if m.releaseSeriesLocked(seriesKey{kind: serviceLimitSeries, keyspaceName: oldName}) {
 			serviceLimit.DeleteLabelValues(oldName)
-			delete(m.serviceLimitNameSet, oldName)
 		}
 		tracked = false
 	}
@@ -1076,21 +1068,7 @@ func (m *metrics) setOrRemoveServiceLimitMetrics(keyspaceID uint32, keyspaceName
 	serviceLimit.WithLabelValues(keyspaceName).Set(limit)
 	if !tracked {
 		m.serviceLimitMetricsMap[keyspaceID] = keyspaceName
-		m.serviceLimitNameSet[keyspaceName] = struct{}{}
 		m.retainSeriesLocked(seriesKey{kind: serviceLimitSeries, keyspaceName: keyspaceName})
-	}
-}
-
-// setServiceLimitMetric retains the label for cleanup even when no group reports consumption.
-func (m *metrics) setServiceLimitMetric(keyspaceName string, limit float64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if limit > 0 {
-		serviceLimit.WithLabelValues(keyspaceName).Set(limit)
-		m.serviceLimitNameSet[keyspaceName] = struct{}{}
-	} else {
-		serviceLimit.DeleteLabelValues(keyspaceName)
-		delete(m.serviceLimitNameSet, keyspaceName)
 	}
 }
 

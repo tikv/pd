@@ -1692,26 +1692,42 @@ func TestManagerMeteringRequiresWriter(t *testing.T) {
 func TestManagerInitResetsPreviousMetrics(t *testing.T) {
 	re := require.New(t)
 	m := prepareManager()
-	t.Cleanup(m.close)
 
 	const (
 		keyspaceName = "reinit-metrics-keyspace"
 		groupName    = "reinit-metrics-group"
 		keyspaceID   = uint32(511)
 	)
+	t.Cleanup(func() {
+		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
+		serviceLimit.DeleteLabelValues(keyspaceName)
+	})
+	t.Cleanup(m.close)
+	hasReadRU := func() bool {
+		return hasMetric("resource_manager_resource_unit_read_request_unit_sum", map[string]string{
+			resourceGroupNameLabel: groupName, newResourceGroupNameLabel: groupName,
+			typeLabel: defaultTypeLabel, keyspaceNameLabel: keyspaceName,
+		})
+	}
+	hasServiceLimit := func() bool {
+		return hasMetric("resource_manager_resource_unit_service_limit", map[string]string{keyspaceNameLabel: keyspaceName})
+	}
+	re.False(hasReadRU())
+	re.False(hasServiceLimit())
 	m.metrics.recordConsumption(&consumptionItem{
 		keyspaceID:        keyspaceID,
 		keyspaceName:      keyspaceName,
 		resourceGroupName: groupName,
 		Consumption:       &rmpb.Consumption{RRU: 1},
 	}, &ControllerConfig{}, time.Now())
-	m.metrics.setServiceLimitMetric(keyspaceName, 100)
+	m.metrics.setOrRemoveServiceLimitMetrics(keyspaceID, keyspaceName, 100)
+	re.True(hasReadRU())
+	re.True(hasServiceLimit())
 
 	ctx := t.Context()
 	re.NoError(m.Init(ctx))
 	testutil.Eventually(re, func() bool {
-		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)) == 0 &&
-			promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)) == 0
+		return !hasReadRU() && !hasServiceLimit()
 	})
 	m.close()
 
@@ -1720,13 +1736,9 @@ func TestManagerInitResetsPreviousMetrics(t *testing.T) {
 	re.Empty(m.metrics.maxPerSecTrackerMap)
 	re.Empty(m.metrics.requestMetricsMap)
 	re.Empty(m.metrics.serviceLimitMetricsMap)
-	re.NotContains(m.metrics.serviceLimitNameSet, keyspaceName)
-	re.Zero(promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)))
-	re.Zero(promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)))
-	t.Cleanup(func() {
-		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
-		serviceLimit.DeleteLabelValues(keyspaceName)
-	})
+	re.Empty(m.metrics.seriesRefs)
+	re.False(hasReadRU())
+	re.False(hasServiceLimit())
 }
 
 func TestManagerInitRejectsCanceledContext(t *testing.T) {
@@ -1817,7 +1829,7 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 	re.Empty(m.metrics.maxPerSecTrackerMap)
 	re.Empty(m.metrics.requestMetricsMap)
 	re.Empty(m.metrics.serviceLimitMetricsMap)
-	re.Empty(m.metrics.serviceLimitNameSet)
+	re.Empty(m.metrics.seriesRefs)
 
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(readRequestUnitCost, writeRequestUnitCost, availableRUCounter,
