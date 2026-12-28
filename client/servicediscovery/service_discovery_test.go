@@ -18,9 +18,15 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/url"
+<<<<<<< HEAD
+=======
+	"runtime"
+	"strings"
+>>>>>>> 1a64d66c77 (client: fix service discovery RPC and health probe timeouts (#11756))
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,11 +35,13 @@ import (
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	pb "google.golang.org/grpc/examples/helloworld/helloworld"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
@@ -433,6 +441,291 @@ func TestUpdateURLs(t *testing.T) {
 	re.Equal(getURLs([]*pdpb.Member{members[3]}), cli.GetServiceURLs())
 }
 
+<<<<<<< HEAD
+=======
+func TestUpdateServiceClientRefreshesFollowerForwarding(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	discovery := NewDefaultServiceDiscovery(ctx, cancel, nil, nil).(*serviceDiscovery)
+	discovery.option.EnableForwarding = true
+	t.Cleanup(cancel)
+	t.Cleanup(discovery.Close)
+
+	const (
+		leaderAURL  = "http://pd-a:2379"
+		leaderBURL  = "http://pd-b:2379"
+		followerURL = "http://pd-c:2379"
+	)
+	members := []*pdpb.Member{
+		{MemberId: 1, ClientUrls: []string{leaderAURL}},
+		{MemberId: 2, ClientUrls: []string{leaderBURL}},
+		{MemberId: 3, ClientUrls: []string{followerURL}},
+	}
+	var missingClient *serviceClient
+	re.Same(ctx, missingClient.BuildGRPCTargetContext(ctx, true))
+	re.Same(ctx, newServiceClient(followerURL, nil, nil, false).BuildGRPCTargetContext(ctx, true))
+	re.Same(ctx, newServiceClient(followerURL, discovery.getLeaderURL, nil, false).BuildGRPCTargetContext(ctx, true))
+
+	checkHealth := func(_ context.Context, method string, _, reply any, conn *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+		re.Equal(healthpb.Health_Check_FullMethodName, method)
+		resp := reply.(*healthpb.HealthCheckResponse)
+		resp.Status = healthpb.HealthCheckResponse_NOT_SERVING
+		if conn.Target() == followerURL {
+			resp.Status = healthpb.HealthCheckResponse_SERVING
+		}
+		return nil
+	}
+	for _, member := range members {
+		addr := member.GetClientUrls()[0]
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(checkHealth))
+		re.NoError(err)
+		discovery.clientConns.Store(addr, conn)
+	}
+
+	re.NoError(discovery.updateServiceClient(members, members[0]))
+	old, ok := discovery.followers.Load(followerURL)
+	re.True(ok)
+	oldFollower := old.(*serviceClient)
+	followerConn := oldFollower.GetClientConn()
+	re.NotNil(followerConn)
+	assertForwardedHost := func(client ServiceClient, want string) {
+		t.Helper()
+		re.NotNil(client)
+		re.Same(followerConn, client.GetClientConn())
+		forwardCtx := client.BuildGRPCTargetContext(ctx, true)
+		re.Equal(want, grpcutil.GetForwardedHost(forwardCtx, metadata.FromOutgoingContext))
+	}
+	assertForwardedHost(oldFollower, leaderAURL)
+	oldFollower.networkFailure.Store(true)
+
+	re.NoError(discovery.updateServiceClient(members, members[1]))
+	re.Equal(leaderBURL, discovery.GetServingURL())
+	current, ok := discovery.followers.Load(followerURL)
+	re.True(ok)
+	re.Same(oldFollower, current)
+	re.False(oldFollower.Available())
+
+	discovery.checkLeaderHealth(ctx)
+	discovery.checkFollowerHealth(ctx)
+	for _, client := range discovery.GetAllServiceClients() {
+		re.Equal(client.GetURL() == followerURL, client.Available(), client.GetURL())
+	}
+	assertForwardedHost(oldFollower, leaderBURL)
+	for _, client := range []ServiceClient{discovery.GetServiceClientByKind(UniversalAPIKind), discovery.GetServiceClient()} {
+		assertForwardedHost(client, leaderBURL)
+		re.Same(oldFollower, client.(*serviceBalancerNode).ServiceClient)
+	}
+
+	re.False(discovery.updateFollowers(members, members[1].GetMemberId()))
+}
+
+func newDiscoveryTestConn(t *testing.T, interceptor grpc.UnaryServerInterceptor) *grpc.ClientConn {
+	t.Helper()
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer(grpc.UnaryInterceptor(interceptor))
+	pdpb.RegisterPDServer(server, &pdpb.UnimplementedPDServer{})
+	healthpb.RegisterHealthServer(server, health.NewServer())
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := <-serveErr; !errors.Is(err, grpc.ErrServerStopped) {
+			require.NoError(t, err)
+		}
+	})
+
+	conn, err := grpc.NewClient("passthrough:///discovery-test",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	return conn
+}
+
+const discoveryTestEndpoint = "http://discovery-test"
+
+func newTestServiceDiscovery(t *testing.T, interceptor grpc.UnaryServerInterceptor) *serviceDiscovery {
+	t.Helper()
+	cli := &serviceDiscovery{ctx: t.Context(), option: opt.NewOption()}
+	cli.clientConns.Store(discoveryTestEndpoint, newDiscoveryTestConn(t, interceptor))
+	return cli
+}
+
+func discoveryTestResponse(method string) (any, error) {
+	header := &pdpb.ResponseHeader{ClusterId: 42}
+	switch method {
+	case "/pdpb.PD/GetMembers":
+		return &pdpb.GetMembersResponse{Header: header}, nil
+	case "/pdpb.PD/GetClusterInfo":
+		return &pdpb.GetClusterInfoResponse{Header: header}, nil
+	default:
+		return nil, fmt.Errorf("unexpected RPC method %q", method)
+	}
+}
+
+func requireDiscoveryDeadlineExceeded(t *testing.T, err error) {
+	t.Helper()
+	require.Error(t, err)
+	// The discovery methods include the underlying error as text.
+	require.True(t, strings.Contains(err.Error(), context.DeadlineExceeded.Error()) ||
+		strings.Contains(err.Error(), "code = "+codes.DeadlineExceeded.String()), "expected deadline exceeded, got %v", err)
+}
+
+func TestDiscoverySharedRPCTimeout(t *testing.T) {
+	for _, rpc := range []struct {
+		name string
+		call func(*serviceDiscovery, context.Context, string, time.Duration) (uint64, error)
+	}{
+		{"GetMembers", func(cli *serviceDiscovery, ctx context.Context, url string, timeout time.Duration) (uint64, error) {
+			resp, err := cli.getMembers(ctx, url, timeout)
+			return resp.GetHeader().GetClusterId(), err
+		}},
+		{"GetClusterInfo", func(cli *serviceDiscovery, ctx context.Context, url string, timeout time.Duration) (uint64, error) {
+			resp, err := cli.getClusterInfo(ctx, url, timeout)
+			return resp.GetHeader().GetClusterId(), err
+		}},
+	} {
+		t.Run(rpc.name+"/RetryAfterTimeout", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				cli := newTestServiceDiscovery(t, func(ctx context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+					if calls.Add(1) == 1 {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return discoveryTestResponse(info.FullMethod)
+				})
+
+				start := time.Now()
+				_, err := rpc.call(cli, t.Context(), discoveryTestEndpoint, UpdateMemberTimeout)
+				requireDiscoveryDeadlineExceeded(t, err)
+				require.Equal(t, UpdateMemberTimeout, time.Since(start))
+				require.Equal(t, int32(1), calls.Load())
+
+				time.Sleep(UpdateMemberBackOffBaseTime)
+				clusterID, err := rpc.call(cli, t.Context(), discoveryTestEndpoint, UpdateMemberTimeout)
+				require.Equal(t, int32(2), calls.Load())
+				require.NoError(t, err)
+				require.Equal(t, uint64(42), clusterID)
+			})
+		})
+
+		for _, scenario := range []struct {
+			name          string
+			shortWait     time.Duration
+			responseDelay time.Duration
+			wantCalls     int32
+			mixedTimeouts bool
+		}{
+			{"CallerCancelIsolation", 30 * time.Millisecond, 100 * time.Millisecond, 1, false},
+			{"MixedTimeoutIsolation", UpdateMemberTimeout, 1500 * time.Millisecond, 2, true},
+		} {
+			t.Run(rpc.name+"/"+scenario.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var calls atomic.Int32
+					cli := newTestServiceDiscovery(t, func(ctx context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+						calls.Add(1)
+						select {
+						case <-time.After(scenario.responseDelay):
+							return discoveryTestResponse(info.FullMethod)
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					})
+
+					shortCtx := t.Context()
+					shortRPCTimeout, longRPCTimeout := 500*time.Millisecond, 500*time.Millisecond
+					if scenario.mixedTimeouts {
+						cli.option.Timeout = 3 * UpdateMemberTimeout
+						shortRPCTimeout, longRPCTimeout = UpdateMemberTimeout, cli.option.Timeout
+					} else {
+						var cancel context.CancelFunc
+						shortCtx, cancel = context.WithTimeout(shortCtx, scenario.shortWait)
+						defer cancel()
+					}
+
+					start := time.Now()
+					shortErr := make(chan error, 1)
+					go func() {
+						_, err := rpc.call(cli, shortCtx, discoveryTestEndpoint, shortRPCTimeout)
+						shortErr <- err
+					}()
+					synctest.Wait()
+					require.Equal(t, int32(1), calls.Load())
+
+					var clusterID uint64
+					longErr := make(chan error, 1)
+					go func() {
+						var err error
+						clusterID, err = rpc.call(cli, t.Context(), discoveryTestEndpoint, longRPCTimeout)
+						longErr <- err
+					}()
+					synctest.Wait()
+					err := <-shortErr
+					if scenario.mixedTimeouts {
+						requireDiscoveryDeadlineExceeded(t, err)
+					} else {
+						require.ErrorContains(t, err, context.DeadlineExceeded.Error())
+					}
+					require.Equal(t, scenario.shortWait, time.Since(start))
+					require.NoError(t, <-longErr)
+					require.Equal(t, scenario.responseDelay, time.Since(start))
+					require.Equal(t, uint64(42), clusterID)
+					require.Equal(t, scenario.wantCalls, calls.Load())
+				})
+			})
+		}
+	}
+}
+
+func TestCheckLeaderHealthTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		conn := newDiscoveryTestConn(t, func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+			if calls.Add(1) == 1 {
+				select {
+				case <-time.After(400 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
+		})
+		cli := &serviceDiscovery{
+			option: opt.NewOption(),
+			apiCandidateNodes: [apiKindCount]*serviceBalancer{
+				newServiceBalancer(emptyErrorFn), newServiceBalancer(regionAPIErrorFn),
+			},
+		}
+		cli.option.Timeout = 5 * time.Second
+		cli.option.EnableForwarding = true
+		leader := newPDServiceClient("http://leader", "http://leader", conn, true)
+		follower := newPDServiceClient("http://follower", "http://leader", conn, false)
+		cli.leader.Store(leader)
+		for _, balancer := range cli.apiCandidateNodes {
+			balancer.set([]ServiceClient{leader, follower})
+		}
+		require.Equal(t, leader.GetURL(), cli.GetServiceClient().GetURL())
+
+		start := time.Now()
+		cli.checkLeaderHealth(t.Context())
+
+		require.Equal(t, MemberHealthCheckInterval/3, time.Since(start))
+		require.False(t, leader.Available())
+		require.Equal(t, int32(1), calls.Load())
+		require.Equal(t, follower.GetURL(), cli.GetServiceClient().GetURL())
+		require.Equal(t, follower.GetURL(), cli.GetServiceClientByKind(UniversalAPIKind).GetURL())
+
+		cli.checkLeaderHealth(t.Context())
+		require.True(t, leader.Available())
+		require.Equal(t, leader.GetURL(), cli.GetServiceClient().GetURL())
+	})
+}
+
+>>>>>>> 1a64d66c77 (client: fix service discovery RPC and health probe timeouts (#11756))
 func TestGRPCDialOption(t *testing.T) {
 	re := require.New(t)
 	start := time.Now()
