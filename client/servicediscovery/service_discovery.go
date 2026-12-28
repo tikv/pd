@@ -951,16 +951,26 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 func (c *serviceDiscovery) queryMember(ctx context.Context, url string, timeout time.Duration, method string) (any, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cc, err := c.GetOrCreateGRPCConn(url)
-	if err != nil {
-		return nil, err
-	}
 	duration, failedDuration, requestError := metrics.InternalCmdDurationGetMembers, metrics.InternalCmdFailedDurationGetMembers, errs.ErrClientGetMember
 	if method == "GetClusterInfo" {
 		duration, failedDuration, requestError = metrics.InternalCmdDurationGetClusterInfo, metrics.InternalCmdFailedDurationGetClusterInfo, errs.ErrClientGetClusterInfo
 	}
 	start := time.Now()
 	defer func() { duration.Observe(time.Since(start).Seconds()) }()
+	if err := ctx.Err(); err != nil {
+		failedDuration.Observe(time.Since(start).Seconds())
+		attachErr := errors.Errorf("error:%s target:%s", err, url)
+		return nil, requestError.Wrap(attachErr).GenWithStackByCause()
+	}
+	cc, err := c.GetOrCreateGRPCConn(url)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		failedDuration.Observe(time.Since(start).Seconds())
+		attachErr := errors.Errorf("error:%s target:%s status:%s", err, cc.Target(), cc.GetState().String())
+		return nil, requestError.Wrap(attachErr).GenWithStackByCause()
+	}
 	result := c.flight.DoChan(method+"-"+url, func() (any, error) {
 		client := pdpb.NewPDClient(cc)
 		if method == "GetClusterInfo" {

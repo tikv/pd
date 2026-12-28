@@ -259,13 +259,25 @@ func (c *client) LoadResourceGroups(ctx context.Context) ([]*rmpb.ResourceGroup,
 
 // AcquireTokenBuckets implements the ResourceManagerClient interface.
 func (c *client) AcquireTokenBuckets(ctx context.Context, request *rmpb.TokenBucketsRequest) ([]*rmpb.TokenBucketResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if err := c.inner.ctx.Err(); err != nil {
+		return nil, errors.WithStack(err)
+	}
 	req := &tokenRequest{
 		done:       make(chan error, 1),
 		requestCtx: ctx,
 		clientCtx:  c.inner.ctx,
 		Request:    request,
 	}
-	c.inner.tokenDispatcher.tokenBatchController.tokenRequestCh <- req
+	select {
+	case c.inner.tokenDispatcher.tokenBatchController.tokenRequestCh <- req:
+	case <-ctx.Done():
+		return nil, errors.WithStack(ctx.Err())
+	case <-c.inner.ctx.Done():
+		return nil, errors.WithStack(c.inner.ctx.Err())
+	}
 	grantedTokens, err := req.wait()
 	if err != nil {
 		return nil, err
@@ -369,6 +381,14 @@ tokenRequestLoop:
 			return
 		case currentRequest = <-tbc.tokenRequestCh:
 		}
+		if err := dispatcherCtx.Err(); err != nil {
+			currentRequest.done <- errors.WithStack(err)
+			return
+		}
+		if err := currentRequest.requestCtx.Err(); err != nil {
+			currentRequest.done <- errors.WithStack(err)
+			continue
+		}
 		for {
 			// Try to get a stream connection.
 			stream, streamCtx = connection.stream, connection.ctx
@@ -405,7 +425,8 @@ tokenRequestLoop:
 				c.setTokenConnectionCancel(nil)
 				connection.reset()
 				log.Info("[resource_manager] token stream is canceled")
-				if dispatcherCtx.Err() != nil {
+				if err := dispatcherCtx.Err(); err != nil {
+					currentRequest.done <- errors.WithStack(err)
 					return
 				}
 				continue
@@ -438,7 +459,9 @@ func (c *innerClient) processTokenRequests(stream rmpb.ResourceManager_AcquireTo
 		return err
 	}
 	if resp.GetError() != nil {
-		return errors.Errorf("[resource_manager] %s", resp.GetError().Message)
+		err := errors.Errorf("[resource_manager] %s", resp.GetError().Message)
+		t.done <- err
+		return err
 	}
 	t.TokenBuckets = resp.GetResponses()
 	t.done <- nil
