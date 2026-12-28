@@ -439,7 +439,7 @@ func TestRequestMetricsCachedAndCleanedUp(t *testing.T) {
 	re.Equal(touchTime, metrics.consumptionRecordMap[recordKey])
 	metrics.mu.RUnlock()
 
-	metrics.cleanupAllMetrics(recordKey, keyspaceName)
+	metrics.cleanupAllMetrics(recordKey)
 
 	metrics.mu.RLock()
 	_, ok = metrics.requestMetricsMap[requestMetricsKey{keyspaceID: keyspaceID, groupName: groupName}]
@@ -472,7 +472,7 @@ func TestCleanupStaleRecordSkipsRefreshedRecord(t *testing.T) {
 
 	second := metrics.getRequestMetrics(keyspaceID, keyspaceName, groupName, refreshTime)
 	re.Same(first, second)
-	metrics.cleanupStaleMetrics(staleRecords[0], keyspaceName)
+	metrics.cleanupStaleMetrics(staleRecords[0])
 
 	labels := map[string]string{
 		newResourceGroupNameLabel: groupName,
@@ -529,7 +529,7 @@ func TestCleanupStaleDefaultRUTypeDeletesRequestMetricsWithActiveBackground(t *t
 
 	staleRecords := metrics.getStaleConsumptionRecords(cleanupTime)
 	re.Len(staleRecords, 1)
-	re.True(metrics.cleanupStaleMetrics(staleRecords[0], keyspaceName))
+	re.True(metrics.cleanupStaleMetrics(staleRecords[0]))
 
 	requestLabels := map[string]string{
 		newResourceGroupNameLabel: groupName,
@@ -641,7 +641,7 @@ func TestRequestMetricsDeletesCreatedLabelsWhenKeyspaceNameChanges(t *testing.T)
 		keyspaceID: keyspaceID,
 		groupName:  groupName,
 		ruType:     defaultTypeLabel,
-	}, loadedName)
+	})
 	re.False(hasMetric(grantedMetric, loadedLabels))
 }
 
@@ -940,7 +940,7 @@ func TestCleanupAllMetricsDeletesCachedLabelsWhenKeyspaceNameChanges(t *testing.
 		keyspaceID: keyspaceID,
 		groupName:  groupName,
 		ruType:     defaultTypeLabel,
-	}, loadedName)
+	})
 
 	re.False(hasMetric(readRUMetric, readRULabels))
 	re.False(hasMetric(crossAZMetric, crossAZLabels))
@@ -1042,7 +1042,7 @@ func TestCleanupStaleRUTypeKeepsActiveGroupMetrics(t *testing.T) {
 		keyspaceID: keyspaceID,
 		groupName:  groupName,
 		ruType:     backgroundTypeLabel,
-	}, keyspaceName)
+	})
 
 	re.True(hasMetric(readRUMetric, defaultReadRULabels))
 	re.False(hasMetric(readRUMetric, backgroundReadRULabels))
@@ -1146,7 +1146,7 @@ func TestCleanupStaleRUTypeDeletesItsFallbackSharedCounterLabels(t *testing.T) {
 		keyspaceID: keyspaceID,
 		groupName:  groupName,
 		ruType:     backgroundTypeLabel,
-	}, loadedName)
+	})
 
 	re.False(hasMetric(readRUMetric, fallbackReadRULabels))
 	re.False(hasMetric(crossAZMetric, fallbackCrossAZLabels))
@@ -1319,4 +1319,303 @@ func matchMetricLabels(actual []*dto.LabelPair, expected map[string]string) bool
 		}
 	}
 	return true
+}
+
+func TestServiceLimitSeriesRefCounting(t *testing.T) {
+	re := require.New(t)
+	const (
+		metricName = "resource_manager_resource_unit_service_limit"
+		ksA        = "n1-service-limit-a"
+		ksB        = "n1-service-limit-b"
+		ksShared   = "n1-service-limit-shared"
+		id1        = uint32(10911)
+		id2        = uint32(10912)
+		id3        = uint32(10913)
+	)
+	m := newMetrics()
+	t.Cleanup(func() {
+		serviceLimit.DeleteLabelValues(ksA)
+		serviceLimit.DeleteLabelValues(ksB)
+		serviceLimit.DeleteLabelValues(ksShared)
+	})
+
+	labelFor := func(name string) map[string]string {
+		return map[string]string{keyspaceNameLabel: name}
+	}
+
+	// Limited -> 0 removes the series and drops the refcount.
+	m.setOrRemoveServiceLimitMetrics(id1, ksA, 100)
+	re.True(hasMetric(metricName, labelFor(ksA)))
+	re.Equal(1, m.seriesRefs[seriesKey{kind: serviceLimitSeries, keyspaceName: ksA}])
+
+	// Updating an existing limited keyspace must not double-count seriesRefs.
+	m.setOrRemoveServiceLimitMetrics(id1, ksA, 200)
+	re.True(hasMetric(metricName, labelFor(ksA)))
+	re.Equal(1, m.seriesRefs[seriesKey{kind: serviceLimitSeries, keyspaceName: ksA}])
+
+	m.setOrRemoveServiceLimitMetrics(id1, ksA, 0)
+	re.False(hasMetric(metricName, labelFor(ksA)))
+	re.Empty(m.seriesRefs)
+	re.Empty(m.serviceLimitMetricsMap)
+
+	// Two keyspace IDs sharing a name keep the series until the last ID drops it.
+	m.setOrRemoveServiceLimitMetrics(id1, ksShared, 100)
+	m.setOrRemoveServiceLimitMetrics(id2, ksShared, 200)
+	re.True(hasMetric(metricName, labelFor(ksShared)))
+	re.Equal(2, m.seriesRefs[seriesKey{kind: serviceLimitSeries, keyspaceName: ksShared}])
+
+	// An untracked unlimited keyspace must not delete another keyspace's series.
+	m.setOrRemoveServiceLimitMetrics(id3, ksShared, 0)
+	re.True(hasMetric(metricName, labelFor(ksShared)))
+	re.Equal(2, m.seriesRefs[seriesKey{kind: serviceLimitSeries, keyspaceName: ksShared}])
+
+	m.setOrRemoveServiceLimitMetrics(id1, ksShared, 0)
+	re.True(hasMetric(metricName, labelFor(ksShared)))
+	re.Equal(1, m.seriesRefs[seriesKey{kind: serviceLimitSeries, keyspaceName: ksShared}])
+	re.Equal(map[uint32]string{id2: ksShared}, m.serviceLimitMetricsMap)
+
+	// Renaming the last tracked ID moves the series to the new name.
+	m.setOrRemoveServiceLimitMetrics(id2, ksB, 300)
+	re.False(hasMetric(metricName, labelFor(ksShared)))
+	re.True(hasMetric(metricName, labelFor(ksB)))
+	re.Equal(1, m.seriesRefs[seriesKey{kind: serviceLimitSeries, keyspaceName: ksB}])
+	re.NotContains(m.seriesRefs, seriesKey{kind: serviceLimitSeries, keyspaceName: ksShared})
+
+	m.setOrRemoveServiceLimitMetrics(id2, ksB, 0)
+	re.False(hasMetric(metricName, labelFor(ksB)))
+	re.Empty(m.seriesRefs)
+	re.Empty(m.serviceLimitMetricsMap)
+}
+
+func TestSeriesRefsBalancedAcrossRebindAndCleanup(t *testing.T) {
+	re := require.New(t)
+	const (
+		id1               = uint32(10931)
+		id2               = uint32(10932)
+		sharedName        = "m4-shared-rebind-ks"
+		groupName         = "m4-shared-rebind-group"
+		readRUMetric      = "resource_manager_resource_unit_read_request_unit_sum"
+		crossAZMetric     = "resource_manager_resource_cross_az_traffic_byte_sum"
+		availableRUMetric = "resource_manager_resource_unit_available_ru"
+		maxPerSecMetric   = "resource_manager_resource_unit_read_request_unit_max_per_sec"
+		grantedMetric     = "resource_manager_server_granted_tokens"
+		serviceLimitName  = "resource_manager_resource_unit_service_limit"
+	)
+	fb1 := fallbackKeyspaceName(id1)
+	fb2 := fallbackKeyspaceName(id2)
+	m := newMetrics()
+	t.Cleanup(func() {
+		for _, ks := range []string{fb1, fb2, sharedName} {
+			for _, ruType := range ruTypeLabels {
+				deleteCounterMetricLabelValues(ks, groupName, ruType)
+			}
+			deleteGaugeMetricLabelValues(ks, groupName)
+			deleteMaxPerSecTrackerLabelValues(ks, groupName)
+			deleteRequestMetricLabelValues(ks, groupName)
+			serviceLimit.DeleteLabelValues(ks)
+		}
+	})
+
+	now := time.Now()
+	populate := func(ksID uint32, ksName string, ts time.Time) {
+		for _, ruType := range ruTypeLabels {
+			m.recordConsumption(&consumptionItem{
+				keyspaceID:        ksID,
+				keyspaceName:      ksName,
+				resourceGroupName: groupName,
+				isBackground:      ruType == backgroundTypeLabel,
+				isTiFlash:         ruType == tiflashTypeLabel,
+				Consumption:       &rmpb.Consumption{RRU: 1, ReadCrossAzTrafficBytes: 2},
+			}, &ControllerConfig{}, ts)
+		}
+		m.getGaugeMetrics(ksID, ksName, groupName).availableRUCounter.Set(3)
+		m.getMaxPerSecTracker(ksID, ksName, groupName).rruMaxMetrics.Set(4)
+		m.getRequestMetrics(ksID, ksName, groupName, ts).observe(requestMetricsObservation{grantedTokens: 5})
+		m.setOrRemoveServiceLimitMetrics(ksID, ksName, 100)
+	}
+
+	// Start under distinct fallback names, then rebind both IDs onto the same resolved name.
+	populate(id1, fb1, now)
+	populate(id2, fb2, now)
+	populate(id1, sharedName, now.Add(time.Second))
+	populate(id2, sharedName, now.Add(time.Second))
+
+	re.Equal(2, m.seriesRefs[seriesKey{counterTypeSeries, sharedName, groupName, defaultTypeLabel}])
+	re.Equal(2, m.seriesRefs[seriesKey{counterTypeSeries, sharedName, groupName, backgroundTypeLabel}])
+	re.Equal(2, m.seriesRefs[seriesKey{counterTypeSeries, sharedName, groupName, tiflashTypeLabel}])
+	re.Equal(6, m.seriesRefs[seriesKey{counterSharedSeries, sharedName, groupName, ""}])
+	re.Equal(2, m.seriesRefs[seriesKey{gaugeSeries, sharedName, groupName, ""}])
+	re.Equal(2, m.seriesRefs[seriesKey{maxPerSecSeries, sharedName, groupName, ""}])
+	re.Equal(2, m.seriesRefs[seriesKey{requestSeries, sharedName, groupName, ""}])
+	re.Equal(2, m.seriesRefs[seriesKey{serviceLimitSeries, sharedName, "", ""}])
+	re.Len(m.seriesRefs, 8)
+
+	// Expire only id1's TP record while its background/AP records and id2 remain active.
+	staleTime := now.Add(-metricsCleanupTimeout - time.Second)
+	m.insertConsumptionRecord(id1, groupName, defaultTypeLabel, staleTime)
+	stale := m.getStaleConsumptionRecords(now.Add(2 * time.Second))
+	re.Len(stale, 1)
+	re.True(m.cleanupStaleMetrics(stale[0]))
+
+	re.Equal(1, m.seriesRefs[seriesKey{counterTypeSeries, sharedName, groupName, defaultTypeLabel}])
+	re.Equal(5, m.seriesRefs[seriesKey{counterSharedSeries, sharedName, groupName, ""}])
+	re.Equal(1, m.seriesRefs[seriesKey{requestSeries, sharedName, groupName, ""}])
+	re.Equal(2, m.seriesRefs[seriesKey{gaugeSeries, sharedName, groupName, ""}])
+	re.Equal(2, m.seriesRefs[seriesKey{maxPerSecSeries, sharedName, groupName, ""}])
+	re.True(hasMetric(readRUMetric, map[string]string{
+		resourceGroupNameLabel: groupName, newResourceGroupNameLabel: groupName,
+		typeLabel: defaultTypeLabel, keyspaceNameLabel: sharedName,
+	}))
+	re.True(hasMetric(grantedMetric, map[string]string{
+		newResourceGroupNameLabel: groupName, keyspaceNameLabel: sharedName,
+	}))
+
+	// Expire the rest of id1's records and drop id1's service limit; id2 still holds every series.
+	for _, ruType := range []string{backgroundTypeLabel, tiflashTypeLabel} {
+		m.insertConsumptionRecord(id1, groupName, ruType, staleTime)
+	}
+	for _, r := range m.getStaleConsumptionRecords(now.Add(2 * time.Second)) {
+		re.True(m.cleanupStaleMetrics(r))
+	}
+	m.setOrRemoveServiceLimitMetrics(id1, sharedName, 0)
+
+	re.Equal(1, m.seriesRefs[seriesKey{counterTypeSeries, sharedName, groupName, defaultTypeLabel}])
+	re.Equal(1, m.seriesRefs[seriesKey{counterTypeSeries, sharedName, groupName, backgroundTypeLabel}])
+	re.Equal(1, m.seriesRefs[seriesKey{counterTypeSeries, sharedName, groupName, tiflashTypeLabel}])
+	re.Equal(3, m.seriesRefs[seriesKey{counterSharedSeries, sharedName, groupName, ""}])
+	re.Equal(1, m.seriesRefs[seriesKey{gaugeSeries, sharedName, groupName, ""}])
+	re.Equal(1, m.seriesRefs[seriesKey{maxPerSecSeries, sharedName, groupName, ""}])
+	re.Equal(1, m.seriesRefs[seriesKey{requestSeries, sharedName, groupName, ""}])
+	re.Equal(1, m.seriesRefs[seriesKey{serviceLimitSeries, sharedName, "", ""}])
+	re.True(hasMetric(availableRUMetric, map[string]string{
+		resourceGroupNameLabel: groupName, newResourceGroupNameLabel: groupName, keyspaceNameLabel: sharedName,
+	}))
+	re.True(hasMetric(maxPerSecMetric, map[string]string{
+		newResourceGroupNameLabel: groupName, keyspaceNameLabel: sharedName,
+	}))
+	re.True(hasMetric(serviceLimitName, map[string]string{keyspaceNameLabel: sharedName}))
+
+	// Expire all of id2's records and drop id2's service limit; all refs and series must disappear.
+	for _, ruType := range ruTypeLabels {
+		m.insertConsumptionRecord(id2, groupName, ruType, staleTime)
+	}
+	for _, r := range m.getStaleConsumptionRecords(now.Add(2 * time.Second)) {
+		re.True(m.cleanupStaleMetrics(r))
+	}
+	m.setOrRemoveServiceLimitMetrics(id2, sharedName, 0)
+
+	re.Empty(m.seriesRefs)
+	re.Empty(m.counterMetricsMap)
+	re.Empty(m.gaugeMetricsMap)
+	re.Empty(m.maxPerSecTrackerMap)
+	re.Empty(m.requestMetricsMap)
+	re.Empty(m.serviceLimitMetricsMap)
+	re.False(hasMetric(readRUMetric, map[string]string{
+		resourceGroupNameLabel: groupName, newResourceGroupNameLabel: groupName,
+		typeLabel: defaultTypeLabel, keyspaceNameLabel: sharedName,
+	}))
+	re.False(hasMetric(crossAZMetric, map[string]string{
+		newResourceGroupNameLabel: groupName, typeLabel: readTypeLabel, keyspaceNameLabel: sharedName,
+	}))
+	re.False(hasMetric(availableRUMetric, map[string]string{
+		resourceGroupNameLabel: groupName, newResourceGroupNameLabel: groupName, keyspaceNameLabel: sharedName,
+	}))
+	re.False(hasMetric(maxPerSecMetric, map[string]string{
+		newResourceGroupNameLabel: groupName, keyspaceNameLabel: sharedName,
+	}))
+	re.False(hasMetric(grantedMetric, map[string]string{
+		newResourceGroupNameLabel: groupName, keyspaceNameLabel: sharedName,
+	}))
+	re.False(hasMetric(serviceLimitName, map[string]string{keyspaceNameLabel: sharedName}))
+}
+
+func TestPushRUGathererFiltersFallbackKeyspace(t *testing.T) {
+	re := require.New(t)
+	const (
+		groupName   = "push_filter_test_group"
+		realKS      = "push-filter-real-ks"
+		emptyKS     = ""
+		fallbackID  = uint32(10951)
+		readMetric  = "resource_manager_resource_unit_read_request_unit_sum"
+		writeMetric = "resource_manager_resource_unit_write_request_unit_sum"
+		sqlRUMetric = "resource_manager_resource_unit_sql_layer_request_unit_sum"
+	)
+	fallbackKS := fallbackKeyspaceName(fallbackID)
+	t.Cleanup(func() {
+		for _, ks := range []string{realKS, emptyKS, fallbackKS} {
+			deleteCounterMetricLabelValues(ks, groupName, defaultTypeLabel)
+		}
+	})
+
+	for _, ks := range []string{realKS, emptyKS, fallbackKS} {
+		readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, ks).Add(10)
+		writeRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, ks).Add(20)
+		sqlLayerRequestUnitCost.WithLabelValues(groupName, groupName, ks).Add(30)
+	}
+
+	gatherer := newPushRUGatherer()
+	families, err := gatherer.Gather()
+	re.NoError(err)
+
+	seen := make(map[string]map[string]float64)
+	for _, family := range families {
+		re.NotEmpty(family.GetMetric(), "push gatherer must drop empty metric families: %s", family.GetName())
+		for _, metric := range family.GetMetric() {
+			var ks, group string
+			for _, label := range metric.GetLabel() {
+				switch label.GetName() {
+				case keyspaceNameLabel:
+					ks = label.GetValue()
+				case newResourceGroupNameLabel:
+					group = label.GetValue()
+				}
+			}
+			re.False(isFallbackKeyspaceName(ks), "push gatherer leaked fallback keyspace %q in %s", ks, family.GetName())
+			if group == groupName {
+				if seen[family.GetName()] == nil {
+					seen[family.GetName()] = make(map[string]float64)
+				}
+				seen[family.GetName()][ks] = metric.GetCounter().GetValue()
+			}
+		}
+	}
+
+	re.Equal(map[string]float64{realKS: 10, emptyKS: 10}, seen[readMetric])
+	re.Equal(map[string]float64{realKS: 20, emptyKS: 20}, seen[writeMetric])
+	re.Equal(map[string]float64{realKS: 30, emptyKS: 30}, seen[sqlRUMetric])
+
+	// Local Prometheus scrape collectors must still retain the fallback series.
+	re.True(hasMetric(readMetric, map[string]string{
+		resourceGroupNameLabel: groupName, newResourceGroupNameLabel: groupName,
+		typeLabel: defaultTypeLabel, keyspaceNameLabel: fallbackKS,
+	}))
+	re.True(hasMetric(writeMetric, map[string]string{
+		resourceGroupNameLabel: groupName, newResourceGroupNameLabel: groupName,
+		typeLabel: defaultTypeLabel, keyspaceNameLabel: fallbackKS,
+	}))
+	re.True(hasMetric(sqlRUMetric, map[string]string{
+		resourceGroupNameLabel: groupName, newResourceGroupNameLabel: groupName,
+		keyspaceNameLabel: fallbackKS,
+	}))
+
+	// Removing resolved samples leaves only fallback locally; push must emit nothing for this group
+	// and never emit empty metric families.
+	for _, ks := range []string{realKS, emptyKS} {
+		deleteCounterMetricLabelValues(ks, groupName, defaultTypeLabel)
+	}
+	families, err = gatherer.Gather()
+	re.NoError(err)
+	for _, family := range families {
+		re.NotEmpty(family.GetMetric(), "push gatherer must drop empty metric families: %s", family.GetName())
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == keyspaceNameLabel {
+					re.False(isFallbackKeyspaceName(label.GetValue()))
+				}
+				if label.GetName() == newResourceGroupNameLabel {
+					re.NotEqual(groupName, label.GetValue())
+				}
+			}
+		}
+	}
 }

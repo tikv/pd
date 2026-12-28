@@ -969,12 +969,11 @@ func TestCleanUpTicker(t *testing.T) {
 		groupName:  "test_group_2",
 		ruType:     defaultTypeLabel,
 	}] = time.Now().Add(-metricsCleanupTimeout / 2)
-	keyspaceName := m.getKeyspaceNameForMetrics(ctx, keyspaceID)
 	m.metrics.cleanupAllMetrics(consumptionRecordKey{
 		keyspaceID: keyspaceID,
 		groupName:  "test_group_1",
 		ruType:     defaultTypeLabel,
-	}, keyspaceName)
+	})
 	re.Len(m.metrics.consumptionRecordMap, 1)
 	re.Contains(m.metrics.consumptionRecordMap, consumptionRecordKey{
 		keyspaceID: keyspaceID,
@@ -1001,7 +1000,7 @@ func TestFlushResourceGroupMetricsDrainsLiveSlotEvents(t *testing.T) {
 			keyspaceID: keyspaceID,
 			groupName:  groupName,
 			ruType:     defaultTypeLabel,
-		}, keyspaceName)
+		})
 	})
 
 	krgm := newKeyspaceResourceGroupManager(keyspaceID, m.storage)
@@ -1119,7 +1118,7 @@ func TestCleanUpStaleGroupKeepsKeyspaceMetering(t *testing.T) {
 	rm := m.metrics.getRequestMetrics(keyspaceID, keyspaceName, staleGroup, staleTime)
 	rm.observe(requestMetricsObservation{grantedTokens: 5})
 
-	m.cleanUpMetrics(ctx)
+	m.cleanUpMetrics()
 
 	m.metrics.mu.RLock()
 	_, staleRequestExists := m.metrics.requestMetricsMap[requestMetricsKey{keyspaceID: keyspaceID, groupName: staleGroup}]
@@ -1431,4 +1430,140 @@ func TestResourceGroupConsumptionPersistsAcrossReload(t *testing.T) {
 			})
 		}
 	}
+}
+
+type blockingSaveStatesStorage struct {
+	storage.Storage
+	enteredOnce sync.Once
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (s *blockingSaveStatesStorage) SaveResourceGroupStates(keyspaceID uint32, group string, obj any) error {
+	s.enteredOnce.Do(func() { close(s.entered) })
+	<-s.release
+	return s.Storage.SaveResourceGroupStates(keyspaceID, group, obj)
+}
+
+func TestFlushResourceGroupMetricsDoesNotBlockOnPersist(t *testing.T) {
+	re := require.New(t)
+	const (
+		keyspaceID   = uint32(10901)
+		keyspaceName = "b1-flush-persist-ks"
+	)
+	blockingStorage := &blockingSaveStatesStorage{
+		Storage: storage.NewStorageWithMemoryBackend(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	m := prepareManager()
+	m.storage = blockingStorage
+	m.updateKeyspaceNameLookup(keyspaceID, keyspaceName)
+	t.Cleanup(func() {
+		m.metrics.cleanupAllMetrics(consumptionRecordKey{
+			keyspaceID: keyspaceID,
+			groupName:  DefaultResourceGroupName,
+			ruType:     defaultTypeLabel,
+		})
+		deleteDefaultLabelValuesForTest(keyspaceName, DefaultResourceGroupName)
+		serviceLimit.DeleteLabelValues(keyspaceName)
+	})
+
+	krgm := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, true)
+	persistDone := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSave := func() { releaseOnce.Do(func() { close(blockingStorage.release) }) }
+	defer func() {
+		releaseSave()
+		<-persistDone
+	}()
+
+	go func() {
+		defer close(persistDone)
+		krgm.persistResourceGroupRunningState()
+	}()
+
+	select {
+	case <-blockingStorage.entered:
+	case <-time.After(5 * time.Second):
+		re.FailNow("timed out waiting for persistResourceGroupRunningState to enter SaveResourceGroupStates")
+	}
+
+	flushDone := make(chan struct{})
+	go func() {
+		defer close(flushDone)
+		m.flushResourceGroupMetrics(t.Context(), krgm)
+	}()
+
+	select {
+	case <-flushDone:
+	case <-time.After(5 * time.Second):
+		re.FailNow("flushResourceGroupMetrics blocked while SaveResourceGroupStates was paused")
+	}
+
+	// Verify the persist call is still blocked and readers are not starved.
+	select {
+	case <-persistDone:
+		re.FailNow("persistResourceGroupRunningState returned before SaveResourceGroupStates was released")
+	default:
+	}
+	re.True(krgm.TryRLock())
+	krgm.RUnlock()
+
+	releaseSave()
+	select {
+	case <-persistDone:
+	case <-time.After(5 * time.Second):
+		re.FailNow("timed out waiting for persistResourceGroupRunningState to finish")
+	}
+}
+
+func TestUnresolvedKeyspaceConsumptionSkipsGroupStats(t *testing.T) {
+	re := require.New(t)
+	const (
+		keyspaceID   = uint32(10902)
+		resolvedName = "m1-resolved-group-stats-ks"
+		groupName    = "m1_unresolved_stats_group"
+	)
+	fallbackName := fallbackKeyspaceName(keyspaceID)
+	m := prepareManager()
+	t.Cleanup(func() {
+		deleteDefaultLabelValuesForTest(fallbackName, groupName)
+		deleteDefaultLabelValuesForTest(resolvedName, groupName)
+	})
+
+	re.NoError(m.AddResourceGroup(&rmpb.ResourceGroup{
+		Name:       groupName,
+		Mode:       rmpb.GroupMode_RUMode,
+		KeyspaceId: keyspaceIDValue(keyspaceID),
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 200}},
+		},
+	}))
+	rg, err := m.GetMutableResourceGroup(keyspaceID, groupName)
+	re.NoError(err)
+	re.NotNil(rg)
+
+	ctx := t.Context()
+	m.handleConsumption(ctx, &consumptionItem{
+		keyspaceID:        keyspaceID,
+		resourceGroupName: groupName,
+		Consumption:       &rmpb.Consumption{RRU: 15, WRU: 5},
+	})
+
+	counter := m.metrics.getCounterMetrics(keyspaceID, fallbackName, groupName, defaultTypeLabel)
+	re.Equal(15.0, promtestutil.ToFloat64(counter.RRUMetrics))
+	re.Equal(5.0, promtestutil.ToFloat64(counter.WRUMetrics))
+	re.Empty(m.ruCollector.Aggregate())
+	re.Zero(rg.RUConsumption.RRU)
+	re.Zero(rg.RUConsumption.WRU)
+
+	prepareKeyspaceName(ctx, re, m, keyspaceIDValue(keyspaceID), resolvedName)
+	m.handleConsumption(ctx, &consumptionItem{
+		keyspaceID:        keyspaceID,
+		resourceGroupName: groupName,
+		Consumption:       &rmpb.Consumption{RRU: 12, WRU: 8},
+	})
+	re.Equal(12.0, rg.RUConsumption.RRU)
+	re.Equal(8.0, rg.RUConsumption.WRU)
 }
