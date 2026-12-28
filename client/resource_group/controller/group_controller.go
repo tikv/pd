@@ -861,7 +861,8 @@ func (gc *groupCostController) onRequestWaitImpl(
 	delta = &rmpb.Consumption{}
 	calculateBeforeKVRequest(gc.calculators, delta, detail, info)
 	reportedDelta := reportedRequestConsumption(gc.calculators, info, delta)
-	gc.observeDemand(delta)
+	// Paging estimates reserve tokens. The response supplies the actual read demand.
+	gc.observeDemand(reportedDelta)
 
 	gc.mu.Lock()
 	add(gc.mu.consumption, reportedDelta)
@@ -930,7 +931,7 @@ func (gc *groupCostController) onResponseImpl(
 	if isPagingRead {
 		gc.metrics.observePagingResponse(bytesForEst, resp.ReadBytes())
 	}
-	gc.observeDemand(delta)
+	gc.observeDemand(reportedDelta)
 	if !gc.burstable.Load() {
 		counter := gc.run.requestUnitTokens
 		if v := getRUValueFromConsumption(delta); v > 0 {
@@ -970,7 +971,7 @@ func (gc *groupCostController) onResponseWaitImpl(
 	*count = *delta
 	calculateBeforeKVRequest(gc.calculators, count, nil, req)
 	bytesForEst, isPagingRead := pagingReadEstimate(req)
-	gc.observeDemand(delta)
+	gc.observeDemand(reportedDelta)
 	var waitDuration time.Duration
 	if !gc.burstable.Load() {
 		v := getRUValueFromConsumption(delta)

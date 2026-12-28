@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -37,6 +38,7 @@ import (
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/client/constants"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/resource_group/controller/metrics"
 )
@@ -584,6 +586,69 @@ func TestPagingPrechargeRefundDoesNotEnterReportedResponseConsumption(t *testing
 	baseCost := float64(cfg.ReadBaseCost) + float64(cfg.ReadPerBatchBaseCost)*defaultAvgBatchProportion
 	re.InDelta(baseCost+expectedReportedResponseRU, timelineRRU, 1e-6)
 	re.GreaterOrEqual(responseReport.GetConsumptionSinceLastRequest().GetRRU(), 0.0)
+}
+
+func TestPagingDemandUsesActualConsumption(t *testing.T) {
+	const predictedBytes = 256 * 1024
+	cfg := DefaultRUConfig()
+	base := float64(cfg.ReadBaseCost) + float64(cfg.ReadPerBatchBaseCost)*defaultAvgBatchProportion
+	precharge := float64(cfg.ReadBytesCost) * predictedBytes
+
+	for _, tc := range []struct {
+		name      string
+		readBytes uint64
+		kvCPU     time.Duration
+	}{
+		{name: "overestimate-empty"},
+		{name: "overestimate-cpu-only", kvCPU: 3 * time.Millisecond},
+		{name: "overestimate-partial", readBytes: 64 * 1024},
+		{name: "exact", readBytes: predictedBytes},
+		{name: "underestimate", readBytes: 384 * 1024, kvCPU: 3 * time.Millisecond},
+	} {
+		for _, wait := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/wait=%t", tc.name, wait), func(t *testing.T) {
+				re := require.New(t)
+				name := t.Name()
+				c, provider := newResourceGroupTestController(t, constants.NullKeyspaceID)
+				provider.On("Get", mock.Anything, resourceGroupMetaKey(c.keyspaceID, name), mock.Anything).
+					Return(resourceGroupMetaResponse(t, testResourceGroup(name, 1, 1000), 10), nil)
+				req := &TestRequestInfo{isCop: true, predictedReadBytes: predictedBytes}
+				charge, _, _, _, err := c.OnRequestWait(t.Context(), name, req)
+				re.NoError(err)
+				gc := requireCachedGroup(t, c, name)
+				t.Cleanup(func() { c.evictGroupController(name, gc) })
+				counter := gc.run.requestUnitTokens
+				re.InDelta(base+precharge, charge.RRU, 1e-9)
+				re.InDelta(base, counter.getDemandTotalRU(), 1e-9)
+
+				resp := NewTestResponseInfo(tc.readBytes, tc.kvCPU, true)
+				var settlement *rmpb.Consumption
+				if wait {
+					settlement, _, err = c.OnResponseWait(t.Context(), name, req, resp)
+				} else {
+					settlement, err = c.OnResponse(name, req, resp)
+				}
+				re.NoError(err)
+				actual := float64(tc.readBytes)*float64(cfg.ReadBytesCost) + tc.kvCPU.Seconds()*1000*float64(cfg.CPUMsCost)
+				wantDemand := base + actual
+				re.InDelta(wantDemand, counter.getDemandTotalRU(), 1e-9)
+				gc.mu.Lock()
+				reported := gc.mu.consumption.RRU
+				gc.mu.Unlock()
+				re.InDelta(wantDemand, reported, 1e-9)
+
+				// Token counters retain both sides of the precharge and settlement.
+				re.InDelta(actual-precharge, settlement.RRU, 1e-9)
+				re.InDelta(base+precharge+max(actual-precharge, 0), counterValue(re, gc.metrics.chargeTokenByTypeRRU), 1e-9)
+				re.InDelta(max(precharge-actual, 0), counterValue(re, gc.metrics.refundTokenByTypeRRU), 1e-9)
+
+				gc.updateRunState()
+				counter.demandAvgLastTime = gc.run.now.Add(-time.Second)
+				gc.updateAvgRequestResourcePerSec()
+				re.InDelta(wantDemand/2, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(name)), 1e-9)
+			})
+		}
+	}
 }
 
 func TestPredictedReadBytesRequiresCopRead(t *testing.T) {
@@ -1221,6 +1286,9 @@ func TestPagingPrechargeNotObservedOnThrottle(t *testing.T) {
 	// precharge counter must not be incremented either.
 	re.Equal(before, after,
 		"throttled paging request should not inflate CopReadPrechargeCounter")
+	base := float64(gc.mainCfg.ReadBaseCost) + float64(gc.mainCfg.ReadPerBatchBaseCost)*defaultAvgBatchProportion
+	re.InDelta(base, gc.run.requestUnitTokens.getDemandTotalRU(), 1e-9,
+		"throttled paging request should only count its base cost as demand")
 }
 
 func TestAcquireTokensSignalAwareWait(t *testing.T) {
