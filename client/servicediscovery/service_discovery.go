@@ -606,7 +606,7 @@ func (c *serviceDiscovery) memberHealthCheckLoop() {
 }
 
 func (c *serviceDiscovery) checkLeaderHealth(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, c.option.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, min(c.option.Timeout, MemberHealthCheckInterval/3))
 	defer cancel()
 	leader := c.getLeaderServiceClient()
 	leader.checkNetworkAvailable(ctx)
@@ -904,8 +904,29 @@ func (c *serviceDiscovery) updateMember() error {
 }
 
 func (c *serviceDiscovery) getClusterInfo(ctx context.Context, url string, timeout time.Duration) (*pdpb.GetClusterInfoResponse, error) {
+<<<<<<< HEAD
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+=======
+	response, err := c.queryMember(ctx, url, timeout, "GetClusterInfo")
+	if err != nil {
+		return nil, err
+	}
+	return response.(*pdpb.GetClusterInfoResponse), nil
+}
+
+func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout time.Duration) (*pdpb.GetMembersResponse, error) {
+	response, err := c.queryMember(ctx, url, timeout, "GetMembers")
+	if err != nil {
+		return nil, err
+	}
+	return response.(*pdpb.GetMembersResponse), nil
+}
+
+func (c *serviceDiscovery) queryMember(ctx context.Context, url string, timeout time.Duration, method string) (any, error) {
+	callerCtx, callerCancel := context.WithTimeout(ctx, timeout)
+	defer callerCancel()
+>>>>>>> 1a64d66c77 (client: fix service discovery RPC and health probe timeouts (#11756))
 	cc, err := c.GetOrCreateGRPCConn(url)
 	if err != nil {
 		return nil, err
@@ -934,12 +955,40 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 		return nil, err
 	}
 	start := time.Now()
+<<<<<<< HEAD
 	defer func() { metrics.InternalCmdDurationGetMembers.Observe(time.Since(start).Seconds()) }()
 	members, err := pdpb.NewPDClient(cc).GetMembers(ctx, &pdpb.GetMembersRequest{})
 	if err != nil {
 		metrics.InternalCmdFailedDurationGetMembers.Observe(time.Since(start).Seconds())
 		attachErr := errors.Errorf("error:%s target:%s status:%s", err, cc.Target(), cc.GetState().String())
 		return nil, errs.ErrClientGetMember.Wrap(attachErr).GenWithStackByCause()
+=======
+	defer func() { duration.Observe(time.Since(start).Seconds()) }()
+	// Only share an RPC with callers that use the same timeout budget.
+	key := method + "-" + url + ":" + timeout.String()
+	result := c.flight.DoChan(key, func() (any, error) {
+		// The shared RPC can outlive any one caller's wait.
+		rpcCtx, rpcCancel := context.WithTimeout(c.ctx, timeout)
+		defer rpcCancel()
+		client := pdpb.NewPDClient(cc)
+		if method == "GetClusterInfo" {
+			return client.GetClusterInfo(rpcCtx, &pdpb.GetClusterInfoRequest{})
+		}
+		return client.GetMembers(rpcCtx, &pdpb.GetMembersRequest{})
+	})
+	select {
+	case res := <-result:
+		err = res.Err
+		if err == nil {
+			response := res.Val.(interface{ GetHeader() *pdpb.ResponseHeader })
+			if response.GetHeader().GetError() == nil {
+				return res.Val, nil
+			}
+			err = errors.New(response.GetHeader().GetError().String())
+		}
+	case <-callerCtx.Done():
+		err = callerCtx.Err()
+>>>>>>> 1a64d66c77 (client: fix service discovery RPC and health probe timeouts (#11756))
 	}
 	if members.GetHeader().GetError() != nil {
 		metrics.InternalCmdFailedDurationGetMembers.Observe(time.Since(start).Seconds())
