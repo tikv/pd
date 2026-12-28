@@ -89,29 +89,33 @@ func (h *serviceMiddlewareHandler) SetServiceMiddlewareConfig(w http.ResponseWri
 		h.rd.Text(w, http.StatusOK, "The input is empty.")
 	}
 
+	status, msg := h.applyConfigUpdates(conf)
+	h.rd.Text(w, status, msg)
+}
+
+// applyConfigUpdates applies conf under h.mu and returns the response status
+// and message; the caller writes the response after the lock is released so a
+// stalled reader cannot block other updates.
+func (h *serviceMiddlewareHandler) applyConfigUpdates(conf map[string]any) (int, string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	cfg := h.svr.GetServiceMiddlewareConfig()
 	for k, v := range conf {
 		if s := strings.Split(k, "."); len(s) > 1 {
 			if err := h.updateServiceMiddlewareConfig(cfg, k, v); err != nil {
-				h.rd.Text(w, http.StatusBadRequest, err.Error())
-				return
+				return http.StatusBadRequest, err.Error()
 			}
 			continue
 		}
 		key := reflectutil.FindJSONFullTagByChildTag(reflect.TypeFor[config.ServiceMiddlewareConfig](), k)
 		if key == "" {
-			h.rd.Text(w, http.StatusBadRequest, fmt.Sprintf("config item %s not found", k))
-			return
+			return http.StatusBadRequest, fmt.Sprintf("config item %s not found", k)
 		}
 		if err := h.updateServiceMiddlewareConfig(cfg, key, v); err != nil {
-			h.rd.Text(w, http.StatusBadRequest, err.Error())
-			return
+			return http.StatusBadRequest, err.Error()
 		}
 	}
-
-	h.rd.Text(w, http.StatusOK, "The service-middleware config is updated.")
+	return http.StatusOK, "The service-middleware config is updated."
 }
 
 func (h *serviceMiddlewareHandler) updateServiceMiddlewareConfig(cfg *config.ServiceMiddlewareConfig, key string, value any) error {
@@ -195,7 +199,8 @@ func (h *serviceMiddlewareHandler) SetRateLimitConfig(w http.ResponseWriter, r *
 		h.rd.Text(w, http.StatusBadRequest, "This service is in allow list whose config can not be changed.")
 		return
 	}
-	h.setRateLimiter(w, input, serviceLabel, false)
+	status, msg := h.setRateLimiter(input, serviceLabel, false)
+	h.rd.Text(w, status, msg)
 }
 
 // SetGRPCRateLimitConfig updates the gRPC rate limit config.
@@ -224,10 +229,14 @@ func (h *serviceMiddlewareHandler) SetGRPCRateLimitConfig(w http.ResponseWriter,
 		return
 	}
 
-	h.setRateLimiter(w, input, serviceLabel, true)
+	status, msg := h.setRateLimiter(input, serviceLabel, true)
+	h.rd.Text(w, status, msg)
 }
 
-func (h *serviceMiddlewareHandler) setRateLimiter(w http.ResponseWriter, input map[string]any, label string, grpc bool) {
+// setRateLimiter updates the limiter under h.mu and returns the response
+// status and message; the caller writes the response after the lock is
+// released so a stalled reader cannot block other updates.
+func (h *serviceMiddlewareHandler) setRateLimiter(input map[string]any, label string, grpc bool) (int, string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var old ratelimit.DimensionConfig
@@ -253,17 +262,14 @@ func (h *serviceMiddlewareHandler) setRateLimiter(w http.ResponseWriter, input m
 	}
 	cfg := old
 	if !updateLimiterConfig(&cfg, input) {
-		h.rd.Text(w, http.StatusOK, name+" is not changed.")
-		return
+		return http.StatusOK, name + " is not changed."
 	}
 	if update(label, ratelimit.UpdateDimensionConfig(&cfg))&ratelimit.LimiterDeleted != 0 {
 		if err := remove(); err != nil {
 			update(label, ratelimit.UpdateDimensionConfig(&old))
-			h.rd.Text(w, http.StatusInternalServerError, err.Error())
-			return
+			return http.StatusInternalServerError, err.Error()
 		}
-		h.rd.Text(w, http.StatusOK, name+" is deleted.")
-		return
+		return http.StatusOK, name + " is deleted."
 	}
 	if err := persist(key, label, cfg); err != nil {
 		// The live limiter already has the new config. Reapply the in-memory
@@ -275,10 +281,9 @@ func (h *serviceMiddlewareHandler) setRateLimiter(w http.ResponseWriter, input m
 			stored = h.svr.GetRateLimitConfig().LimiterConfig[label]
 		}
 		update(label, ratelimit.UpdateDimensionConfig(&stored))
-		h.rd.Text(w, http.StatusInternalServerError, err.Error())
-	} else {
-		h.rd.Text(w, http.StatusOK, name+" is updated.")
+		return http.StatusInternalServerError, err.Error()
 	}
+	return http.StatusOK, name + " is updated."
 }
 
 func updateLimiterConfig(cfg *ratelimit.DimensionConfig, input map[string]any) bool {
