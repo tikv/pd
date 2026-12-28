@@ -211,17 +211,17 @@ func (m *Member) preCheckLeader() error {
 }
 
 // getPersistentLeader gets the corresponding leader from etcd by given leaderPath (as the key).
-func (m *Member) getPersistentLeader() (*pdpb.Member, int64, error) {
-	leader := &pdpb.Member{}
-	ok, rev, err := etcdutil.GetProtoMsgWithModRev(m.client, m.GetElectionPath(), leader)
+func (m *Member) getPersistentLeader() (leader *pdpb.Member, modRev, headerRev int64, err error) {
+	leader = &pdpb.Member{}
+	ok, modRev, headerRev, err := etcdutil.GetProtoMsgWithRevs(m.client, m.GetElectionPath(), leader)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	if !ok {
-		return nil, 0, nil
+		return nil, 0, 0, nil
 	}
 
-	return leader, rev, nil
+	return leader, modRev, headerRev, nil
 }
 
 // CheckLeader checks if someone else is taking the leadership. If yes, returns the leader;
@@ -233,7 +233,7 @@ func (m *Member) CheckLeader() (*Leader, bool) {
 		return nil, true
 	}
 
-	leader, revision, err := m.getPersistentLeader()
+	leader, modRev, headerRev, err := m.getPersistentLeader()
 	if err != nil {
 		log.Warn("getting pd leader meets error", errs.ZapError(err))
 		time.Sleep(checkFailBackoffDuration)
@@ -249,7 +249,11 @@ func (m *Member) CheckLeader() (*Leader, bool) {
 		// in previous Campaign. We should delete the leadership and campaign again.
 		log.Warn("the pd leader has not changed, delete and campaign again", zap.Stringer("old-pd-leader", leader))
 		// Delete the leader itself and let others start a new election again.
+<<<<<<< HEAD
 		if err = m.leadership.DeleteLeaderKey(); err != nil {
+=======
+		if err = m.leadership.DeleteLeaderKeyByRevision(modRev); err != nil {
+>>>>>>> ef26a3149e (election, member: exit stale leader watch on channel close or compaction (#11976))
 			log.Error("deleting pd leader key meets error", errs.ZapError(err))
 			time.Sleep(checkFailBackoffDuration)
 			return nil, true
@@ -258,10 +262,13 @@ func (m *Member) CheckLeader() (*Leader, bool) {
 		return nil, false
 	}
 
+	// Watch starting after the linearizable read Header.Revision so an already-compacted
+	// ModRevision does not immediately fail with CompactRevision.
 	return &Leader{
-		wrapper:  m,
-		member:   leader,
-		revision: revision,
+		wrapper:       m,
+		member:        leader,
+		modRevision:   modRev,
+		watchRevision: headerRev + 1,
 	}, false
 }
 
@@ -517,9 +524,10 @@ func (m *Member) Close() {
 
 // Leader is the leader in the election group backed by the embedded etcd.
 type Leader struct {
-	wrapper  *Member
-	member   *pdpb.Member
-	revision int64
+	wrapper       *Member
+	member        *pdpb.Member
+	modRevision   int64
+	watchRevision int64
 }
 
 // GetListenUrls returns current leader's client urls
@@ -529,7 +537,7 @@ func (l *Leader) GetListenUrls() []string {
 
 // GetRevision the revision of the leader in etcd
 func (l *Leader) GetRevision() int64 {
-	return l.revision
+	return l.modRevision
 }
 
 // String declares fmt.Stringer
@@ -539,5 +547,5 @@ func (l *Leader) String() string {
 
 // Watch on the leader
 func (l *Leader) Watch(ctx context.Context) {
-	l.wrapper.WatchLeader(ctx, l.member, l.revision)
+	l.wrapper.WatchLeader(ctx, l.member, l.watchRevision)
 }
