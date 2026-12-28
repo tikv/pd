@@ -464,6 +464,9 @@ func (t *timestampOracle) getTS(ctx context.Context, leadership *election.Leader
 	if count == 0 {
 		return resp, errs.ErrGenerateTimestamp.FastGenByArgs("tso count should be positive")
 	}
+	if int64(count) >= maxLogical>>suffixBits {
+		return resp, errs.ErrGenerateTimestamp.FastGenByArgs("tso count exceeds the logical capacity")
+	}
 	for i := range maxRetryCount {
 		currentPhysical, _ := t.getTSO()
 		if currentPhysical == typeutil.ZeroTime {
@@ -486,6 +489,11 @@ func (t *timestampOracle) getTS(ctx context.Context, leadership *election.Leader
 				zap.Reflect("response", resp),
 				zap.Int("retry-count", i), errs.ZapError(errs.ErrLogicOverflow))
 			t.metrics.logicalOverflowEvent.Inc()
+			// Local TSO can overflow before the raw counter does. Wait for the next tick.
+			if suffixBits > 0 {
+				time.Sleep(t.updatePhysicalInterval)
+				continue
+			}
 			if overflowed, err := t.UpdateTimestamp(overflowUpdate); err != nil {
 				log.Warn("update timestamp failed",
 					logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),

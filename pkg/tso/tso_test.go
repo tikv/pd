@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -76,6 +77,55 @@ func TestSetTSO(t *testing.T) {
 	ts.setTSOPhysical(time.Now())
 	physical, _ = ts.getTSO()
 	re.NotEqual(current, physical)
+}
+
+func TestTSOCountLimit(t *testing.T) {
+	leadership := mockLeadership()
+	for _, suffixBits := range []int{0, 1} {
+		current := time.Now()
+		ts := &timestampOracle{
+			tsoMux:  &tsoObject{physical: current},
+			suffix:  suffixBits,
+			metrics: newTSOMetrics("test", "dc"),
+		}
+		ts.lastSavedTime.Store(current.Add(5 * time.Second))
+		limit := uint32(maxLogical >> suffixBits)
+		for _, count := range []uint32{limit, limit + 1} {
+			_, err := ts.getTS(context.Background(), leadership, count, suffixBits)
+			require.Error(t, err)
+			physical, logical := ts.getTSO()
+			require.Equal(t, current, physical)
+			require.Zero(t, logical)
+		}
+		resp, err := ts.getTS(context.Background(), leadership, limit-1, suffixBits)
+		require.NoError(t, err)
+		require.Equal(t, maxLogical-1, resp.GetLogical())
+	}
+}
+
+func TestLocalTSOOverflowWaitsForTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		current := time.Now()
+		ts := &timestampOracle{
+			tsoMux:                 &tsoObject{physical: current, logical: maxLogical/2 - 1},
+			suffix:                 1,
+			updatePhysicalInterval: 50 * time.Millisecond,
+			metrics:                newTSOMetrics("test", "dc"),
+		}
+		ts.lastSavedTime.Store(current.Add(5 * time.Second))
+		// The next periodic update falls halfway through the retry wait.
+		tick := ts.updatePhysicalInterval / 2
+		time.AfterFunc(tick, func() {
+			_, err := ts.UpdateTimestamp(intervalUpdate)
+			if err != nil {
+				t.Error(err)
+			}
+		})
+		resp, err := ts.getTS(t.Context(), mockLeadership(), 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, current.Add(tick).UnixMilli(), resp.GetPhysical())
+		require.Equal(t, int64(3), resp.GetLogical())
+	})
 }
 
 func TestGenerateTSO(t *testing.T) {
@@ -167,5 +217,6 @@ func TestCurrentGetTSO(t *testing.T) {
 	for err := range errCh {
 		re.NoError(err)
 	}
-	re.LessOrEqual(changes.Load(), totalTso.Load()/int32(maxLogical)+1)
+	capacity := int32(maxLogical - 1)
+	re.LessOrEqual(changes.Load(), (totalTso.Load()+capacity-1)/capacity)
 }
