@@ -34,6 +34,7 @@ import (
 	"github.com/tikv/pd/pkg/response"
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
+	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/config"
 	pdTests "github.com/tikv/pd/tests"
 	ctl "github.com/tikv/pd/tools/pd-ctl/pdctl"
@@ -192,6 +193,12 @@ func (s *storeTestSuite) checkTransferLeaderInStoreLimit(cluster *pdTests.TestCl
 		re.Equal(peerLimits[storeID].AddPeer, leaderServer.GetRaftCluster().GetStoreLimitByType(storeID, storelimit.AddPeer))
 		re.Equal(peerLimits[storeID].RemovePeer, leaderServer.GetRaftCluster().GetStoreLimitByType(storeID, storelimit.RemovePeer))
 	}
+
+	// No region heartbeats arrive after the restart. Let schedulers initialize
+	// before TearDownTest queries them via env.Reset.
+	rc := leaderServer.GetRaftCluster()
+	rc.SetPrepared()
+	testutil.Eventually(re, rc.GetCoordinator().AreSchedulersInitialized)
 }
 
 func (s *storeTestSuite) checkStore(cluster *pdTests.TestCluster) {
