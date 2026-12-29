@@ -27,6 +27,7 @@ jobs:
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           python3 - <<'PYTHON'
           import os
@@ -34,7 +35,7 @@ jobs:
           import sys
 
 
-          def validate(title, body):
+          def validate(title, body, author=""):
               problems = []
               title_pattern = (
                   r"^(?:\*|\.[A-Za-z0-9_./-]+|[A-Za-z0-9_][A-Za-z0-9_./-]*)"
@@ -42,7 +43,9 @@ jobs:
               )
               normalized_title = re.sub(r"^\[release-[^\]]+\]\s+", "", title)
               title_without_suffix = re.sub(r"(?:\s+\(#\d+\))+\Z", "", normalized_title)
-              if re.fullmatch(r"OWNERS:\s+Auto Sync OWNERS files from community membership", title_without_suffix):
+              if author in {"ti-chi-bot", "ti-chi-bot[bot]"} and re.fullmatch(
+                  r"OWNERS:\s+Auto Sync OWNERS files from community membership", title_without_suffix
+              ):
                   return problems
               # Preserve lowercase package prefixes while allowing root uppercase filenames such as OWNERS.
               prefix = title_without_suffix.partition(":")[0]
@@ -90,7 +93,7 @@ jobs:
               if checklist:
                   tests = re.search(r"^Tests[ \t]*$\n(.*?)(?=^[ \t]*[^\s-]|\Z)",
                                     checklist[1], re.MULTILINE | re.DOTALL)
-              test_bullet = (r"^[ \t]*-[ \t]+(?:\[[xX ]\][ \t]+)?"
+              test_bullet = (r"^[ \t]*-[ \t]+(?:\[[xX]\][ \t]+)?"
                              r"(?:(?:Unit|Integration|Manual) tests?|No code|No need to test)\b.*")
               if tests is None or not re.search(test_bullet, tests[1], re.MULTILINE):
                   problems.append("Check List / Tests must include a valid test bullet")
@@ -103,7 +106,8 @@ jobs:
           title = os.environ.get("PR_TITLE") or ""
           body = os.environ.get("PR_BODY") or ""
           body = body.replace("\r\n", "\n").replace("\r", "\n")
-          problems = validate(title, body)
+          author = os.environ.get("PR_AUTHOR") or ""
+          problems = validate(title, body, author)
           for problem in problems:
               print(f"ERROR: {problem}", file=sys.stderr)
           sys.exit(bool(problems))
