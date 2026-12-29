@@ -1192,4 +1192,83 @@ func TestMultiClientNonBindingOverridesDoNotBlameServiceLimit(t *testing.T) {
 		re.False(attr.groupLimited)
 		re.True(attr.serviceLimited)
 	})
+
+	t.Run("higher-burst-override-reducing-loan-coefficient", func(t *testing.T) {
+		re := require.New(t)
+		t0 := time.Now()
+		k := newKeyspaceResourceGroupManager(1, nil)
+		rg := &ResourceGroup{
+			Name:     "higher-burst",
+			Priority: 1,
+			Mode:     rmpb.GroupMode_RUMode,
+			RUSettings: NewRequestUnitSettings("higher-burst", &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 1},
+			}),
+		}
+		k.groups[rg.Name] = rg
+		grt := k.getOrCreateGroupRUTracker(rg.Name)
+		rg.RequestRU(t0, 100000, 1000, 1, grt, nil)
+
+		t2 := t0.Add(2 * time.Second)
+		k.setServiceLimitFromStorage(100)
+		sl := k.getServiceLimiter()
+		sl.AvailableTokens, sl.LastUpdate = 10000, t2
+		rt1 := grt.getOrCreateRUTracker(1)
+		rt1.initialized, rt1.lastEMA, rt1.lastSampleTime = true, 100, t2
+		rg.RequestRU(t2, 200, 1000, 1, grt, sl)
+		k.conciliateFillRates()
+		re.Equal(float64(100), rg.RUSettings.RU.overrideFillRate)
+		re.Equal(int64(100), rg.RUSettings.RU.overrideBurstLimit)
+
+		t3 := t0.Add(3 * time.Second)
+		sl.AvailableTokens, sl.LastUpdate = 10000, t3
+		res, obs := rg.RequestRU(t3, 120, 1000, 2, grt, sl)
+		re.Equal(100.0, res.GetGrantedTokens().GetTokens())
+		re.False(obs.groupLimited)
+		re.True(obs.serviceLimited)
+	})
+
+	t.Run("higher-fill-override-reducing-loan-coefficient", func(t *testing.T) {
+		re := require.New(t)
+		t0 := time.Now()
+		ru := NewRequestUnitSettings("higher-fill", &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 150},
+		}).RU
+		ru.Initialized, ru.LastUpdate, ru.Tokens = true, &t0, 0
+		ru.overrideFillRate = 150
+		ru.overrideBurstLimit = 150
+		grant, _, attr := ru.request(t0.Add(10*time.Millisecond), 180, 1000, 1)
+		re.InDelta(151.5, grant.GetTokens(), 1e-9)
+		re.False(attr.groupLimited)
+		re.True(attr.serviceLimited)
+	})
+}
+
+func TestFullGrantIsNotCountedAsThrottled(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		burst         int64
+		overrideBurst int64
+	}{
+		{"configured-limit", 300, -1},
+		{"service-limit-on-unlimited-group", UnlimitedBurstLimit, 300},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			now := time.Now()
+			for i := range 2000 {
+				ru := NewRequestUnitSettings(tc.name, &rmpb.TokenBucket{
+					Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: tc.burst},
+				}).RU
+				// Existing tokens cover part of the request and a loan covers the rest.
+				ru.Initialized, ru.LastUpdate, ru.Tokens = true, &now, 100/float64(i+3)
+				ru.overrideBurstLimit = tc.overrideBurst
+				ask := 40 + float64(i)*0.017
+				grant, _, attr := ru.request(now, ask, 1000, 1)
+				re.Equal(ask, grant.GetTokens())
+				re.False(attr.groupLimited)
+				re.False(attr.serviceLimited)
+			}
+		})
+	}
 }
