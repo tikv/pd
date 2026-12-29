@@ -224,6 +224,6 @@ func (s *testPDHeartbeatServer) Recv() (*pdpb.RegionHeartbeatRequest, error) {
 	return nil, io.EOF
 }
 
-func (s *testPDHeartbeatServer) Send(*pdpb.RegionHeartbeatResponse) error {
+func (*testPDHeartbeatServer) Send(*pdpb.RegionHeartbeatResponse) error {
 	return nil
 }
