@@ -1352,3 +1352,76 @@ func TestAcquireTokensCancelKeepsLastMonotonic(t *testing.T) {
 
 	re.False(counter.limiter.last.Before(tMid), "stale CancelAt rewound lim.last")
 }
+
+func TestThrottledResponseCountsConsumption(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re)
+	gc.mainCfg.WaitRetryTimes = 1000
+	gc.burstable.Store(false)
+	gc.isThrottled.Store(true)
+	gc.run.requestUnitTokens.limiter.Reconfigure(time.Now(), tokenBucketReconfigureArgs{newBurst: 100})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		resp := &TestResponseInfo{readBytes: 500 * 64 * 1024, succeed: true}
+		_, _, err := gc.onResponseWaitImpl(ctx, &TestRequestInfo{}, resp)
+		errCh <- err
+	}()
+	consumed := func() float64 {
+		gc.mu.Lock()
+		defer gc.mu.Unlock()
+		return gc.mu.consumption.RRU
+	}
+	// The cost counts while the response still waits, so that the token request
+	// covers it.
+	re.Eventually(func() bool { return consumed() > 0 }, 10*time.Second, 10*time.Millisecond)
+	re.Empty(errCh)
+	// TiKV has already done the work, so the cost counts even if the wait fails.
+	cancel()
+	re.ErrorIs(<-errCh, context.Canceled)
+	re.InDelta(500, consumed(), 1e-9)
+}
+
+func TestShortTrickleIsNotThrottled(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re)
+	counter := gc.run.requestUnitTokens
+	defer initCounterNotify(counter)
+	for _, tc := range []struct {
+		trickle   time.Duration
+		throttled bool
+	}{{0, false}, {time.Second, false}, {defaultTargetPeriod, true}, {time.Second, false}} {
+		gc.modifyTokenCounter(counter, &rmpb.TokenBucket{
+			Tokens:   50,
+			Settings: &rmpb.TokenLimitSettings{BurstLimit: 100},
+		}, tc.trickle.Milliseconds())
+		re.Equal(tc.throttled, gc.isThrottled.Load(), "trickle %s", tc.trickle)
+	}
+}
+
+func TestOnlyOneLargeResponseTakesDebt(t *testing.T) {
+	re := require.New(t)
+	gc := createTestGroupCostController(re)
+	gc.mainCfg.WaitRetryTimes = 1
+	gc.burstable.Store(false)
+	counter := gc.run.requestUnitTokens
+	defer initCounterNotify(counter)
+	respond := func(ru uint64) error {
+		_, _, err := gc.onResponseWaitImpl(context.Background(), &TestRequestInfo{},
+			&TestResponseInfo{readBytes: ru * 64 * 1024, succeed: true})
+		return err
+	}
+	for range 2 {
+		gc.run.now = time.Now()
+		gc.modifyTokenCounter(counter, &rmpb.TokenBucket{
+			Tokens:   10,
+			Settings: &rmpb.TokenLimitSettings{BurstLimit: 100},
+		}, 1000)
+		// The debt of a small response does not hold the first large response.
+		re.NoError(respond(20))
+		re.NoError(respond(500))
+		re.True(errs.ErrClientResourceGroupThrottled.Equal(respond(500)))
+		re.NoError(respond(20))
+	}
+}

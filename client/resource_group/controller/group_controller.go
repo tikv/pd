@@ -478,7 +478,9 @@ func (gc *groupCostController) modifyTokenCounter(counter *tokenCounter, bucket 
 		counter.notify.setupNotificationThreshold = 1
 		counter.notify.mu.Unlock()
 		counter.lastDeadline = deadline
-		gc.isThrottled.Store(true)
+		// A trickle shorter than the target period only paces a grant that the slot
+		// repays in time. The group is over its budget when the whole period is used.
+		gc.isThrottled.Store(trickleDuration >= defaultTargetPeriod)
 		select {
 		case gc.tokenBucketUpdateChan <- gc:
 		default:
@@ -736,6 +738,10 @@ func (gc *groupCostController) onResponseWaitImpl(
 	// TiKV has already done the work, so the timeline records it even if the
 	// wait below fails.
 	gc.ruTimeline.record(reportedDelta.RRU, reportedDelta.WRU)
+	// Count the cost before waiting, so that the token request covers it.
+	gc.mu.Lock()
+	add(gc.mu.consumption, reportedDelta)
+	gc.mu.Unlock()
 	// `count` is the full per-request consumption (BeforeKVRequest + AfterKVRequest).
 	count := &rmpb.Consumption{}
 	*count = *delta
@@ -752,7 +758,9 @@ func (gc *groupCostController) onResponseWaitImpl(
 			gc.run.requestUnitTokens.limiter.RemoveTokens(time.Now(), v)
 			gc.metrics.successfulRequestDuration.Observe(0)
 		} else if v > 0 {
-			allowDebt := delta.ReadBytes+delta.WriteBytes < bigRequestThreshold || !gc.isThrottled.Load()
+			// After each reply from PD, only one large response may take debt. The debts
+			// of several large responses would block the small requests of the group.
+			allowDebt := delta.ReadBytes+delta.WriteBytes < bigRequestThreshold || gc.isThrottled.CompareAndSwap(false, true)
 			d, err := gc.acquireTokens(ctx, delta, &waitDuration, allowDebt)
 			if err != nil {
 				if errs.ErrClientResourceGroupThrottled.Equal(err) {
@@ -778,7 +786,6 @@ func (gc *groupCostController) onResponseWaitImpl(
 	}
 
 	gc.mu.Lock()
-	add(gc.mu.consumption, reportedDelta)
 	add(gc.mu.storeCounter[req.StoreID()], count)
 	add(gc.mu.globalCounter, count)
 	gc.mu.Unlock()
