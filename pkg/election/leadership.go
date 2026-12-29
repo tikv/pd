@@ -174,6 +174,11 @@ func (term LeadershipTerm) Comparisons() []clientv3.Cmp {
 	}
 }
 
+// LeaderKey returns the election key captured by the term.
+func (term LeadershipTerm) LeaderKey() string {
+	return term.leaderKey
+}
+
 // LeaderValue returns the leader value captured by the term.
 func (term LeadershipTerm) LeaderValue() string {
 	return term.leaderValue
@@ -261,9 +266,6 @@ func (ls *Leadership) Campaign(leaseTimeout int64, leaderData string, cmps ...cl
 		newLease.Close()
 		return errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
-	// This transaction writes only the election key. KeepAlive renews the
-	// lease without rewriting the key, so its ModRevision identifies this win.
-	newLease.campaignRevision.Store(resp.Header.Revision)
 	log.Info("write leaderData to leaderPath ok", zap.String("leader-key", ls.leaderKey), zap.String("purpose", ls.purpose))
 	return nil
 }

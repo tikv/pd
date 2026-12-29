@@ -209,7 +209,7 @@ func (a *Allocator) Initialize() error {
 }
 
 func (a *Allocator) ownsTimestampState(s *timestampState) bool {
-	return a.timestampOracle.state.Load() == s && a.member.GetLeadership().GetLease() == s.term.lease &&
+	return a.timestampOracle.state.Load() == s && a.member.GetLeadership().GetLease() == s.lease &&
 		a.ctx.Err() == nil
 }
 

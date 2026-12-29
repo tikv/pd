@@ -63,18 +63,11 @@ func newPTPFence(client clientv3.KV, lease, threshold time.Duration) *ptpFence {
 	return f
 }
 
-// An election is identified by one key and the revision that installed it.
-// Keep its local lease to invalidate only the election being checked.
-type electionTerm struct {
-	key      string
-	revision int64
-	lease    *election.Lease
-}
-
 // Each initialization has its own identity. The grant belongs to a sampling
 // window and can survive reinitialization only within the same election.
 type timestampState struct {
-	term          electionTerm
+	term          election.LeadershipTerm
+	lease         *election.Lease
 	grant         atomic.Pointer[ptpWindow]
 	confirmations *syncutil.OrderedSingleFlight[bool]
 }
@@ -85,14 +78,12 @@ func (a *Allocator) newTimestampState() *timestampState {
 	}
 	ls := a.member.GetLeadership()
 	lease := ls.GetLease()
-	if lease == nil || lease.IsExpired() {
+	term, ok := ls.CaptureTerm()
+	// A concurrent campaign can replace the lease between the two loads.
+	if !ok || term.LeaseID() != lease.GetID() || lease.IsExpired() {
 		return nil
 	}
-	term := electionTerm{key: ls.GetLeaderKey(), lease: lease, revision: lease.CampaignRevision()}
-	if term.revision == 0 {
-		return nil
-	}
-	state := &timestampState{term: term, confirmations: syncutil.NewOrderedSingleFlight[bool]()}
+	state := &timestampState{term: term, lease: lease, confirmations: syncutil.NewOrderedSingleFlight[bool]()}
 	if w := a.fence.window.Load(); w != nil && w.since.IsZero() {
 		state.grant.Store(w)
 	} else if prev := a.timestampOracle.state.Load(); prev != nil && prev.term == term {
@@ -107,7 +98,7 @@ func (f *ptpFence) deadline(s *timestampState, window *ptpWindow) time.Time {
 	if window == nil {
 		return time.Time{}
 	}
-	start, expire := s.term.lease.Confirmation()
+	start, expire := s.lease.Confirmation()
 	if !start.After(window.since) {
 		return time.Time{}
 	}
@@ -161,14 +152,15 @@ func (f *ptpFence) confirmTerm(ctx context.Context, s *timestampState) (bool, er
 	defer cancel()
 	start := time.Now()
 	// A single-key Get is linearizable by default, including for a missing key.
-	resp, err := f.client.Get(ctx, s.term.key, clientv3.WithKeysOnly())
+	resp, err := f.client.Get(ctx, s.term.LeaderKey(), clientv3.WithKeysOnly())
 	ptpConfirmDuration.Observe(time.Since(start).Seconds())
 	if err != nil {
 		ptpConfirmFailures.Inc()
 		return false, fmt.Errorf("TSO %s: confirming election key: %w", errs.NotServedErr, err)
 	}
-	if len(resp.Kvs) == 0 || resp.Kvs[0].ModRevision != s.term.revision {
-		s.term.lease.Invalidate()
+	// Every campaign attaches a fresh lease, even if the same member wins again.
+	if len(resp.Kvs) == 0 || resp.Kvs[0].Lease != int64(s.term.LeaseID()) {
+		s.lease.Invalidate()
 		ptpTermLost.Inc()
 		return false, nil
 	}

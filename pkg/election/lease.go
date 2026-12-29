@@ -60,8 +60,6 @@ type Lease struct {
 	// The configured timeout controls the keepalive interval. etcd may grant a longer TTL.
 	leaseTimeout time.Duration
 	window       atomic.Pointer[leaseWindow]
-	// campaignRevision identifies the election key created with this lease.
-	campaignRevision atomic.Int64
 	// closed guards Close against being run more than once. A leadership can be
 	// resigned concurrently from more than one path (e.g. a transfer API call and the
 	// election loop stepping down), and a lease is single-use, so the second Close
@@ -139,7 +137,6 @@ func (l *Lease) Grant(leaseTimeout int64) error {
 		zap.String("purpose", l.purpose))
 	l.setID(leaseResp.ID)
 	l.leaseTimeout = time.Duration(leaseTimeout) * time.Second
-	l.campaignRevision.Store(0)
 	l.window.Store(&leaseWindow{start: start, expire: start.Add(time.Duration(leaseResp.TTL) * time.Second)})
 	localTTLRemaining.register(l)
 	// A lease may be re-granted after being closed; clear the close guard so the
@@ -208,10 +205,6 @@ func (l *Lease) loadExpireTime() time.Time {
 	_, expire := l.Confirmation()
 	return expire
 }
-
-// CampaignRevision returns the revision that installed the election key,
-// or zero if this lease has not won an election.
-func (l *Lease) CampaignRevision() int64 { return l.campaignRevision.Load() }
 
 // Confirmation returns the start and local deadline of the latest successful
 // grant or keepalive. Both times are zero before a grant or after invalidation.

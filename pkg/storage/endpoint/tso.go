@@ -37,7 +37,7 @@ import (
 // TSOStorage is the interface for timestamp storage.
 type TSOStorage interface {
 	LoadTimestamp(groupID uint32) (time.Time, error)
-	SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, campaignRevision int64) error
+	SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, term election.LeadershipTerm) error
 	DeleteTimestamp(ctx context.Context, groupID uint32) error
 }
 
@@ -70,12 +70,10 @@ func (se *StorageEndpoint) LoadTimestamp(groupID uint32) (time.Time, error) {
 	return tsWindow, nil
 }
 
-// SaveTimestamp saves the timestamp to the storage. The leadership is used to check if the current server is leader
-// before saving the timestamp to ensure a strong consistency for persistence of the TSO timestamp window.
-// A nonzero campaignRevision pins both the read and the commit to the
-// exact election that initialized the clock.
+// SaveTimestamp persists the timestamp window. With PTP enabled, the commit
+// must match the leader value and lease captured when the clock was initialized.
 func (se *StorageEndpoint) SaveTimestamp(
-	ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, campaignRevision int64,
+	ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, term election.LeadershipTerm,
 ) error {
 	logFilds := []zap.Field{
 		zap.Uint32("group-id", groupID),
@@ -89,28 +87,7 @@ func (se *StorageEndpoint) SaveTimestamp(
 	if len(leadership.GetLeaderValue()) == 0 {
 		return errors.Errorf("%s due to leadership has not been granted yet", errs.NotLeaderErr)
 	}
-	return se.RunInTxn(ctx, func(txn kv.Txn) error {
-		// Ensure the current server is leader by reading and comparing the leader value.
-		var leaderValue string
-		var err error
-		if campaignRevision != 0 {
-			// The same read also guards the commit against a later rewrite.
-			var revision int64
-			leaderValue, revision, err = kv.LoadWithRevision(txn, leadership.GetLeaderKey())
-			if err == nil && revision != campaignRevision {
-				return errors.Errorf("%s due to election revision change", errs.NotLeaderErr)
-			}
-		} else {
-			leaderValue, err = txn.Load(leadership.GetLeaderKey())
-		}
-		if err != nil {
-			return err
-		}
-		if expected := leadership.GetLeaderValue(); leaderValue != expected {
-			log.Error("leader value does not match", append(logFilds, zap.String("current-leader-value", leaderValue))...)
-			return errors.Errorf("%s due to leader value does not match, current: %s, expected: %s", errs.NotLeaderErr, leaderValue, expected)
-		}
-
+	save := func(txn kv.Txn) error {
 		value, err := txn.Load(keypath.TimestampPath(groupID))
 		if err != nil {
 			return err
@@ -129,6 +106,21 @@ func (se *StorageEndpoint) SaveTimestamp(
 		}
 		data := typeutil.Uint64ToBytes(uint64(ts.UnixNano()))
 		return txn.Save(keypath.TimestampPath(groupID), string(data))
+	}
+	if term.LeaseID() != 0 {
+		return se.RunInTxnWithConditions(ctx, term.Comparisons(), save)
+	}
+	return se.RunInTxn(ctx, func(txn kv.Txn) error {
+		// Without PTP, keep the existing leader-value check.
+		leaderValue, err := txn.Load(leadership.GetLeaderKey())
+		if err != nil {
+			return err
+		}
+		if expected := leadership.GetLeaderValue(); leaderValue != expected {
+			log.Error("leader value does not match", append(logFilds, zap.String("current-leader-value", leaderValue))...)
+			return errors.Errorf("%s due to leader value does not match, current: %s, expected: %s", errs.NotLeaderErr, leaderValue, expected)
+		}
+		return save(txn)
 	})
 }
 

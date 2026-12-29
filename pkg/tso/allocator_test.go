@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/tsopb"
 
 	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage/endpoint"
@@ -68,7 +69,7 @@ func (*staleUpdateStorage) LoadTimestamp(uint32) (time.Time, error) {
 	return typeutil.ZeroTime, nil
 }
 
-func (s *staleUpdateStorage) SaveTimestamp(context.Context, uint32, time.Time, *election.Leadership, int64) error {
+func (s *staleUpdateStorage) SaveTimestamp(context.Context, uint32, time.Time, *election.Leadership, election.LeadershipTerm) error {
 	if !s.failing.Load() {
 		s.mu.Lock()
 		nextSuccessfulSave := s.nextSuccessfulSave
@@ -270,7 +271,7 @@ func TestPTPFenceAndRecovery(t *testing.T) {
 	re.NotSame(w, s.grant.Load())
 	a.member.GetLeadership().Keep(ctx)
 	testutil.Eventually(re, func() bool {
-		start, _ := s.term.lease.Confirmation()
+		start, _ := s.lease.Confirmation()
 		return start.After(w.since)
 	})
 	_, err = a.GenerateTSO(ctx, 1)
@@ -279,18 +280,6 @@ func TestPTPFenceAndRecovery(t *testing.T) {
 	_, err = a.GenerateTSO(ctx, 1)
 	re.NoError(err)
 	re.Equal(int64(2), s.confirmations.ExecCount())
-
-	// A rewrite preserves the value, lease and CreateRevision. Only
-	// ModRevision changes, invalidating both writes and allocations.
-	f.window.Store(nil)
-	_, err = kgm.etcdClient.Put(ctx, s.term.key, "", clientv3.WithIgnoreValue(), clientv3.WithIgnoreLease())
-	re.NoError(err)
-	re.Error(a.timestampOracle.saveTimestamp(time.Now().Add(time.Minute), s))
-	re.True(a.isServing())
-	ts, err = a.GenerateTSO(ctx, 1)
-	re.ErrorContains(err, "not leader")
-	re.Zero(ts)
-	re.False(a.isServing())
 }
 
 func TestPTPReelectionDuringFinalCheck(t *testing.T) {
@@ -298,7 +287,7 @@ func TestPTPReelectionDuringFinalCheck(t *testing.T) {
 	kgm := newPTPGroup(t)
 	a := kgm.allocators[0]
 	m := a.member
-	old := m.GetLeadership().GetLease()
+	old := a.timestampOracle.state.Load()
 	kgm.fence.window.Store(nil)
 	// Even a successful read cannot authorize an old range under a new term.
 	kgm.fence.client = afterReadKV{KV: kgm.etcdClient.KV, after: func() {
@@ -311,7 +300,14 @@ func TestPTPReelectionDuringFinalCheck(t *testing.T) {
 	ts, err := a.GenerateTSO(kgm.ctx, 1)
 	re.ErrorContains(err, "not leader")
 	re.Zero(ts)
-	re.NotSame(old, m.GetLeadership().GetLease())
+	re.NotEqual(old.term.LeaseID(), m.GetLeadership().GetLease().GetID())
+
+	// After re-election, both a fresh check and a late save must reject the old lease.
+	kgm.fence.client = kgm.etcdClient
+	valid, err := kgm.fence.confirmTerm(kgm.ctx, old)
+	re.NoError(err)
+	re.False(valid)
+	re.ErrorIs(a.timestampOracle.saveTimestamp(time.Now().Add(time.Minute), old), errs.ErrEtcdTxnConflict)
 	re.True(m.IsServing())
 }
 
@@ -329,18 +325,18 @@ func TestPTPStaleWindowSave(t *testing.T) {
 	next := saved.Add(-updateTimestampGuard - time.Nanosecond).UnixMilli()
 	re.NoError(a.SetTSO(tsoutil.ComposeTS(next, maxLogical/2+1), false, true))
 	physical, _ := clock.getTSO()
-	const commit = "github.com/tikv/pd/pkg/storage/kv/beforeTxnCommit"
+	const beforeTxnCommit = "github.com/tikv/pd/pkg/storage/kv/beforeTxnCommit"
 	reinitializing := false
-	re.NoError(failpoint.EnableCall(commit, func([]clientv3.Op) {
+	re.NoError(failpoint.EnableCall(beforeTxnCommit, func([]clientv3.Op) {
 		re.False(reinitializing, "the same term should reuse the persisted window")
 		reinitializing = true
 		re.NoError(a.Initialize())
 	}))
-	defer func() { re.NoError(failpoint.Disable(commit)) }()
+	defer func() { re.NoError(failpoint.Disable(beforeTxnCommit)) }()
 	_, err = clock.updateTimestamp(intervalUpdate)
 	re.NoError(err)
 	re.NotSame(old, clock.state.Load())
-	re.Same(old.term.lease, clock.state.Load().term.lease)
+	re.Same(old.lease, clock.state.Load().lease)
 
 	// Only the persisted bound carries over. The new clock advances on its own tick.
 	persisted, err := kgm.storage.LoadTimestamp(0)

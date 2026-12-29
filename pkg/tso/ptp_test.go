@@ -118,7 +118,7 @@ func TestPTPConfirmationRounds(t *testing.T) {
 		first = false
 		a.member.GetLeadership().Keep(ctx)
 		assert.Eventually(t, func() bool {
-			start, _ := state.term.lease.Confirmation()
+			start, _ := state.lease.Confirmation()
 			return start.After(window.since)
 		}, time.Second, time.Millisecond)
 
