@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -151,23 +150,17 @@ func newServiceModeTestClient(t *testing.T, unimplemented bool, options ...opt.C
 	const skipModeUpdate = "github.com/tikv/pd/client/servicediscovery/skipUpdateServiceMode"
 	require.NoError(t, failpoint.Enable(skipModeUpdate, "return"))
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(skipModeUpdate)) })
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := newTestLoopbackListener(t)
 	url := "http://" + listener.Addr().String()
 	server := grpc.NewServer()
-	t.Cleanup(server.Stop)
 	pdServer := &serviceModeTestPD{tsoRetryTestServer: &tsoRetryTestServer{}, url: url, unimplemented: unimplemented}
 	tsoServer := &serviceModeTestTSO{url: url, pd: pdServer}
-	pdpb.RegisterPDServer(server, pdServer)
-	meta_storagepb.RegisterMetaStorageServer(server, pdServer)
+	registerTestPDAndMetaStorage(server, pdServer)
 	tsopb.RegisterTSOServer(server, tsoServer)
 	healthpb.RegisterHealthServer(server, health.NewServer())
-	go func() { _ = server.Serve(listener) }()
+	serveTestGRPC(t, listener, server)
 	options = append([]opt.ClientOption{opt.WithMaxErrorRetry(1)}, options...)
-	cli, err := NewClientWithContext(t.Context(), "test", []string{url}, SecurityOption{}, options...)
-	require.NoError(t, err)
-	t.Cleanup(cli.Close)
-	return cli.(*client), tsoServer
+	return newMockPDClient(t, []string{url}, options...), tsoServer
 }
 
 func TestServiceModeSwitchRetriesFailedInitialization(t *testing.T) {
@@ -206,14 +199,12 @@ func TestServiceModeSwitchRetriesFailedInitialization(t *testing.T) {
 
 func TestServiceModeRecoveryWithUnavailableFirstTSOServer(t *testing.T) {
 	c, healthy := newServiceModeTestClient(t, false)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := newTestLoopbackListener(t)
 	server := grpc.NewServer()
-	t.Cleanup(server.Stop)
 	unavailable := &serviceModeTestTSO{}
 	unavailable.failFind.Store(true)
 	tsopb.RegisterTSOServer(server, unavailable)
-	go func() { _ = server.Serve(listener) }()
+	serveTestGRPC(t, listener, server)
 	urls := []string{"http://" + listener.Addr().String(), healthy.url}
 	healthy.pd.tsoURLs.Store(&urls)
 
@@ -241,20 +232,23 @@ func TestServiceModeRecoveryWithUnavailableFirstTSOServer(t *testing.T) {
 	require.True(t, oldClient.IsClosed())
 }
 
+func failServiceModePreparation(c *client, server *serviceModeTestTSO) {
+	server.failFind.Store(true)
+	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	server.failFind.Store(false)
+}
+
 func TestServiceModeSwitchPreservesProviderUntilTSOReady(t *testing.T) {
 	for name, retry := range map[string]bool{"initial switch": false, "retry after failure": true} {
 		t.Run(name, func(t *testing.T) {
 			c, server := newServiceModeTestClient(t, false, opt.WithCustomTimeoutOption(200*time.Millisecond))
 			oldClient := c.inner.getTSOClient()
 			if retry {
-				server.failFind.Store(true)
-				c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
-				server.failFind.Store(false)
+				failServiceModePreparation(c, server)
 			}
 			// The secondary can answer membership queries, but the reported primary
 			// only accepts TCP connections and cannot serve gRPC or timestamps.
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
+			listener := newTestLoopbackListener(t)
 			t.Cleanup(func() { require.NoError(t, listener.Close()) })
 			unavailablePrimary := "http://" + listener.Addr().String()
 			server.primaryURL.Store(&unavailablePrimary)
@@ -267,7 +261,7 @@ func TestServiceModeSwitchPreservesProviderUntilTSOReady(t *testing.T) {
 			require.NotNil(t, rmDiscovery)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			_, _, err = c.GetTS(ctx)
+			_, _, err := c.GetTS(ctx)
 			require.NoError(t, err, "PD must remain usable after unsuccessful TSO preparation")
 
 			server.primaryURL.Store(nil)
@@ -442,11 +436,7 @@ func TestServiceModeRecoveryDoesNotWaitForMembershipRefresh(t *testing.T) {
 	finds := server.finds.Load()
 	server.failFindAfter.Store(finds + 1)
 	server.failFind.Store(false)
-	switched := make(chan struct{})
-	go func() {
-		c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
-		close(switched)
-	}()
+	switched := switchToAPIServiceMode(c)
 	t.Cleanup(func() {
 		c.inner.cancel()
 		select {
@@ -470,6 +460,31 @@ func TestServiceModeRecoveryDoesNotWaitForMembershipRefresh(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func blockTSOGroupDiscovery(server *serviceModeTestTSO) func() {
+	server.findStarted = make(chan struct{}, 1)
+	releaseFind := make(chan struct{})
+	server.releaseFind = releaseFind
+	return sync.OnceFunc(func() { close(releaseFind) })
+}
+
+func switchToAPIServiceMode(c *client) <-chan struct{} {
+	switched := make(chan struct{})
+	go func() {
+		c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+		close(switched)
+	}()
+	return switched
+}
+
+func requireSignal(t *testing.T, signal <-chan struct{}, message string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(5 * time.Second):
+		t.Fatal(message)
+	}
+}
+
 func TestServiceModeSwitchIgnoresPDOnlyFollowerProxy(t *testing.T) {
 	for _, duringSwitch := range []bool{false, true} {
 		name := "enabled before switch"
@@ -482,45 +497,28 @@ func TestServiceModeSwitchIgnoresPDOnlyFollowerProxy(t *testing.T) {
 			var secondaryRequests atomic.Int32
 			var secondaryURLs []string
 			for range 2 {
-				listener, err := net.Listen("tcp", "127.0.0.1:0")
-				require.NoError(t, err)
+				listener := newTestLoopbackListener(t)
 				secondary := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
 					secondaryRequests.Add(1)
 					<-stream.Context().Done()
 					return stream.Context().Err()
 				}))
-				t.Cleanup(secondary.Stop)
-				go func() { _ = secondary.Serve(listener) }()
+				serveTestGRPC(t, listener, secondary)
 				secondaryURLs = append(secondaryURLs, "http://"+listener.Addr().String())
 			}
 			primary.secondaryURLs.Store(&secondaryURLs)
-			primary.findStarted = make(chan struct{}, 1)
-			releaseFind := make(chan struct{})
-			primary.releaseFind = releaseFind
-			release := sync.OnceFunc(func() { close(releaseFind) })
+			release := blockTSOGroupDiscovery(primary)
 			t.Cleanup(release)
 			if !duringSwitch {
 				require.NoError(t, c.UpdateOption(opt.EnableTSOFollowerProxy, true))
 			}
-			switched := make(chan struct{})
-			go func() {
-				c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
-				close(switched)
-			}()
-			select {
-			case <-primary.findStarted:
-			case <-time.After(5 * time.Second):
-				t.Fatal("standalone discovery did not start")
-			}
+			switched := switchToAPIServiceMode(c)
+			requireSignal(t, primary.findStarted, "standalone discovery did not start")
 			if duringSwitch {
 				require.NoError(t, c.UpdateOption(opt.EnableTSOFollowerProxy, true))
 			}
 			release()
-			select {
-			case <-switched:
-			case <-time.After(5 * time.Second):
-				t.Fatal("service-mode switch did not finish")
-			}
+			requireSignal(t, switched, "service-mode switch did not finish")
 			// A second notification must not restart a failing proxy-based probe.
 			c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
 			require.Equal(t, tsoProviderTSOServer, c.inner.getTSOProvider(),
@@ -561,10 +559,8 @@ func TestServiceModeRecoveryObservesPDMode(t *testing.T) {
 	const fastModeUpdate = "github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode"
 	require.NoError(t, failpoint.Enable(fastModeUpdate, "return(true)"))
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(fastModeUpdate)) })
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := newTestLoopbackListener(t)
 	server := grpc.NewServer()
-	t.Cleanup(server.Stop)
 	url := "http://" + listener.Addr().String()
 	pdServer := &serviceModeRecoveryTestPD{
 		serviceModeTestPD: &serviceModeTestPD{tsoRetryTestServer: &tsoRetryTestServer{}, url: url},
@@ -572,16 +568,11 @@ func TestServiceModeRecoveryObservesPDMode(t *testing.T) {
 	pdServer.mode.Store(int32(pdpb.ServiceMode_API_SVC_MODE))
 	tsoServer := &serviceModeTestTSO{url: url, pd: pdServer.serviceModeTestPD}
 	tsoServer.failFind.Store(true)
-	pdpb.RegisterPDServer(server, pdServer)
-	meta_storagepb.RegisterMetaStorageServer(server, pdServer)
+	registerTestPDAndMetaStorage(server, pdServer)
 	tsopb.RegisterTSOServer(server, tsoServer)
-	go func() { _ = server.Serve(listener) }()
+	serveTestGRPC(t, listener, server)
 
-	cli, err := NewClientWithContext(t.Context(), "test", []string{url}, SecurityOption{},
-		opt.WithMaxErrorRetry(3), opt.WithEnableRouterClient(false))
-	require.NoError(t, err)
-	t.Cleanup(cli.Close)
-	c := cli.(*client)
+	c := newMockPDClient(t, []string{url}, opt.WithMaxErrorRetry(3), opt.WithEnableRouterClient(false))
 	require.Nil(t, c.inner.getTSOClient(), "cold API-mode initialization must have failed")
 	finds := tsoServer.finds.Load()
 	require.GreaterOrEqual(t, finds, int32(3), "startup must retain its initialization retry budget")
@@ -717,25 +708,12 @@ func TestServiceModePreparationKeepsForegroundAvailable(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, server := newServiceModeTestClient(t, false)
 			if retry {
-				server.failFind.Store(true)
-				c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
-				server.failFind.Store(false)
+				failServiceModePreparation(c, server)
 			}
-			server.findStarted = make(chan struct{}, 1)
-			releaseFind := make(chan struct{})
-			server.releaseFind = releaseFind
-			release := sync.OnceFunc(func() { close(releaseFind) })
+			release := blockTSOGroupDiscovery(server)
 			t.Cleanup(release)
-			switched := make(chan struct{})
-			go func() {
-				c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
-				close(switched)
-			}()
-			select {
-			case <-server.findStarted:
-			case <-time.After(5 * time.Second):
-				t.Fatal("target discovery did not start")
-			}
+			switched := switchToAPIServiceMode(c)
+			requireSignal(t, server.findStarted, "target discovery did not start")
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			completed := make(chan error, 1)
@@ -756,16 +734,8 @@ func TestServiceModePreparationKeepsForegroundAvailable(t *testing.T) {
 				close(reset)
 			}()
 			release()
-			select {
-			case <-switched:
-			case <-time.After(5 * time.Second):
-				t.Fatal("service-mode switch did not finish")
-			}
-			select {
-			case <-reset:
-			case <-time.After(5 * time.Second):
-				t.Fatal("concurrent TSO reset did not finish")
-			}
+			requireSignal(t, switched, "service-mode switch did not finish")
+			requireSignal(t, reset, "concurrent TSO reset did not finish")
 			require.Equal(t, tsoProviderTSOServer, c.inner.getTSOProvider())
 			rm := c.inner.getResourceManagerDiscovery()
 			c.ResetTSOClient()
@@ -778,34 +748,28 @@ func TestServiceModePreparationCanceled(t *testing.T) {
 	oldClient := c.inner.getTSOClient()
 	server.findStarted = make(chan struct{}, 1)
 	server.releaseFind = make(chan struct{})
-	switched := make(chan struct{})
-	go func() {
-		c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
-		close(switched)
-	}()
-	select {
-	case <-server.findStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("target discovery did not start")
-	}
+	switched := switchToAPIServiceMode(c)
+	requireSignal(t, server.findStarted, "target discovery did not start")
 	c.inner.cancel()
-	select {
-	case <-switched:
-	case <-time.After(5 * time.Second):
-		t.Fatal("canceled preparation did not stop")
-	}
+	requireSignal(t, switched, "canceled preparation did not stop")
 	require.Same(t, oldClient, c.inner.getTSOClient())
 	require.Equal(t, pdpb.ServiceMode_PD_SVC_MODE, c.inner.serviceMode)
 	require.Nil(t, c.inner.getResourceManagerDiscovery())
 }
 
+func newDelayedDialServiceDiscovery() *delayedDialServiceDiscovery {
+	return &delayedDialServiceDiscovery{
+		ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+		dialStarted:      make(chan struct{}),
+		resumeDial:       make(chan struct{}),
+		dialFinished:     make(chan struct{}),
+	}
+}
+
 func TestTSOProviderCleanupKeepsForegroundAvailable(t *testing.T) {
 	c, _ := newServiceModeTestClient(t, false)
 	c.inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
-	discovery := &delayedDialServiceDiscovery{
-		ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
-		dialStarted:      make(chan struct{}), resumeDial: make(chan struct{}), dialFinished: make(chan struct{}),
-	}
+	discovery := newDelayedDialServiceDiscovery()
 	release := sync.OnceFunc(func() { close(discovery.resumeDial) })
 	t.Cleanup(release)
 	oldClient := tso.NewClient(c.inner.ctx, c.inner.option, discovery, &tso.MSStreamBuilderFactory{})
@@ -815,11 +779,7 @@ func TestTSOProviderCleanupKeepsForegroundAvailable(t *testing.T) {
 		discovery.Close()
 	})
 	oldClient.Setup()
-	select {
-	case <-discovery.dialStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("old provider connection update did not start")
-	}
+	requireSignal(t, discovery.dialStarted, "old provider connection update did not start")
 	c.inner.Lock()
 	initialClient := c.inner.tsoClient
 	initialDiscovery := c.inner.tsoSvcDiscovery
@@ -847,11 +807,7 @@ func TestTSOProviderCleanupKeepsForegroundAvailable(t *testing.T) {
 		t.Fatal("foreground timestamp acquisition waited for old provider cleanup")
 	}
 	release()
-	select {
-	case <-reset:
-	case <-time.After(5 * time.Second):
-		t.Fatal("provider cleanup did not finish")
-	}
+	requireSignal(t, reset, "provider cleanup did not finish")
 	conn, ok := discovery.clientConns.Load("http://127.0.0.1:1")
 	require.True(t, ok)
 	require.Equal(t, connectivity.Shutdown, conn.(*grpc.ClientConn).GetState())
@@ -895,12 +851,7 @@ func (s *delayedDialServiceDiscovery) Close() {
 
 func TestCloseWaitsForTSOConnectionsBeforeClosingDiscovery(t *testing.T) {
 	re := require.New(t)
-	discovery := &delayedDialServiceDiscovery{
-		ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
-		dialStarted:      make(chan struct{}),
-		resumeDial:       make(chan struct{}),
-		dialFinished:     make(chan struct{}),
-	}
+	discovery := newDelayedDialServiceDiscovery()
 	resumeDial := sync.OnceFunc(func() { close(discovery.resumeDial) })
 	t.Cleanup(discovery.Close)
 	t.Cleanup(resumeDial)
@@ -914,11 +865,7 @@ func TestCloseWaitsForTSOConnectionsBeforeClosingDiscovery(t *testing.T) {
 		keeper.close()
 	})
 	keeper.tsoClient.Setup()
-	select {
-	case <-discovery.dialStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("TSO connection update did not start")
-	}
+	requireSignal(t, discovery.dialStarted, "TSO connection update did not start")
 
 	closed := make(chan struct{})
 	go func() {
@@ -931,16 +878,8 @@ func TestCloseWaitsForTSOConnectionsBeforeClosingDiscovery(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	resumeDial()
-	select {
-	case <-discovery.dialFinished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("TSO connection update did not finish")
-	}
-	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("TSO client did not close")
-	}
+	requireSignal(t, discovery.dialFinished, "TSO connection update did not finish")
+	requireSignal(t, closed, "TSO client did not close")
 
 	re.NoError(discovery.dialErr)
 	conn, ok := discovery.clientConns.Load("http://127.0.0.1:1")

@@ -118,8 +118,7 @@ func TestObserveAvailableRegion(t *testing.T) {
 					{BalancePolicyAuto, "degrade then pin", []uint64{3, 1}, 1, []uint64{1, 3}, false},
 				} {
 					setPolicy := func(policy BalancePolicy) {
-						_, err := pd.UpdateAffinityGroupPolicy("g", policy)
-						pd.NoError(err)
+						pd.setPolicy("g", policy)
 						if mcs {
 							test.SyncGroupFromEtcd(pd.stored("g"))
 						}
@@ -168,14 +167,12 @@ func TestObserveAvailableRegion(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			test := newTargetTest(t)
 			ranges := createGroupForTest(test.Assertions, test.Manager, "g", 1)
-			before, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 4})
-			test.NoError(err)
+			before := test.setPeers("g", 1, 1, 2, 4)
 			expired, ok := test.ExpireAffinityGroupIf(before, false)
 			test.True(ok)
 			test.NoError(test.DeleteAffinityGroups([]string{"g"}, true))
 			createGroupForTest(test.Assertions, test.Manager, "g", 1)
-			after, err := test.UpdateAffinityGroupPeers("g", 2, []uint64{1, 2, 3})
-			test.NoError(err)
+			after := test.setPeers("g", 2, 1, 2, 3)
 			// Expiring both instances allows the observation to change the leader if its snapshot is current.
 			current, ok := test.ExpireAffinityGroupIf(after, false)
 			test.True(ok)
@@ -202,12 +199,9 @@ func TestObserveAvailableRegion(t *testing.T) {
 func TestRangeConflictPreservesTarget(t *testing.T) {
 	test := newTargetTest(t, "b")
 	test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "a", KeyRanges: testKeyRanges("a", "d")}}))
-	before, err := test.UpdateAffinityGroupPeers("a", 1, []uint64{1, 2, 3})
-	test.NoError(err)
+	before := test.setPeers("a", 1, 1, 2, 3)
 	ranges := testKeyRanges("b", "c")
-	rule := MakeLabelRule(GroupKeyRanges{GroupID: "b", KeyRanges: ranges})
-	test.NoError(test.regionLabeler.SetLabelRule(rule))
-	test.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
+	ruleID := test.setAndSyncLabelRule(GroupKeyRanges{GroupID: "b", KeyRanges: ranges})
 	test.ReconcileRangeConflicts()
 	conflicted := test.GetAffinityGroupState("a")
 	check := func(want Group, allowed bool) {
@@ -221,21 +215,20 @@ func TestRangeConflictPreservesTarget(t *testing.T) {
 	voters := []uint64{2, 3, 4}
 	test.ObserveAvailableRegion(generateRegionForTest(1, voters, ranges[0]), conflicted)
 	check(before.Group, false)
-	_, err = test.updateAffinityGroupPeersWithState("a", before, 2, voters)
+	_, err := test.updateGroupPeers(t.Context(), "a", before, 2, voters)
 	test.NoError(err)
 	check(before.Group, false)
-	_, err = test.updateAffinityGroupPeersWithState("a", conflicted, 2, before.VoterStoreIDs)
+	_, err = test.updateGroupPeers(t.Context(), "a", conflicted, 2, before.VoterStoreIDs)
 	test.NoError(err)
 	check(before.Group, false)
 	want := before.Group
 	want.LeaderStoreID = 2
 	want.VoterStoreIDs = []uint64{2, 3, 4}
-	after, err := test.UpdateAffinityGroupPeers("a", 2, voters)
-	test.NoError(err)
+	after := test.setPeers("a", 2, voters...)
 	test.Equal(want, after.Group)
 	check(want, false)
-	test.NoError(test.regionLabeler.DeleteLabelRule(rule.ID))
-	test.SyncKeyRangesBatch([]LabelRuleChange{{ID: rule.ID}})
+	test.NoError(test.regionLabeler.DeleteLabelRule(ruleID))
+	test.SyncKeyRangesBatch([]LabelRuleChange{{ID: ruleID}})
 	test.ReconcileRangeConflicts()
 	check(want, true)
 }
@@ -260,8 +253,7 @@ func TestStoreHealthCheck(t *testing.T) {
 				if id == "affected" {
 					voters = []uint64{1, 3}
 				}
-				_, err := test.UpdateAffinityGroupPeers(id, 1, voters)
-				test.NoError(err)
+				test.setPeers(id, 1, voters...)
 				state := test.GetAffinityGroupState(id)
 				test.Equal(uint64(1), state.LeaderStoreID)
 				test.Equal(voters, state.VoterStoreIDs)
@@ -373,8 +365,7 @@ func testStoreScanWithoutGroups(t *testing.T) {
 func TestDegradedGroupShouldExpire(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		test := newTargetTest(t, "g")
-		_, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2})
-		test.NoError(err)
+		test.setPeers("g", 1, 1, 2)
 		stores := test.storeSetInformer.(*core.StoresInfo)
 		for _, store := range stores.GetStores() {
 			stores.PutStore(store.Clone(core.SetLastHeartbeatTS(time.Now().Add(2 * time.Hour))))
@@ -476,8 +467,7 @@ func TestPolicyInheritanceScope(t *testing.T) {
 func TestPolicyInheritanceRejectsSameRequestSource(t *testing.T) {
 	const original = "_tidb_ks1_t_999"
 	test := newTargetTest(t, original)
-	_, err := test.UpdateAffinityGroupPolicy(original, BalancePolicyFixed)
-	test.NoError(err)
+	test.setPolicy(original, BalancePolicyFixed)
 	_, base := makeTestGroupBatch(etcdutil.MaxEtcdTxnOps+2, "", false)
 	for _, skipExisting := range []bool{false, true} {
 		for _, sourceIndex := range []int{0, 1, etcdutil.MaxEtcdTxnOps} {
@@ -517,8 +507,7 @@ func testPolicyInheritancePersistence(t *testing.T) {
 	test := newTargetTestWithStorage(t, ctx, store, "_tidb_ks1_t_1", "_tidb_ks1_t_9")
 	manager := test.Manager
 
-	_, err := manager.UpdateAffinityGroupPolicy("_tidb_ks1_t_1", BalancePolicyFixed)
-	re.NoError(err)
+	test.setPolicy("_tidb_ks1_t_1", BalancePolicyFixed)
 	// A policy that this version does not know is copied as stored.
 	future := &Group{ID: "_tidb_ks1_t_2", CreateTimestamp: 1, BalancePolicy: BalancePolicy("future")}
 	re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error { return store.SaveAffinityGroup(txn, future.ID, future) }))
@@ -533,11 +522,10 @@ func testPolicyInheritancePersistence(t *testing.T) {
 		{GroupID: "_tidb_ks1_t_6", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1006)}, InheritPolicyFrom: "_tidb_ks1_t_3"},
 		{GroupID: "_tidb_ks1_t_7", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1007)}},
 	}, batch...)
-	_, err = manager.CreateAffinityGroupsWithContext(ctx, changes, true)
+	_, err := manager.CreateAffinityGroupsWithContext(ctx, changes, true)
 	re.NoError(err)
 	for _, change := range batch {
-		re.Equal(BalancePolicy("future"), manager.GetAffinityGroupState(change.GroupID).BalancePolicy)
-		re.Equal(BalancePolicy("future"), test.stored(change.GroupID).BalancePolicy)
+		test.assertPolicy(change.GroupID, BalancePolicy("future"))
 	}
 	for id, want := range map[string]BalancePolicy{
 		"_tidb_ks1_t_4": BalancePolicyFixed,
@@ -545,8 +533,7 @@ func testPolicyInheritancePersistence(t *testing.T) {
 		"_tidb_ks1_t_6": "",
 		"_tidb_ks1_t_7": "",
 	} {
-		re.Equal(want, manager.GetAffinityGroupState(id).BalancePolicy, id)
-		re.Equal(want, test.stored(id).BalancePolicy, id)
+		test.assertPolicy(id, want)
 	}
 
 	// A group that already exists keeps its policy, as a retried request finds it.
@@ -569,6 +556,5 @@ func testPolicyInheritancePersistence(t *testing.T) {
 	re.Empty(manager.GetAffinityGroupState("_tidb_ks1_t_9").BalancePolicy)
 	_, err = manager.CreateAffinityGroupsWithContext(ctx, []GroupKeyRanges{{GroupID: "_tidb_ks1_t_10", InheritPolicyFrom: "_tidb_ks1_t_9", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1010)}}}, true)
 	re.NoError(err)
-	re.Equal(BalancePolicyFixed, test.stored("_tidb_ks1_t_10").BalancePolicy)
-	re.Equal(BalancePolicyFixed, manager.GetAffinityGroupState("_tidb_ks1_t_10").BalancePolicy)
+	test.assertPolicy("_tidb_ks1_t_10", BalancePolicyFixed)
 }

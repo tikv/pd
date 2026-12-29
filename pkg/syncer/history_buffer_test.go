@@ -76,17 +76,13 @@ func TestHistoryBufferRecordsAndFlushes(t *testing.T) {
 
 	h := newHistoryBufferWithConfig(1, 1, 1, kv.NewMemoryKV())
 	re.Equal(0, h.len())
-	for _, r := range regions {
-		h.record(r)
-	}
+	recordTestRegionsOneAtATime(h, regions)
 	re.Equal(1, h.len())
 	re.Equal(regions[h.nextIndex()-1], h.get(100))
 	re.Nil(h.get(99))
 
 	h = newHistoryBufferWithConfig(2, 2, 1, kv.NewMemoryKV())
-	for _, r := range regions {
-		h.record(r)
-	}
+	recordTestRegionsOneAtATime(h, regions)
 	re.Equal(2, h.len())
 	re.Equal(regions[h.nextIndex()-1], h.get(100))
 	re.Equal(regions[h.nextIndex()-2], h.get(99))
@@ -208,7 +204,7 @@ func TestHistoryBufferResetReleasesRecords(t *testing.T) {
 
 func TestHistoryBufferRetainKeepsCatchUpRecords(t *testing.T) {
 	re := require.New(t)
-	h := newHistoryBufferWithConfig(2, 8, 1, storage.NewStorageWithMemoryBackend())
+	h := newTestHistoryBuffer(8)
 	h.resetWithIndex(10)
 	release := h.retainFrom(10)
 	defer release()
@@ -229,17 +225,10 @@ func TestHistoryBufferObservedRequiredWindowKeepsSlowDownstreamRecords(t *testin
 	re := require.New(t)
 	h := newTestHistoryBuffer(8)
 	h.resetWithIndex(10)
-	h.record(
-		newHistoryBufferTestRegion(1),
-		newHistoryBufferTestRegion(2),
-	)
+	h.record(newHistoryBufferTestRegions(1, 2)...)
 
 	h.observeRequiredWindow(5)
-	h.record(
-		newHistoryBufferTestRegion(3),
-		newHistoryBufferTestRegion(4),
-		newHistoryBufferTestRegion(5),
-	)
+	h.record(newHistoryBufferTestRegions(3, 4, 5)...)
 
 	records := h.recordsFrom(10)
 	re.Len(records, 5)
@@ -254,19 +243,12 @@ func TestHistoryBufferFullSyncRetainTakesPriorityOverRequiredWindow(t *testing.T
 	re := require.New(t)
 	h := newTestHistoryBuffer(8)
 	h.resetWithIndex(10)
-	h.record(
-		newHistoryBufferTestRegion(1),
-		newHistoryBufferTestRegion(2),
-	)
+	h.record(newHistoryBufferTestRegions(1, 2)...)
 	release := h.retainFrom(10)
 	defer release()
 
 	h.observeRequiredWindow(4)
-	h.record(
-		newHistoryBufferTestRegion(3),
-		newHistoryBufferTestRegion(4),
-		newHistoryBufferTestRegion(5),
-	)
+	h.record(newHistoryBufferTestRegions(3, 4, 5)...)
 
 	records := h.recordsFrom(10)
 	re.Len(records, 5)
@@ -306,4 +288,18 @@ func newTestHistoryBuffer(maxCapacity int) *historyBuffer {
 
 func newHistoryBufferTestRegion(regionID uint64) *core.RegionInfo {
 	return core.NewRegionInfo(&metapb.Region{Id: regionID}, nil)
+}
+
+func newHistoryBufferTestRegions(ids ...uint64) []*core.RegionInfo {
+	regions := make([]*core.RegionInfo, 0, len(ids))
+	for _, id := range ids {
+		regions = append(regions, newHistoryBufferTestRegion(id))
+	}
+	return regions
+}
+
+func recordTestRegionsOneAtATime(h *historyBuffer, regions []*core.RegionInfo) {
+	for _, region := range regions {
+		h.record(region)
+	}
 }

@@ -15,8 +15,6 @@
 package affinity
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -28,17 +26,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/mock/mockconfig"
-	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage"
-	"github.com/tikv/pd/pkg/storage/endpoint"
-	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/keyutil"
@@ -48,8 +41,7 @@ import (
 func TestGetRegionAffinityGroupState(t *testing.T) {
 	test := newTargetTest(t)
 	ranges := createGroupForTest(test.Assertions, test.Manager, "g", 1)
-	state, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{3, 2, 1})
-	test.NoError(err)
+	state := test.setPeers("g", 1, 3, 2, 1)
 	test.Equal([]uint64{1, 2, 3}, state.VoterStoreIDs)
 	for _, tc := range []struct {
 		name                                  string
@@ -86,8 +78,7 @@ func TestRegionAffinityCacheWhileAwaitingTarget(t *testing.T) {
 	test := newTargetTest(t)
 	ranges := createGroupForTest(test.Assertions, test.Manager, "g", 1)
 	voters := []uint64{1, 2, 3}
-	_, err := test.UpdateAffinityGroupPeers("g", 1, voters)
-	test.NoError(err)
+	test.setPeers("g", 1, voters...)
 	region := generateRegionForTest(1, voters, ranges[0])
 	state, aligned := test.GetAndCacheRegionAffinityGroupState(region)
 	test.True(aligned)
@@ -137,16 +128,18 @@ func TestCollectGroupStatesByQuery(t *testing.T) {
 	}
 }
 
-func TestSyncGroupFromEtcdUpdatesBalancePolicy(t *testing.T) {
-	re := require.New(t)
-	m := newTargetTest(t).Manager
-	ranges := createGroupForTest(re, m, "policy", 1)
-	m.checkGroupsAvailability()
+func (test *targetTest) cacheAlignedRegion(id string, bounds keyutil.KeyRange) {
+	test.checkGroupsAvailability()
+	test.setPeers(id, 1, 1, 2, 3)
+	_, aligned := test.GetAndCacheRegionAffinityGroupState(generateRegionForTest(1, []uint64{1, 2, 3}, bounds))
+	test.True(aligned)
+}
 
-	_, err := m.UpdateAffinityGroupPeers("policy", 1, []uint64{1, 2, 3})
-	re.NoError(err)
-	_, isAffinity := m.GetAndCacheRegionAffinityGroupState(generateRegionForTest(1, []uint64{1, 2, 3}, ranges[0]))
-	re.True(isAffinity)
+func TestSyncGroupFromEtcdUpdatesBalancePolicy(t *testing.T) {
+	test := newTargetTest(t)
+	re, m := test.Assertions, test.Manager
+	ranges := createGroupForTest(re, m, "policy", 1)
+	test.cacheAlignedRegion("policy", ranges[0])
 	before := m.GetAffinityGroupState("policy")
 	re.Equal(PhaseStable, before.Phase)
 
@@ -182,7 +175,7 @@ func TestSyncGroupFromEtcdUpdatesBalancePolicy(t *testing.T) {
 	auto := *input
 	auto.BalancePolicy = BalancePolicyAuto
 	m.SyncGroupFromEtcd(&auto)
-	updatedPeers, err := m.updateAffinityGroupPeersWithState("policy", observed, 2, observed.VoterStoreIDs)
+	updatedPeers, err := m.updateGroupPeers(t.Context(), "policy", observed, 2, observed.VoterStoreIDs)
 	re.NoError(err)
 	re.Equal(uint64(2), updatedPeers.LeaderStoreID, "policy-only updates must not discard an in-flight peer update")
 
@@ -204,12 +197,7 @@ func TestGroupLifecycle(t *testing.T) {
 	test := newTargetTest(t)
 	manager := test.Manager
 	ranges := createGroupForTest(re, manager, "policy", 1)
-	manager.checkGroupsAvailability()
-
-	_, err := manager.UpdateAffinityGroupPeers("policy", 1, []uint64{1, 2, 3})
-	re.NoError(err)
-	_, isAffinity := manager.GetAndCacheRegionAffinityGroupState(generateRegionForTest(1, []uint64{1, 2, 3}, ranges[0]))
-	re.True(isAffinity)
+	test.cacheAlignedRegion("policy", ranges[0])
 	before := manager.GetAffinityGroupState("policy")
 	re.Equal(PhaseStable, before.Phase)
 
@@ -227,25 +215,23 @@ func TestGroupLifecycle(t *testing.T) {
 	}
 
 	for _, policy := range []BalancePolicy{"", BalancePolicy("manual")} {
-		_, err = manager.UpdateAffinityGroupPolicy("policy", policy)
+		_, err := manager.UpdateAffinityGroupPolicy("policy", policy)
 		re.ErrorIs(err, errs.ErrAffinityGroupContent)
 		re.Equal(BalancePolicyAuto, manager.GetAffinityGroupState("policy").BalancePolicy)
 	}
-	_, err = manager.UpdateAffinityGroupPolicy("missing", BalancePolicyFixed)
+	_, err := manager.UpdateAffinityGroupPolicy("missing", BalancePolicyFixed)
 	re.ErrorIs(err, errs.ErrAffinityGroupNotFound)
 	_, err = manager.UpdateAffinityGroupPolicy("invalid/id", BalancePolicyFixed)
 	re.ErrorIs(err, errs.ErrInvalidGroupID)
 
 	// A commit that returned an error leaves memory behind storage; subsequent updates preserve stored fields.
-	lost := &lostReplyStorage{AffinityStorage: test.store, lose: true}
-	manager.storage = lost
+	test.loseNextTxnReply()
 	_, err = manager.UpdateAffinityGroupPeers("policy", 2, []uint64{1, 2, 3})
 	re.Error(err)
 	manager.Lock()
 	manager.unavailableStores = map[uint64]storeCondition{2: storeLeaderEvicted}
 	manager.Unlock()
-	_, err = manager.UpdateAffinityGroupPolicy("policy", BalancePolicyFixed)
-	re.NoError(err)
+	test.setPolicy("policy", BalancePolicyFixed)
 	re.Equal(uint64(2), test.stored("policy").LeaderStoreID)
 	re.Equal(uint64(2), manager.GetAffinityGroupState("policy").LeaderStoreID)
 	re.False(manager.GetAffinityGroupState("policy").AffinitySchedulingAllowed)
@@ -253,41 +239,22 @@ func TestGroupLifecycle(t *testing.T) {
 	manager.unavailableStores = map[uint64]storeCondition{}
 	manager.Unlock()
 
-	lost.lose = true
+	test.loseNextTxnReply()
 	_, err = manager.UpdateAffinityGroupPolicy("policy", BalancePolicyAuto)
 	re.Error(err)
-	_, err = manager.UpdateAffinityGroupPeers("policy", 3, []uint64{1, 2, 3})
-	re.NoError(err)
-	re.Equal(BalancePolicyAuto, test.stored("policy").BalancePolicy)
-	re.Equal(BalancePolicyAuto, manager.GetAffinityGroupState("policy").BalancePolicy)
+	test.setPeers("policy", 3, 1, 2, 3)
+	test.assertPolicy("policy", BalancePolicyAuto)
 
-	lost.lose = true
+	test.loseNextTxnReply()
 	_, err = manager.UpdateAffinityGroupPolicy("policy", BalancePolicyFixed)
 	re.Error(err)
-	_, err = manager.UpdateAffinityGroupPolicy("policy", BalancePolicyAuto)
-	re.NoError(err)
+	test.setPolicy("policy", BalancePolicyAuto)
 	re.Equal(BalancePolicyAuto, test.stored("policy").BalancePolicy)
 	test.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "unranged"}}))
-	_, err = manager.UpdateAffinityGroupPeers("unranged", 1, []uint64{1})
-	test.NoError(err)
+	test.setPeers("unranged", 1, 1)
 	test.True(manager.IsGroupExist("unranged"))
 	test.NoError(manager.DeleteAffinityGroups([]string{"unranged"}, false))
 	test.False(manager.IsGroupExist("unranged"))
-}
-
-// lostReplyStorage returns an error after a transaction commits, like a reply
-// lost on its way back.
-type lostReplyStorage struct {
-	endpoint.AffinityStorage
-	lose bool
-}
-
-func (s *lostReplyStorage) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
-	if err := s.AffinityStorage.RunInTxn(ctx, f); err != nil || !s.lose {
-		return err
-	}
-	s.lose = false
-	return errors.New("reply lost")
 }
 
 // TestAffinityRegionCountStaleCache covers how cached Regions are counted and evicted.
@@ -301,12 +268,9 @@ func TestAffinityRegionCountStaleCache(t *testing.T) {
 				cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: id}, core.SetLastHeartbeatTS(time.Now())))
 			}
 			store := storage.NewStorageWithMemoryBackend()
-			labels, err := labeler.NewRegionLabeler(t.Context(), store, 5*time.Second)
-			re.NoError(err)
-			m, err := NewManager(t.Context(), store, cluster, mockconfig.NewTestOptions(), labels)
-			re.NoError(err)
+			m := newTestAffinityManager(t, t.Context(), store, cluster)
 			ranges := createGroupForTest(re, m, "g", 2)
-			_, err = m.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 3})
+			_, err := m.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 3})
 			re.NoError(err)
 			count := func(regions, aligned int) {
 				t.Helper()
@@ -440,17 +404,14 @@ func TestSyncOverlappingAffinityRanges(t *testing.T) {
 		t.Run(fmt.Sprintf("rule-first=%t", labelFirst), func(t *testing.T) {
 			test := newTargetTest(t)
 			test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "a", KeyRanges: testKeyRanges("a", "d")}}))
-			_, err := test.UpdateAffinityGroupPeers("a", 1, []uint64{1})
-			test.NoError(err)
+			test.setPeers("a", 1, 1)
 			overlap := testKeyRanges("b", "c")
 			region := generateRegionForTest(1, []uint64{1}, overlap[0])
 			state, aligned := test.GetAndCacheRegionAffinityGroupState(region)
 			test.True(aligned)
 			test.Equal("a", state.ID)
 			syncRule := func(ranges []keyutil.KeyRange) {
-				rule := MakeLabelRule(GroupKeyRanges{GroupID: "b", KeyRanges: ranges})
-				test.NoError(test.regionLabeler.SetLabelRule(rule))
-				test.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
+				test.setAndSyncLabelRule(GroupKeyRanges{GroupID: "b", KeyRanges: ranges})
 			}
 			const lookupHook = "github.com/tikv/pd/pkg/schedule/affinity/afterRegionLabelLookup"
 			called := false
@@ -519,7 +480,7 @@ func seedOverlappingGroupsForTest(t *testing.T) *Manager {
 		{GroupID: "conflict-a", KeyRanges: testKeyRanges("a", "d")},
 		{GroupID: "conflict-b", KeyRanges: testKeyRanges("b", "c")},
 	})
-	manager := newTestAffinityManager(t, store, stores)
+	manager := newTestAffinityManager(t, t.Context(), store, stores)
 	manager.RestoreAffinityGroup("conflict-a")
 	manager.RestoreAffinityGroup("conflict-b")
 	return manager
@@ -628,8 +589,7 @@ func TestRegionCacheLifecycle(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			test := newTargetTest(t)
 			ranges := createGroupForTest(test.Assertions, test.Manager, "g", 1)
-			_, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 3})
-			test.NoError(err)
+			test.setPeers("g", 1, 1, 2, 3)
 			regions := []*core.RegionInfo{
 				generateRegionForTest(100, []uint64{1, 2, 3}, ranges[0]),
 				generateRegionForTest(200, []uint64{1, 2, 3}, ranges[0]),
@@ -718,8 +678,7 @@ func TestLookupRacingWithLabelRuleChange(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			test := newTargetTest(t)
 			test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: id, KeyRanges: slices.Concat(old, other)}}))
-			_, err := test.UpdateAffinityGroupPeers(id, 1, []uint64{1})
-			test.NoError(err)
+			test.setPeers(id, 1, 1)
 			const lookupHook = "github.com/tikv/pd/pkg/schedule/affinity/afterRegionLabelLookup"
 			called := false
 			test.NoError(failpoint.EnableCall(lookupHook, func() {
@@ -734,9 +693,7 @@ func TestLookupRacingWithLabelRuleChange(t *testing.T) {
 					test.NoError(test.DeleteAffinityGroups([]string{id}, true))
 					test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: id, KeyRanges: other}}))
 				case "watch":
-					rule := MakeLabelRule(GroupKeyRanges{GroupID: id, KeyRanges: other})
-					test.NoError(test.regionLabeler.SetLabelRule(rule))
-					test.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
+					test.setAndSyncLabelRule(GroupKeyRanges{GroupID: id, KeyRanges: other})
 				}
 			}))
 			t.Cleanup(func() { test.NoError(failpoint.Disable(lookupHook)) })
@@ -826,11 +783,7 @@ func TestSyncOrderMatrix(t *testing.T) {
 						if event == 'n' {
 							change = newer
 						}
-						data, err := json.Marshal(MakeLabelRule(change))
-						test.NoError(err)
-						rule, err := labeler.NewLabelRuleFromJSON(data)
-						test.NoError(err)
-						test.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
+						test.syncLabelRuleFromJSON(change)
 					}
 				}
 				test.ReconcileRangeConflicts()
@@ -937,11 +890,7 @@ func TestUpdateAffinityGroupPolicies(t *testing.T) {
 
 	ranges := createGroupForTest(re, manager, "a", 1)
 	createGroupForTest(re, manager, "b", 1)
-	manager.checkGroupsAvailability()
-	_, err := manager.UpdateAffinityGroupPeers("a", 1, []uint64{1, 2, 3})
-	re.NoError(err)
-	_, isAffinity := manager.GetAndCacheRegionAffinityGroupState(generateRegionForTest(1, []uint64{1, 2, 3}, ranges[0]))
-	re.True(isAffinity)
+	test.cacheAlignedRegion("a", ranges[0])
 	before := manager.GetAffinityGroupState("a")
 
 	// Duplicates are written once, and writing the same policy again keeps the stored groups.
@@ -953,13 +902,11 @@ func TestUpdateAffinityGroupPolicies(t *testing.T) {
 		for _, state := range states {
 			re.Equal(BalancePolicyFixed, state.BalancePolicy)
 			re.Equal(BalancePolicyFixed, test.stored(state.ID).BalancePolicy)
-			resp, err := client.Get(t.Context(), keypath.AffinityGroupPath(state.ID))
-			re.NoError(err)
-			re.Len(resp.Kvs, 1)
+			revision := readEtcdKey(t, client, keypath.AffinityGroupPath(state.ID)).ModRevision
 			if attempt == 0 {
-				revisions[state.ID] = resp.Kvs[0].ModRevision
+				revisions[state.ID] = revision
 			} else {
-				re.Equal(revisions[state.ID], resp.Kvs[0].ModRevision)
+				re.Equal(revisions[state.ID], revision)
 			}
 		}
 	}
@@ -974,7 +921,7 @@ func TestUpdateAffinityGroupPolicies(t *testing.T) {
 	re.Equal(before.LeaderStoreID, test.stored("a").LeaderStoreID)
 
 	// Invalid or missing requests fail before anything is written.
-	_, err = manager.UpdateAffinityGroupPolicies([]string{"a", "missing"}, BalancePolicyAuto)
+	_, err := manager.UpdateAffinityGroupPolicies([]string{"a", "missing"}, BalancePolicyAuto)
 	re.ErrorIs(err, errs.ErrAffinityGroupNotFound)
 	for _, policy := range []BalancePolicy{"", BalancePolicy("manual")} {
 		_, err = manager.UpdateAffinityGroupPolicies([]string{"a"}, policy)
@@ -985,8 +932,7 @@ func TestUpdateAffinityGroupPolicies(t *testing.T) {
 	_, err = manager.UpdateAffinityGroupPolicies([]string{"bad id"}, BalancePolicyAuto)
 	re.ErrorIs(err, errs.ErrInvalidGroupID)
 	for _, id := range []string{"a", "b"} {
-		re.Equal(BalancePolicyFixed, test.stored(id).BalancePolicy)
-		re.Equal(BalancePolicyFixed, manager.GetAffinityGroupState(id).BalancePolicy)
+		test.assertPolicy(id, BalancePolicyFixed)
 	}
 	re.NoError(manager.DeleteAffinityGroups([]string{"a", "b"}, true))
 
@@ -1001,14 +947,7 @@ func TestUpdateAffinityGroupPolicies(t *testing.T) {
 	}
 
 	// A failed chunk keeps the chunks written before it.
-	remaining := 2
-	test.interceptTxns(func(ctx context.Context, f func(kv.Txn) error) error {
-		remaining--
-		if remaining == 0 {
-			return errAffinityTxn
-		}
-		return store.RunInTxn(ctx, f)
-	})
+	test.storage = &failingAffinityStorage{Storage: store, remaining: 2}
 	_, err = manager.UpdateAffinityGroupPolicies(ids, BalancePolicyAuto)
 	re.ErrorContains(err, fmt.Sprintf("updated the balance policy of %d of %d affinity groups before the failure", maxAffinityTxnOps, len(ids)))
 	for i, id := range ids {
@@ -1016,8 +955,7 @@ func TestUpdateAffinityGroupPolicies(t *testing.T) {
 		if i >= maxAffinityTxnOps {
 			want = BalancePolicyFixed
 		}
-		re.Equal(want, test.stored(id).BalancePolicy, id)
-		re.Equal(want, manager.GetAffinityGroupState(id).BalancePolicy, id)
+		test.assertPolicy(id, want)
 	}
 	// Repeating the request finishes it.
 	_, err = manager.UpdateAffinityGroupPolicies(ids, BalancePolicyAuto)

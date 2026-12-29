@@ -25,7 +25,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/sasha-s/go-deadlock"
@@ -46,6 +45,7 @@ import (
 	mcsserver "github.com/tikv/pd/pkg/mcs/server"
 	"github.com/tikv/pd/pkg/metering"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -183,9 +183,15 @@ type testMetadataLoopWatcherFactory func(
 ) metadataLoopWatcher
 
 func prepareManager() *Manager {
-	storage := storage.NewStorageWithMemoryBackend()
+	return prepareManagerWithStorage(storage.NewStorageWithMemoryBackend())
+}
+
+func prepareManagerWithStorage(store interface {
+	endpoint.ResourceGroupStorage
+	endpoint.KeyspaceStorage
+}) *Manager {
 	m := NewManager[*mockConfigProvider](&mockConfigProvider{})
-	m.storage = storage
+	m.storage = store
 	return m
 }
 
@@ -247,86 +253,57 @@ func TestManagerMetadataWatcherLifecycle(t *testing.T) {
 		re.Equal("{}", storedConfig)
 	})
 
-	t.Run("cancels_metadata_watcher_context_on_init_error", func(t *testing.T) {
-		re := require.New(t)
-		m := prepareMetadataWatcherManager()
+	for _, tc := range []struct {
+		name    string
+		loadErr error
+	}{
+		{name: "cancels_metadata_watcher_context_on_init_error", loadErr: errors.New("watcher load failed")},
+		{name: "cancels_metadata_watcher_context_on_close"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			m := prepareMetadataWatcherManager()
+			parentCtx := t.Context()
+			var capturedCtx context.Context
+			withMetadataLoopWatcherFactory(t, func(
+				ctx context.Context, _ *sync.WaitGroup, _ *clientv3.Client, _, _ string,
+				_ func([]*clientv3.Event) error, _, _ func(*mvccpb.KeyValue) error,
+				_ func([]*clientv3.Event) error, _ bool,
+			) metadataLoopWatcher {
+				capturedCtx = ctx
+				return &fakeMetadataLoopWatcher{waitLoadFn: func() error { return tc.loadErr }}
+			})
 
-		parentCtx := t.Context()
-
-		watcherErr := errors.New("watcher load failed")
-		var capturedCtx context.Context
-		withMetadataLoopWatcherFactory(t, func(
-			ctx context.Context,
-			_ *sync.WaitGroup,
-			_ *clientv3.Client,
-			_, _ string,
-			_ func([]*clientv3.Event) error,
-			_, _ func(*mvccpb.KeyValue) error,
-			_ func([]*clientv3.Event) error,
-			_ bool,
-		) metadataLoopWatcher {
-			capturedCtx = ctx
-			return &fakeMetadataLoopWatcher{
-				waitLoadFn: func() error { return watcherErr },
+			err := m.Init(parentCtx)
+			if tc.loadErr != nil {
+				re.ErrorIs(err, tc.loadErr)
+				re.NotNil(m.cancel)
+				re.NoError(parentCtx.Err())
+			} else {
+				re.NoError(err)
 			}
+			re.NotNil(capturedCtx)
+			re.NotEqual(parentCtx.Done(), capturedCtx.Done())
+			if tc.loadErr == nil {
+				re.NoError(capturedCtx.Err())
+				m.close()
+			}
+			re.ErrorIs(capturedCtx.Err(), context.Canceled)
 		})
-
-		err := m.Init(parentCtx)
-		re.ErrorIs(err, watcherErr)
-		re.NotNil(m.cancel)
-		re.NotNil(capturedCtx)
-		re.NotEqual(parentCtx.Done(), capturedCtx.Done())
-		re.NoError(parentCtx.Err())
-		re.ErrorIs(capturedCtx.Err(), context.Canceled)
-	})
-
-	t.Run("cancels_metadata_watcher_context_on_close", func(t *testing.T) {
-		re := require.New(t)
-		m := prepareMetadataWatcherManager()
-
-		parentCtx := t.Context()
-
-		var capturedCtx context.Context
-		withMetadataLoopWatcherFactory(t, func(
-			ctx context.Context,
-			_ *sync.WaitGroup,
-			_ *clientv3.Client,
-			_, _ string,
-			_ func([]*clientv3.Event) error,
-			_, _ func(*mvccpb.KeyValue) error,
-			_ func([]*clientv3.Event) error,
-			_ bool,
-		) metadataLoopWatcher {
-			capturedCtx = ctx
-			return &fakeMetadataLoopWatcher{}
-		})
-
-		re.NoError(m.Init(parentCtx))
-		re.NotNil(capturedCtx)
-		re.NotEqual(parentCtx.Done(), capturedCtx.Done())
-		re.NoError(capturedCtx.Err())
-
-		m.close()
-
-		re.ErrorIs(capturedCtx.Err(), context.Canceled)
-	})
+	}
 }
 
 func TestLoadKeyspaceResourceGroupsRejectsMismatchedPayloadName(t *testing.T) {
 	re := require.New(t)
 
-	memStorage := storage.NewStorageWithMemoryBackend()
-	m := NewManager[*mockConfigProvider](&mockConfigProvider{})
-	m.storage = memStorage
-
+	store := storage.NewStorageWithMemoryBackend()
+	m := prepareManagerWithStorage(store)
 	group := &rmpb.ResourceGroup{
 		Name:       "payload-group",
 		Mode:       rmpb.GroupMode_RUMode,
-		KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 42}},
+		KeyspaceId: keyspaceIDValue(42),
 	}
-	rawGroup, err := proto.Marshal(group)
-	re.NoError(err)
-	re.NoError(memStorage.Save(keypath.KeyspaceResourceGroupSettingPath(42, "key-group"), string(rawGroup)))
+	re.NoError(store.Save(keypath.KeyspaceResourceGroupSettingPath(42, "key-group"), mustMarshalResourceGroup(t, group)))
 
 	re.NoError(m.loadKeyspaceResourceGroups())
 	krgm := m.getKeyspaceResourceGroupManager(42)
@@ -474,9 +451,7 @@ func TestInitManager(t *testing.T) {
 	err = m.ModifyResourceGroup(defaultGroupPb)
 	re.NoError(err)
 	// Rebuild the manager based on the same storage.
-	storage := m.storage
-	m = NewManager[*mockConfigProvider](&mockConfigProvider{})
-	m.storage = storage
+	m = prepareManagerWithStorage(m.storage)
 	err = m.Init(ctx)
 	re.NoError(err)
 	re.Len(m.getKeyspaceResourceGroupManagers(), 2)
@@ -506,20 +481,8 @@ func checkBackgroundMetricsFlush(ctx context.Context, re *require.Assertions, ma
 	// Prepare the keyspace name for later lookup.
 	prepareKeyspaceName(ctx, re, manager, keyspaceIDValue, "test_keyspace")
 	// Add a resource group.
-	group := &rmpb.ResourceGroup{
-		Name:     "test_group",
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 5,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   100,
-					BurstLimit: 200,
-				},
-			},
-		},
-		KeyspaceId: keyspaceIDValue,
-	}
+	group := newTestResourceGroup("test_group", 5, 100, 200)
+	group.KeyspaceId = keyspaceIDValue
 	err := manager.AddResourceGroup(group)
 	re.NoError(err)
 
@@ -701,9 +664,7 @@ func prepareKeyspaceName(ctx context.Context, re *require.Assertions, manager *M
 func TestAddAndModifyResourceGroup(t *testing.T) {
 	re := require.New(t)
 
-	storage := storage.NewStorageWithMemoryBackend()
-	m := NewManager[*mockConfigProvider](&mockConfigProvider{})
-	m.storage = storage
+	m := prepareManager()
 
 	ctx := t.Context()
 	err := m.Init(ctx)
@@ -716,20 +677,8 @@ func TestAddAndModifyResourceGroup(t *testing.T) {
 }
 
 func checkAddAndModifyResourceGroup(re *require.Assertions, manager *Manager, keyspaceIDValue *rmpb.KeyspaceIDValue) {
-	group := &rmpb.ResourceGroup{
-		Name:     "test_group",
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 5,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   100,
-					BurstLimit: 200,
-				},
-			},
-		},
-		KeyspaceId: keyspaceIDValue,
-	}
+	group := newTestResourceGroup("test_group", 5, 100, 200)
+	group.KeyspaceId = keyspaceIDValue
 	err := manager.AddResourceGroup(group)
 	re.NoError(err)
 
@@ -1218,9 +1167,7 @@ func TestCleanUpMetrics(t *testing.T) {
 func TestKeyspaceServiceLimit(t *testing.T) {
 	re := require.New(t)
 
-	storage := storage.NewStorageWithMemoryBackend()
-	m := NewManager[*mockConfigProvider](&mockConfigProvider{})
-	m.storage = storage
+	m := prepareManager()
 
 	ctx := t.Context()
 	err := m.Init(ctx)
@@ -1230,20 +1177,8 @@ func TestKeyspaceServiceLimit(t *testing.T) {
 	re.NotNil(limiter)
 	re.Equal(0.0, limiter.ServiceLimit)
 	re.Equal(0.0, limiter.AvailableTokens)
-	group := &rmpb.ResourceGroup{
-		Name:     "test_group",
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 5,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   100,
-					BurstLimit: 200,
-				},
-			},
-		},
-		KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 1}},
-	}
+	group := newTestResourceGroup("test_group", 5, 100, 200)
+	group.KeyspaceId = keyspaceIDValue(1)
 	// Test the limiter of the non-existing keyspace is nil.
 	limiter = m.GetKeyspaceServiceLimiter(group.KeyspaceId.GetValue())
 	re.Nil(limiter)
@@ -1333,9 +1268,7 @@ func TestResourceGroupPersistence(t *testing.T) {
 	re.NoError(m.SetKeyspaceServiceLimit(keyspaceID, 100.0))
 
 	// Use the same storage to rebuild a manager.
-	storage := m.storage
-	m = NewManager[*mockConfigProvider](&mockConfigProvider{})
-	m.storage = storage
+	m = prepareManagerWithStorage(m.storage)
 	// Initialize the manager.
 	ctx := t.Context()
 	err = m.Init(ctx)
@@ -1370,13 +1303,7 @@ func TestManagerMetadataWriteRoleGates(t *testing.T) {
 	re.NoError(m.Init(ctx))
 	re.Equal(ResourceGroupWriteRoleRMTokenOnly, m.GetWriteRole())
 
-	group := &rmpb.ResourceGroup{
-		Name: "test_group",
-		Mode: rmpb.GroupMode_RUMode,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 100}},
-		},
-	}
+	group := newTestResourceGroup("test_group", 0, 100, 0)
 	re.ErrorIs(m.AddResourceGroup(group), errMetadataWriteDisabled)
 	re.ErrorIs(m.ModifyResourceGroup(group), errMetadataWriteDisabled)
 	re.ErrorIs(m.DeleteResourceGroup(constant.NullKeyspaceID, group.Name), errMetadataWriteDisabled)
@@ -1387,23 +1314,11 @@ func TestManagerMetadataWriteRoleGates(t *testing.T) {
 func TestKeyspaceResourceGroupManagerWriteRoleGates(t *testing.T) {
 	re := require.New(t)
 	memStorage := storage.NewStorageWithMemoryBackend()
-	group := &rmpb.ResourceGroup{
-		Name: "test_group",
-		Mode: rmpb.GroupMode_RUMode,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 100}},
-		},
-	}
+	group := newTestResourceGroup("test_group", 0, 100, 0)
 
 	tokenOnlyKRGM := newKeyspaceResourceGroupManager(1, memStorage, ResourceGroupWriteRoleRMTokenOnly)
 	re.NoError(tokenOnlyKRGM.addResourceGroup(group))
-	modifiedGroup := &rmpb.ResourceGroup{
-		Name: "test_group",
-		Mode: rmpb.GroupMode_RUMode,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 200}},
-		},
-	}
+	modifiedGroup := newTestResourceGroup("test_group", 0, 200, 0)
 	re.ErrorIs(tokenOnlyKRGM.modifyResourceGroup(modifiedGroup), errMetadataWriteDisabled)
 	re.Equal(float64(100), tokenOnlyKRGM.getResourceGroup(group.GetName(), false).getFillRate())
 	re.ErrorIs(tokenOnlyKRGM.deleteResourceGroup(group.GetName()), errMetadataWriteDisabled)
@@ -1450,11 +1365,8 @@ func TestResourceGroupConsumptionPersistsAcrossReload(t *testing.T) {
 			t.Run(strconv.FormatUint(uint64(keyspaceID), 10)+"/"+order, func(t *testing.T) {
 				re := require.New(t)
 				m := prepareManager()
-				group := &rmpb.ResourceGroup{
-					Name: "persisted-consumption", Mode: rmpb.GroupMode_RUMode,
-					KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}},
-					RUSettings: &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 1000}}},
-				}
+				group := newTestResourceGroup("persisted-consumption", 0, 100, 1000)
+				group.KeyspaceId = keyspaceIDValue(keyspaceID)
 				re.NoError(m.AddResourceGroup(group))
 				rg, err := m.GetMutableResourceGroup(keyspaceID, group.Name)
 				re.NoError(err)
@@ -1482,8 +1394,7 @@ func TestResourceGroupConsumptionPersistsAcrossReload(t *testing.T) {
 					persistState()
 				}
 				for range 2 {
-					reloaded := prepareManager()
-					reloaded.storage = m.storage
+					reloaded := prepareManagerWithStorage(m.storage)
 					re.NoError(reloaded.loadKeyspaceResourceGroups())
 					actual, err := reloaded.GetResourceGroup(keyspaceID, group.Name, true)
 					re.NoError(err)

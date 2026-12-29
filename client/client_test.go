@@ -215,6 +215,35 @@ func TestIsKeyspaceUsingKeyspaceLevelGC(t *testing.T) {
 	}
 }
 
+func newTestLoopbackListener(t *testing.T) net.Listener {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	return listener
+}
+
+func serveTestGRPC(t *testing.T, listener net.Listener, server *grpc.Server) {
+	t.Helper()
+	t.Cleanup(server.Stop)
+	go func() { _ = server.Serve(listener) }()
+}
+
+func registerTestPDAndMetaStorage(server *grpc.Server, service interface {
+	pdpb.PDServer
+	meta_storagepb.MetaStorageServer
+}) {
+	pdpb.RegisterPDServer(server, service)
+	meta_storagepb.RegisterMetaStorageServer(server, service)
+}
+
+func newMockPDClient(t *testing.T, urls []string, options ...opt.ClientOption) *client {
+	t.Helper()
+	cli, err := NewClientWithContext(t.Context(), caller.TestComponent, urls, SecurityOption{}, options...)
+	require.NoError(t, err)
+	t.Cleanup(cli.Close)
+	return cli.(*client)
+}
+
 type mockCompatibilityPDServer struct {
 	pdpb.UnimplementedPDServer
 	meta_storagepb.UnimplementedMetaStorageServer
@@ -249,7 +278,6 @@ type mockCompatibilityPDServer struct {
 
 func startMockCompatibilityPDCluster(t *testing.T, supportedFlags ...bool) ([]*mockCompatibilityPDServer, func(leaderIdx int)) {
 	t.Helper()
-	re := require.New(t)
 	const clusterID = uint64(4242)
 	sharedExternalTS := &atomic.Uint64{}
 
@@ -259,8 +287,7 @@ func startMockCompatibilityPDCluster(t *testing.T, supportedFlags ...bool) ([]*m
 	members := make([]*pdpb.Member, 0, len(supportedFlags))
 
 	for idx, supported := range supportedFlags {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		re.NoError(err)
+		listener := newTestLoopbackListener(t)
 		u := "http://" + listener.Addr().String()
 		m := &pdpb.Member{
 			Name:       fmt.Sprintf("pd-%d", idx+1),
@@ -295,14 +322,10 @@ func startMockCompatibilityPDCluster(t *testing.T, supportedFlags ...bool) ([]*m
 
 	for idx, srv := range servers {
 		gs := grpc.NewServer()
-		pdpb.RegisterPDServer(gs, srv)
-		meta_storagepb.RegisterMetaStorageServer(gs, srv)
+		registerTestPDAndMetaStorage(gs, srv)
 		healthpb.RegisterHealthServer(gs, health.NewServer())
 		grpcServers = append(grpcServers, gs)
-		listener := listeners[idx]
-		go func() {
-			_ = gs.Serve(listener)
-		}()
+		go func() { _ = gs.Serve(listeners[idx]) }()
 	}
 	t.Cleanup(func() {
 		for _, gs := range grpcServers {
@@ -342,7 +365,13 @@ func (s *mockCompatibilityPDServer) Get(context.Context, *meta_storagepb.GetRequ
 	}, nil
 }
 
-func (s *mockCompatibilityPDServer) unaryRegionResponse(needBuckets bool) *pdpb.GetRegionResponse {
+func (s *mockCompatibilityPDServer) unaryRegionResponse(needBuckets bool) (*pdpb.GetRegionResponse, error) {
+	s.mu.RLock()
+	err := s.unaryErr
+	s.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	resp := &pdpb.GetRegionResponse{
 		Header: s.responseHeader(),
 		Region: s.region,
@@ -351,40 +380,22 @@ func (s *mockCompatibilityPDServer) unaryRegionResponse(needBuckets bool) *pdpb.
 	if needBuckets {
 		resp.Buckets = s.buckets
 	}
-	return resp
+	return resp, nil
 }
 
 func (s *mockCompatibilityPDServer) GetRegion(_ context.Context, req *pdpb.GetRegionRequest) (*pdpb.GetRegionResponse, error) {
 	s.getRegionCount.Add(1)
-	s.mu.RLock()
-	err := s.unaryErr
-	s.mu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	return s.unaryRegionResponse(req.GetNeedBuckets()), nil
+	return s.unaryRegionResponse(req.GetNeedBuckets())
 }
 
 func (s *mockCompatibilityPDServer) GetPrevRegion(_ context.Context, req *pdpb.GetRegionRequest) (*pdpb.GetRegionResponse, error) {
 	s.getPrevRegionCount.Add(1)
-	s.mu.RLock()
-	err := s.unaryErr
-	s.mu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	return s.unaryRegionResponse(req.GetNeedBuckets()), nil
+	return s.unaryRegionResponse(req.GetNeedBuckets())
 }
 
 func (s *mockCompatibilityPDServer) GetRegionByID(_ context.Context, req *pdpb.GetRegionByIDRequest) (*pdpb.GetRegionResponse, error) {
 	s.getRegionByIDCount.Add(1)
-	s.mu.RLock()
-	err := s.unaryErr
-	s.mu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	return s.unaryRegionResponse(req.GetNeedBuckets()), nil
+	return s.unaryRegionResponse(req.GetNeedBuckets())
 }
 
 func (s *mockCompatibilityPDServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
@@ -443,22 +454,30 @@ func (s *mockCompatibilityPDServer) QueryRegion(stream pdpb.PD_QueryRegionServer
 	}
 }
 
+func readHistogram(t *testing.T, metric prometheus.Metric) *dto.Histogram {
+	t.Helper()
+	var snapshot dto.Metric
+	require.NoError(t, metric.Write(&snapshot))
+	return snapshot.GetHistogram()
+}
+
+func histogramSampleCount(t *testing.T, observer prometheus.Observer) uint64 {
+	t.Helper()
+	return readHistogram(t, observer.(prometheus.Metric)).GetSampleCount()
+}
+
 type queryRegionFailMetrics struct {
 	requestFailed uint64
 	cmdFailed     uint64
 	cmdFailedWait uint64
 }
 
-func snapshotQueryRegionFailMetrics(re *require.Assertions) queryRegionFailMetrics {
-	count := func(obs prometheus.Observer) uint64 {
-		m := &dto.Metric{}
-		re.NoError(obs.(prometheus.Metric).Write(m))
-		return m.GetHistogram().GetSampleCount()
-	}
+func snapshotQueryRegionFailMetrics(t *testing.T) queryRegionFailMetrics {
+	t.Helper()
 	return queryRegionFailMetrics{
-		requestFailed: count(metrics.RequestFailedDurationQueryRegion),
-		cmdFailed:     count(metrics.CmdFailedDurationQueryRegion),
-		cmdFailedWait: count(metrics.CmdFailedDurationQueryRegionWait),
+		requestFailed: histogramSampleCount(t, metrics.RequestFailedDurationQueryRegion),
+		cmdFailed:     histogramSampleCount(t, metrics.CmdFailedDurationQueryRegion),
+		cmdFailedWait: histogramSampleCount(t, metrics.CmdFailedDurationQueryRegionWait),
 	}
 }
 
@@ -469,14 +488,12 @@ func TestQueryRegionUnimplementedFallbackAndSteadyState(t *testing.T) {
 	servers, _ := startMockCompatibilityPDCluster(t, false)
 	srv := servers[0]
 
-	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
-	re.NoError(err)
-	t.Cleanup(cli.Close)
+	cli := newMockPDClient(t, []string{srv.url})
 	re.Eventually(func() bool {
 		return srv.queryRegionOpenCount.Load() >= 1
 	}, 2*time.Second, 10*time.Millisecond)
 
-	metricsBefore := snapshotQueryRegionFailMetrics(re)
+	metricsBefore := snapshotQueryRegionFailMetrics(t)
 
 	// 1. Discovery call hits Unimplemented on the stream and falls back cleanly to unary.
 	r, err := cli.GetRegion(ctx, []byte("b"), opt.WithBuckets())
@@ -519,7 +536,7 @@ func TestQueryRegionUnimplementedFallbackAndSteadyState(t *testing.T) {
 	re.Equal(int32(1+workers*perWorker), srv.getRegionCount.Load())
 	re.Equal(int32(workers*perWorker), srv.getPrevRegionCount.Load())
 	re.Equal(int32(workers*perWorker), srv.getRegionByIDCount.Load())
-	re.Equal(metricsBefore, snapshotQueryRegionFailMetrics(re))
+	re.Equal(metricsBefore, snapshotQueryRegionFailMetrics(t))
 
 	// 3. Waking connectionDaemon during cooldown (e.g. toggling EnableFollowerHandle)
 	// must not reopen QueryRegion streams against the unsupported PD.
@@ -529,100 +546,90 @@ func TestQueryRegionUnimplementedFallbackAndSteadyState(t *testing.T) {
 	re.Equal(openAfterDiscovery, srv.queryRegionOpenCount.Load())
 }
 
+type regionTestCall struct {
+	name          string
+	call          func(context.Context, Client, ...opt.GetRegionOption) (*router.Region, error)
+	unaryCount    func(*mockCompatibilityPDServer) int32
+	failureMetric prometheus.Observer
+}
+
+func getRegionTestCalls() [3]regionTestCall {
+	return [3]regionTestCall{
+		{
+			name: "GetRegion",
+			call: func(ctx context.Context, c Client, options ...opt.GetRegionOption) (*router.Region, error) {
+				return c.GetRegion(ctx, []byte("b"), options...)
+			},
+			unaryCount:    func(s *mockCompatibilityPDServer) int32 { return s.getRegionCount.Load() },
+			failureMetric: metrics.CmdFailedDurationGetRegion,
+		},
+		{
+			name: "GetPrevRegion",
+			call: func(ctx context.Context, c Client, options ...opt.GetRegionOption) (*router.Region, error) {
+				return c.GetPrevRegion(ctx, []byte("m"), options...)
+			},
+			unaryCount:    func(s *mockCompatibilityPDServer) int32 { return s.getPrevRegionCount.Load() },
+			failureMetric: metrics.CmdFailedDurationGetPrevRegion,
+		},
+		{
+			name: "GetRegionByID",
+			call: func(ctx context.Context, c Client, options ...opt.GetRegionOption) (*router.Region, error) {
+				return c.GetRegionByID(ctx, 2, options...)
+			},
+			unaryCount:    func(s *mockCompatibilityPDServer) int32 { return s.getRegionByIDCount.Load() },
+			failureMetric: metrics.CmdFailedDurationGetRegionByID,
+		},
+	}
+}
+
 func TestGetRegionAppliesOptionsOnceAcrossAllPaths(t *testing.T) {
-	makeStatefulBucketsOpt := func(calls *atomic.Int32) opt.GetRegionOption {
-		return func(op *opt.GetRegionOp) {
+	calls := getRegionTestCalls()
+	requireBucketsOptionAppliedOnce := func(t *testing.T, cli Client, tc regionTestCall) {
+		t.Helper()
+		var calls atomic.Int32
+		region, err := tc.call(t.Context(), cli, func(op *opt.GetRegionOp) {
 			if calls.Add(1) == 1 {
 				op.NeedBuckets = true
 			}
-		}
+		})
+		require.NoError(t, err)
+		require.Equal(t, int32(1), calls.Load())
+		require.NotNil(t, region.Buckets)
+		require.Equal(t, uint64(7), region.Buckets.GetVersion())
 	}
 
 	t.Run("supported stream path", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
 		servers, _ := startMockCompatibilityPDCluster(t, true)
 		srv := servers[0]
-		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
-		re.NoError(err)
-		t.Cleanup(cli.Close)
+		cli := newMockPDClient(t, []string{srv.url})
 
-		for _, call := range []func(opt.GetRegionOption) (*router.Region, error){
-			func(o opt.GetRegionOption) (*router.Region, error) { return cli.GetRegion(ctx, []byte("b"), o) },
-			func(o opt.GetRegionOption) (*router.Region, error) { return cli.GetPrevRegion(ctx, []byte("m"), o) },
-			func(o opt.GetRegionOption) (*router.Region, error) { return cli.GetRegionByID(ctx, 2, o) },
-		} {
+		for _, tc := range calls {
 			framesBefore := srv.queryRegionFrameCount.Load()
-			var calls atomic.Int32
-			r, callErr := call(makeStatefulBucketsOpt(&calls))
-			re.NoError(callErr)
-			re.Equal(int32(1), calls.Load())
-			re.NotNil(r.Buckets)
-			re.Equal(uint64(7), r.Buckets.GetVersion())
-			re.Equal(framesBefore+1, srv.queryRegionFrameCount.Load())
+			requireBucketsOptionAppliedOnce(t, cli, tc)
+			require.Equal(t, framesBefore+1, srv.queryRegionFrameCount.Load())
 		}
-		re.Zero(srv.getRegionCount.Load())
-		re.Zero(srv.getPrevRegionCount.Load())
-		re.Zero(srv.getRegionByIDCount.Load())
+		for _, tc := range calls {
+			require.Zero(t, tc.unaryCount(srv))
+		}
 	})
 
 	t.Run("first-discovery unimplemented fallback and cooldown fast path", func(t *testing.T) {
-		for _, tc := range []struct {
-			name       string
-			call       func(Client, context.Context, opt.GetRegionOption) (*router.Region, error)
-			unaryCount func(*mockCompatibilityPDServer) int32
-		}{
-			{
-				name: "GetRegion",
-				call: func(c Client, ctx context.Context, o opt.GetRegionOption) (*router.Region, error) {
-					return c.GetRegion(ctx, []byte("b"), o)
-				},
-				unaryCount: func(s *mockCompatibilityPDServer) int32 { return s.getRegionCount.Load() },
-			},
-			{
-				name: "GetPrevRegion",
-				call: func(c Client, ctx context.Context, o opt.GetRegionOption) (*router.Region, error) {
-					return c.GetPrevRegion(ctx, []byte("m"), o)
-				},
-				unaryCount: func(s *mockCompatibilityPDServer) int32 { return s.getPrevRegionCount.Load() },
-			},
-			{
-				name: "GetRegionByID",
-				call: func(c Client, ctx context.Context, o opt.GetRegionOption) (*router.Region, error) {
-					return c.GetRegionByID(ctx, 2, o)
-				},
-				unaryCount: func(s *mockCompatibilityPDServer) int32 { return s.getRegionByIDCount.Load() },
-			},
-		} {
+		for _, tc := range calls {
 			t.Run(tc.name, func(t *testing.T) {
-				re := require.New(t)
-				ctx := t.Context()
 				servers, _ := startMockCompatibilityPDCluster(t, false)
 				srv := servers[0]
-				cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
-				re.NoError(err)
-				t.Cleanup(cli.Close)
-				re.Eventually(func() bool {
+				cli := newMockPDClient(t, []string{srv.url})
+				require.Eventually(t, func() bool {
 					return srv.queryRegionOpenCount.Load() >= 1
 				}, 2*time.Second, 10*time.Millisecond)
 
-				var discoveryCalls atomic.Int32
-				r, err := tc.call(cli, ctx, makeStatefulBucketsOpt(&discoveryCalls))
-				re.NoError(err)
-				re.Equal(int32(1), discoveryCalls.Load())
-				re.NotNil(r.Buckets)
-				re.Equal(uint64(7), r.Buckets.GetVersion())
-				re.Equal(int32(1), tc.unaryCount(srv))
+				requireBucketsOptionAppliedOnce(t, cli, tc)
+				require.Equal(t, int32(1), tc.unaryCount(srv))
 				openAfterDiscovery := srv.queryRegionOpenCount.Load()
 
-				var fastPathCalls atomic.Int32
-				r, err = tc.call(cli, ctx, makeStatefulBucketsOpt(&fastPathCalls))
-				re.NoError(err)
-				re.Equal(int32(1), fastPathCalls.Load())
-				re.NotNil(r.Buckets)
-				re.Equal(uint64(7), r.Buckets.GetVersion())
-				re.Equal(openAfterDiscovery, srv.queryRegionOpenCount.Load())
-				re.Equal(int32(2), tc.unaryCount(srv))
+				requireBucketsOptionAppliedOnce(t, cli, tc)
+				require.Equal(t, openAfterDiscovery, srv.queryRegionOpenCount.Load())
+				require.Equal(t, int32(2), tc.unaryCount(srv))
 			})
 		}
 	})
@@ -636,15 +643,7 @@ func TestQueryRegionMixedVersionFollowers(t *testing.T) {
 		servers, _ := startMockCompatibilityPDCluster(t, true, true, false)
 		leader, newFollower, oldFollower := servers[0], servers[1], servers[2]
 
-		cli, err := NewClientWithContext(
-			ctx,
-			caller.TestComponent,
-			[]string{leader.url, newFollower.url, oldFollower.url},
-			SecurityOption{},
-			opt.WithEnableFollowerHandle(true),
-		)
-		re.NoError(err)
-		t.Cleanup(cli.Close)
+		cli := newMockPDClient(t, []string{leader.url, newFollower.url, oldFollower.url}, opt.WithEnableFollowerHandle(true))
 
 		re.Eventually(func() bool {
 			return leader.queryRegionActive.Load() == 1 &&
@@ -689,15 +688,7 @@ func TestQueryRegionMixedVersionFollowers(t *testing.T) {
 		servers, _ := startMockCompatibilityPDCluster(t, false, true)
 		oldLeader, newFollower := servers[0], servers[1]
 
-		cli, err := NewClientWithContext(
-			ctx,
-			caller.TestComponent,
-			[]string{oldLeader.url, newFollower.url},
-			SecurityOption{},
-			opt.WithEnableFollowerHandle(true),
-		)
-		re.NoError(err)
-		t.Cleanup(cli.Close)
+		cli := newMockPDClient(t, []string{oldLeader.url, newFollower.url}, opt.WithEnableFollowerHandle(true))
 
 		re.Eventually(func() bool {
 			return oldLeader.queryRegionOpenCount.Load() >= 1 && newFollower.queryRegionActive.Load() == 1
@@ -731,9 +722,7 @@ func TestQueryRegionUpgradeAndRollbackRecovery(t *testing.T) {
 		servers, setLeader := startMockCompatibilityPDCluster(t, false, true)
 		oldPD, newPD := servers[0], servers[1]
 
-		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{oldPD.url, newPD.url}, SecurityOption{})
-		re.NoError(err)
-		t.Cleanup(cli.Close)
+		cli := newMockPDClient(t, []string{oldPD.url, newPD.url})
 
 		switchLeader := func(idx int, wantURL string) {
 			t.Helper()
@@ -789,9 +778,7 @@ func TestQueryRegionUpgradeAndRollbackRecovery(t *testing.T) {
 		servers, _ := startMockCompatibilityPDCluster(t, false)
 		srv := servers[0]
 
-		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
-		re.NoError(err)
-		t.Cleanup(cli.Close)
+		cli := newMockPDClient(t, []string{srv.url})
 
 		// 1. Degrade on legacy server.
 		r, err := cli.GetRegion(ctx, []byte("b"))
@@ -819,126 +806,92 @@ func TestQueryRegionUpgradeAndRollbackRecovery(t *testing.T) {
 	})
 }
 
-type legacyRegionCmdFailMetrics struct {
-	getRegion     uint64
-	getPrevRegion uint64
-	getRegionByID uint64
-}
-
-func snapshotLegacyRegionCmdFailMetrics(re *require.Assertions) legacyRegionCmdFailMetrics {
-	count := func(obs prometheus.Observer) uint64 {
-		m := &dto.Metric{}
-		re.NoError(obs.(prometheus.Metric).Write(m))
-		return m.GetHistogram().GetSampleCount()
-	}
-	return legacyRegionCmdFailMetrics{
-		getRegion:     count(metrics.CmdFailedDurationGetRegion),
-		getPrevRegion: count(metrics.CmdFailedDurationGetPrevRegion),
-		getRegionByID: count(metrics.CmdFailedDurationGetRegionByID),
-	}
-}
-
 func TestQueryRegionRecordsLegacyCmdFailedMetrics(t *testing.T) {
-	type regionCall struct {
-		name  string
-		call  func(context.Context, Client) (*router.Region, error)
-		delta func(before, after legacyRegionCmdFailMetrics) legacyRegionCmdFailMetrics
-	}
-	calls := []regionCall{
-		{
-			name: "GetRegion",
-			call: func(ctx context.Context, c Client) (*router.Region, error) {
-				return c.GetRegion(ctx, []byte("b"))
-			},
-			delta: func(before, _ legacyRegionCmdFailMetrics) legacyRegionCmdFailMetrics {
-				before.getRegion++
-				return before
-			},
-		},
-		{
-			name: "GetPrevRegion",
-			call: func(ctx context.Context, c Client) (*router.Region, error) {
-				return c.GetPrevRegion(ctx, []byte("m"))
-			},
-			delta: func(before, _ legacyRegionCmdFailMetrics) legacyRegionCmdFailMetrics {
-				before.getPrevRegion++
-				return before
-			},
-		},
-		{
-			name: "GetRegionByID",
-			call: func(ctx context.Context, c Client) (*router.Region, error) {
-				return c.GetRegionByID(ctx, 2)
-			},
-			delta: func(before, _ legacyRegionCmdFailMetrics) legacyRegionCmdFailMetrics {
-				before.getRegionByID++
-				return before
-			},
-		},
-	}
-
-	t.Run("stream transport error", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-		servers, _ := startMockCompatibilityPDCluster(t, true)
-		srv := servers[0]
-		srv.mu.Lock()
-		srv.queryRegionHook = func(pdpb.PD_QueryRegionServer, *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error) {
-			return nil, status.Error(codes.Unavailable, "stream unavailable")
+	calls := getRegionTestCalls()
+	snapshot := func(t *testing.T) [len(calls)]uint64 {
+		t.Helper()
+		var counts [len(calls)]uint64
+		for i, call := range calls {
+			counts[i] = histogramSampleCount(t, call.failureMetric)
 		}
-		srv.mu.Unlock()
-
-		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
-		re.NoError(err)
-		t.Cleanup(cli.Close)
-
+		return counts
+	}
+	requireFailedCalls := func(t *testing.T, cli Client, deadline time.Duration) {
+		t.Helper()
+		for i, tc := range calls {
+			expected := snapshot(t)
+			expected[i]++
+			ctx := t.Context()
+			if deadline > 0 {
+				reqCtx, cancel := context.WithTimeout(ctx, deadline)
+				_, err := tc.call(reqCtx, cli)
+				cancel()
+				require.ErrorIs(t, err, context.DeadlineExceeded, tc.name)
+			} else {
+				_, err := tc.call(ctx, cli)
+				require.Error(t, err, tc.name)
+			}
+			require.Equal(t, expected, snapshot(t), tc.name)
+		}
+	}
+	requireSuccessfulCalls := func(t *testing.T, cli Client) {
+		t.Helper()
 		for _, tc := range calls {
-			before := snapshotLegacyRegionCmdFailMetrics(re)
-			_, callErr := tc.call(ctx, cli)
-			re.Error(callErr, tc.name)
-			after := snapshotLegacyRegionCmdFailMetrics(re)
-			re.Equal(tc.delta(before, after), after, tc.name)
+			before := snapshot(t)
+			r, err := tc.call(t.Context(), cli)
+			require.NoError(t, err, tc.name)
+			require.Equal(t, uint64(2), r.Meta.GetId(), tc.name)
+			require.Equal(t, before, snapshot(t), tc.name)
 		}
-		re.Zero(srv.getRegionCount.Load())
-		re.Zero(srv.getPrevRegionCount.Load())
-		re.Zero(srv.getRegionByIDCount.Load())
-	})
+	}
 
-	t.Run("stream response header error", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-		servers, _ := startMockCompatibilityPDCluster(t, true)
-		srv := servers[0]
-		srv.mu.Lock()
-		srv.queryRegionHook = func(pdpb.PD_QueryRegionServer, *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error) {
-			return &pdpb.QueryRegionResponse{
-				Header: &pdpb.ResponseHeader{
-					ClusterId: srv.clusterID,
-					Error: &pdpb.Error{
-						Type:    pdpb.ErrorType_NOT_BOOTSTRAPPED,
-						Message: "cluster is not bootstrapped",
+	for _, tc := range []struct {
+		name       string
+		hook       func(*mockCompatibilityPDServer) (*pdpb.QueryRegionResponse, error)
+		checkUnary bool
+	}{
+		{
+			name: "stream transport error",
+			hook: func(*mockCompatibilityPDServer) (*pdpb.QueryRegionResponse, error) {
+				return nil, status.Error(codes.Unavailable, "stream unavailable")
+			},
+			checkUnary: true,
+		},
+		{
+			name: "stream response header error",
+			hook: func(srv *mockCompatibilityPDServer) (*pdpb.QueryRegionResponse, error) {
+				return &pdpb.QueryRegionResponse{
+					Header: &pdpb.ResponseHeader{
+						ClusterId: srv.clusterID,
+						Error: &pdpb.Error{
+							Type:    pdpb.ErrorType_NOT_BOOTSTRAPPED,
+							Message: "cluster is not bootstrapped",
+						},
 					},
-				},
-			}, nil
-		}
-		srv.mu.Unlock()
+				}, nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			servers, _ := startMockCompatibilityPDCluster(t, true)
+			srv := servers[0]
+			srv.mu.Lock()
+			srv.queryRegionHook = func(pdpb.PD_QueryRegionServer, *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error) {
+				return tc.hook(srv)
+			}
+			srv.mu.Unlock()
 
-		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
-		re.NoError(err)
-		t.Cleanup(cli.Close)
-
-		for _, tc := range calls {
-			before := snapshotLegacyRegionCmdFailMetrics(re)
-			_, callErr := tc.call(ctx, cli)
-			re.Error(callErr, tc.name)
-			after := snapshotLegacyRegionCmdFailMetrics(re)
-			re.Equal(tc.delta(before, after), after, tc.name)
-		}
-	})
+			cli := newMockPDClient(t, []string{srv.url})
+			requireFailedCalls(t, cli, 0)
+			if tc.checkUnary {
+				for _, call := range calls {
+					require.Zero(t, call.unaryCount(srv))
+				}
+			}
+		})
+	}
 
 	t.Run("caller context deadline exceeded", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
 		servers, _ := startMockCompatibilityPDCluster(t, true)
 		srv := servers[0]
 		release := make(chan struct{})
@@ -954,39 +907,17 @@ func TestQueryRegionRecordsLegacyCmdFailedMetrics(t *testing.T) {
 		}
 		srv.mu.Unlock()
 
-		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
-		re.NoError(err)
-		t.Cleanup(cli.Close)
-
-		for _, tc := range calls {
-			before := snapshotLegacyRegionCmdFailMetrics(re)
-			reqCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
-			_, callErr := tc.call(reqCtx, cli)
-			cancel()
-			re.ErrorIs(callErr, context.DeadlineExceeded, tc.name)
-			after := snapshotLegacyRegionCmdFailMetrics(re)
-			re.Equal(tc.delta(before, after), after, tc.name)
-		}
+		cli := newMockPDClient(t, []string{srv.url})
+		requireFailedCalls(t, cli, 30*time.Millisecond)
 	})
 
 	t.Run("success and unimplemented fallback", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
 		servers, _ := startMockCompatibilityPDCluster(t, true)
 		srv := servers[0]
-
-		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
-		re.NoError(err)
-		t.Cleanup(cli.Close)
+		cli := newMockPDClient(t, []string{srv.url})
 
 		// Successful QueryRegion calls must not increment failure metrics.
-		for _, tc := range calls {
-			before := snapshotLegacyRegionCmdFailMetrics(re)
-			r, callErr := tc.call(ctx, cli)
-			re.NoError(callErr, tc.name)
-			re.Equal(uint64(2), r.Meta.GetId(), tc.name)
-			re.Equal(before, snapshotLegacyRegionCmdFailMetrics(re), tc.name)
-		}
+		requireSuccessfulCalls(t, cli)
 
 		// Unimplemented fallback to unary: success records 0 failures, unary failure records exactly 1.
 		srv.queryRegionSupported.Store(false)
@@ -995,26 +926,12 @@ func TestQueryRegionRecordsLegacyCmdFailedMetrics(t *testing.T) {
 			return nil, status.Error(codes.Unimplemented, "unknown method QueryRegion for service pdpb.PD")
 		}
 		srv.mu.Unlock()
-
-		for _, tc := range calls {
-			before := snapshotLegacyRegionCmdFailMetrics(re)
-			r, callErr := tc.call(ctx, cli)
-			re.NoError(callErr, tc.name)
-			re.Equal(uint64(2), r.Meta.GetId(), tc.name)
-			re.Equal(before, snapshotLegacyRegionCmdFailMetrics(re), tc.name)
-		}
+		requireSuccessfulCalls(t, cli)
 
 		srv.mu.Lock()
 		srv.unaryErr = status.Error(codes.Internal, "unary failure")
 		srv.mu.Unlock()
-
-		for _, tc := range calls {
-			before := snapshotLegacyRegionCmdFailMetrics(re)
-			_, callErr := tc.call(ctx, cli)
-			re.Error(callErr, tc.name)
-			after := snapshotLegacyRegionCmdFailMetrics(re)
-			re.Equal(tc.delta(before, after), after, tc.name)
-		}
+		requireFailedCalls(t, cli, 0)
 	})
 }
 
@@ -1057,9 +974,7 @@ func TestExternalTimestampLeaderTransferRecovery(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
 	sampleCount := func(observer prometheus.Observer) uint64 {
-		m := &dto.Metric{}
-		re.NoError(observer.(prometheus.Metric).Write(m))
-		return m.GetHistogram().GetSampleCount()
+		return histogramSampleCount(t, observer)
 	}
 
 	servers, setLeader := startMockCompatibilityPDCluster(t, false, false)
@@ -1069,9 +984,7 @@ func TestExternalTimestampLeaderTransferRecovery(t *testing.T) {
 		srv.serviceMode = pdpb.ServiceMode_UNKNOWN_SVC_MODE
 		srv.mu.Unlock()
 	}
-	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{servers[0].url, servers[1].url}, SecurityOption{}, opt.WithEnableRouterClient(false))
-	re.NoError(err)
-	t.Cleanup(cli.Close)
+	cli := newMockPDClient(t, []string{servers[0].url, servers[1].url}, opt.WithEnableRouterClient(false))
 	discovery := cli.GetServiceDiscovery()
 	getMembersCount := func() uint64 {
 		return servers[0].getMembersCount.Load() + servers[1].getMembersCount.Load()
@@ -1136,9 +1049,7 @@ func TestRouterClientCallbackForwardingOnToggle(t *testing.T) {
 	servers, setLeader := startMockCompatibilityPDCluster(t, true, true)
 	srv0, srv1 := servers[0], servers[1]
 
-	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv0.url, srv1.url}, SecurityOption{})
-	re.NoError(err)
-	t.Cleanup(cli.Close)
+	cli := newMockPDClient(t, []string{srv0.url, srv1.url})
 
 	re.Eventually(func() bool {
 		r, callErr := cli.GetRegion(ctx, []byte("b"))
@@ -1151,17 +1062,17 @@ func TestRouterClientCallbackForwardingOnToggle(t *testing.T) {
 	// do not retain closed router clients.
 	destroyed := make([]weak.Pointer[router.Cli], 0, 10)
 	for range 10 {
-		prev := cli.(*client).getRouterClient()
+		prev := cli.getRouterClient()
 		re.NotNil(prev)
 		destroyed = append(destroyed, weak.Make(prev))
 		re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
 		re.Eventually(func() bool {
-			return cli.(*client).getRouterClient() == nil
+			return cli.getRouterClient() == nil
 		}, time.Second, 5*time.Millisecond)
 
 		re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
 		re.Eventually(func() bool {
-			cur := cli.(*client).getRouterClient()
+			cur := cli.getRouterClient()
 			return cur != nil && cur != prev
 		}, time.Second, 5*time.Millisecond)
 	}
@@ -1207,7 +1118,6 @@ func TestRouterClientCallbackForwardingOnToggle(t *testing.T) {
 
 func TestRouterClientPDMembersChangedForwarding(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
 	servers, setLeader := startMockCompatibilityPDCluster(t, true, true)
 	srv0, srv1 := servers[0], servers[1]
 
@@ -1217,10 +1127,8 @@ func TestRouterClientPDMembersChangedForwarding(t *testing.T) {
 	srv0.members = []*pdpb.Member{srv0.member}
 	srv0.mu.Unlock()
 
-	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv0.url}, SecurityOption{},
+	cli := newMockPDClient(t, []string{srv0.url},
 		opt.WithEnableFollowerHandle(true))
-	re.NoError(err)
-	t.Cleanup(cli.Close)
 
 	recreateRouterClientWithBarrier(t, cli)
 
@@ -1232,7 +1140,7 @@ func TestRouterClientPDMembersChangedForwarding(t *testing.T) {
 	// Pre-seed srv1's gRPC conn to isolate callback forwarding from the
 	// pre-existing serviceDiscovery.updateMember ordering where updateURLs
 	// fires onMembersChanged before updateFollowers dials clientConns.
-	_, err = cli.GetServiceDiscovery().GetOrCreateGRPCConn(srv1.url)
+	_, err := cli.GetServiceDiscovery().GetOrCreateGRPCConn(srv1.url)
 	re.NoError(err)
 
 	// Add srv1 as a follower while keeping srv0 as leader (so switchLeader is a
@@ -1336,16 +1244,16 @@ func (b *barrierMsDiscovery) enableRealConns() {
 // inner.init on the original msDiscovery), re-enables the router client, and
 // waits for both startup passes (pass 1: initial connectionDaemon iteration,
 // pass 2: post-publish ScheduleUpdateConnection) to finish.
-func recreateRouterClientWithBarrier(t *testing.T, cli Client) (*barrierMsDiscovery, sd.ServiceDiscovery) {
+func recreateRouterClientWithBarrier(t *testing.T, cli *client) (*barrierMsDiscovery, sd.ServiceDiscovery) {
 	t.Helper()
 	re := require.New(t)
-	inner := cli.(*client).inner
-	prev := cli.(*client).getRouterClient()
+	inner := cli.inner
+	prev := cli.getRouterClient()
 	re.NotNil(prev)
 
 	re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
 	re.Eventually(func() bool {
-		return cli.(*client).getRouterClient() == nil
+		return cli.getRouterClient() == nil
 	}, time.Second, 5*time.Millisecond)
 	prev.Close()
 
@@ -1364,7 +1272,7 @@ func recreateRouterClientWithBarrier(t *testing.T, cli Client) (*barrierMsDiscov
 
 	re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
 	re.Eventually(func() bool {
-		cur := cli.(*client).getRouterClient()
+		cur := cli.getRouterClient()
 		return cur != nil && cur != prev && barrierMs.callCount() >= 2
 	}, 2*time.Second, 5*time.Millisecond)
 	return barrierMs, oldMs
@@ -1372,20 +1280,16 @@ func recreateRouterClientWithBarrier(t *testing.T, cli Client) (*barrierMsDiscov
 
 func TestRouterClientMsDiscoveryMembersChangedForwarding(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
 
-	msListener, err := net.Listen("tcp", "127.0.0.1:0")
-	re.NoError(err)
+	msListener := newTestLoopbackListener(t)
 	msSrv := &mockRouterServiceServer{}
 	msGRPC := grpc.NewServer()
 	routerpb.RegisterRouterServer(msGRPC, msSrv)
 	healthpb.RegisterHealthServer(msGRPC, health.NewServer())
-	go func() { _ = msGRPC.Serve(msListener) }()
-	t.Cleanup(msGRPC.Stop)
+	serveTestGRPC(t, msListener, msGRPC)
 	msURL := "http://" + msListener.Addr().String()
 
-	pdListener, err := net.Listen("tcp", "127.0.0.1:0")
-	re.NoError(err)
+	pdListener := newTestLoopbackListener(t)
 	pdURL := "http://" + pdListener.Addr().String()
 	m := &pdpb.Member{Name: "pd-1", MemberId: 1, ClientUrls: []string{pdURL}}
 	baseSrv := &mockCompatibilityPDServer{
@@ -1401,15 +1305,11 @@ func TestRouterClientMsDiscoveryMembersChangedForwarding(t *testing.T) {
 	pdSrv := &msRegistryPDServer{mockCompatibilityPDServer: baseSrv}
 
 	pdGRPC := grpc.NewServer()
-	pdpb.RegisterPDServer(pdGRPC, pdSrv)
-	meta_storagepb.RegisterMetaStorageServer(pdGRPC, pdSrv)
+	registerTestPDAndMetaStorage(pdGRPC, pdSrv)
 	healthpb.RegisterHealthServer(pdGRPC, health.NewServer())
-	go func() { _ = pdGRPC.Serve(pdListener) }()
-	t.Cleanup(pdGRPC.Stop)
+	serveTestGRPC(t, pdListener, pdGRPC)
 
-	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{pdURL}, SecurityOption{})
-	re.NoError(err)
-	t.Cleanup(cli.Close)
+	cli := newMockPDClient(t, []string{pdURL})
 
 	barrierMs, oldMs := recreateRouterClientWithBarrier(t, cli)
 	re.Zero(msSrv.openCount.Load())

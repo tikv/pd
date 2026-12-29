@@ -30,15 +30,22 @@ import (
 	"github.com/tikv/pd/client/constants"
 )
 
+const testRUTimelineStart int64 = 1800000000
+
+func requireRUTimelineWindow(t *testing.T, timeline *rmpb.RUConsumptionBySecond, start, end int64) {
+	t.Helper()
+	require.Equal(t, start, timeline.StartUnixSec)
+	require.Equal(t, end, timeline.EndUnixSec)
+}
+
 func TestRUTimeline(t *testing.T) {
 	re := require.New(t)
-	const start int64 = 1800000000
+	const start = testRUTimelineStart
 	tl := newRUTimeline(time.Unix(start, 0))
 	tl.recordLocked(time.Unix(start, 999999999), 10, 20)
 	tl.recordLocked(time.Unix(start+1, 0), -3, 5)
 	first := tl.snapshotLocked(time.Unix(start+2, 0))
-	re.Equal(start, first.StartUnixSec)
-	re.Equal(start+2, first.EndUnixSec)
+	requireRUTimelineWindow(t, first, start, start+2)
 	re.Equal([]*rmpb.RUConsumptionBucket{{Rru: 10, Wru: 20, Offset: 0}, {Rru: -3, Wru: 5, Offset: 1}}, first.Buckets)
 
 	// Snapshots are sparse: idle seconds are implicit zeros, and the returned
@@ -54,15 +61,14 @@ func TestRUTimeline(t *testing.T) {
 	// listed; end_unix_sec still advances over the idle ones.
 	tl.recordLocked(time.Unix(start+91, 0), 7, 8)
 	latest := tl.snapshotLocked(time.Unix(start+93, 0))
-	re.Equal(start+3, latest.StartUnixSec)
-	re.Equal(start+93, latest.EndUnixSec)
+	requireRUTimelineWindow(t, latest, start+3, start+93)
 	re.Equal([]*rmpb.RUConsumptionBucket{{Rru: 7, Wru: 8, Offset: 88}}, latest.Buckets)
 }
 
 // A report takes a fixed number of allocations however many seconds it lists.
 func TestRUTimelineSnapshotAllocations(t *testing.T) {
 	re := require.New(t)
-	const start int64 = 1800000000
+	const start = testRUTimelineStart
 	idle := newRUTimeline(time.Unix(start, 0))
 	re.Equal(float64(1), testing.AllocsPerRun(10, func() { idle.snapshotLocked(time.Unix(start+90, 0)) }))
 	tl := newRUTimeline(time.Unix(start, 0))
@@ -75,24 +81,22 @@ func TestRUTimelineSnapshotAllocations(t *testing.T) {
 
 func TestRUTimelineIdleWatermark(t *testing.T) {
 	re := require.New(t)
-	const start int64 = 1800000000
+	const start = testRUTimelineStart
 	tl := newRUTimeline(time.Unix(start, 0))
 	// No record at all: the watermark still advances, so an idle group keeps
 	// publishing zeros instead of letting its series disappear.
 	idle := tl.snapshotLocked(time.Unix(start+5, 0))
-	re.Equal(start, idle.StartUnixSec)
-	re.Equal(start+5, idle.EndUnixSec)
+	requireRUTimelineWindow(t, idle, start, start+5)
 	re.Empty(idle.Buckets)
 	tl.ack(idle.EndUnixSec, tl.gen)
 	next := tl.snapshotLocked(time.Unix(start+7, 0))
-	re.Equal(start+5, next.StartUnixSec)
-	re.Equal(start+7, next.EndUnixSec)
+	requireRUTimelineWindow(t, next, start+5, start+7)
 	re.Empty(next.Buckets)
 }
 
 func TestRUTimelineClockRollback(t *testing.T) {
 	re := require.New(t)
-	const start int64 = 1800000000
+	const start = testRUTimelineStart
 	tl := newRUTimeline(time.Unix(start, 0))
 	tl.recordLocked(time.Unix(start+10, 0), 1, 1)
 	_ = tl.snapshotLocked(time.Unix(start+12, 0))
@@ -100,18 +104,16 @@ func TestRUTimelineClockRollback(t *testing.T) {
 	// The clock rolls back below the latest observed second: nothing is
 	// reported until it passes that second again.
 	rolledBack := tl.snapshotLocked(time.Unix(start+15, 0))
-	re.Equal(start+15, rolledBack.StartUnixSec)
-	re.Equal(start+15, rolledBack.EndUnixSec)
+	requireRUTimelineWindow(t, rolledBack, start+15, start+15)
 	re.Empty(rolledBack.Buckets)
 	resumed := tl.snapshotLocked(time.Unix(start+22, 0))
-	re.Equal(start+21, resumed.StartUnixSec)
-	re.Equal(start+22, resumed.EndUnixSec)
+	requireRUTimelineWindow(t, resumed, start+21, start+22)
 	re.Empty(resumed.Buckets)
 }
 
 func TestRUTimelineLargeClockRollback(t *testing.T) {
 	re := require.New(t)
-	const start int64 = 1800000000
+	const start = testRUTimelineStart
 	const day = 86400
 	tl := newRUTimeline(time.Unix(start, 0))
 	// The clock jumps a day ahead and a report is sent from there.
@@ -124,8 +126,7 @@ func TestRUTimelineLargeClockRollback(t *testing.T) {
 	tl.recordLocked(time.Unix(start+10, 0), 2, 0)
 	tl.ack(jumped.EndUnixSec, gen)
 	resumed := tl.snapshotLocked(time.Unix(start+12, 0))
-	re.Equal(start+10, resumed.StartUnixSec)
-	re.Equal(start+12, resumed.EndUnixSec)
+	requireRUTimelineWindow(t, resumed, start+10, start+12)
 	re.Equal([]*rmpb.RUConsumptionBucket{{Rru: 2, Offset: 0}}, resumed.Buckets)
 
 	// A snapshot can start the timeline over too, and returns the new
@@ -138,7 +139,7 @@ func TestRUTimelineLargeClockRollback(t *testing.T) {
 
 func TestRUTimelineAck(t *testing.T) {
 	re := require.New(t)
-	const start int64 = 1800000000
+	const start = testRUTimelineStart
 	tl := newRUTimeline(time.Unix(start, 0))
 	tl.recordLocked(time.Unix(start, 0), 1, 2)
 	sent := tl.snapshotLocked(time.Unix(start+2, 0))
@@ -147,8 +148,7 @@ func TestRUTimelineAck(t *testing.T) {
 
 	tl.ack(sent.EndUnixSec, tl.gen)
 	next := tl.snapshotLocked(time.Unix(start+4, 0))
-	re.Equal(start+2, next.StartUnixSec)
-	re.Equal(start+4, next.EndUnixSec)
+	requireRUTimelineWindow(t, next, start+2, start+4)
 	re.Empty(next.Buckets)
 	// A stale acknowledgement never rewinds the timeline.
 	tl.ack(start+1, tl.gen)
@@ -159,13 +159,11 @@ func TestRUTimelineAck(t *testing.T) {
 	sent = tl.snapshotLocked(time.Unix(start+600, 0))
 	tl.ack(sent.EndUnixSec, tl.gen)
 	rolledBack := tl.snapshotLocked(time.Unix(start+540, 0))
-	re.Equal(start+540, rolledBack.StartUnixSec)
-	re.Equal(start+540, rolledBack.EndUnixSec)
+	requireRUTimelineWindow(t, rolledBack, start+540, start+540)
 	re.Empty(rolledBack.Buckets)
 	re.Empty(tl.snapshotLocked(time.Unix(start+580, 0)).Buckets)
 	resumed := tl.snapshotLocked(time.Unix(start+603, 0))
-	re.Equal(start+601, resumed.StartUnixSec)
-	re.Equal(start+603, resumed.EndUnixSec)
+	requireRUTimelineWindow(t, resumed, start+601, start+603)
 	re.Empty(resumed.Buckets)
 }
 
@@ -208,31 +206,27 @@ func TestRUTimelineConcurrentRecording(t *testing.T) {
 
 func TestTrimRUTimelines(t *testing.T) {
 	re := require.New(t)
-	request := func(name string, start int64, offsets []uint32) *rmpb.TokenBucketRequest {
-		buckets := make([]*rmpb.RUConsumptionBucket, len(offsets))
-		for i, off := range offsets {
-			buckets[i] = &rmpb.RUConsumptionBucket{Rru: float64(off) + 1, Offset: off}
+	request := func(name string, start, end int64, values ...float64) *rmpb.TokenBucketRequest {
+		buckets := make([]*rmpb.RUConsumptionBucket, len(values))
+		for i, value := range values {
+			buckets[i] = &rmpb.RUConsumptionBucket{Rru: value, Offset: uint32(i)}
 		}
 		return &rmpb.TokenBucketRequest{ResourceGroupName: name, ConsumptionSinceLastRequest: &rmpb.Consumption{
-			RuBySecond: &rmpb.RUConsumptionBySecond{StartUnixSec: start, EndUnixSec: start + 90, Buckets: buckets},
+			RuBySecond: &rmpb.RUConsumptionBySecond{StartUnixSec: start, EndUnixSec: end, Buckets: buckets},
 		}}
 	}
-	requests := []*rmpb.TokenBucketRequest{
-		request("a", 100, []uint32{0, 1, 2, 3, 4}),
-		request("b", 200, []uint32{0}),
-		request("idle", 300, nil),
+	fixture := func(start int64, values ...float64) []*rmpb.TokenBucketRequest {
+		return []*rmpb.TokenBucketRequest{
+			request("a", start, 190, values...),
+			request("b", 200, 290, 1),
+			request("idle", 300, 390),
+		}
 	}
+	requests := fixture(100, 1, 2, 3, 4, 5)
 	// Keep only the newest two seconds of "a": offsets 3 and 4 become 0 and 1,
 	// values 4 and 5, and the start moves to 103. "b" keeps its only second
 	// and the idle group keeps its zero-bucket watermark.
-	expected := []*rmpb.TokenBucketRequest{
-		request("a", 103, []uint32{0, 1}),
-		request("b", 200, []uint32{0}),
-		request("idle", 300, nil),
-	}
-	expected[0].ConsumptionSinceLastRequest.RuBySecond.Buckets[0].Rru = 4
-	expected[0].ConsumptionSinceLastRequest.RuBySecond.Buckets[1].Rru = 5
-	expected[0].ConsumptionSinceLastRequest.RuBySecond.EndUnixSec = 190
+	expected := fixture(103, 4, 5)
 	budget := (&rmpb.TokenBucketsRequest{Requests: expected}).Size()
 	trimRUTimelines(requests, budget)
 	re.Equal(expected, requests)
@@ -240,18 +234,8 @@ func TestTrimRUTimelines(t *testing.T) {
 
 	// A budget for exactly one bucket keeps the newest second, relabels it to
 	// offset 0 and advances the start to 104.
-	oneRequests := []*rmpb.TokenBucketRequest{
-		request("a", 100, []uint32{0, 1, 2, 3, 4}),
-		request("b", 200, []uint32{0}),
-		request("idle", 300, nil),
-	}
-	oneExpected := []*rmpb.TokenBucketRequest{
-		request("a", 104, []uint32{0}),
-		request("b", 200, []uint32{0}),
-		request("idle", 300, nil),
-	}
-	oneExpected[0].ConsumptionSinceLastRequest.RuBySecond.Buckets[0].Rru = 5
-	oneExpected[0].ConsumptionSinceLastRequest.RuBySecond.EndUnixSec = 190
+	oneRequests := fixture(100, 1, 2, 3, 4, 5)
+	oneExpected := fixture(104, 5)
 	trimRUTimelines(oneRequests, (&rmpb.TokenBucketsRequest{Requests: oneExpected}).Size())
 	re.Equal(oneExpected, oneRequests)
 
@@ -259,10 +243,12 @@ func TestTrimRUTimelines(t *testing.T) {
 	// the active groups end their interval where it ended, while the idle
 	// group is unchanged and still confirms its coverage.
 	watermark := []*rmpb.TokenBucketRequest{
-		{ResourceGroupName: "a", ConsumptionSinceLastRequest: &rmpb.Consumption{RuBySecond: &rmpb.RUConsumptionBySecond{StartUnixSec: 190, EndUnixSec: 190}}},
-		{ResourceGroupName: "b", ConsumptionSinceLastRequest: &rmpb.Consumption{RuBySecond: &rmpb.RUConsumptionBySecond{StartUnixSec: 290, EndUnixSec: 290}}},
-		{ResourceGroupName: "idle", ConsumptionSinceLastRequest: &rmpb.Consumption{RuBySecond: &rmpb.RUConsumptionBySecond{StartUnixSec: 300, EndUnixSec: 390, Buckets: []*rmpb.RUConsumptionBucket{}}}},
+		request("a", 190, 190),
+		request("b", 290, 290),
+		request("idle", 300, 390),
 	}
+	watermark[0].ConsumptionSinceLastRequest.RuBySecond.Buckets = nil
+	watermark[1].ConsumptionSinceLastRequest.RuBySecond.Buckets = nil
 	trimRUTimelines(requests, (&rmpb.TokenBucketsRequest{Requests: watermark}).Size())
 	re.Equal(watermark, requests)
 	re.Equal(int64(190), requests[0].ConsumptionSinceLastRequest.RuBySecond.EndUnixSec)
@@ -340,12 +326,9 @@ func TestRUTimelineUntimedConsumption(t *testing.T) {
 func TestTombstoneDoesNotReportRUTimeline(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
-	provider := newMockResourceGroupProvider()
-	c, err := NewResourceGroupController(ctx, 1, provider, nil, constants.NullKeyspaceID)
-	re.NoError(err)
-	settings := &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000000}}}
+	c, provider := newResourceGroupTestController(t, constants.NullKeyspaceID)
 	for _, name := range []string{defaultResourceGroupName, "test-group"} {
-		provider.On("Get", mock.Anything, resourceGroupMetaKey(c.keyspaceID, name), mock.Anything).Return(resourceGroupMetaResponse(t, &rmpb.ResourceGroup{Name: name, Mode: rmpb.GroupMode_RUMode, RUSettings: settings}, 10), nil)
+		provider.On("Get", mock.Anything, resourceGroupMetaKey(c.keyspaceID, name), mock.Anything).Return(resourceGroupMetaResponse(t, testResourceGroup(name, 0, 1000000), 10), nil)
 	}
 	defaultGC, err := c.tryGetResourceGroupController(ctx, defaultResourceGroupName, false)
 	re.NoError(err)
@@ -383,10 +366,8 @@ func TestTokenRequestAcknowledgesRUTimeline(t *testing.T) {
 		{nil, true, false, false},
 		{nil, false, true, false},
 	} {
-		provider := newMockResourceGroupProvider()
+		c, provider := newResourceGroupTestController(t, constants.NullKeyspaceID)
 		provider.On("AcquireTokenBuckets", mock.Anything, mock.Anything).Return([]*rmpb.TokenBucketResponse(nil), tc.rpcErr)
-		c, err := NewResourceGroupController(ctx, 1, provider, nil, constants.NullKeyspaceID)
-		re.NoError(err)
 		gc := createTestGroupCostController(re)
 		start := time.Now().Add(-3 * time.Second)
 		gc.ruTimeline = newRUTimeline(start)
@@ -419,29 +400,37 @@ func TestTokenRequestAcknowledgesRUTimeline(t *testing.T) {
 	}
 }
 
+func testRUTimelineTokenRequest(consumption *rmpb.Consumption, buckets []*rmpb.RUConsumptionBucket) *rmpb.TokenBucketRequest {
+	consumption.RuBySecond = &rmpb.RUConsumptionBySecond{
+		StartUnixSec: testRUTimelineStart,
+		EndUnixSec:   testRUTimelineStart + 90,
+		Buckets:      buckets,
+	}
+	return &rmpb.TokenBucketRequest{
+		ResourceGroupName: "0123456789abcdef0123456789abcdef",
+		Request: &rmpb.TokenBucketRequest_RuItems{RuItems: &rmpb.TokenBucketRequest_RequestRU{
+			RequestRU: []*rmpb.RequestUnitItem{
+				{Type: rmpb.RequestUnitType_RU, Value: 100},
+				{Type: rmpb.RequestUnitType_RU, Value: 101},
+				{Type: rmpb.RequestUnitType_RU, Value: 102},
+			},
+		}},
+		ConsumptionSinceLastRequest: consumption,
+	}
+}
+
 func TestTrimRUTimelinesWireBudget(t *testing.T) {
 	re := require.New(t)
 	const groups, seconds = 16000, 90
-	name := "0123456789abcdef0123456789abcdef"
 	requests := make([]*rmpb.TokenBucketRequest, groups)
 	for g := range requests {
 		buckets := make([]*rmpb.RUConsumptionBucket, seconds)
 		for i := range buckets {
 			buckets[i] = &rmpb.RUConsumptionBucket{Rru: 1.5, Wru: 2.5, Offset: uint32(i)}
 		}
-		requests[g] = &rmpb.TokenBucketRequest{
-			ResourceGroupName: name,
-			Request: &rmpb.TokenBucketRequest_RuItems{RuItems: &rmpb.TokenBucketRequest_RequestRU{
-				RequestRU: []*rmpb.RequestUnitItem{
-					{Type: rmpb.RequestUnitType_RU, Value: 100}, {Type: rmpb.RequestUnitType_RU, Value: 101},
-					{Type: rmpb.RequestUnitType_RU, Value: 102},
-				},
-			}},
-			ConsumptionSinceLastRequest: &rmpb.Consumption{
-				RRU: 1, WRU: 2, ReadBytes: 3, WriteBytes: 4, TotalCpuTimeMs: 5, SqlLayerCpuTimeMs: 6,
-				RuBySecond: &rmpb.RUConsumptionBySecond{StartUnixSec: 1800000000, EndUnixSec: 1800000090, Buckets: buckets},
-			},
-		}
+		requests[g] = testRUTimelineTokenRequest(&rmpb.Consumption{
+			RRU: 1, WRU: 2, ReadBytes: 3, WriteBytes: 4, TotalCpuTimeMs: 5, SqlLayerCpuTimeMs: 6,
+		}, buckets)
 	}
 	full := &rmpb.TokenBucketsRequest{Requests: requests, TargetRequestPeriodMs: 1000, ClientUniqueId: 1}
 	re.Greater(full.Size(), 4<<20, "the unbatched timeline must exceed the gRPC limit")
@@ -478,23 +467,11 @@ func TestTrimRUTimelinesFastPathDoesNotSave(t *testing.T) {
 
 func TestTrimRUTimelinesDropsTimelineField(t *testing.T) {
 	const groups = 29000
-	name := "0123456789abcdef0123456789abcdef"
 	requests := make([]*rmpb.TokenBucketRequest, groups)
 	for g := range requests {
-		requests[g] = &rmpb.TokenBucketRequest{
-			ResourceGroupName: name,
-			Request: &rmpb.TokenBucketRequest_RuItems{RuItems: &rmpb.TokenBucketRequest_RequestRU{
-				RequestRU: []*rmpb.RequestUnitItem{
-					{Type: rmpb.RequestUnitType_RU, Value: 100}, {Type: rmpb.RequestUnitType_RU, Value: 101},
-					{Type: rmpb.RequestUnitType_RU, Value: 102},
-				},
-			}},
-			ConsumptionSinceLastRequest: &rmpb.Consumption{
-				RRU: 1.5, WRU: 2.5, ReadBytes: 1024, WriteBytes: 2048, TotalCpuTimeMs: 10, SqlLayerCpuTimeMs: 5,
-				RuBySecond: &rmpb.RUConsumptionBySecond{StartUnixSec: 1800000000, EndUnixSec: 1800000090,
-					Buckets: []*rmpb.RUConsumptionBucket{{Rru: 1, Offset: 0}}},
-			},
-		}
+		requests[g] = testRUTimelineTokenRequest(&rmpb.Consumption{
+			RRU: 1.5, WRU: 2.5, ReadBytes: 1024, WriteBytes: 2048, TotalCpuTimeMs: 10, SqlLayerCpuTimeMs: 5,
+		}, []*rmpb.RUConsumptionBucket{{Rru: 1, Offset: 0}})
 	}
 	full := &rmpb.TokenBucketsRequest{Requests: requests, TargetRequestPeriodMs: 1000, ClientUniqueId: 1}
 	trimRUTimelines(requests, ruTimelineRequestBudget)

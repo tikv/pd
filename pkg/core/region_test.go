@@ -213,23 +213,18 @@ func TestSortedEqual(t *testing.T) {
 		regionA := NewRegionInfo(&metapb.Region{Id: 100, Peers: pickPeers(testCase.idsA)}, nil)
 		regionB := NewRegionInfo(&metapb.Region{Id: 100, Peers: pickPeers(testCase.idsB)}, nil)
 		re.Equal(testCase.isEqual, SortedPeersEqual(regionA.GetVoters(), regionB.GetVoters()))
-		re.Equal(testCase.isEqual, SortedPeersEqual(regionA.GetVoters(), regionB.GetVoters()))
 	}
 
-	flowRoundDivisor := uint64(3)
-	// test RegionFromHeartbeat
+	fromHeartbeat := func(ids []int) *RegionInfo {
+		return RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+			Region:       &metapb.Region{Id: 100, Peers: pickPeers(ids)},
+			DownPeers:    pickPeerStats(ids),
+			PendingPeers: pickPeers(ids),
+		}, 3)
+	}
 	for _, testCase := range testCases {
-		regionA := RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
-			Region:       &metapb.Region{Id: 100, Peers: pickPeers(testCase.idsA)},
-			DownPeers:    pickPeerStats(testCase.idsA),
-			PendingPeers: pickPeers(testCase.idsA),
-		}, flowRoundDivisor)
-		regionB := RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
-			Region:       &metapb.Region{Id: 100, Peers: pickPeers(testCase.idsB)},
-			DownPeers:    pickPeerStats(testCase.idsB),
-			PendingPeers: pickPeers(testCase.idsB),
-		}, flowRoundDivisor)
-		re.Equal(testCase.isEqual, SortedPeersEqual(regionA.GetVoters(), regionB.GetVoters()))
+		regionA := fromHeartbeat(testCase.idsA)
+		regionB := fromHeartbeat(testCase.idsB)
 		re.Equal(testCase.isEqual, SortedPeersEqual(regionA.GetVoters(), regionB.GetVoters()))
 		re.Equal(testCase.isEqual, SortedPeersEqual(regionA.GetPendingPeers(), regionB.GetPendingPeers()))
 		re.Equal(testCase.isEqual, SortedPeersStatsEqual(regionA.GetDownPeers(), regionB.GetDownPeers()))
@@ -819,6 +814,15 @@ func TestSetRegionConcurrence(t *testing.T) {
 func TestSetRegion(t *testing.T) {
 	re := require.New(t)
 	regions := NewRegionsInfo()
+	setRegion := func(region *RegionInfo) {
+		origin, overlaps, rangeChanged := regions.SetRegion(region)
+		regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
+	}
+	checkRegionCount := func(count int) {
+		checkRegions(re, regions)
+		re.Equal(count, regions.tree.length())
+		re.Len(regions.GetRegions(), count)
+	}
 	for i := range 100 {
 		peer1 := &metapb.Peer{StoreId: uint64(i%5 + 1), Id: uint64(i*5 + 1)}
 		peer2 := &metapb.Peer{StoreId: uint64((i+1)%5 + 1), Id: uint64(i*5 + 2)}
@@ -832,53 +836,37 @@ func TestSetRegion(t *testing.T) {
 			StartKey: fmt.Appendf(nil, "%20d", i*10),
 			EndKey:   fmt.Appendf(nil, "%20d", (i+1)*10),
 		}, peer1)
-		origin, overlaps, rangeChanged := regions.SetRegion(region)
-		regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
+		setRegion(region)
 	}
 
-	peer1 := &metapb.Peer{StoreId: uint64(4), Id: uint64(101)}
-	peer2 := &metapb.Peer{StoreId: uint64(5), Id: uint64(102), Role: metapb.PeerRole_Learner}
-	peer3 := &metapb.Peer{StoreId: uint64(1), Id: uint64(103)}
-	region := NewRegionInfo(&metapb.Region{
-		Id:       uint64(21),
-		Peers:    []*metapb.Peer{peer1, peer2, peer3},
-		StartKey: fmt.Appendf(nil, "%20d", 184),
-		EndKey:   fmt.Appendf(nil, "%20d", 211),
-	}, peer1)
-	region.pendingPeers = append(region.pendingPeers, peer3)
-	origin, overlaps, rangeChanged := regions.SetRegion(region)
-	regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
-	checkRegions(re, regions)
-	re.Equal(97, regions.tree.length())
-	re.Len(regions.GetRegions(), 97)
+	newOverlappingRegion := func(leaderStore, learnerStore uint64, end int) *RegionInfo {
+		leader := &metapb.Peer{StoreId: leaderStore, Id: 101}
+		learner := &metapb.Peer{StoreId: learnerStore, Id: 102, Role: metapb.PeerRole_Learner}
+		pending := &metapb.Peer{StoreId: 1, Id: 103}
+		region := NewRegionInfo(&metapb.Region{
+			Id:       21,
+			Peers:    []*metapb.Peer{leader, learner, pending},
+			StartKey: fmt.Appendf(nil, "%20d", 184),
+			EndKey:   fmt.Appendf(nil, "%20d", end),
+		}, leader)
+		region.pendingPeers = append(region.pendingPeers, pending)
+		return region
+	}
+	region := newOverlappingRegion(4, 5, 211)
+	setRegion(region)
+	checkRegionCount(97)
 
-	origin, overlaps, rangeChanged = regions.SetRegion(region)
-	regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
-	peer1 = &metapb.Peer{StoreId: uint64(2), Id: uint64(101)}
-	peer2 = &metapb.Peer{StoreId: uint64(3), Id: uint64(102), Role: metapb.PeerRole_Learner}
-	peer3 = &metapb.Peer{StoreId: uint64(1), Id: uint64(103)}
-	region = NewRegionInfo(&metapb.Region{
-		Id:       uint64(21),
-		Peers:    []*metapb.Peer{peer1, peer2, peer3},
-		StartKey: fmt.Appendf(nil, "%20d", 184),
-		EndKey:   fmt.Appendf(nil, "%20d", 212),
-	}, peer1)
-	region.pendingPeers = append(region.pendingPeers, peer3)
-	origin, overlaps, rangeChanged = regions.SetRegion(region)
-	regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
-	checkRegions(re, regions)
-	re.Equal(97, regions.tree.length())
-	re.Len(regions.GetRegions(), 97)
+	setRegion(region)
+	region = newOverlappingRegion(2, 3, 212)
+	setRegion(region)
+	checkRegionCount(97)
 
 	// Test remove overlaps.
 	region = region.Clone(WithStartKey(fmt.Appendf(nil, "%20d", 175)), WithNewRegionID(201))
 	re.NotNil(regions.GetRegion(21))
 	re.NotNil(regions.GetRegion(18))
-	origin, overlaps, rangeChanged = regions.SetRegion(region)
-	regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
-	checkRegions(re, regions)
-	re.Equal(96, regions.tree.length())
-	re.Len(regions.GetRegions(), 96)
+	setRegion(region)
+	checkRegionCount(96)
 	re.NotNil(regions.GetRegion(201))
 	re.Nil(regions.GetRegion(21))
 	re.Nil(regions.GetRegion(18))
@@ -890,11 +878,8 @@ func TestSetRegion(t *testing.T) {
 		SetWrittenBytes(40),
 		SetWrittenKeys(10),
 		SetReportInterval(0, 5))
-	origin, overlaps, rangeChanged = regions.SetRegion(region)
-	regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
-	checkRegions(re, regions)
-	re.Equal(96, regions.tree.length())
-	re.Len(regions.GetRegions(), 96)
+	setRegion(region)
+	checkRegionCount(96)
 	re.NotNil(regions.GetRegion(201))
 	re.Equal(int64(30), regions.tree.TotalSize())
 	bytesRate, keysRate := regions.tree.TotalWriteRate()
@@ -1024,20 +1009,20 @@ func checkRegions(re *require.Assertions, regions *RegionsInfo) {
 			pendingPeerMap[pendingPeer.StoreId]++
 		}
 	}
-	for key, value := range regions.leaders {
-		re.Equal(int(leaderMap[key]), value.length())
-	}
-	for key, value := range regions.followers {
-		re.Equal(int(followerMap[key]), value.length())
-	}
-	for key, value := range regions.learners {
-		re.Equal(int(learnerMap[key]), value.length())
-	}
-	for key, value := range regions.witnesses {
-		re.Equal(int(witnessMap[key]), value.length())
-	}
-	for key, value := range regions.pendingPeers {
-		re.Equal(int(pendingPeerMap[key]), value.length())
+	for _, subtree := range []struct {
+		name   string
+		trees  map[uint64]*regionTree
+		counts map[uint64]uint64
+	}{
+		{"leader", regions.leaders, leaderMap},
+		{"follower", regions.followers, followerMap},
+		{"learner", regions.learners, learnerMap},
+		{"witness", regions.witnesses, witnessMap},
+		{"pending peer", regions.pendingPeers, pendingPeerMap},
+	} {
+		for storeID, tree := range subtree.trees {
+			re.Equal(int(subtree.counts[storeID]), tree.length(), "%s subtree on store %d", subtree.name, storeID)
+		}
 	}
 }
 
@@ -1448,21 +1433,21 @@ func TestUpdateRegionEquivalence(t *testing.T) {
 		checkRegions(re, regionsOld)
 		checkRegions(re, regionsNew)
 
-		for _, r := range regionsOld.GetRegions() {
-			re.Equalf(int32(2), r.GetRef(), "inconsistent region %d", r.GetID())
-		}
-		for _, r := range regionsNew.GetRegions() {
-			re.Equalf(int32(2), r.GetRef(), "inconsistent region %d", r.GetID())
+		for _, regions := range []*RegionsInfo{regionsOld, regionsNew} {
+			for _, r := range regions.GetRegions() {
+				re.Equalf(int32(2), r.GetRef(), "inconsistent region %d", r.GetID())
+			}
 		}
 
 		for i := 1; i <= storeNums; i++ {
-			re.Equal(regionsOld.GetStoreRegionCount(uint64(i)), regionsNew.GetStoreRegionCount(uint64(i)))
-			re.Equal(regionsOld.GetStoreLeaderCount(uint64(i)), regionsNew.GetStoreLeaderCount(uint64(i)))
-			re.Equal(regionsOld.GetStorePendingPeerCount(uint64(i)), regionsNew.GetStorePendingPeerCount(uint64(i)))
-			re.Equal(regionsOld.GetStoreLearnerRegionSize(uint64(i)), regionsNew.GetStoreLearnerRegionSize(uint64(i)))
-			re.Equal(regionsOld.GetStoreRegionSize(uint64(i)), regionsNew.GetStoreRegionSize(uint64(i)))
-			re.Equal(regionsOld.GetStoreLeaderRegionSize(uint64(i)), regionsNew.GetStoreLeaderRegionSize(uint64(i)))
-			re.Equal(regionsOld.GetStoreFollowerRegionSize(uint64(i)), regionsNew.GetStoreFollowerRegionSize(uint64(i)))
+			storeID := uint64(i)
+			re.Equal(regionsOld.GetStoreRegionCount(storeID), regionsNew.GetStoreRegionCount(storeID))
+			re.Equal(regionsOld.GetStoreLeaderCount(storeID), regionsNew.GetStoreLeaderCount(storeID))
+			re.Equal(regionsOld.GetStorePendingPeerCount(storeID), regionsNew.GetStorePendingPeerCount(storeID))
+			re.Equal(regionsOld.GetStoreLearnerRegionSize(storeID), regionsNew.GetStoreLearnerRegionSize(storeID))
+			re.Equal(regionsOld.GetStoreRegionSize(storeID), regionsNew.GetStoreRegionSize(storeID))
+			re.Equal(regionsOld.GetStoreLeaderRegionSize(storeID), regionsNew.GetStoreLeaderRegionSize(storeID))
+			re.Equal(regionsOld.GetStoreFollowerRegionSize(storeID), regionsNew.GetStoreFollowerRegionSize(storeID))
 		}
 	}
 
@@ -1489,52 +1474,36 @@ func TestUpdateRegionEquivalence(t *testing.T) {
 func generateTestRegions(count int, storeNum int) []*RegionInfo {
 	var items []*RegionInfo
 	for i := range count {
-		peer1 := &metapb.Peer{StoreId: uint64(i%storeNum + 1), Id: uint64(i*storeNum + 1)}
-		peer2 := &metapb.Peer{StoreId: uint64((i+1)%storeNum + 1), Id: uint64(i*storeNum + 2)}
-		peer3 := &metapb.Peer{StoreId: uint64((i+2)%storeNum + 1), Id: uint64(i*storeNum + 3)}
-		if i%3 == 0 {
-			peer2.IsWitness = true
-		}
-		region := NewRegionInfo(&metapb.Region{
-			Id:          uint64(i + 1),
-			Peers:       []*metapb.Peer{peer1, peer2, peer3},
-			StartKey:    fmt.Appendf(nil, "%20d", i*10),
-			EndKey:      fmt.Appendf(nil, "%20d", (i+1)*10),
-			RegionEpoch: &metapb.RegionEpoch{ConfVer: 100, Version: 100},
-		},
-			peer1,
-			SetApproximateKeys(10),
-			SetApproximateSize(10))
-		items = append(items, region)
+		items = append(items, newTestRegionForStoreRotation(i, storeNum))
 	}
 	return items
+}
+
+func newTestRegionForStoreRotation(i, storeNum int) *RegionInfo {
+	peer1 := &metapb.Peer{StoreId: uint64(i%storeNum + 1), Id: uint64(i*storeNum + 1)}
+	peer2 := &metapb.Peer{StoreId: uint64((i+1)%storeNum + 1), Id: uint64(i*storeNum + 2)}
+	peer3 := &metapb.Peer{StoreId: uint64((i+2)%storeNum + 1), Id: uint64(i*storeNum + 3)}
+	if i%3 == 0 {
+		peer2.IsWitness = true
+	}
+	return NewRegionInfo(&metapb.Region{
+		Id:          uint64(i + 1),
+		Peers:       []*metapb.Peer{peer1, peer2, peer3},
+		StartKey:    fmt.Appendf(nil, "%20d", i*10),
+		EndKey:      fmt.Appendf(nil, "%20d", (i+1)*10),
+		RegionEpoch: &metapb.RegionEpoch{ConfVer: 100, Version: 100},
+	}, peer1, SetApproximateKeys(10), SetApproximateSize(10))
 }
 
 func TestUpdateRegionEventualConsistency(t *testing.T) {
 	re := require.New(t)
 	regionsOld := NewRegionsInfo()
 	regionsNew := NewRegionsInfo()
-	i := 1
-	storeNum := 5
-	peer1 := &metapb.Peer{StoreId: uint64(i%storeNum + 1), Id: uint64(i*storeNum + 1)}
-	peer2 := &metapb.Peer{StoreId: uint64((i+1)%storeNum + 1), Id: uint64(i*storeNum + 2)}
-	peer3 := &metapb.Peer{StoreId: uint64((i+2)%storeNum + 1), Id: uint64(i*storeNum + 3)}
-	item := NewRegionInfo(&metapb.Region{
-		Id:          uint64(i + 1),
-		Peers:       []*metapb.Peer{peer1, peer2, peer3},
-		StartKey:    fmt.Appendf(nil, "%20d", i*10),
-		EndKey:      fmt.Appendf(nil, "%20d", (i+1)*10),
-		RegionEpoch: &metapb.RegionEpoch{ConfVer: 100, Version: 100},
-	},
-		peer1,
-		SetApproximateKeys(10),
-		SetApproximateSize(10),
-	)
-	regionItemA := item
-	regionPendingItemA := regionItemA.Clone(WithPendingPeers([]*metapb.Peer{peer3}))
-
+	regionItemA := newTestRegionForStoreRotation(1, 5)
+	pendingPeer := regionItemA.GetPeers()[2]
+	regionPendingItemA := regionItemA.Clone(WithPendingPeers([]*metapb.Peer{pendingPeer}))
 	regionItemB := regionItemA.Clone()
-	regionPendingItemB := regionItemB.Clone(WithPendingPeers([]*metapb.Peer{peer3}))
+	regionPendingItemB := regionItemB.Clone(WithPendingPeers([]*metapb.Peer{pendingPeer}))
 	regionGuide := GenerateRegionGuideFunc(true)
 
 	// Old way
@@ -1872,22 +1841,16 @@ func TestRegionCount(t *testing.T) {
 	regions.CheckAndPutRegion(NewTestRegionInfo(1, 1, []byte("a"), []byte("c")))
 	regions.CheckAndPutRegion(NewTestRegionInfo(2, 1, []byte("e"), []byte("g")))
 	regions.CheckAndPutRegion(NewTestRegionInfo(3, 1, []byte("g"), []byte("i")))
-	for _, key := range [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d"), []byte("e"), []byte("f"), []byte("g"), []byte("h"), []byte("")} {
-		count := regions.GetRegionCount([]byte("a"), key)
-		scanCount := len(regions.ScanRegions([]byte("a"), key, 100))
-		re.Equal(count, scanCount, "endKey: %s", key)
-
-		count = regions.GetRegionCount([]byte(""), key)
-		scanCount = len(regions.ScanRegions([]byte(""), key, 100))
-		re.Equal(count, scanCount, "endKey: %s", key)
-
-		count = regions.GetRegionCount(key, []byte("i"))
-		scanCount = len(regions.ScanRegions(key, []byte("i"), 100))
-		re.Equal(count, scanCount, "startKey: %s", key)
-
-		count = regions.GetRegionCount(key, []byte(""))
-		scanCount = len(regions.ScanRegions(key, []byte(""), 100))
-		re.Equal(count, scanCount, "startKey: %s", key)
+	checkCount := func(startKey, endKey, bound, key string) {
+		count := regions.GetRegionCount([]byte(startKey), []byte(endKey))
+		scanCount := len(regions.ScanRegions([]byte(startKey), []byte(endKey), 100))
+		re.Equal(count, scanCount, "%s: %s", bound, key)
+	}
+	for _, key := range []string{"a", "b", "c", "d", "e", "f", "g", "h", ""} {
+		checkCount("a", key, "endKey", key)
+		checkCount("", key, "endKey", key)
+		checkCount(key, "i", "startKey", key)
+		checkCount(key, "", "startKey", key)
 	}
 }
 

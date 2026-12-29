@@ -77,15 +77,7 @@ func TestRegionLabelWatcherEvictsExpiredRule(t *testing.T) {
 
 	fixture := newRuleWatcherTestFixture(ctx, t)
 	regionLabeler := fixture.cluster.GetRegionLabeler()
-	watchCtx, cancel := context.WithCancel(ctx)
-	rw := &Watcher{
-		ctx:                   watchCtx,
-		cancel:                cancel,
-		regionLabelPathPrefix: keypath.RegionLabelPathPrefix(),
-		etcdClient:            client,
-		checkerController:     fixture.checkerController,
-		regionLabeler:         regionLabeler,
-	}
+	rw := newRegionLabelTestWatcher(ctx, client, fixture.checkerController, regionLabeler)
 	defer rw.Close()
 
 	putRule := func(id, start, end, startAt string) {
@@ -95,10 +87,7 @@ func TestRegionLabelWatcherEvictsExpiredRule(t *testing.T) {
 			RuleType: labeler.KeyRange,
 			Data:     labeler.MakeKeyRanges(start, end),
 		}
-		value, err := json.Marshal(rule)
-		re.NoError(err)
-		_, err = client.Put(ctx, keypath.RegionLabelKeyPath(id), string(value))
-		re.NoError(err)
+		putTestRule(t, ctx, client, keypath.RegionLabelKeyPath(id), rule)
 	}
 	now := time.Now().Format(time.UnixDate)
 	expired := time.Now().Add(-2 * time.Hour).Format(time.UnixDate)
@@ -137,15 +126,7 @@ func TestRegionLabelWatcherRechecksExpiredIndexedRanges(t *testing.T) {
 			fixture := newRuleWatcherTestFixture(ctx, t)
 			regionLabeler, err := labeler.NewRegionLabeler(ctx, fixture.storage, time.Hour)
 			re.NoError(err)
-			watcherCtx, cancel := context.WithCancel(ctx)
-			rw := &Watcher{
-				ctx:                   watcherCtx,
-				cancel:                cancel,
-				regionLabelPathPrefix: keypath.RegionLabelPathPrefix(),
-				etcdClient:            client,
-				checkerController:     fixture.checkerController,
-				regionLabeler:         regionLabeler,
-			}
+			rw := newRegionLabelTestWatcher(ctx, client, fixture.checkerController, regionLabeler)
 			defer rw.Close()
 
 			rule := &labeler.LabelRule{
@@ -156,10 +137,7 @@ func TestRegionLabelWatcherRechecksExpiredIndexedRanges(t *testing.T) {
 			}
 			ruleKey := keypath.RegionLabelKeyPath(ruleID)
 			putRule := func(rule *labeler.LabelRule) {
-				value, err := json.Marshal(rule)
-				re.NoError(err)
-				_, err = client.Put(ctx, ruleKey, string(value))
-				re.NoError(err)
+				putTestRule(t, ctx, client, ruleKey, rule)
 			}
 			putRule(rule)
 			re.NoError(rw.initializeRegionLabelWatcher())
@@ -236,15 +214,7 @@ func TestRegionLabelWatcherReloadsAfterCompaction(t *testing.T) {
 	re.NoError(err)
 	defer func() { re.NoError(watchClient.Close()) }()
 
-	watcherCtx, cancel := context.WithCancel(ctx)
-	rw := &Watcher{
-		ctx:                   watcherCtx,
-		cancel:                cancel,
-		regionLabelPathPrefix: keypath.RegionLabelPathPrefix(),
-		etcdClient:            watchClient,
-		checkerController:     fixture.checkerController,
-		regionLabeler:         regionLabeler,
-	}
+	rw := newRegionLabelTestWatcher(ctx, watchClient, fixture.checkerController, regionLabeler)
 	defer rw.Close()
 
 	makeRule := func(id string, ranges ...string) *labeler.LabelRule {
@@ -256,10 +226,7 @@ func TestRegionLabelWatcherReloadsAfterCompaction(t *testing.T) {
 		}
 	}
 	putRule := func(rule *labeler.LabelRule) {
-		value, err := json.Marshal(rule)
-		re.NoError(err)
-		_, err = client.Put(ctx, keypath.RegionLabelKeyPath(rule.ID), string(value))
-		re.NoError(err)
+		putTestRule(t, ctx, client, keypath.RegionLabelKeyPath(rule.ID), rule)
 	}
 	keepRule := makeRule("compaction-keep", "1234", "5678")
 	deleteRule := makeRule("compaction-delete", "9abc", "def0")
@@ -319,16 +286,8 @@ func TestRegionLabelWatcherClearsAffinityCache(t *testing.T) {
 
 	fixture := newRuleWatcherTestFixture(ctx, t)
 	affinityManager := fixture.cluster.GetAffinityManager()
-	watcherCtx, cancel := context.WithCancel(ctx)
-	rw := &Watcher{
-		ctx:                   watcherCtx,
-		cancel:                cancel,
-		regionLabelPathPrefix: keypath.RegionLabelPathPrefix(),
-		etcdClient:            client,
-		checkerController:     fixture.checkerController,
-		regionLabeler:         fixture.cluster.GetRegionLabeler(),
-		affinityManager:       affinityManager,
-	}
+	rw := newRegionLabelTestWatcher(ctx, client, fixture.checkerController, fixture.cluster.GetRegionLabeler())
+	rw.affinityManager = affinityManager
 	defer rw.Close()
 
 	const groupID = "g"
@@ -605,16 +564,7 @@ func TestRuleWatcherAllowsEmptyInitialSnapshot(t *testing.T) {
 	storage := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
 	ruleManager := placement.NewRuleManager(ctx, storage, nil, nil)
 	re.NoError(ruleManager.Initialize(3, nil, "", true))
-	watchCtx, cancel := context.WithCancel(ctx)
-	rw := &Watcher{
-		ctx:                 watchCtx,
-		cancel:              cancel,
-		rulesPathPrefix:     keypath.RulesPathPrefix(),
-		ruleGroupPathPrefix: keypath.RuleGroupPathPrefix(),
-		etcdClient:          client,
-		ruleStorage:         storage,
-		ruleManager:         ruleManager,
-	}
+	rw := newPlacementRuleTestWatcher(ctx, client, storage, ruleManager, nil)
 	defer rw.Close()
 
 	re.NoError(rw.initializeRuleWatcher())
@@ -669,13 +619,12 @@ func TestWatcherLogRedact(t *testing.T) {
 				ID: "redact-label", Labels: []labeler.RegionLabel{{Key: "k", Value: "v"}},
 				RuleType: labeler.KeyRange, Data: labeler.MakeKeyRanges(startKey, endKey),
 			}
-			labelJSON, err := json.Marshal(labelRule)
-			re.NoError(err)
+			labelJSON := marshalTestRule(t, labelRule)
 			defaultRule := fixture.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
 			_, err = client.Txn(ctx).Then(
 				clientv3.OpPut(keypath.RuleKeyPath(defaultRule.StoreKey()), defaultRule.String()),
 				clientv3.OpPut(keypath.RuleKeyPath(rule.StoreKey()), rule.String()),
-				clientv3.OpPut(keypath.RegionLabelKeyPath(labelRule.ID), string(labelJSON)),
+				clientv3.OpPut(keypath.RegionLabelKeyPath(labelRule.ID), labelJSON),
 			).Commit()
 			re.NoError(err)
 			watcher, err := NewWatcher(watchCtx, client, fixture.storage, fixture.checkerController, fixture.ruleManager, regionLabeler, nil)
@@ -687,11 +636,10 @@ func TestWatcherLogRedact(t *testing.T) {
 
 			// Exercise live updates as well as the initial snapshot logs.
 			rule.Count, labelRule.Index = 2, 1
-			labelJSON, err = json.Marshal(labelRule)
-			re.NoError(err)
+			labelJSON = marshalTestRule(t, labelRule)
 			_, err = client.Txn(ctx).Then(
 				clientv3.OpPut(keypath.RuleKeyPath(rule.StoreKey()), rule.String()),
-				clientv3.OpPut(keypath.RegionLabelKeyPath(labelRule.ID), string(labelJSON)),
+				clientv3.OpPut(keypath.RegionLabelKeyPath(labelRule.ID), labelJSON),
 			).Commit()
 			re.NoError(err)
 			testutil.Eventually(re, func() bool {
@@ -723,7 +671,7 @@ func TestWatcherLogRedact(t *testing.T) {
 			stored, err := client.Get(ctx, keypath.RegionLabelKeyPath(labelRule.ID))
 			re.NoError(err)
 			re.Len(stored.Kvs, 1)
-			re.JSONEq(string(labelJSON), string(stored.Kvs[0].Value))
+			re.JSONEq(labelJSON, string(stored.Kvs[0].Value))
 		})
 	}
 }
@@ -737,10 +685,7 @@ func TestRuleWatcherReconcilesInitialLoadRetry(t *testing.T) {
 	staleRule := &placement.Rule{GroupID: "g", ID: "stale", Role: placement.Learner, Count: 1}
 	re.NoError(fixture.ruleManager.SetRule(staleRule))
 	defaultRule := fixture.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
-	defaultValue, err := json.Marshal(defaultRule)
-	re.NoError(err)
-	_, err = client.Put(ctx, keypath.RuleKeyPath(defaultRule.StoreKey()), string(defaultValue))
-	re.NoError(err)
+	putTestRule(t, ctx, client, keypath.RuleKeyPath(defaultRule.StoreKey()), defaultRule)
 	snapshot, err := client.Get(ctx, keypath.RuleCommonPathPrefix(), clientv3.WithPrefix())
 	re.NoError(err)
 
@@ -749,17 +694,7 @@ func TestRuleWatcherReconcilesInitialLoadRetry(t *testing.T) {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/loadTemporaryFail"))
 	}()
 
-	watchCtx, cancel := context.WithCancel(ctx)
-	rw := &Watcher{
-		ctx:                 watchCtx,
-		cancel:              cancel,
-		rulesPathPrefix:     keypath.RulesPathPrefix(),
-		ruleGroupPathPrefix: keypath.RuleGroupPathPrefix(),
-		etcdClient:          client,
-		ruleStorage:         fixture.storage,
-		ruleManager:         fixture.ruleManager,
-		checkerController:   fixture.checkerController,
-	}
+	rw := newPlacementRuleTestWatcher(ctx, client, fixture.storage, fixture.ruleManager, fixture.checkerController)
 	closeWatcher := sync.OnceFunc(rw.Close)
 	defer closeWatcher()
 	re.NoError(rw.initializeRuleWatcher())
@@ -794,6 +729,57 @@ func newRuleWatcherTestFixture(ctx context.Context, t testing.TB) *ruleWatcherTe
 	}
 }
 
+func newRegionLabelTestWatcher(
+	ctx context.Context,
+	client *clientv3.Client,
+	checkerController *checker.Controller,
+	regionLabeler *labeler.RegionLabeler,
+) *Watcher {
+	watchCtx, cancel := context.WithCancel(ctx)
+	return &Watcher{
+		ctx:                   watchCtx,
+		cancel:                cancel,
+		regionLabelPathPrefix: keypath.RegionLabelPathPrefix(),
+		etcdClient:            client,
+		checkerController:     checkerController,
+		regionLabeler:         regionLabeler,
+	}
+}
+
+func newPlacementRuleTestWatcher(
+	ctx context.Context,
+	client *clientv3.Client,
+	storage endpoint.RuleStorage,
+	ruleManager *placement.RuleManager,
+	checkerController *checker.Controller,
+) *Watcher {
+	watchCtx, cancel := context.WithCancel(ctx)
+	return &Watcher{
+		ctx:                 watchCtx,
+		cancel:              cancel,
+		rulesPathPrefix:     keypath.RulesPathPrefix(),
+		ruleGroupPathPrefix: keypath.RuleGroupPathPrefix(),
+		etcdClient:          client,
+		ruleStorage:         storage,
+		ruleManager:         ruleManager,
+		checkerController:   checkerController,
+	}
+}
+
+func marshalTestRule(t *testing.T, rule any) string {
+	t.Helper()
+	data, err := json.Marshal(rule)
+	require.NoError(t, err)
+	return string(data)
+}
+
+func putTestRule(t *testing.T, ctx context.Context, client *clientv3.Client, key string, rule any) *clientv3.PutResponse {
+	t.Helper()
+	resp, err := client.Put(ctx, key, marshalTestRule(t, rule))
+	require.NoError(t, err)
+	return resp
+}
+
 func TestReconcileRuleSnapshot(t *testing.T) {
 	re := require.New(t)
 	ctx, client, clean := prepare(t, false)
@@ -814,32 +800,27 @@ func TestReconcileRuleSnapshot(t *testing.T) {
 
 	ops := make([]clientv3.Op, 0, ruleManager.GetRulesCount()+1)
 	for _, rule := range ruleManager.GetAllRules() {
-		value, err := json.Marshal(rule)
-		re.NoError(err)
-		ops = append(ops, clientv3.OpPut(keypath.RuleKeyPath(rule.StoreKey()), string(value)))
+		value := marshalTestRule(t, rule)
+		ops = append(ops, clientv3.OpPut(keypath.RuleKeyPath(rule.StoreKey()), value))
 	}
-	groupValue, err := json.Marshal(ruleManager.GetRuleGroup("g"))
-	re.NoError(err)
-	ops = append(ops, clientv3.OpPut(keypath.RuleGroupIDPath("g"), string(groupValue)))
+	groupValue := marshalTestRule(t, ruleManager.GetRuleGroup("g"))
+	ops = append(ops, clientv3.OpPut(keypath.RuleGroupIDPath("g"), groupValue))
 	initial, err := client.Txn(ctx).Then(ops...).Commit()
 	re.NoError(err)
 
 	unchangedVersion := ruleManager.GetRule("g", "unchanged").Version
 	updatedGroup := &placement.RuleGroup{ID: "g", Index: 2}
-	updatedGroupValue, err := json.Marshal(updatedGroup)
-	re.NoError(err)
+	updatedGroupValue := marshalTestRule(t, updatedGroup)
 	addedGroup := &placement.RuleGroup{ID: "added", Index: 3}
-	addedGroupValue, err := json.Marshal(addedGroup)
-	re.NoError(err)
+	addedGroupValue := marshalTestRule(t, addedGroup)
 	updatedDefault := ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
 	updatedDefault.Count = 5
-	updatedValue, err := json.Marshal(updatedDefault)
-	re.NoError(err)
+	updatedValue := marshalTestRule(t, updatedDefault)
 	updated, err := client.Txn(ctx).Then(
 		clientv3.OpDelete(keypath.RuleKeyPath((&placement.Rule{GroupID: "g", ID: "deleted"}).StoreKey())),
-		clientv3.OpPut(keypath.RuleGroupIDPath(updatedGroup.ID), string(updatedGroupValue)),
-		clientv3.OpPut(keypath.RuleGroupIDPath(addedGroup.ID), string(addedGroupValue)),
-		clientv3.OpPut(keypath.RuleKeyPath(updatedDefault.StoreKey()), string(updatedValue)),
+		clientv3.OpPut(keypath.RuleGroupIDPath(updatedGroup.ID), updatedGroupValue),
+		clientv3.OpPut(keypath.RuleGroupIDPath(addedGroup.ID), addedGroupValue),
+		clientv3.OpPut(keypath.RuleKeyPath(updatedDefault.StoreKey()), updatedValue),
 	).Commit()
 	re.NoError(err)
 
@@ -875,10 +856,7 @@ func TestReconcileRuleSnapshot(t *testing.T) {
 
 	updatedRule := ruleManager.GetRule("g", "unchanged")
 	updatedRule.LabelConstraints[0].Values = []string{"z2"}
-	updatedRuleValue, err := json.Marshal(updatedRule)
-	re.NoError(err)
-	updatedRuleResp, err := client.Put(ctx, keypath.RuleKeyPath(updatedRule.StoreKey()), string(updatedRuleValue))
-	re.NoError(err)
+	updatedRuleResp := putTestRule(t, ctx, client, keypath.RuleKeyPath(updatedRule.StoreKey()), updatedRule)
 
 	_, err = rw.reconcileRuleSnapshot(ctx)
 	re.ErrorContains(err, "can not match any store")
@@ -892,22 +870,18 @@ func TestReconcileRuleSnapshot(t *testing.T) {
 	re.Equal(updatedRuleResp.Header.Revision, rw.ruleRevision)
 	re.Equal([]string{"z2"}, ruleManager.GetRule("g", "unchanged").LabelConstraints[0].Values)
 
-	mismatchedGroupValue, err := json.Marshal(&placement.RuleGroup{ID: "payload"})
-	re.NoError(err)
-	_, err = client.Put(ctx, keypath.RuleGroupIDPath("storage"), string(mismatchedGroupValue))
-	re.NoError(err)
+	putTestRule(t, ctx, client, keypath.RuleGroupIDPath("storage"), &placement.RuleGroup{ID: "payload"})
 	_, err = rw.reconcileRuleSnapshot(ctx)
 	re.ErrorContains(err, "placement rule group snapshot key does not match payload identity")
 	re.Equal(updatedRuleResp.Header.Revision, rw.ruleRevision)
 	re.Nil(ruleManager.GetRuleGroup("payload"))
 
 	mismatchedRule := &placement.Rule{GroupID: "payload", ID: "rule", Role: placement.Learner, Count: 1}
-	mismatchedRuleValue, err := json.Marshal(mismatchedRule)
-	re.NoError(err)
+	mismatchedRuleValue := marshalTestRule(t, mismatchedRule)
 	storageRule := &placement.Rule{GroupID: "storage", ID: "rule"}
 	_, err = client.Txn(ctx).Then(
 		clientv3.OpDelete(keypath.RuleGroupIDPath("storage")),
-		clientv3.OpPut(keypath.RuleKeyPath(storageRule.StoreKey()), string(mismatchedRuleValue)),
+		clientv3.OpPut(keypath.RuleKeyPath(storageRule.StoreKey()), mismatchedRuleValue),
 	).Commit()
 	re.NoError(err)
 	_, err = rw.reconcileRuleSnapshot(ctx)
@@ -933,23 +907,10 @@ func TestRuleWatcherReconcilesNewerSnapshotAfterFailedLiveRuleUpdate(t *testing.
 		},
 	}))
 	for _, rule := range ruleManager.GetAllRules() {
-		value, err := json.Marshal(rule)
-		re.NoError(err)
-		_, err = client.Put(ctx, keypath.RuleKeyPath(rule.StoreKey()), string(value))
-		re.NoError(err)
+		putTestRule(t, ctx, client, keypath.RuleKeyPath(rule.StoreKey()), rule)
 	}
 
-	watchCtx, cancel := context.WithCancel(ctx)
-	rw := &Watcher{
-		ctx:                 watchCtx,
-		cancel:              cancel,
-		rulesPathPrefix:     keypath.RulesPathPrefix(),
-		ruleGroupPathPrefix: keypath.RuleGroupPathPrefix(),
-		etcdClient:          client,
-		ruleStorage:         fixture.storage,
-		ruleManager:         ruleManager,
-		checkerController:   fixture.checkerController,
-	}
+	rw := newPlacementRuleTestWatcher(ctx, client, fixture.storage, fixture.ruleManager, fixture.checkerController)
 	closeWatcher := sync.OnceFunc(rw.Close)
 	defer closeWatcher()
 	re.NoError(rw.initializeRuleWatcher())
@@ -957,10 +918,7 @@ func TestRuleWatcherReconcilesNewerSnapshotAfterFailedLiveRuleUpdate(t *testing.
 	logFile := testutil.InitTempFileLogger(t, "info")
 	failedRule := ruleManager.GetRule("g", "r")
 	failedRule.LabelConstraints[0].Values = []string{"z2"}
-	failedValue, err := json.Marshal(failedRule)
-	re.NoError(err)
-	_, err = client.Put(ctx, keypath.RuleKeyPath(failedRule.StoreKey()), string(failedValue))
-	re.NoError(err)
+	putTestRule(t, ctx, client, keypath.RuleKeyPath(failedRule.StoreKey()), failedRule)
 
 	testutil.Eventually(re, func() bool {
 		contents, err := os.ReadFile(logFile)
@@ -972,10 +930,7 @@ func TestRuleWatcherReconcilesNewerSnapshotAfterFailedLiveRuleUpdate(t *testing.
 
 	correctedRule := ruleManager.GetRule("g", "r")
 	correctedRule.Count = 2
-	correctedValue, err := json.Marshal(correctedRule)
-	re.NoError(err)
-	corrected, err := client.Put(ctx, keypath.RuleKeyPath(correctedRule.StoreKey()), string(correctedValue))
-	re.NoError(err)
+	corrected := putTestRule(t, ctx, client, keypath.RuleKeyPath(correctedRule.StoreKey()), correctedRule)
 
 	testutil.Eventually(re, func() bool {
 		rule := ruleManager.GetRule("g", "r")

@@ -15,8 +15,11 @@
 package affinity
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
@@ -26,6 +29,9 @@ import (
 
 	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/mock/mockconfig"
+	"github.com/tikv/pd/pkg/schedule/labeler"
+	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
@@ -35,6 +41,30 @@ func TestMain(m *testing.M) {
 	// Pooled timers cannot cross synctest bubble boundaries.
 	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
+func newTestAffinityManager(t *testing.T, ctx context.Context, store storage.Storage, stores core.StoreSetInformer) *Manager {
+	t.Helper()
+	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, 5*time.Second)
+	require.NoError(t, err)
+	manager, err := NewManager(ctx, store, stores, mockconfig.NewTestOptions(), regionLabeler)
+	require.NoError(t, err)
+	return manager
+}
+
+func (test *targetTest) syncLabelRuleFromJSON(ranges GroupKeyRanges) {
+	data, err := json.Marshal(MakeLabelRule(ranges))
+	test.NoError(err)
+	rule, err := labeler.NewLabelRuleFromJSON(data)
+	test.NoError(err)
+	test.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
+}
+
+func (test *targetTest) setAndSyncLabelRule(ranges GroupKeyRanges) string {
+	rule := MakeLabelRule(ranges)
+	test.NoError(test.regionLabeler.SetLabelRule(rule))
+	test.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
+	return rule.ID
 }
 
 func createGroupForTest(re *require.Assertions, m *Manager, id string, rangeCount int) []keyutil.KeyRange {

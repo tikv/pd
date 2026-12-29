@@ -33,7 +33,6 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/storage/kv"
-	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
@@ -159,19 +158,7 @@ func TestAddResourceGroup(t *testing.T) {
 	re.Error(err)
 
 	// Test adding a valid resource group.
-	group = &rmpb.ResourceGroup{
-		Name:     "test_group",
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 5,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   100,
-					BurstLimit: 200,
-				},
-			},
-		},
-	}
+	group = newTestResourceGroup("test_group", 5, 100, 200)
 	err = krgm.addResourceGroup(group)
 	re.NoError(err)
 
@@ -305,36 +292,12 @@ func TestModifyResourceGroup(t *testing.T) {
 	krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 
 	// Add a resource group first.
-	group := &rmpb.ResourceGroup{
-		Name:     "test_group",
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 5,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   100,
-					BurstLimit: 200,
-				},
-			},
-		},
-	}
+	group := newTestResourceGroup("test_group", 5, 100, 200)
 	err := krgm.addResourceGroup(group)
 	re.NoError(err)
 
 	// Modify the resource group.
-	modifiedGroup := &rmpb.ResourceGroup{
-		Name:     "test_group",
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 10,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   200,
-					BurstLimit: 300,
-				},
-			},
-		},
-	}
+	modifiedGroup := newTestResourceGroup("test_group", 10, 200, 300)
 	err = krgm.modifyResourceGroup(modifiedGroup)
 	re.NoError(err)
 
@@ -507,8 +470,7 @@ func TestModifyDefaultDuringCSELookup(t *testing.T) {
 
 func TestModifyResourceGroupRevisionConflict(t *testing.T) {
 	re := require.New(t)
-	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
-	defer clean()
+	client := newTestResourceManagerEtcdClient(t)
 	for name, concurrent := range map[string]uint64{"partial": 700, "zero": 0, "explicit": 700} {
 		store := &groupTxnStorage{Storage: storage.NewStorageWithEtcdBackend(client)}
 		krgm := newKeyspaceResourceGroupManager(100, store)
@@ -650,19 +612,7 @@ func TestGetResourceGroup(t *testing.T) {
 	krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 
 	// Add a resource group.
-	group := &rmpb.ResourceGroup{
-		Name:     "test_group",
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 5,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   100,
-					BurstLimit: 200,
-				},
-			},
-		},
-	}
+	group := newTestResourceGroup("test_group", 5, 100, 200)
 	err := krgm.addResourceGroup(group)
 	re.NoError(err)
 
@@ -733,24 +683,6 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 		re.Equal(group.GetPriority(), addedGroup.Priority)
 	})
 
-	t.Run("rejects_invalid_bytes_when_adding", func(t *testing.T) {
-		re := require.New(t)
-
-		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
-		err := krgm.addResourceGroupFromRaw("test_group", "invalid_data", 0)
-		re.Error(err)
-	})
-
-	t.Run("rejects_invalid_proto_when_adding", func(t *testing.T) {
-		re := require.New(t)
-
-		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
-		group := newTestResourceGroup("invalid_priority_group", maxPriority+1, 100, 200)
-		err := krgm.addResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group), 0)
-		re.ErrorIs(err, errs.ErrInvalidGroup)
-		re.Nil(krgm.getMutableResourceGroup(group.GetName()))
-	})
-
 	t.Run("upserts_existing_group_preserving_runtime_fields", func(t *testing.T) {
 		re := require.New(t)
 
@@ -785,14 +717,6 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 		re.NotNil(krgm.getMutableResourceGroup(group.GetName()))
 	})
 
-	t.Run("rejects_invalid_bytes_when_upserting", func(t *testing.T) {
-		re := require.New(t)
-
-		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
-		err := krgm.upsertResourceGroupFromRaw("test_group", "invalid_data", 1, 0)
-		re.Error(err)
-	})
-
 	t.Run("rejects_mismatched_payload_name_when_upserting", func(t *testing.T) {
 		re := require.New(t)
 
@@ -804,15 +728,37 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 		re.Nil(krgm.getMutableResourceGroup(group.GetName()))
 	})
 
-	t.Run("rejects_invalid_new_group_when_upserting", func(t *testing.T) {
-		re := require.New(t)
-
-		krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
-		group := newTestResourceGroup("invalid_priority_group", maxPriority+1, 100, 200)
-		err := krgm.upsertResourceGroupFromRaw(group.GetName(), mustMarshalResourceGroup(t, group), 1, 0)
-		re.ErrorIs(err, errs.ErrInvalidGroup)
-		re.Nil(krgm.getMutableResourceGroup(group.GetName()))
-	})
+	for _, tc := range []struct {
+		name    string
+		upsert  bool
+		invalid *rmpb.ResourceGroup
+	}{
+		{name: "rejects_invalid_bytes_when_adding"},
+		{name: "rejects_invalid_bytes_when_upserting", upsert: true},
+		{name: "rejects_invalid_proto_when_adding", invalid: newTestResourceGroup("invalid_priority_group", maxPriority+1, 100, 200)},
+		{name: "rejects_invalid_new_group_when_upserting", upsert: true, invalid: newTestResourceGroup("invalid_priority_group", maxPriority+1, 100, 200)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
+			name, raw := "test_group", "invalid_data"
+			if tc.invalid != nil {
+				name, raw = tc.invalid.Name, mustMarshalResourceGroup(t, tc.invalid)
+			}
+			var err error
+			if tc.upsert {
+				err = krgm.upsertResourceGroupFromRaw(name, raw, 1, 0)
+			} else {
+				err = krgm.addResourceGroupFromRaw(name, raw, 0)
+			}
+			if tc.invalid == nil {
+				re.Error(err)
+			} else {
+				re.ErrorIs(err, errs.ErrInvalidGroup)
+				re.Nil(krgm.getMutableResourceGroup(name))
+			}
+		})
+	}
 }
 
 func TestSetRawStatesIntoResourceGroup(t *testing.T) {
@@ -821,19 +767,7 @@ func TestSetRawStatesIntoResourceGroup(t *testing.T) {
 	krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
 
 	// Add a resource group first.
-	group := &rmpb.ResourceGroup{
-		Name:     "test_group",
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 5,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   100,
-					BurstLimit: 200,
-				},
-			},
-		},
-	}
+	group := newTestResourceGroup("test_group", 5, 100, 200)
 	err := krgm.addResourceGroup(group)
 	re.NoError(err)
 
@@ -877,19 +811,7 @@ func TestPersistResourceGroupRunningState(t *testing.T) {
 	krgm := newKeyspaceResourceGroupManager(1, storage)
 
 	// Add a resource group
-	group := &rmpb.ResourceGroup{
-		Name:     "test_group",
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 5,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   100,
-					BurstLimit: 200,
-				},
-			},
-		},
-	}
+	group := newTestResourceGroup("test_group", 5, 100, 200)
 	err := krgm.addResourceGroup(group)
 	re.NoError(err)
 
@@ -1414,19 +1336,7 @@ func TestConciliateFillRate(t *testing.T) {
 			if len(tc.burstLimitSettingList) > 0 {
 				burstLimit = tc.burstLimitSettingList[i]
 			}
-			group := &rmpb.ResourceGroup{
-				Name:     genGroupName(idx, i),
-				Mode:     rmpb.GroupMode_RUMode,
-				Priority: priority,
-				RUSettings: &rmpb.GroupRequestUnitSettings{
-					RU: &rmpb.TokenBucket{
-						Settings: &rmpb.TokenLimitSettings{
-							FillRate:   fillRate,
-							BurstLimit: burstLimit,
-						},
-					},
-				},
-			}
+			group := newTestResourceGroup(genGroupName(idx, i), priority, fillRate, burstLimit)
 			err := krgm.addResourceGroup(group)
 			re.NoError(err, "case %s, group %d", tc.name, i)
 		}

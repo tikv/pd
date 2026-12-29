@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/sasha-s/go-deadlock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/goleak"
 
@@ -590,24 +591,28 @@ func (suite *operatorBuilderTestSuite) TestBuild() {
 			case PromoteLearner:
 				re.Equal(testCase.steps[i].(PromoteLearner).ToStore, step.ToStore)
 			case ChangePeerV2Enter:
-				re.Len(step.PromoteLearners, len(testCase.steps[i].(ChangePeerV2Enter).PromoteLearners))
-				re.Len(step.DemoteVoters, len(testCase.steps[i].(ChangePeerV2Enter).DemoteVoters))
-				for j, p := range testCase.steps[i].(ChangePeerV2Enter).PromoteLearners {
-					re.Equal(p.ToStore, step.PromoteLearners[j].ToStore)
-				}
-				for j, d := range testCase.steps[i].(ChangePeerV2Enter).DemoteVoters {
-					re.Equal(d.ToStore, step.DemoteVoters[j].ToStore)
-				}
+				checkJointPeerChanges(re, testCase.steps[i].(ChangePeerV2Enter), step, false)
 			case ChangePeerV2Leave:
-				re.Len(step.PromoteLearners, len(testCase.steps[i].(ChangePeerV2Leave).PromoteLearners))
-				re.Len(step.DemoteVoters, len(testCase.steps[i].(ChangePeerV2Leave).DemoteVoters))
-				for j, p := range testCase.steps[i].(ChangePeerV2Leave).PromoteLearners {
-					re.Equal(p.ToStore, step.PromoteLearners[j].ToStore)
-				}
-				for j, d := range testCase.steps[i].(ChangePeerV2Leave).DemoteVoters {
-					re.Equal(d.ToStore, step.DemoteVoters[j].ToStore)
-				}
+				checkJointPeerChanges(re, ChangePeerV2Enter(testCase.steps[i].(ChangePeerV2Leave)), ChangePeerV2Enter(step), false)
 			}
+		}
+	}
+}
+
+// The allocator assigns peer IDs at runtime.
+func checkJointPeerChanges(re *require.Assertions, expected, actual ChangePeerV2Enter, checkWitness bool) {
+	re.Len(actual.PromoteLearners, len(expected.PromoteLearners))
+	re.Len(actual.DemoteVoters, len(expected.DemoteVoters))
+	for i, promote := range expected.PromoteLearners {
+		re.Equal(promote.ToStore, actual.PromoteLearners[i].ToStore)
+		if checkWitness {
+			re.Equal(promote.IsWitness, actual.PromoteLearners[i].IsWitness)
+		}
+	}
+	for i, demote := range expected.DemoteVoters {
+		re.Equal(demote.ToStore, actual.DemoteVoters[i].ToStore)
+		if checkWitness {
+			re.Equal(demote.IsWitness, actual.DemoteVoters[i].IsWitness)
 		}
 	}
 }
