@@ -147,11 +147,24 @@ var _ ResourceGroupKVInterceptor = (*ResourceGroupsController)(nil)
 
 // ResourceGroupsController implements ResourceGroupKVInterceptor.
 type ResourceGroupsController struct {
+<<<<<<< HEAD
 	clientUniqueID   uint64
 	provider         ResourceGroupProvider
 	groupsController sync.Map
 	ruConfig         *RUConfig
 	keyspaceID       uint32
+=======
+	clientUniqueID    uint64
+	provider          ResourceGroupProvider
+	groupsController  sync.Map
+	groupMetaMu       *semaphore.Weighted // Lookups acquire one token; snapshot reloads acquire all tokens.
+	groupMetaRevision int64
+	// groupSeriesMu keeps a lookup from binding a new controller to metric series
+	// that an eviction is deleting. Never hold it across an RPC or groupMetaMu.Acquire.
+	groupSeriesMu sync.RWMutex
+	ruConfig      *RUConfig
+	keyspaceID    uint32
+>>>>>>> 8dc06a603a (client/resource_group: add client-side demand observability (#12017))
 
 	loopCtx    context.Context
 	loopCancel func()
@@ -402,7 +415,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 				c.run.currentRequests = nil
 			case notifyMsg := <-c.lowTokenNotifyChan:
 				c.executeOnAllGroups((*groupCostController).updateRunState)
-				c.executeOnAllGroups((*groupCostController).updateAvgRequestResourcePerSec)
+				c.executeOnAllGroups((*groupCostController).updateAvgRUPerSec)
 				c.collectTokenBucketRequests(c.loopCtx, FromLowRU, lowToken /* select low tokens resource group */, notifyMsg)
 				if c.IsDegraded() {
 					c.executeOnAllGroups((*groupCostController).applyDegradedMode)
@@ -500,7 +513,186 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 				go gc.handleTokenBucketUpdateEvent(c.loopCtx)
 			}
 		}
+<<<<<<< HEAD
 	}()
+=======
+	})
+}
+
+func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceGroup, revision int64) {
+	name := group.GetName()
+	gc, ok := c.loadGroupController(name)
+	if !ok || (revision > 0 && revision <= gc.metaRevision) {
+		return
+	}
+	if !gc.tombstone.Load() {
+		gc.modifyMeta(group)
+		gc.metaRevision = max(gc.metaRevision, revision)
+		return
+	}
+	newGC, err := newGroupCostController(group, c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+	if err != nil {
+		log.Warn("[resource group controller] re-create resource group cost controller for tombstone failed", zap.String("name", name), zap.Error(err))
+		return
+	}
+	newGC.metaRevision = revision
+	if c.groupsController.CompareAndSwap(name, gc, newGC) {
+		metrics.ResourceGroupStatusGauge.WithLabelValues(name, name).Set(1)
+		log.Info("[resource group controller] re-create resource group cost controller for tombstone", zap.String("name", name))
+	}
+}
+
+type resourceGroupSnapshot struct {
+	groups       []*rmpb.ResourceGroup
+	revision     int64
+	deleted      []string
+	defaultGroup *rmpb.ResourceGroup
+}
+
+// loadResourceGroups reads a complete recovery snapshot at a fixed revision.
+func (c *ResourceGroupsController) loadResourceGroups(ctx context.Context) ([]*rmpb.ResourceGroup, int64, error) {
+	prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
+	end := append([]byte(nil), prefix...)
+	end[len(end)-1]++
+	key := prefix
+	var revision int64
+	limit := int64(128)
+	groups := make([]*rmpb.ResourceGroup, 0)
+	for {
+		resp, err := c.provider.Get(ctx, key, opt.WithRangeEnd(end), opt.WithLimit(limit), opt.WithRev(revision))
+		if status.Code(err) == codes.ResourceExhausted && limit > 1 {
+			// A count limit alone cannot bound the serialized size of a page.
+			limit /= 2
+			continue
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if resp.Header.Error != nil {
+			return nil, resp.Header.Revision, errors.New(resp.Header.Error.Message)
+		}
+		if revision == 0 {
+			revision = resp.Header.Revision
+		}
+		for _, item := range resp.Kvs {
+			group := &rmpb.ResourceGroup{}
+			if err := proto.Unmarshal(item.Value, group); err != nil {
+				return nil, 0, err
+			}
+			groups = append(groups, group)
+		}
+		if !resp.More {
+			return groups, revision, nil
+		}
+		key = resp.Kvs[len(resp.Kvs)-1].Key
+		key = append(key, 0)
+	}
+}
+
+func (c *ResourceGroupsController) loadResourceGroupSnapshot(ctx context.Context) (*resourceGroupSnapshot, error) {
+	// Exclude cache publication until the snapshot's deletion candidates are fixed.
+	if err := c.groupMetaMu.Acquire(ctx, math.MaxInt64); err != nil {
+		return nil, err
+	}
+	groups, revision, err := c.loadResourceGroups(ctx)
+	if err != nil {
+		c.groupMetaMu.Release(math.MaxInt64)
+		return nil, err
+	}
+	snapshot := &resourceGroupSnapshot{groups: groups, revision: revision}
+	present := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		present[group.GetName()] = struct{}{}
+		if group.GetName() == defaultResourceGroupName {
+			snapshot.defaultGroup = group
+		}
+	}
+	c.groupsController.Range(func(key, value any) bool {
+		name := key.(string)
+		if name == defaultResourceGroupName {
+			if snapshot.defaultGroup == nil {
+				snapshot.defaultGroup = value.(*groupCostController).getMeta()
+			}
+			return true
+		}
+		if _, ok := present[name]; !ok && !value.(*groupCostController).tombstone.Load() {
+			snapshot.deleted = append(snapshot.deleted, name)
+		}
+		return true
+	})
+	// Publish the read floor before allowing cache fills again. Entry revisions
+	// keep snapshot application from overwriting any newer fills after this point.
+	c.groupMetaRevision = revision
+	c.groupMetaMu.Release(math.MaxInt64)
+	if len(snapshot.deleted) > 0 && snapshot.defaultGroup == nil {
+		// Resolve the lazy default at most once, off the token loop and without
+		// blocking cache publication behind another RPC.
+		snapshot.defaultGroup, _, err = c.loadResourceGroupMeta(ctx, defaultResourceGroupName)
+		if err != nil {
+			if c.shouldUseDegradedResourceGroup(err) {
+				// Recovery publishes cached metadata, so retry instead of persisting
+				// a synthetic default. A concurrent real cache fill is still usable.
+				if gc, ok := c.loadGroupController(defaultResourceGroupName); ok {
+					snapshot.defaultGroup = gc.getMeta()
+				} else {
+					return nil, err
+				}
+			} else {
+				log.Warn("[resource group controller] get default resource group meta for snapshot failed", zap.Error(err))
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return snapshot, nil
+}
+
+// applyResourceGroupSnapshot applies only local state on the controller event loop.
+func (c *ResourceGroupsController) applyResourceGroupSnapshot(snapshot *resourceGroupSnapshot) {
+	for _, group := range snapshot.groups {
+		c.updateResourceGroupMeta(group, snapshot.revision)
+	}
+	if len(snapshot.deleted) == 0 {
+		return
+	}
+	// Register the default locally, as the ordinary deletion lookup does. A
+	// concurrent cache fill may already contain metadata newer than the snapshot.
+	defaultGroup := snapshot.defaultGroup
+	if gc, ok := c.loadGroupController(defaultResourceGroupName); ok {
+		defaultGroup = gc.getMeta()
+	} else if defaultGroup != nil {
+		gc, err := newGroupCostController(defaultGroup, c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+		if err != nil {
+			log.Warn("[resource group controller] create default resource group cost controller for snapshot failed", zap.Error(err))
+			defaultGroup = nil
+		} else {
+			gc.metaRevision = snapshot.revision
+			gc, _ = c.loadOrStoreGroupController(defaultResourceGroupName, gc)
+			defaultGroup = gc.getMeta()
+		}
+	}
+	for _, name := range snapshot.deleted {
+		c.applyResourceGroupTombstone(name, defaultGroup, snapshot.revision)
+	}
+}
+
+func (c *ResourceGroupsController) applyConfig(config *Config) {
+	if c.requestUnitConfig != nil {
+		config.RequestUnit = *c.requestUnitConfig
+	}
+	config.Adjust()
+	c.ruConfig = GenerateRUConfig(config)
+	// Preserve deployment-specific options when the server config is reloaded.
+	for _, opt := range c.opts {
+		opt(c)
+	}
+	copyCfg := *c.ruConfig
+	c.safeRuConfig.Store(&copyCfg)
+	enableControllerTraceLog.Store(config.EnableControllerTraceLog)
+	c.updateRUVersionFromConfig(config)
+	log.Info("load resource controller config after config changed", zap.Reflect("config", config), zap.Reflect("ruConfig", c.ruConfig))
+>>>>>>> 8dc06a603a (client/resource_group: add client-side demand observability (#12017))
 }
 
 // Stop stops ResourceGroupController service.
@@ -610,6 +802,51 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 		if !useTombstone && gc.tombstone.Load() {
 			return nil, NewResourceGroupNotExistErr(name)
 		}
+<<<<<<< HEAD
+=======
+		// Check again to prevent initializing the same resource group concurrently.
+		if _, ok := c.loadGroupController(name); ok {
+			continue
+		}
+		if err := c.groupMetaMu.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		if !isUseDegradedResourceGroup && revision < c.groupMetaRevision {
+			c.groupMetaMu.Release(1)
+			continue
+		}
+		// Initialize the resource group controller.
+		c.groupSeriesMu.RLock()
+		gc, err = newGroupCostController(
+			group,
+			c.clientUniqueID,
+			c.GetConfig(),
+			c.lowTokenNotifyChan,
+			c.tokenBucketUpdateChan,
+		)
+		if err != nil {
+			c.groupSeriesMu.RUnlock()
+			c.groupMetaMu.Release(1)
+			return nil, err
+		}
+		var loaded bool
+		if !isUseDegradedResourceGroup {
+			gc.metaRevision = revision
+			// Check again to prevent initializing the same resource group concurrently.
+			gc, loaded = c.loadOrStoreGroupController(name, gc)
+			if !loaded {
+				metrics.ResourceGroupStatusGauge.WithLabelValues(name, group.Name).Set(1)
+			}
+		}
+		c.groupSeriesMu.RUnlock()
+		c.groupMetaMu.Release(1)
+		if loaded {
+			continue
+		}
+		if !isUseDegradedResourceGroup {
+			log.Info("[resource group controller] create resource group cost controller", zap.String("name", name))
+		}
+>>>>>>> 8dc06a603a (client/resource_group: add client-side demand observability (#12017))
 		return gc, nil
 	}
 
@@ -663,25 +900,92 @@ func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
 	if err != nil || defaultGC == nil {
 		log.Warn("[resource group controller] get default resource group meta for tombstone failed",
 			zap.String("name", name), zap.Error(err))
+<<<<<<< HEAD
+=======
+	} else {
+		defaultGroup = defaultGC.getMeta()
+	}
+	c.applyResourceGroupTombstone(name, defaultGroup, revision)
+}
+
+// applyResourceGroupTombstone only changes local state; callers resolve the default first.
+func (c *ResourceGroupsController) applyResourceGroupTombstone(name string, defaultGroup *rmpb.ResourceGroup, revision int64) {
+	oldGC, ok := c.loadGroupController(name)
+	if !ok || (revision > 0 && revision <= oldGC.metaRevision) {
+		return
+	}
+	revision = max(oldGC.metaRevision, revision)
+	if defaultGroup == nil {
+>>>>>>> 8dc06a603a (client/resource_group: add client-side demand observability (#12017))
 		// Directly delete the resource group controller if the default group is not available.
-		c.groupsController.Delete(name)
+		c.evictGroupController(name, oldGC)
 		return
 	}
 	// Create a default resource group controller for the tombstone resource group independently.
+<<<<<<< HEAD
 	gc, err := newGroupCostController(defaultGC.getMeta(), c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+=======
+	gc, err := newGroupCostController(defaultGroup, c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+>>>>>>> 8dc06a603a (client/resource_group: add client-side demand observability (#12017))
 	if err != nil {
 		log.Warn("[resource group controller] create default resource group cost controller for tombstone failed",
 			zap.String("name", name), zap.Error(err))
 		// Directly delete the resource group controller if the default group controller cannot be created.
-		c.groupsController.Delete(name)
+		c.evictGroupController(name, oldGC)
 		return
 	}
+	// Keep gc.name as default for PD token requests, while binding metrics to the tombstoned group
+	// so periodic sampling does not overwrite the live default group's gauges.
+	gc.metrics = initMetrics(name, name)
 	gc.tombstone.Store(true)
+<<<<<<< HEAD
+=======
+	gc.metaRevision = revision
+	// Tombstones do not report an RU timeline.
+	gc.ruTimeline = nil
+	c.groupSeriesMu.Lock()
+>>>>>>> 8dc06a603a (client/resource_group: add client-side demand observability (#12017))
 	c.groupsController.Store(name, gc)
 	// Its metrics will be deleted in the cleanup process.
 	metrics.ResourceGroupStatusGauge.WithLabelValues(name, name).Set(2)
+	c.groupSeriesMu.Unlock()
 	log.Info("[resource group controller] default resource group controller cost created for tombstone",
 		zap.String("name", name))
+}
+
+// evictGroupController removes the controller and its metric series in one step.
+func (c *ResourceGroupsController) evictGroupController(name string, gc *groupCostController) {
+	c.groupSeriesMu.Lock()
+	defer c.groupSeriesMu.Unlock()
+	if c.groupsController.CompareAndDelete(name, gc) {
+		deleteResourceGroupMetrics(gc, name)
+	}
+}
+
+func deleteResourceGroupMetrics(gc *groupCostController, resourceGroupName string) {
+	metrics.ResourceGroupStatusGauge.DeleteLabelValues(resourceGroupName, resourceGroupName)
+	var gmc *groupMetricsCollection
+	if gc != nil {
+		gmc = gc.metrics
+	}
+	gmc.deletePagingLabels(resourceGroupName)
+	metrics.TokenConsumedHistogram.DeleteLabelValues(resourceGroupName)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "rru", chargeDirection)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "rru", refundDirection)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "wru", chargeDirection)
+	metrics.TokenConsumedByTypeCounter.DeleteLabelValues(resourceGroupName, "wru", refundDirection)
+	metrics.TokenBalanceGauge.DeleteLabelValues(resourceGroupName)
+	metrics.FillRateGauge.DeleteLabelValues(resourceGroupName)
+	metrics.BurstLimitGauge.DeleteLabelValues(resourceGroupName)
+	metrics.AvgRUPerSecGauge.DeleteLabelValues(resourceGroupName)
+	metrics.DemandRUPerSecGauge.DeleteLabelValues(resourceGroupName)
+	metrics.ActualGrantTokensCounter.DeleteLabelValues(resourceGroupName)
+	metrics.ThrottledGauge.DeleteLabelValues(resourceGroupName)
+	metrics.ReadByteCost.DeleteLabelValues(resourceGroupName)
+	metrics.WriteByteCost.DeleteLabelValues(resourceGroupName, chargeDirection)
+	metrics.WriteByteCost.DeleteLabelValues(resourceGroupName, refundDirection)
+	metrics.KVCPUCost.DeleteLabelValues(resourceGroupName)
+	metrics.SQLCPUCost.DeleteLabelValues(resourceGroupName)
 }
 
 func (c *ResourceGroupsController) cleanUpResourceGroup() {
@@ -694,9 +998,7 @@ func (c *ResourceGroupsController) cleanUpResourceGroup() {
 		gc.mu.Unlock()
 		if equalRU(latestConsumption, *gc.run.consumption) {
 			if gc.inactive || gc.tombstone.Load() {
-				c.groupsController.Delete(resourceGroupName)
-				metrics.ResourceGroupStatusGauge.DeleteLabelValues(resourceGroupName, resourceGroupName)
-				gc.metrics.deletePagingLabels(resourceGroupName)
+				c.evictGroupController(resourceGroupName, gc)
 				return true
 			}
 			gc.inactive = true
@@ -779,7 +1081,17 @@ func (c *ResourceGroupsController) sendTokenBucketRequests(ctx context.Context, 
 			metrics.SuccessfulTokenRequestDuration.Observe(latency.Seconds())
 		}
 		if !notifyMsg.startTime.IsZero() && time.Since(notifyMsg.startTime) > slowNotifyFilterDuration {
-			log.Warn("[resource group controller] slow token bucket request", zap.String("source", source), zap.Duration("cost", time.Since(notifyMsg.startTime)))
+			groupNames := make([]string, 0, len(req.Requests))
+			for _, request := range req.Requests {
+				groupNames = append(groupNames, request.GetResourceGroupName())
+			}
+			log.Warn(
+				"[resource group controller] slow token bucket request",
+				zap.String("source", source),
+				zap.Duration("cost", time.Since(notifyMsg.startTime)),
+				zap.Uint64("client_unique_id", c.clientUniqueID),
+				zap.Strings("resource_groups", groupNames),
+			)
 		}
 		logControllerTrace("[resource group controller] token bucket response", zap.Time("now", time.Now()), zap.Any("resp", resp), zap.String("source", source), zap.Duration("latency", latency))
 		select {
