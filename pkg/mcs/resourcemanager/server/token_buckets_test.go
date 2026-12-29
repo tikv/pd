@@ -383,24 +383,109 @@ func TestSlotLoanSnapshot(t *testing.T) {
 		ru.tokenSlots[uint64(id)] = &tokenSlot{lastReqTime: now, curTokenCapacity: capacity}
 	}
 	ru.request(now, 0, 1000, 0)
-	re.Equal(1.0, group.GetSlotMetrics().TokenLoan)
-	re.Equal(2, group.GetSlotMetrics().SlotCount)
+	re.Equal(1.0, group.GetSlotMetrics(now).TokenLoan)
+	re.Equal(2, group.GetSlotMetrics(now).SlotCount)
 	ru.tokenSlots[1].lastReqTime = now.Add(-slotExpireTimeout - time.Second)
 	ru.request(now, 0, 1000, 99)
-	re.Equal(1, group.GetSlotMetrics().SlotCount)
-	re.Zero(group.GetSlotMetrics().TokenLoan)
+	re.Equal(1, group.GetSlotMetrics(now).SlotCount)
+	re.Zero(group.GetSlotMetrics(now).TokenLoan)
 	re.Equal(uint64(1), ru.slotsDeleted)
 	re.Equal(uint64(1), ru.slotsExpired)
 
 	ru.request(now, 100, 1000, 2)
-	re.Positive(group.GetSlotMetrics().TokenLoan)
+	re.Positive(group.GetSlotMetrics(now).TokenLoan)
 	ru.resetLoan()
-	re.Zero(group.GetSlotMetrics().TokenLoan)
+	re.Zero(group.GetSlotMetrics(now).TokenLoan)
 	ru.request(now, 100, 1000, 2)
-	re.Positive(group.GetSlotMetrics().TokenLoan)
+	re.Positive(group.GetSlotMetrics(now).TokenLoan)
 	group.overrideFillRateAndBurstLimit(0, 0)
 	ru.request(now, 100, 1000, 2)
-	re.Zero(group.GetSlotMetrics().TokenLoan)
+	re.Zero(group.GetSlotMetrics(now).TokenLoan)
+}
+
+func TestSlotMetricsFreshnessAndSilentLoanPreservation(t *testing.T) {
+	re := require.New(t)
+	now := time.Now()
+	group := &ResourceGroup{
+		Name: "freshness",
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: NewRequestUnitSettings("freshness", &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: 1000, BurstLimit: 0},
+		}),
+	}
+	ru := group.RUSettings.RU
+	ru.init(now)
+	ru.Tokens = 0
+
+	// Mix one fresh slot and one slot exactly at slotExpireTimeout.
+	ru.tokenSlots[1] = &tokenSlot{lastReqTime: now.Add(-slotExpireTimeout), curTokenCapacity: -500}
+	ru.tokenSlots[2] = &tokenSlot{lastReqTime: now.Add(-slotExpireTimeout + time.Millisecond), curTokenCapacity: -25}
+	snap := group.GetSlotMetrics(now)
+	re.True(snap.Active)
+	re.Equal(1, snap.SlotCount)
+	re.Equal(25.0, snap.TokenLoan)
+	re.Equal(ru.tokenSlots[2].lastReqTime, snap.LastActivity)
+	// Read-only snapshot must not mutate tokenSlots.
+	re.Len(ru.tokenSlots, 2)
+
+	// Once both slots reach slotExpireTimeout, snapshot reports inactive/zero.
+	later := now.Add(time.Millisecond)
+	snap = group.GetSlotMetrics(later)
+	re.False(snap.Active)
+	re.Zero(snap.SlotCount)
+	re.Zero(snap.TokenLoan)
+	re.True(snap.LastActivity.IsZero())
+	re.Len(ru.tokenSlots, 2)
+
+	// Guard against physical expiry on silence: in burst_limit=0 mode, a client
+	// that borrows up to its loan threshold, goes silent for 11m, and returns
+	// still owes its loan (5,000 instead of 10,000 granted).
+	silentGroup := &ResourceGroup{
+		Name: "silent-loan",
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: NewRequestUnitSettings("silent-loan", &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: 5000, BurstLimit: 0},
+		}),
+	}
+	sru := silentGroup.RUSettings.RU
+	sru.init(now)
+	sru.Tokens = 0
+	grant1, _, _ := sru.request(now, 10000, 1000, 1)
+	re.Equal(10000.0, grant1.GetTokens())
+	re.Equal(-10000.0, sru.tokenSlots[1].curTokenCapacity)
+
+	after11m := now.Add(slotExpireTimeout + time.Minute)
+	snap = silentGroup.GetSlotMetrics(after11m)
+	re.True(snap.Active, "undrained created event keeps snapshot active until drained")
+	re.Zero(snap.SlotCount)
+	re.Zero(snap.TokenLoan)
+	created, deleted, expired := silentGroup.DrainSlotEvents()
+	re.Equal(uint64(1), created)
+	re.Zero(deleted)
+	re.Zero(expired)
+	snap = silentGroup.GetSlotMetrics(after11m)
+	re.False(snap.Active)
+
+	// Returning client refreshes its existing slot before expiry and still owes the loan.
+	sru.tokenSlots[1].lastReqTime = time.Now().Add(-(slotExpireTimeout + time.Minute))
+	grant2, _, _ := sru.request(after11m, 10000, 1000, 1)
+	re.Equal(5000.0, grant2.GetTokens())
+	re.Equal(-15000.0, sru.tokenSlots[1].curTokenCapacity)
+	created, deleted, expired = silentGroup.DrainSlotEvents()
+	re.Zero(created)
+	re.Zero(deleted)
+	re.Zero(expired)
+
+	// A different client arriving after another 11m expires client 1 once and creates slot 2.
+	after22m := after11m.Add(slotExpireTimeout + time.Minute)
+	sru.tokenSlots[1].lastReqTime = time.Now().Add(-(slotExpireTimeout + time.Minute))
+	sru.request(after22m, 100, 1000, 2)
+	created, deleted, expired = silentGroup.DrainSlotEvents()
+	re.Equal(uint64(1), created)
+	re.Zero(deleted)
+	re.Equal(uint64(1), expired)
+	re.NotContains(sru.tokenSlots, uint64(1))
+	re.Contains(sru.tokenSlots, uint64(2))
 }
 
 func TestGroupTokenBucketCloneDoesNotShareTokenSlots(t *testing.T) {

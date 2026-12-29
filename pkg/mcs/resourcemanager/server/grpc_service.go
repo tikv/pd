@@ -296,7 +296,9 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 					grt.sample(clientUniqueID, now, requiredToken)
 					tokens, obs := rg.RequestRU(now, requiredToken, targetPeriodMs, clientUniqueID, grt, krgm.getServiceLimiter())
 					if tokens != nil {
-						item.addRequest(obs)
+						if requiredToken > 0 {
+							item.addRequest(obs)
+						}
 						resp.GrantedRUTokens = append(resp.GrantedRUTokens, tokens)
 					}
 				}

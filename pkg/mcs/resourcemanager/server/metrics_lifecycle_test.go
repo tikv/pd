@@ -140,6 +140,11 @@ func holdScrape(re *require.Assertions, vec prometheus.Collector) func() {
 	})
 }
 
+func enableTokenAllocationMetricsForTest(re *require.Assertions, m *Manager) {
+	re.NoError(m.UpdateControllerConfigItem("enable-token-allocation-metrics", "true"))
+	m.syncTokenAllocationMetrics(m.GetControllerConfig())
+}
+
 func addLifecycleTestGroup(re *require.Assertions, m *Manager, id uint32, name string) {
 	re.NoError(m.AddResourceGroup(&rmpb.ResourceGroup{
 		Name:       name,
@@ -228,7 +233,7 @@ func TestDeletedIdleGroupMetricsAreRemoved(t *testing.T) {
 	}
 }
 
-func TestSlotMetricsAreCreatedOnFirstSlotAndStayWhileAlive(t *testing.T) {
+func TestSlotMetricsAreCreatedOnFirstSlotAndExpireAfterInactivity(t *testing.T) {
 	re := require.New(t)
 	const (
 		slotMetric  = "resource_manager_server_active_slot_count"
@@ -236,6 +241,7 @@ func TestSlotMetricsAreCreatedOnFirstSlotAndStayWhileAlive(t *testing.T) {
 		eventMetric = "resource_manager_server_slot_events_total"
 	)
 	m := prepareManager()
+	enableTokenAllocationMetricsForTest(re, m)
 	t.Cleanup(m.metrics.resetAll)
 	const id = uint32(14300)
 	addLifecycleTestGroup(re, m, id, "g")
@@ -266,7 +272,8 @@ func TestSlotMetricsAreCreatedOnFirstSlotAndStayWhileAlive(t *testing.T) {
 	re.Equal(1.0, promtestutil.ToFloat64(slotEventsCounter.WithLabelValues("ephemeral", ks, slotCreatedEventLabel)))
 	re.Equal(1.0, promtestutil.ToFloat64(slotEventsCounter.WithLabelValues("ephemeral", ks, slotDeletedEventLabel)))
 
-	// Active slot -> zero -> expired consumption record: stays at 0.
+	// Active slot -> explicit release stays at 0 while live, then does not
+	// rebind after inactivity cleanup.
 	rg := krgm.getMutableResourceGroup("g")
 	rg.RequestRU(time.Now(), 10, 1000, 1, nil, nil)
 	flush()
@@ -283,9 +290,11 @@ func TestSlotMetricsAreCreatedOnFirstSlotAndStayWhileAlive(t *testing.T) {
 	m.metrics.insertConsumptionRecord(id, "g", defaultTypeLabel, time.Now().Add(-2*metricsCleanupTimeout))
 	m.cleanUpMetrics()
 	flush()
-	v, ok = gaugeValueChecked(re, slotMetric, "c2-slot", "g")
-	re.True(ok)
-	re.Zero(v)
+	_, ok = gaugeValueChecked(re, slotMetric, ks, "g")
+	re.False(ok)
+	_, ok = gaugeValueChecked(re, loanMetric, ks, "g")
+	re.False(ok)
+	re.False(hasMetric(eventMetric, map[string]string{newResourceGroupNameLabel: "g", keyspaceNameLabel: ks, "event": slotCreatedEventLabel}))
 }
 
 func TestRecreatedGroupClearsSlotMetrics(t *testing.T) {
@@ -297,6 +306,7 @@ func TestRecreatedGroupClearsSlotMetrics(t *testing.T) {
 		slotMetric = "resource_manager_server_active_slot_count"
 	)
 	m := prepareManager()
+	enableTokenAllocationMetricsForTest(re, m)
 	t.Cleanup(m.metrics.resetAll)
 	prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(id), ks)
 	addLifecycleTestGroup(re, m, id, group)
@@ -323,28 +333,35 @@ func TestRequestObservationEnvelope(t *testing.T) {
 		values []float64
 		report *rmpb.Consumption
 		grants int
+		obs    int
 		sum    float64
 	}{
-		{"no-request", nil, nil, 0, 0},
-		{"first", []float64{8}, nil, 1, 8},
-		{"release", []float64{0}, nil, 1, 0},
-		{"empty", nil, &rmpb.Consumption{}, 0, 0},
-		{"multiple", []float64{2, 3}, &rmpb.Consumption{RRU: 7}, 2, 5},
-		{"anomaly", []float64{-1}, &rmpb.Consumption{RRU: 4}, 0, 0},
-		{"background", []float64{2}, &rmpb.Consumption{RRU: 4}, 0, 0},
-		{"raw", []float64{2}, &rmpb.Consumption{RRU: 4}, 0, 0},
-		{"invalid", []float64{2}, &rmpb.Consumption{RRU: 4}, 0, 0},
+		{"no-request", nil, nil, 0, 0, 0},
+		{"first", []float64{8}, nil, 1, 1, 8},
+		{"release", []float64{0}, nil, 1, 0, 0},
+		{"denied-positive", []float64{10}, nil, 1, 1, 0},
+		{"mixed-zero", []float64{2, 0, 3}, nil, 3, 2, 5},
+		{"empty", nil, &rmpb.Consumption{}, 0, 0, 0},
+		{"multiple", []float64{2, 3}, &rmpb.Consumption{RRU: 7}, 2, 2, 5},
+		{"anomaly", []float64{-1}, &rmpb.Consumption{RRU: 4}, 0, 0, 0},
+		{"background", []float64{2}, &rmpb.Consumption{RRU: 4}, 0, 0, 0},
+		{"raw", []float64{2}, &rmpb.Consumption{RRU: 4}, 0, 0, 0},
+		{"invalid", []float64{2}, &rmpb.Consumption{RRU: 4}, 0, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
 			svc, _ := newCSETestService(t)
 			m := svc.manager
+			enableTokenAllocationMetricsForTest(re, m)
 			t.Cleanup(m.metrics.resetAll)
 			prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(id), ks)
 			k := m.getOrCreateKeyspaceResourceGroupManager(id, true)
 			rg := k.getMutableResourceGroup(group)
 			if tc.name == "raw" {
 				rg.Mode = rmpb.GroupMode_RawMode
+			}
+			if tc.name == "denied-positive" {
+				rg.overrideFillRateAndBurstLimit(0, 0)
 			}
 			items := &rmpb.TokenBucketRequest_RequestRU{}
 			for _, value := range tc.values {
@@ -381,18 +398,18 @@ func TestRequestObservationEnvelope(t *testing.T) {
 			re.Len(m.consumptionDispatcher, 1)
 			item := <-m.consumptionDispatcher
 			re.Equal(group, item.resourceGroupName)
-			re.Equal(tc.grants > 0, item.hasRequest)
-			if tc.grants < 2 {
+			re.Equal(tc.obs > 0, item.hasRequest)
+			if tc.obs < 2 {
 				re.Nil(item.moreRequests)
 			}
 			re.Empty(m.metrics.requestMetricsMap)
 			m.handleConsumption(t.Context(), item)
-			if tc.grants > 0 {
+			if tc.obs > 0 {
 				labels := map[string]string{keyspaceNameLabel: ks, newResourceGroupNameLabel: group}
 				h := findHistogramMetric(re, "resource_manager_server_granted_tokens", labels)
-				re.Equal(uint64(tc.grants), h.GetSampleCount())
+				re.Equal(uint64(tc.obs), h.GetSampleCount())
 				re.Equal(tc.sum, h.GetSampleSum())
-				re.Equal(uint64(tc.grants), findHistogramMetric(re, "resource_manager_server_trickle_duration_ms", labels).GetSampleCount())
+				re.Equal(uint64(tc.obs), findHistogramMetric(re, "resource_manager_server_trickle_duration_ms", labels).GetSampleCount())
 			} else {
 				re.Empty(m.metrics.requestMetricsMap)
 			}
@@ -401,12 +418,12 @@ func TestRequestObservationEnvelope(t *testing.T) {
 				re.Empty(m.metrics.maxPerSecTrackerMap)
 				re.Empty(m.metrics.ruTimeline.groups)
 				re.Empty(m.ruCollector.Aggregate())
-				if tc.grants == 0 {
-					re.Empty(m.metrics.consumptionRecordMap)
+				re.Empty(m.metrics.consumptionRecordMap)
+				if tc.obs == 0 {
 					re.Empty(m.metricsKeyspaceNameByID)
 					return
 				}
-				re.Contains(m.metrics.consumptionRecordMap, consumptionRecordKey{id, group, defaultTypeLabel})
+				re.Contains(m.metrics.requestMetricsMap, trackerKey{id, group})
 				m.metrics.cleanupStaleMetrics(time.Now().Add(2 * metricsCleanupTimeout))
 				re.Empty(m.metrics.requestMetricsMap)
 				re.Zero(countGroupSeriesChecked(re, ks, group))
@@ -427,6 +444,7 @@ func TestScrapeDoesNotBlockTokenRequestsOrInit(t *testing.T) {
 	const id, ks = uint32(200), "scrape"
 	svc, _ := newCSETestService(t)
 	m := svc.manager
+	enableTokenAllocationMetricsForTest(re, m)
 	prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(id), ks)
 	for _, group := range []string{"cached", "cold"} {
 		addLifecycleTestGroup(re, m, id, group)
@@ -465,6 +483,7 @@ func TestSharedCountersSurviveUntilLastRecord(t *testing.T) {
 	re := require.New(t)
 	const id, ks, group = uint32(302), "shared", "reports"
 	m := prepareManager()
+	enableTokenAllocationMetricsForTest(re, m)
 	t.Cleanup(m.metrics.resetAll)
 	prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(id), ks)
 	m.handleConsumption(t.Context(), &consumptionItem{keyspaceID: id, resourceGroupName: group, isTiFlash: true,
@@ -482,16 +501,23 @@ func TestSharedCountersSurviveUntilLastRecord(t *testing.T) {
 	re.Equal(3.0, promtestutil.ToFloat64(crossAZTrafficCost.WithLabelValues(group, readTypeLabel, ks)))
 	re.Equal(uint64(1), grantSampleCount(re, ks, group))
 
-	// Expiring default/tp while background stays active drops request metrics
-	// and tp counters, while keeping background and shared counters alive.
+	// Expiring default/tp drops tp counters while keeping background, shared
+	// counters, and a still-fresh request entry alive until lastObserved ages.
 	m.handleConsumption(t.Context(), &consumptionItem{keyspaceID: id, resourceGroupName: group, isBackground: true,
 		Consumption: &rmpb.Consumption{RRU: 2}})
 	m.metrics.consumptionRecordMap[consumptionRecordKey{id, group, defaultTypeLabel}] = time.Now().Add(-2 * metricsCleanupTimeout)
 	m.cleanUpMetrics()
+	re.Len(m.metrics.requestMetricsMap, 1)
+	re.Equal(uint64(1), grantSampleCount(re, ks, group))
+	re.Equal(3.0, promtestutil.ToFloat64(requestCount.WithLabelValues(group, group, readTypeLabel, ks)))
+	re.Len(m.metrics.counterMetricsMap, 1)
+
+	// Aging requestMetrics independently drops it without removing background counters.
+	m.metrics.requestMetricsMap[trackerKey{id, group}].lastObserved = time.Now().Add(-2 * metricsCleanupTimeout)
+	m.cleanUpMetrics()
 	re.Empty(m.metrics.requestMetricsMap)
 	re.False(hasMetric("resource_manager_server_granted_tokens", map[string]string{newResourceGroupNameLabel: group, keyspaceNameLabel: ks}))
 	re.Equal(3.0, promtestutil.ToFloat64(requestCount.WithLabelValues(group, group, readTypeLabel, ks)))
-	re.Len(m.metrics.counterMetricsMap, 1)
 
 	// Expiring the final record removes all remaining series for the group.
 	m.metrics.cleanupStaleMetrics(time.Now().Add(2 * metricsCleanupTimeout))
@@ -503,6 +529,7 @@ func TestMetricsKeyspaceTakeover(t *testing.T) {
 	ctx := t.Context()
 	const oldID, newID, ks, group = uint32(511), uint32(510), "reused-name", DefaultResourceGroupName
 	m := prepareManager()
+	enableTokenAllocationMetricsForTest(re, m)
 	t.Cleanup(m.metrics.resetAll)
 	store := &countingStorage{Storage: storage.NewStorageWithMemoryBackend()}
 	m.storage = store
@@ -512,9 +539,9 @@ func TestMetricsKeyspaceTakeover(t *testing.T) {
 	old.setServiceLimitFromStorage(50)
 	addLifecycleTestGroup(re, m, oldID, "retired-only")
 	rg := old.getMutableResourceGroup(group)
-	rg.RUSettings.RU.tokenSlots[1] = &tokenSlot{curTokenCapacity: -12}
-	rg.RUSettings.RU.overrideFillRate = 25
 	now := time.Now()
+	rg.RUSettings.RU.tokenSlots[1] = &tokenSlot{lastReqTime: now, curTokenCapacity: -12}
+	rg.RUSettings.RU.overrideFillRate = 25
 	m.metrics.ruTimeline.since = now.Unix() - 3600
 	report := func(id uint32, value float64) {
 		item := timelineReport(1, now.Unix()-50, [][2]float64{{value, 0}})
@@ -675,4 +702,206 @@ func TestColdLookupKeepsAllPushedRU(t *testing.T) {
 		}
 	}
 	re.Equal(map[string]float64{ks: 10, "": 5}, got)
+}
+
+func TestTokenAllocationMetricsDisabledByDefault(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	const id, ks, group = uint32(701), "default-off-ks", "g"
+	svc, _ := newCSETestService(t)
+	m := svc.manager
+	store := &countingStorage{Storage: storage.NewStorageWithMemoryBackend()}
+	m.storage = store
+	t.Cleanup(m.metrics.resetAll)
+	prepareKeyspaceName(ctx, re, m, keyspaceIDValue(id), ks)
+	addLifecycleTestGroup(re, m, id, group)
+	krgm := m.getKeyspaceResourceGroupManager(id)
+	rg := krgm.getMutableResourceGroup(group)
+	rg.overrideFillRateAndBurstLimit(0, 0)
+
+	// Positive request with nil consumption: allocation still works, zero storage
+	// lookup in flusher, and none of the six families are emitted.
+	beforeTxns := store.txns.Load()
+	resp, err := acquireOneToken(svc, id, group)
+	re.NoError(err)
+	re.Len(resp.GetResponses(), 1)
+	re.Len(resp.Responses[0].GrantedRUTokens, 1)
+	item := <-m.consumptionDispatcher
+	m.handleConsumption(ctx, item)
+	re.Equal(beforeTxns, store.txns.Load())
+	re.Empty(m.metrics.requestMetricsMap)
+	re.Empty(m.metrics.consumptionRecordMap)
+
+	// Mixed item with real consumption still records baseline RU and metering,
+	// and periodic flush records baseline gauges without slot series.
+	mixed := &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 9}}
+	mixed.addRequest(requestMetricsObservation{grantedTokens: 10, serviceLimited: true, groupTrickled: true})
+	m.handleConsumption(ctx, mixed)
+	m.flushResourceGroupMetrics(ctx, krgm)
+	re.Equal(9.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+	re.Equal(9.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+	series := keyspaceSeriesChecked(re, ks)
+	for _, suffix := range []string{
+		"server_granted_tokens", "server_trickle_duration_ms", "server_request_cause_total",
+		"server_active_slot_count", "server_token_loan", "server_slot_events_total",
+	} {
+		re.Zero(series[suffix], "family %s should stay absent while disabled", suffix)
+	}
+	re.Positive(series["server_group_config"])
+}
+
+func TestTokenAllocationMetricsHotToggle(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	const (
+		id, unresolvedID = uint32(702), uint32(703)
+		ks, unresolvedKS = "hot-toggle-ks", "hot-toggle-unresolved-ks"
+		group            = "g"
+	)
+	m := prepareManager()
+	t.Cleanup(m.close)
+	prepareKeyspaceName(ctx, re, m, keyspaceIDValue(id), ks)
+	re.NoError(m.Init(ctx))
+	addLifecycleTestGroup(re, m, id, group)
+	addLifecycleTestGroup(re, m, unresolvedID, group)
+	re.NoError(m.SetKeyspaceServiceLimit(id, 80))
+
+	// Accumulate slot create/delete events while disabled, including for a
+	// keyspace whose name is not yet resolvable.
+	rg, err := m.GetMutableResourceGroup(id, group)
+	re.NoError(err)
+	unresolvedRG, err := m.GetMutableResourceGroup(unresolvedID, group)
+	re.NoError(err)
+	now := time.Now()
+	for range 3 {
+		rg.RequestRU(now, 10, 1000, 1, nil, nil)
+		rg.RequestRU(now, 0, 1000, 1, nil, nil)
+		unresolvedRG.RequestRU(now, 10, 1000, 1, nil, nil)
+		unresolvedRG.RequestRU(now, 0, 1000, 1, nil, nil)
+	}
+	// Baseline consumption works while disabled.
+	m.consumptionDispatcher <- &consumptionItem{
+		keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 4},
+	}
+	testutil.Eventually(re, func() bool {
+		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)) == 4 &&
+			promtestutil.ToFloat64(serviceLimit.WithLabelValues(ks)) == 80
+	})
+	for _, suffix := range []string{
+		"server_granted_tokens", "server_trickle_duration_ms", "server_request_cause_total",
+		"server_active_slot_count", "server_token_loan", "server_slot_events_total",
+	} {
+		re.Zero(keyspaceSeriesChecked(re, ks)[suffix])
+	}
+
+	// Enable at runtime: off-period events must not replay, including once the
+	// unresolved keyspace becomes resolvable.
+	re.NoError(m.UpdateControllerConfigItem("enable-token-allocation-metrics", "true"))
+	testutil.Eventually(re, func() bool {
+		checkNow := time.Now()
+		return !rg.GetSlotMetrics(checkNow).Active && !unresolvedRG.GetSlotMetrics(checkNow).Active
+	})
+	// Resolve the second keyspace and emit a fresh event on the first; neither
+	// keyspace may replay disabled-period events.
+	prepareKeyspaceName(ctx, re, m, keyspaceIDValue(unresolvedID), unresolvedKS)
+	rg.RequestRU(time.Now(), 10, 1000, 2, nil, nil)
+	reqItem := &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 2}}
+	reqItem.addRequest(requestMetricsObservation{grantedTokens: 10, serviceLimited: true})
+	m.consumptionDispatcher <- reqItem
+	testutil.Eventually(re, func() bool {
+		return hasMetric("resource_manager_server_granted_tokens", map[string]string{newResourceGroupNameLabel: group, keyspaceNameLabel: ks}) &&
+			hasMetric("resource_manager_server_active_slot_count", map[string]string{newResourceGroupNameLabel: group, keyspaceNameLabel: ks}) &&
+			hasMetric("resource_manager_server_request_cause_total", map[string]string{
+				newResourceGroupNameLabel: group, keyspaceNameLabel: ks,
+				kindLabel: throttleKindLabel, "cause": serviceLimitCauseLabel,
+			}) &&
+			hasMetric("resource_manager_server_group_config", map[string]string{
+				newResourceGroupNameLabel: group, typeLabel: priorityLabel, keyspaceNameLabel: unresolvedKS,
+			})
+	})
+	re.Equal(1.0, promtestutil.ToFloat64(slotEventsCounter.WithLabelValues(group, ks, slotCreatedEventLabel)))
+	re.Zero(keyspaceSeriesChecked(re, unresolvedKS)["server_slot_events_total"])
+	re.Zero(keyspaceSeriesChecked(re, unresolvedKS)["server_active_slot_count"])
+
+	// Disable at runtime while a backlog of observations arrives: all six
+	// families are purged while baseline metrics and metering stay intact.
+	re.NoError(m.UpdateControllerConfigItem("enable-token-allocation-metrics", "false"))
+	for range 20 {
+		extra := &consumptionItem{keyspaceID: id, resourceGroupName: group}
+		extra.addRequest(requestMetricsObservation{grantedTokens: 5, groupLimited: true})
+		m.consumptionDispatcher <- extra
+	}
+	testutil.Eventually(re, func() bool {
+		series := keyspaceSeriesChecked(re, ks)
+		return series["server_granted_tokens"] == 0 &&
+			series["server_trickle_duration_ms"] == 0 &&
+			series["server_request_cause_total"] == 0 &&
+			series["server_active_slot_count"] == 0 &&
+			series["server_token_loan"] == 0 &&
+			series["server_slot_events_total"] == 0
+	})
+	re.Equal(6.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+	re.Equal(80.0, promtestutil.ToFloat64(serviceLimit.WithLabelValues(ks)))
+	re.Positive(keyspaceSeriesChecked(re, ks)["server_group_config"])
+}
+
+func TestRequestAndSlotMetricsExpireUnderEmptyTPReports(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	const id, ks, group = uint32(704), "empty-tp-expiry-ks", "g"
+	m := prepareManager()
+	enableTokenAllocationMetricsForTest(re, m)
+	t.Cleanup(m.metrics.resetAll)
+	prepareKeyspaceName(ctx, re, m, keyspaceIDValue(id), ks)
+	addLifecycleTestGroup(re, m, id, group)
+	krgm := m.getKeyspaceResourceGroupManager(id)
+	rg := krgm.getMutableResourceGroup(group)
+
+	now := time.Now()
+	rg.RequestRU(now, 10, 1000, 1, nil, nil)
+	rg.RequestRU(now, 0, 1000, 1, nil, nil)
+	item := &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 1}}
+	item.addRequest(requestMetricsObservation{grantedTokens: 10})
+	m.handleConsumption(ctx, item)
+	m.flushResourceGroupMetrics(ctx, krgm)
+	re.Equal(uint64(1), grantSampleCount(re, ks, group))
+	_, ok := gaugeValueChecked(re, "resource_manager_server_active_slot_count", ks, group)
+	re.True(ok)
+
+	// Simulate 21m passing with continuing empty TP consumption reports:
+	// baseline TP stays live, while both request and slot series expire.
+	m.handleConsumption(ctx, &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{}})
+	m.metrics.requestMetricsMap[trackerKey{id, group}].lastObserved = now.Add(-2 * metricsCleanupTimeout)
+	m.metrics.gaugeMetricsMap[metricsKey{id, group, ""}].lastSlotActivity = now.Add(-2 * metricsCleanupTimeout)
+	m.cleanUpMetrics()
+	m.flushResourceGroupMetrics(ctx, krgm)
+
+	re.Empty(m.metrics.requestMetricsMap)
+	re.False(hasMetric("resource_manager_server_granted_tokens", map[string]string{newResourceGroupNameLabel: group, keyspaceNameLabel: ks}))
+	_, ok = gaugeValueChecked(re, "resource_manager_server_active_slot_count", ks, group)
+	re.False(ok)
+	re.Equal(1.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+}
+
+func TestDeletedRequestOnlyGroupCleanedUp(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	const id, ks, group = uint32(705), "deleted-req-only-ks", "g"
+	m := prepareManager()
+	enableTokenAllocationMetricsForTest(re, m)
+	t.Cleanup(m.metrics.resetAll)
+	prepareKeyspaceName(ctx, re, m, keyspaceIDValue(id), ks)
+	addLifecycleTestGroup(re, m, id, group)
+
+	item := &consumptionItem{keyspaceID: id, resourceGroupName: group}
+	item.addRequest(requestMetricsObservation{grantedTokens: 10, groupLimited: true})
+	m.handleConsumption(ctx, item)
+	re.Contains(m.metrics.requestMetricsMap, trackerKey{id, group})
+	re.Empty(m.metrics.consumptionRecordMap)
+
+	re.NoError(m.DeleteResourceGroup(id, group))
+	m.cleanUpMetrics()
+	re.Empty(m.metrics.requestMetricsMap)
+	re.Zero(countGroupSeriesChecked(re, ks, group))
 }

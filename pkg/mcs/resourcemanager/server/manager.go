@@ -369,9 +369,13 @@ func (m *Manager) Init(ctx context.Context) error {
 		m.cancel()
 		return err
 	}
+	initialAllocationMetrics := isTokenAllocationMetricsEnabled(m.GetControllerConfig())
+	if initialAllocationMetrics {
+		m.drainAllSlotEvents()
+	}
 	m.wg.Add(1)
 	// Start the background metrics flusher.
-	go m.backgroundMetricsFlush(ctx)
+	go m.runBackgroundMetricsFlush(ctx, initialAllocationMetrics)
 	if m.writeRole.AllowsStateWrite() {
 		m.wg.Add(1)
 		go func() {
@@ -843,7 +847,38 @@ func (m *Manager) resolveMetricsKeyspace(ctx context.Context, id uint32) (string
 	return name, true, nil
 }
 
+func isTokenAllocationMetricsEnabled(cfg *ControllerConfig) bool {
+	return cfg != nil && cfg.EnableTokenAllocationMetrics
+}
+
+func (m *Manager) drainAllSlotEvents() {
+	for _, krgm := range m.getKeyspaceResourceGroupManagers() {
+		for _, group := range krgm.getMutableResourceGroupList() {
+			group.DrainSlotEvents()
+		}
+	}
+}
+
+func (m *Manager) syncTokenAllocationMetrics(cfg *ControllerConfig) {
+	enabled := isTokenAllocationMetricsEnabled(cfg)
+	if enabled == m.metrics.allocationMetricsEnabled {
+		return
+	}
+	m.metrics.allocationMetricsEnabled = enabled
+	log.Info("token allocation metrics updated", zap.Bool("enabled", enabled))
+	if !enabled {
+		m.metrics.dropAllocationMetrics()
+		return
+	}
+	// Discard slot events accumulated while disabled so enabling starts clean.
+	m.drainAllSlotEvents()
+}
+
 func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
+	m.runBackgroundMetricsFlush(ctx, false)
+}
+
+func (m *Manager) runBackgroundMetricsFlush(ctx context.Context, initialAllocationMetrics bool) {
 	defer logutil.LogPanic()
 	defer m.wg.Done()
 	// Flushers of successive terms share the metrics and the RU timeline,
@@ -859,6 +894,9 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 		return
 	}
 	m.metrics.resetAll()
+	m.metrics.allocationMetricsEnabled = initialAllocationMetrics
+	cfg := m.GetControllerConfig()
+	m.syncTokenAllocationMetrics(cfg)
 	cleanUpTicker := time.NewTicker(metricsCleanupInterval)
 	defer cleanUpTicker.Stop()
 	metricsTicker := time.NewTicker(tickPerSecond)
@@ -873,7 +911,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 	)
 	pushMetricsConfig := pushMetricsConfig{}
 	pushMetricsTicker = pushMetricsConfig.syncPushMetricsTicker(
-		getPushMetricsConfig(m.GetControllerConfig()),
+		getPushMetricsConfig(cfg),
 		pushMetricsTicker,
 	)
 	if pushMetricsTicker != nil {
@@ -902,6 +940,8 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 			if ctx.Err() != nil {
 				continue
 			}
+			cfg := m.GetControllerConfig()
+			m.syncTokenAllocationMetrics(cfg)
 			m.metrics.ruTimeline.flush(time.Now())
 			// Prevent from holding the lock too long when there're many keyspaces and resource groups.
 			for _, krgm := range m.getKeyspaceResourceGroupManagers() {
@@ -913,7 +953,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 				// Record the metrics.
 				m.flushResourceGroupMetrics(ctx, krgm)
 			}
-			newPushMetricsConfig := getPushMetricsConfig(m.GetControllerConfig())
+			newPushMetricsConfig := getPushMetricsConfig(cfg)
 			if pushMetricsConfig != newPushMetricsConfig {
 				pushMetricsTicker = pushMetricsConfig.syncPushMetricsTicker(
 					newPushMetricsConfig,
@@ -953,7 +993,11 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 }
 
 func (m *Manager) handleConsumption(ctx context.Context, item *consumptionItem) {
-	if item == nil || (item.Consumption == nil && !item.hasRequest) {
+	if item == nil {
+		return
+	}
+	observeRequest := item.hasRequest && m.metrics.allocationMetricsEnabled
+	if item.Consumption == nil && !observeRequest {
 		return
 	}
 	id, group := item.keyspaceID, item.resourceGroupName
@@ -978,13 +1022,13 @@ func (m *Manager) handleConsumption(ctx context.Context, item *consumptionItem) 
 			}
 		}
 	}
-	if owned && item.hasRequest {
+	if owned && observeRequest {
 		rm := m.metrics.getRequestMetrics(id, name, group)
 		rm.observe(item.firstRequest)
 		for _, obs := range item.moreRequests {
 			rm.observe(obs)
 		}
-		m.metrics.insertConsumptionRecord(id, group, defaultTypeLabel, now)
+		rm.lastObserved = now
 	}
 }
 
@@ -1024,12 +1068,16 @@ func (m *Manager) flushResourceGroupMetrics(ctx context.Context, krgm *keyspaceR
 	}
 	m.metrics.setOrRemoveServiceLimitMetrics(krgm.keyspaceID, keyspaceName, krgm.getServiceLimiter().getServiceLimit())
 
+	now := time.Now()
 	for _, group := range krgm.getMutableResourceGroupList() {
 		groupName := group.Name
 		// Record the sum of RRU and WRU every second.
 		m.metrics.getMaxPerSecTracker(krgm.keyspaceID, keyspaceName, groupName).flushMetrics()
 		metrics := m.metrics.getGaugeMetrics(krgm.keyspaceID, keyspaceName, groupName)
 		metrics.setGroup(group)
+		if m.metrics.allocationMetricsEnabled {
+			metrics.setSlots(group, now)
+		}
 		// Record the tracked RU per second.
 		if grt := krgm.getGroupRUTracker(groupName); grt != nil {
 			metrics.setSampledRUPerSec(grt.getRUPerSec())

@@ -1167,6 +1167,7 @@ func TestFlushResourceGroupMetricsDrainsLiveSlotEvents(t *testing.T) {
 	)
 
 	m := prepareManager()
+	enableTokenAllocationMetricsForTest(re, m)
 	prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(keyspaceID), keyspaceName)
 	t.Cleanup(m.metrics.resetAll)
 
@@ -1218,6 +1219,7 @@ func TestUnresolvedKeyspaceSkipsConsumptionAndRequests(t *testing.T) {
 		groupName    = "unresolved_metering_group"
 	)
 	m := prepareManager()
+	enableTokenAllocationMetricsForTest(re, m)
 	t.Cleanup(m.metrics.resetAll)
 
 	ctx := t.Context()
@@ -1264,6 +1266,7 @@ func TestCleanUpStaleGroupKeepsKeyspaceMetering(t *testing.T) {
 		staleGroup   = "stale_grant_only_group"
 	)
 	m := prepareManager()
+	enableTokenAllocationMetricsForTest(re, m)
 	t.Cleanup(m.metrics.resetAll)
 
 	ctx := t.Context()
@@ -1281,12 +1284,12 @@ func TestCleanUpStaleGroupKeepsKeyspaceMetering(t *testing.T) {
 	item := &consumptionItem{keyspaceID: keyspaceID, resourceGroupName: staleGroup}
 	item.addRequest(requestMetricsObservation{grantedTokens: 5})
 	m.handleConsumption(ctx, item)
-	stale := consumptionRecordKey{keyspaceID, staleGroup, defaultTypeLabel}
-	re.Contains(m.metrics.consumptionRecordMap, stale)
-	m.metrics.consumptionRecordMap[stale] = time.Now().Add(-2 * metricsCleanupTimeout)
+	staleKey := trackerKey{keyspaceID, staleGroup}
+	re.NotContains(m.metrics.consumptionRecordMap, consumptionRecordKey{keyspaceID, staleGroup, defaultTypeLabel})
+	re.Contains(m.metrics.requestMetricsMap, staleKey)
+	m.metrics.requestMetricsMap[staleKey].lastObserved = time.Now().Add(-2 * metricsCleanupTimeout)
 	m.cleanUpMetrics()
-	re.NotContains(m.metrics.requestMetricsMap, trackerKey{keyspaceID, staleGroup})
-	re.NotContains(m.metrics.consumptionRecordMap, stale)
+	re.NotContains(m.metrics.requestMetricsMap, staleKey)
 	re.Contains(m.metrics.consumptionRecordMap, consumptionRecordKey{keyspaceID, activeGroup, defaultTypeLabel})
 
 	records := m.ruCollector.Aggregate()
@@ -1704,6 +1707,7 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 	re := require.New(t)
 	m := prepareManager()
 	t.Cleanup(m.close)
+	re.NoError(m.UpdateControllerConfigItem("enable-token-allocation-metrics", "true"))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -261,7 +261,7 @@ var (
 			Namespace: namespace,
 			Subsystem: serverSubsystem,
 			Name:      "token_loan",
-			Help:      "Current total token loan amount per resource group.",
+			Help:      "Current total token loan amount across active slots per resource group.",
 		}, []string{newResourceGroupNameLabel, keyspaceNameLabel})
 	trickleDurationHistogram = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -283,6 +283,9 @@ var (
 // Only backgroundMetricsFlush accesses these caches, under Manager.flushMu.
 type metrics struct {
 	ruTimeline *ruTimeline
+	// allocationMetricsEnabled tracks whether the six token allocation and slot
+	// server metrics families are currently enabled in the flusher.
+	allocationMetricsEnabled bool
 	// record update time of each resource group metrics.
 	consumptionRecordMap map[consumptionRecordKey]time.Time
 	// max per sec trackers for each keyspace and resource group.
@@ -504,12 +507,28 @@ func (m *metrics) dropCounterMetrics(key metricsKey) {
 
 func (m *metrics) dropRequestMetrics(key trackerKey) {
 	if rm := m.requestMetricsMap[key]; rm != nil {
-		deleteRequestMetricLabelValues(rm.keyspaceName, key.groupName)
+		rm.deleteLabelValues()
 		delete(m.requestMetricsMap, key)
 	}
 }
 
+// dropAllocationMetrics removes only the six opt-in token allocation and slot
+// series owned by this manager, leaving baseline metrics and records intact.
+func (m *metrics) dropAllocationMetrics() {
+	for key := range m.requestMetricsMap {
+		m.dropRequestMetrics(key)
+	}
+	for _, gm := range m.gaugeMetricsMap {
+		gm.dropSlotSeries()
+	}
+}
+
 func (m *metrics) cleanupStaleMetrics(now time.Time) {
+	for key, rm := range m.requestMetricsMap {
+		if now.Sub(rm.lastObserved) > metricsCleanupTimeout {
+			m.dropRequestMetrics(key)
+		}
+	}
 	for record, last := range m.consumptionRecordMap {
 		if now.Sub(last) <= metricsCleanupTimeout {
 			continue
@@ -517,38 +536,52 @@ func (m *metrics) cleanupStaleMetrics(now time.Time) {
 		delete(m.consumptionRecordMap, record)
 		m.dropCounterMetrics(metricsKey(record))
 		groupKey := trackerKey{record.keyspaceID, record.groupName}
-		lastRecord := !m.hasConsumptionRecord(record.keyspaceID, record.groupName)
-		if record.ruType == defaultTypeLabel || lastRecord {
-			m.dropRequestMetrics(groupKey)
-		}
-		if lastRecord {
-			m.cleanupDeletedGroup(groupKey)
+		if !m.hasConsumptionRecord(record.keyspaceID, record.groupName) {
+			m.cleanupExpiredConsumptionGroup(groupKey)
 		}
 	}
 }
 
 // A periodic flush creates a tracker before binding gauges, even for groups
-// that have never requested tokens or reported consumption.
+// that have never requested tokens or reported consumption. Request-only groups
+// also have no consumption record.
 func (m *metrics) getUnrecordedGroups() []trackerKey {
+	seen := make(map[trackerKey]struct{}, len(m.maxPerSecTrackerMap))
 	var keys []trackerKey
-	for key := range m.maxPerSecTrackerMap {
-		if !m.hasConsumptionRecord(key.keyspaceID, key.groupName) {
-			keys = append(keys, key)
+	add := func(key trackerKey) {
+		if _, ok := seen[key]; ok || m.hasConsumptionRecord(key.keyspaceID, key.groupName) {
+			return
 		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	for key := range m.maxPerSecTrackerMap {
+		add(key)
+	}
+	for key := range m.gaugeMetricsMap {
+		add(trackerKey{key.keyspaceID, key.groupName})
+	}
+	for key := range m.requestMetricsMap {
+		add(key)
 	}
 	return keys
 }
 
-func (m *metrics) cleanupDeletedGroup(key trackerKey) {
+func (m *metrics) cleanupExpiredConsumptionGroup(key trackerKey) {
 	if tracker := m.maxPerSecTrackerMap[key]; tracker != nil {
 		deleteMaxPerSecTrackerLabelValues(tracker.keyspaceName, key.groupName)
 		delete(m.maxPerSecTrackerMap, key)
 	}
 	gaugeKey := metricsKey{key.keyspaceID, key.groupName, ""}
 	if gm := m.gaugeMetricsMap[gaugeKey]; gm != nil {
-		deleteGaugeMetricLabelValues(gm.keyspaceName, key.groupName)
+		gm.dropSlotSeries()
+		deleteBaseGaugeMetricLabelValues(gm.keyspaceName, key.groupName)
 		delete(m.gaugeMetricsMap, gaugeKey)
 	}
+}
+
+func (m *metrics) cleanupDeletedGroup(key trackerKey) {
+	m.cleanupExpiredConsumptionGroup(key)
 	m.dropRequestMetrics(key)
 }
 
@@ -684,6 +717,8 @@ func (m *counterMetrics) add(consumption *rmpb.Consumption, controllerConfig *Co
 
 type requestMetrics struct {
 	keyspaceName                string
+	groupName                   string
+	lastObserved                time.Time
 	grantedTokensObserver       prometheus.Observer
 	trickleDurationObserver     prometheus.Observer
 	serviceLimitThrottleCounter prometheus.Counter
@@ -703,13 +738,10 @@ type requestMetricsObservation struct {
 
 func newRequestMetrics(keyspaceName, groupName string) *requestMetrics {
 	return &requestMetrics{
-		keyspaceName:                keyspaceName,
-		grantedTokensObserver:       grantedTokensHistogram.WithLabelValues(groupName, keyspaceName),
-		trickleDurationObserver:     trickleDurationHistogram.WithLabelValues(groupName, keyspaceName),
-		serviceLimitThrottleCounter: requestCauseCounter.WithLabelValues(groupName, keyspaceName, throttleKindLabel, serviceLimitCauseLabel),
-		groupThrottleCounter:        requestCauseCounter.WithLabelValues(groupName, keyspaceName, throttleKindLabel, groupCauseLabel),
-		serviceLimitTrickleCounter:  requestCauseCounter.WithLabelValues(groupName, keyspaceName, trickleKindLabel, serviceLimitCauseLabel),
-		groupTrickleCounter:         requestCauseCounter.WithLabelValues(groupName, keyspaceName, trickleKindLabel, groupCauseLabel),
+		keyspaceName:            keyspaceName,
+		groupName:               groupName,
+		grantedTokensObserver:   grantedTokensHistogram.WithLabelValues(groupName, keyspaceName),
+		trickleDurationObserver: trickleDurationHistogram.WithLabelValues(groupName, keyspaceName),
 	}
 }
 
@@ -717,16 +749,45 @@ func (m *requestMetrics) observe(observation requestMetricsObservation) {
 	m.grantedTokensObserver.Observe(observation.grantedTokens)
 	m.trickleDurationObserver.Observe(float64(observation.trickleTimeMs))
 	if observation.serviceLimited {
+		if m.serviceLimitThrottleCounter == nil {
+			m.serviceLimitThrottleCounter = requestCauseCounter.WithLabelValues(m.groupName, m.keyspaceName, throttleKindLabel, serviceLimitCauseLabel)
+		}
 		m.serviceLimitThrottleCounter.Inc()
 	}
 	if observation.groupLimited {
+		if m.groupThrottleCounter == nil {
+			m.groupThrottleCounter = requestCauseCounter.WithLabelValues(m.groupName, m.keyspaceName, throttleKindLabel, groupCauseLabel)
+		}
 		m.groupThrottleCounter.Inc()
 	}
 	if observation.serviceTrickled {
+		if m.serviceLimitTrickleCounter == nil {
+			m.serviceLimitTrickleCounter = requestCauseCounter.WithLabelValues(m.groupName, m.keyspaceName, trickleKindLabel, serviceLimitCauseLabel)
+		}
 		m.serviceLimitTrickleCounter.Inc()
 	}
 	if observation.groupTrickled {
+		if m.groupTrickleCounter == nil {
+			m.groupTrickleCounter = requestCauseCounter.WithLabelValues(m.groupName, m.keyspaceName, trickleKindLabel, groupCauseLabel)
+		}
 		m.groupTrickleCounter.Inc()
+	}
+}
+
+func (m *requestMetrics) deleteLabelValues() {
+	grantedTokensHistogram.DeleteLabelValues(m.groupName, m.keyspaceName)
+	trickleDurationHistogram.DeleteLabelValues(m.groupName, m.keyspaceName)
+	if m.serviceLimitThrottleCounter != nil {
+		requestCauseCounter.DeleteLabelValues(m.groupName, m.keyspaceName, throttleKindLabel, serviceLimitCauseLabel)
+	}
+	if m.groupThrottleCounter != nil {
+		requestCauseCounter.DeleteLabelValues(m.groupName, m.keyspaceName, throttleKindLabel, groupCauseLabel)
+	}
+	if m.serviceLimitTrickleCounter != nil {
+		requestCauseCounter.DeleteLabelValues(m.groupName, m.keyspaceName, trickleKindLabel, serviceLimitCauseLabel)
+	}
+	if m.groupTrickleCounter != nil {
+		requestCauseCounter.DeleteLabelValues(m.groupName, m.keyspaceName, trickleKindLabel, groupCauseLabel)
 	}
 }
 
@@ -745,6 +806,7 @@ type gaugeMetrics struct {
 	slotCreatedCounter                 prometheus.Counter
 	slotDeletedCounter                 prometheus.Counter
 	slotExpiredCounter                 prometheus.Counter
+	lastSlotActivity                   time.Time
 }
 
 func newGaugeMetrics(keyspaceName, groupName string) *gaugeMetrics {
@@ -771,6 +833,19 @@ func (m *gaugeMetrics) createSlotSeries() {
 	m.slotExpiredCounter = slotEventsCounter.WithLabelValues(m.groupName, m.keyspaceName, slotExpiredEventLabel)
 }
 
+func (m *gaugeMetrics) dropSlotSeries() {
+	if m.activeSlotCountGauge == nil {
+		return
+	}
+	deleteSlotMetricLabelValues(m.keyspaceName, m.groupName)
+	m.activeSlotCountGauge = nil
+	m.tokenLoanGauge = nil
+	m.slotCreatedCounter = nil
+	m.slotDeletedCounter = nil
+	m.slotExpiredCounter = nil
+	m.lastSlotActivity = time.Time{}
+}
+
 func (m *gaugeMetrics) setGroup(group *ResourceGroup) {
 	// skip basic metrics for the default group.
 	if group.Name != DefaultResourceGroupName {
@@ -783,22 +858,40 @@ func (m *gaugeMetrics) setGroup(group *ResourceGroup) {
 
 	m.setOverride(&m.overrideFillRateGauge, fillRateLabel, group.getOverrideFillRate())
 	m.setOverride(&m.overrideBurstLimitGauge, burstLimitLabel, float64(group.getOverrideBurstLimit()))
+}
 
-	slotMetrics := group.GetSlotMetrics()
-	if !slotMetrics.Used && m.activeSlotCountGauge == nil {
-		// Most groups, such as the default group of an idle keyspace, never have
-		// a slot. Once a group had one, it keeps reporting zeros while it is
-		// alive, and so does a new group that takes over the cached entry of a
-		// deleted one.
+// setSlots updates the opt-in slot series when enabled. Stale slots are hidden
+// without mutating allocator state (expired events are still counted on the
+// next allocation request), and bound zero handles expire after
+// metricsCleanupTimeout of slot inactivity even without consumption records.
+func (m *gaugeMetrics) setSlots(group *ResourceGroup, now time.Time) {
+	slotMetrics := group.GetSlotMetrics(now)
+	switch {
+	case slotMetrics.Active:
+		m.createSlotSeries()
+		if !slotMetrics.LastActivity.IsZero() && slotMetrics.LastActivity.After(m.lastSlotActivity) {
+			m.lastSlotActivity = slotMetrics.LastActivity
+		}
+	case m.activeSlotCountGauge == nil:
+		return
+	case m.lastSlotActivity.IsZero():
+		m.lastSlotActivity = now
+	case now.Sub(m.lastSlotActivity) > metricsCleanupTimeout:
+		m.dropSlotSeries()
 		return
 	}
-	m.createSlotSeries()
 	m.activeSlotCountGauge.Set(float64(slotMetrics.SlotCount))
 	m.tokenLoanGauge.Set(slotMetrics.TokenLoan)
 	if created, deleted, expired := group.DrainSlotEvents(); created+deleted+expired > 0 {
 		m.slotCreatedCounter.Add(float64(created))
 		m.slotDeletedCounter.Add(float64(deleted))
 		m.slotExpiredCounter.Add(float64(expired))
+		if now.After(m.lastSlotActivity) {
+			m.lastSlotActivity = now
+		}
+	}
+	if slotMetrics.Active && m.lastSlotActivity.IsZero() {
+		m.lastSlotActivity = now
 	}
 }
 
@@ -855,7 +948,7 @@ func deleteSharedCounterMetricLabelValues(keyspaceName, groupName string) {
 	requestCount.DeleteLabelValues(groupName, groupName, writeTypeLabel, keyspaceName)
 }
 
-func deleteGaugeMetricLabelValues(keyspaceName, groupName string) {
+func deleteBaseGaugeMetricLabelValues(keyspaceName, groupName string) {
 	availableRUCounter.DeleteLabelValues(groupName, groupName, keyspaceName)
 	resourceGroupConfigGauge.DeleteLabelValues(groupName, priorityLabel, keyspaceName)
 	resourceGroupConfigGauge.DeleteLabelValues(groupName, ruPerSecLabel, keyspaceName)
@@ -863,6 +956,9 @@ func deleteGaugeMetricLabelValues(keyspaceName, groupName string) {
 	sampledRequestUnitPerSec.DeleteLabelValues(groupName, keyspaceName)
 	overrideSettings.DeleteLabelValues(groupName, keyspaceName, fillRateLabel)
 	overrideSettings.DeleteLabelValues(groupName, keyspaceName, burstLimitLabel)
+}
+
+func deleteSlotMetricLabelValues(keyspaceName, groupName string) {
 	activeSlotCountGauge.DeleteLabelValues(groupName, keyspaceName)
 	tokenLoanGauge.DeleteLabelValues(groupName, keyspaceName)
 	slotEventsCounter.DeleteLabelValues(groupName, keyspaceName, slotCreatedEventLabel)
@@ -873,15 +969,6 @@ func deleteGaugeMetricLabelValues(keyspaceName, groupName string) {
 func deleteMaxPerSecTrackerLabelValues(keyspaceName, groupName string) {
 	readRequestUnitMaxPerSecCost.DeleteLabelValues(groupName, keyspaceName)
 	writeRequestUnitMaxPerSecCost.DeleteLabelValues(groupName, keyspaceName)
-}
-
-func deleteRequestMetricLabelValues(keyspaceName, groupName string) {
-	grantedTokensHistogram.DeleteLabelValues(groupName, keyspaceName)
-	trickleDurationHistogram.DeleteLabelValues(groupName, keyspaceName)
-	requestCauseCounter.DeleteLabelValues(groupName, keyspaceName, throttleKindLabel, serviceLimitCauseLabel)
-	requestCauseCounter.DeleteLabelValues(groupName, keyspaceName, throttleKindLabel, groupCauseLabel)
-	requestCauseCounter.DeleteLabelValues(groupName, keyspaceName, trickleKindLabel, serviceLimitCauseLabel)
-	requestCauseCounter.DeleteLabelValues(groupName, keyspaceName, trickleKindLabel, groupCauseLabel)
 }
 
 type maxPerSecCostTracker struct {

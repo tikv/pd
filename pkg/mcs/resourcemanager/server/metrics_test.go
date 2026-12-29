@@ -506,15 +506,44 @@ func TestObserveRequestCause(t *testing.T) {
 	t.Cleanup(func() {
 		deleteDefaultLabelValuesForTest(keyspaceName, groupName)
 	})
-	throttleCounter := requestCauseCounter.WithLabelValues(groupName, keyspaceName, throttleKindLabel, serviceLimitCauseLabel)
-	trickleCounter := requestCauseCounter.WithLabelValues(groupName, keyspaceName, trickleKindLabel, groupCauseLabel)
+	causeLabels := func(kind, cause string) map[string]string {
+		return map[string]string{
+			newResourceGroupNameLabel: groupName,
+			keyspaceNameLabel:         keyspaceName,
+			kindLabel:                 kind,
+			"cause":                   cause,
+		}
+	}
 	metrics := newRequestMetrics(keyspaceName, groupName)
+	// Cause series are bound lazily on first increment.
+	metrics.observe(requestMetricsObservation{grantedTokens: 10})
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(throttleKindLabel, serviceLimitCauseLabel)))
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(throttleKindLabel, groupCauseLabel)))
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(trickleKindLabel, serviceLimitCauseLabel)))
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(trickleKindLabel, groupCauseLabel)))
 
 	metrics.observe(requestMetricsObservation{serviceLimited: true})
-	metrics.observe(requestMetricsObservation{groupTrickled: true})
+	re.True(hasMetric("resource_manager_server_request_cause_total", causeLabels(throttleKindLabel, serviceLimitCauseLabel)))
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(throttleKindLabel, groupCauseLabel)))
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(trickleKindLabel, serviceLimitCauseLabel)))
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(trickleKindLabel, groupCauseLabel)))
 
-	re.Equal(1.0, testutil.ToFloat64(throttleCounter))
-	re.Equal(1.0, testutil.ToFloat64(trickleCounter))
+	metrics.observe(requestMetricsObservation{groupTrickled: true})
+	re.True(hasMetric("resource_manager_server_request_cause_total", causeLabels(trickleKindLabel, groupCauseLabel)))
+	re.Equal(1.0, testutil.ToFloat64(metrics.serviceLimitThrottleCounter))
+	re.Equal(1.0, testutil.ToFloat64(metrics.groupTrickleCounter))
+
+	metrics.observe(requestMetricsObservation{groupLimited: true, serviceTrickled: true})
+	re.Equal(1.0, testutil.ToFloat64(metrics.groupThrottleCounter))
+	re.Equal(1.0, testutil.ToFloat64(metrics.serviceLimitTrickleCounter))
+
+	metrics.deleteLabelValues()
+	re.False(hasMetric("resource_manager_server_granted_tokens", map[string]string{newResourceGroupNameLabel: groupName, keyspaceNameLabel: keyspaceName}))
+	re.False(hasMetric("resource_manager_server_trickle_duration_ms", map[string]string{newResourceGroupNameLabel: groupName, keyspaceNameLabel: keyspaceName}))
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(throttleKindLabel, serviceLimitCauseLabel)))
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(throttleKindLabel, groupCauseLabel)))
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(trickleKindLabel, serviceLimitCauseLabel)))
+	re.False(hasMetric("resource_manager_server_request_cause_total", causeLabels(trickleKindLabel, groupCauseLabel)))
 }
 
 func TestDeleteCounterMetricLabelValuesUsesRUType(t *testing.T) {
@@ -563,8 +592,6 @@ func TestRequestRUSeparatesServiceAndGroupTrickleCause(t *testing.T) {
 		deleteDefaultLabelValuesForTest(keyspaceName, groupName)
 	})
 
-	serviceTrickleCounter := requestCauseCounter.WithLabelValues(groupName, keyspaceName, trickleKindLabel, serviceLimitCauseLabel)
-	groupTrickleCounter := requestCauseCounter.WithLabelValues(groupName, keyspaceName, trickleKindLabel, groupCauseLabel)
 	now := time.Now()
 	rg := &ResourceGroup{
 		Name: groupName,
@@ -587,8 +614,15 @@ func TestRequestRUSeparatesServiceAndGroupTrickleCause(t *testing.T) {
 	re.NotNil(tokens)
 	re.Equal(10.0, tokens.GetGrantedTokens().GetTokens())
 	re.Equal(int64(1000), tokens.GetTrickleTimeMs())
-	re.Equal(1.0, testutil.ToFloat64(serviceTrickleCounter))
-	re.Zero(testutil.ToFloat64(groupTrickleCounter))
+	re.NotNil(metrics.serviceLimitTrickleCounter)
+	re.Equal(1.0, testutil.ToFloat64(metrics.serviceLimitTrickleCounter))
+	re.Nil(metrics.groupTrickleCounter)
+	re.False(hasMetric("resource_manager_server_request_cause_total", map[string]string{
+		newResourceGroupNameLabel: groupName,
+		keyspaceNameLabel:         keyspaceName,
+		kindLabel:                 trickleKindLabel,
+		"cause":                   groupCauseLabel,
+	}))
 }
 
 func TestGaugeMetricsSetGroupSlotMetrics(t *testing.T) {
@@ -608,7 +642,8 @@ func TestGaugeMetricsSetGroupSlotMetrics(t *testing.T) {
 			},
 		}),
 	}
-	slot := newTokenSlot(1, time.Now())
+	now := time.Now()
+	slot := newTokenSlot(1, now)
 	rg.RUSettings.RU.tokenSlots[1] = slot
 	slot.curTokenCapacity = -12.5
 	rg.RUSettings.RU.slotsCreated = 2
@@ -617,6 +652,8 @@ func TestGaugeMetricsSetGroupSlotMetrics(t *testing.T) {
 
 	gm := newGaugeMetrics(keyspaceName, groupName)
 	gm.setGroup(rg)
+	re.Nil(gm.activeSlotCountGauge)
+	gm.setSlots(rg, now)
 
 	re.Equal(1.0, testutil.ToFloat64(gm.activeSlotCountGauge))
 	re.Equal(12.5, testutil.ToFloat64(gm.tokenLoanGauge))
@@ -629,6 +666,97 @@ func TestGaugeMetricsSetGroupSlotMetrics(t *testing.T) {
 	re.Zero(expired)
 }
 
+func TestSlotSeriesLifetimeWithoutConsumptionRecord(t *testing.T) {
+	re := require.New(t)
+	const (
+		ks         = "slot_lifetime_ks"
+		groupName  = "slot_lifetime_group"
+		slotMetric = "resource_manager_server_active_slot_count"
+		loanMetric = "resource_manager_server_token_loan"
+	)
+	t.Cleanup(func() {
+		deleteDefaultLabelValuesForTest(ks, groupName)
+	})
+	now := time.Now()
+	rg := &ResourceGroup{
+		Name: groupName,
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: NewRequestUnitSettings(groupName, &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 200},
+		}),
+	}
+	ru := rg.RUSettings.RU
+	ru.init(now)
+	ru.Tokens = 0
+	// Simulate a slot already live when the switch is turned on (events drained).
+	ru.request(now, 150, 1000, 1)
+	rg.DrainSlotEvents()
+	gm := newGaugeMetrics(ks, groupName)
+
+	// t=0: live slot is visible with its loan.
+	gm.setSlots(rg, now)
+	v, ok := gaugeValueChecked(re, slotMetric, ks, groupName)
+	re.True(ok)
+	re.Equal(1.0, v)
+	loan, ok := gaugeValueChecked(re, loanMetric, ks, groupName)
+	re.True(ok)
+	re.Positive(loan)
+
+	// t=9m: repeated scans do not push lastSlotActivity forward.
+	gm.setSlots(rg, now.Add(9*time.Minute))
+	re.Equal(now, gm.lastSlotActivity)
+
+	// t=11m (past 10m slotExpireTimeout, before 20m metricsCleanupTimeout):
+	// reports zero while bound without mutating physical tokenSlots.
+	gm.setSlots(rg, now.Add(11*time.Minute))
+	v, ok = gaugeValueChecked(re, slotMetric, ks, groupName)
+	re.True(ok)
+	re.Zero(v)
+	loan, ok = gaugeValueChecked(re, loanMetric, ks, groupName)
+	re.True(ok)
+	re.Zero(loan)
+	re.Len(ru.tokenSlots, 1)
+
+	// t=21m (past 20m metricsCleanupTimeout): slot series are dropped even
+	// with no consumption record to expire.
+	gm.setSlots(rg, now.Add(21*time.Minute))
+	re.Nil(gm.activeSlotCountGauge)
+	_, ok = gaugeValueChecked(re, slotMetric, ks, groupName)
+	re.False(ok)
+	_, ok = gaugeValueChecked(re, loanMetric, ks, groupName)
+	re.False(ok)
+	re.Zero(keyspaceSeriesChecked(re, ks)["server_slot_events_total"])
+
+	// Subsequent ticks keep slot series absent.
+	gm.setSlots(rg, now.Add(22*time.Minute))
+	re.Nil(gm.activeSlotCountGauge)
+	_, ok = gaugeValueChecked(re, slotMetric, ks, groupName)
+	re.False(ok)
+
+	// t=25m: same client reconnects after wall-clock expiry -> refreshes slot
+	// without a synthetic created or expired event.
+	t25 := now.Add(25 * time.Minute)
+	ru.tokenSlots[1].lastReqTime = time.Now().Add(-(slotExpireTimeout + time.Minute))
+	ru.request(t25, 10, 1000, 1)
+	gm.setSlots(rg, t25)
+	v, ok = gaugeValueChecked(re, slotMetric, ks, groupName)
+	re.True(ok)
+	re.Equal(1.0, v)
+	re.Zero(testutil.ToFloat64(gm.slotCreatedCounter))
+	re.Zero(testutil.ToFloat64(gm.slotExpiredCounter))
+
+	// t=36m: another client arrives after wall-clock expiry -> expires client 1 and creates slot 2.
+	t36 := t25.Add(11 * time.Minute)
+	ru.tokenSlots[1].lastReqTime = time.Now().Add(-(slotExpireTimeout + time.Minute))
+	ru.request(t36, 10, 1000, 2)
+	gm.setSlots(rg, t36)
+	v, ok = gaugeValueChecked(re, slotMetric, ks, groupName)
+	re.True(ok)
+	re.Equal(1.0, v)
+	re.Equal(1.0, testutil.ToFloat64(gm.slotCreatedCounter))
+	re.Equal(1.0, testutil.ToFloat64(gm.slotExpiredCounter))
+}
+
 func deleteCounterMetricLabelValues(keyspaceName, groupName, ruLabelType string) {
 	deleteTypeCounterMetricLabelValues(keyspaceName, groupName, ruLabelType)
 	deleteSharedCounterMetricLabelValues(keyspaceName, groupName)
@@ -636,9 +764,15 @@ func deleteCounterMetricLabelValues(keyspaceName, groupName, ruLabelType string)
 
 func deleteDefaultLabelValuesForTest(keyspaceName, groupName string) {
 	deleteCounterMetricLabelValues(keyspaceName, groupName, defaultTypeLabel)
-	deleteGaugeMetricLabelValues(keyspaceName, groupName)
+	deleteBaseGaugeMetricLabelValues(keyspaceName, groupName)
+	deleteSlotMetricLabelValues(keyspaceName, groupName)
 	deleteMaxPerSecTrackerLabelValues(keyspaceName, groupName)
-	deleteRequestMetricLabelValues(keyspaceName, groupName)
+	grantedTokensHistogram.DeleteLabelValues(groupName, keyspaceName)
+	trickleDurationHistogram.DeleteLabelValues(groupName, keyspaceName)
+	requestCauseCounter.DeleteLabelValues(groupName, keyspaceName, throttleKindLabel, serviceLimitCauseLabel)
+	requestCauseCounter.DeleteLabelValues(groupName, keyspaceName, throttleKindLabel, groupCauseLabel)
+	requestCauseCounter.DeleteLabelValues(groupName, keyspaceName, trickleKindLabel, serviceLimitCauseLabel)
+	requestCauseCounter.DeleteLabelValues(groupName, keyspaceName, trickleKindLabel, groupCauseLabel)
 }
 
 func findHistogramMetric(re *require.Assertions, metricName string, labels map[string]string) *dto.Histogram {

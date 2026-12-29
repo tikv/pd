@@ -208,32 +208,47 @@ func (rg *ResourceGroup) overrideFillRateAndBurstLimit(fillRate float64, burstLi
 	rg.overrideBurstLimitLocked(burstLimit)
 }
 
-// SlotMetrics holds a snapshot of the token slot state for metrics reporting.
+// SlotMetrics holds a read-only snapshot of active token slots for metrics reporting.
 type SlotMetrics struct {
-	// Used reports whether the group has ever had slot state or events.
-	Used      bool
-	SlotCount int
-	TokenLoan float64
+	// Active reports whether the group has any unexpired slot or undrained slot events.
+	Active       bool
+	SlotCount    int
+	TokenLoan    float64
+	LastActivity time.Time
 }
 
-// GetSlotMetrics returns the current token slot snapshot under the group lock.
-func (rg *ResourceGroup) GetSlotMetrics() SlotMetrics {
+// GetSlotMetrics returns a read-only snapshot of unexpired token slots at now
+// without mutating allocator state.
+func (rg *ResourceGroup) GetSlotMetrics(now time.Time) SlotMetrics {
 	rg.RLock()
 	defer rg.RUnlock()
 	if rg.RUSettings == nil || rg.RUSettings.RU == nil {
 		return SlotMetrics{}
 	}
 	ru := rg.RUSettings.RU
-	var loan float64
+	var (
+		slotCount    int
+		loan         float64
+		lastActivity time.Time
+	)
 	for _, slot := range ru.tokenSlots {
+		if now.Sub(slot.lastReqTime) >= slotExpireTimeout {
+			continue
+		}
+		slotCount++
 		if slot.curTokenCapacity < 0 {
 			loan -= slot.curTokenCapacity
 		}
+		if slot.lastReqTime.After(lastActivity) {
+			lastActivity = slot.lastReqTime
+		}
 	}
+	hasEvents := ru.slotsCreated != 0 || ru.slotsDeleted != 0 || ru.slotsExpired != 0
 	return SlotMetrics{
-		Used:      ru.slotUsed || len(ru.tokenSlots) > 0 || ru.slotsCreated != 0 || ru.slotsDeleted != 0 || ru.slotsExpired != 0,
-		SlotCount: len(ru.tokenSlots),
-		TokenLoan: loan,
+		Active:       slotCount > 0 || hasEvents,
+		SlotCount:    slotCount,
+		TokenLoan:    loan,
+		LastActivity: lastActivity,
 	}
 }
 

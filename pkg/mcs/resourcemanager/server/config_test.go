@@ -15,6 +15,7 @@
 package server
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/require"
 
+	"github.com/tikv/pd/pkg/utils/jsonutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 )
 
@@ -53,6 +55,49 @@ read-cpu-ms-cost =  5.0
 	re.LessOrEqual(math.Abs(cfg.Controller.RequestUnit.WriteBaseCost-3), 1e-7)
 	re.LessOrEqual(math.Abs(cfg.Controller.RequestUnit.ReadCostPerByte-2), 1e-7)
 	re.LessOrEqual(math.Abs(cfg.Controller.RequestUnit.ReadBaseCost-1), 1e-7)
+	re.False(cfg.Controller.EnableTokenAllocationMetrics)
+}
+
+func TestEnableTokenAllocationMetricsConfigDecoding(t *testing.T) {
+	re := require.New(t)
+
+	// Default is false when omitted in TOML or JSON.
+	cfg := NewConfig()
+	meta, err := toml.Decode("[controller]\n", cfg)
+	re.NoError(err)
+	re.NoError(cfg.Adjust(&meta))
+	re.False(cfg.Controller.EnableTokenAllocationMetrics)
+
+	// TOML accepts native booleans.
+	cfg = NewConfig()
+	meta, err = toml.Decode("[controller]\nenable-token-allocation-metrics = true\n", cfg)
+	re.NoError(err)
+	re.NoError(cfg.Adjust(&meta))
+	re.True(cfg.Controller.EnableTokenAllocationMetrics)
+
+	// JSON uses ",string" matching pd-ctl and enable-controller-trace-log.
+	var decoded ControllerConfig
+	re.NoError(json.Unmarshal([]byte(`{}`), &decoded))
+	re.False(decoded.EnableTokenAllocationMetrics)
+
+	updated, found, err := jsonutil.AddKeyValue(&decoded, "enable-token-allocation-metrics", "true")
+	re.NoError(err)
+	re.True(updated)
+	re.True(found)
+	re.True(decoded.EnableTokenAllocationMetrics)
+
+	updated, found, err = jsonutil.AddKeyValue(&decoded, "enable-token-allocation-metrics", "false")
+	re.NoError(err)
+	re.True(updated)
+	re.True(found)
+	re.False(decoded.EnableTokenAllocationMetrics)
+
+	// Bare JSON booleans and invalid strings are rejected.
+	_, _, err = jsonutil.AddKeyValue(&decoded, "enable-token-allocation-metrics", true)
+	re.Error(err)
+	_, _, err = jsonutil.AddKeyValue(&decoded, "enable-token-allocation-metrics", "yes")
+	re.Error(err)
+	re.False(decoded.EnableTokenAllocationMetrics)
 }
 
 func TestRedactInfoLogDefault(t *testing.T) {
