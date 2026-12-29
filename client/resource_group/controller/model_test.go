@@ -342,3 +342,32 @@ func TestEqualRU(t *testing.T) {
 		rmpb.Consumption{RRU: 1, WRU: 2, TikvRUV2: 3, TidbRUV2: 6},
 	))
 }
+
+type customBeforeCalculator struct {
+	extraRRU float64
+}
+
+func (*customBeforeCalculator) Trickle(*rmpb.Consumption) {}
+
+func (c *customBeforeCalculator) BeforeKVRequest(consumption *rmpb.Consumption, _ RequestInfo) {
+	consumption.RRU += c.extraRRU
+}
+
+func (*customBeforeCalculator) AfterKVRequest(*rmpb.Consumption, RequestInfo, ResponseInfo) {}
+
+func TestCalculateBeforeKVRequestCustomCalculator(t *testing.T) {
+	re := require.New(t)
+	cfg := DefaultRUConfig()
+	calculators := []ResourceCalculator{
+		newKVCalculator(cfg),
+		newSQLCalculator(cfg),
+		&customBeforeCalculator{extraRRU: 3.5},
+	}
+	var got rmpb.Consumption
+	req := NewTestRequestInfo(false, 128, 1, AccessUnknown)
+	calculateBeforeKVRequest(calculators, &got, nil, req)
+
+	baseCost := float64(cfg.ReadBaseCost) + float64(cfg.ReadPerBatchBaseCost)*defaultAvgBatchProportion
+	re.InDelta(baseCost+3.5, got.RRU, 1e-6)
+	re.Equal(float64(1), got.KvReadRpcCount)
+}
