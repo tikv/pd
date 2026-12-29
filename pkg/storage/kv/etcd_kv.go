@@ -17,6 +17,7 @@ package kv
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -232,9 +233,25 @@ func (kv *etcdKVBase) RunInTxn(ctx context.Context, f func(txn Txn) error) error
 
 // RunInTxnWithRevision returns the revision from the successful commit response.
 func (kv *etcdKVBase) RunInTxnWithRevision(ctx context.Context, f func(Txn) error) (int64, error) {
+	return kv.runTxn(ctx, nil, f)
+}
+
+// RunInTxnWithConditions runs user provided function f in a transaction with
+// additional etcd comparisons.
+func (kv *etcdKVBase) RunInTxnWithConditions(
+	ctx context.Context,
+	conditions []clientv3.Cmp,
+	f func(txn Txn) error,
+) error {
+	_, err := kv.runTxn(ctx, conditions, f)
+	return err
+}
+
+func (kv *etcdKVBase) runTxn(ctx context.Context, conditions []clientv3.Cmp, f func(Txn) error) (int64, error) {
 	txn := &etcdTxn{
-		kv:  kv,
-		ctx: ctx,
+		kv:         kv,
+		ctx:        ctx,
+		conditions: slices.Clone(conditions),
 	}
 	if err := f(txn); err != nil {
 		return 0, err
