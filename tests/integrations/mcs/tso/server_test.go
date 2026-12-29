@@ -72,7 +72,6 @@ type tsoServerTestSuite struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	cluster          *tests.TestCluster
-	pdLeader         *tests.TestServer
 	backendEndpoints string
 }
 
@@ -88,14 +87,7 @@ func (suite *tsoServerTestSuite) SetupSuite() {
 	suite.cluster, err = tests.NewTestClusterWithKeyspaceGroup(suite.ctx, 1)
 	re.NoError(err)
 
-	err = suite.cluster.RunInitialServers()
-	re.NoError(err)
-
-	leaderName := suite.cluster.WaitLeader()
-	re.NotEmpty(leaderName)
-	suite.pdLeader = suite.cluster.GetServer(leaderName)
-	suite.backendEndpoints = suite.pdLeader.GetAddr()
-	re.NoError(suite.pdLeader.BootstrapCluster())
+	suite.backendEndpoints = bootstrapPDCluster(re, suite.cluster).GetAddr()
 }
 
 func (suite *tsoServerTestSuite) TearDownSuite() {
@@ -201,6 +193,15 @@ func (suite *tsoServerTestSuite) TestParticipantStartWithAdvertiseListenAddr() {
 	re.Equal(fmt.Sprintf("%s-%05d", cfg.AdvertiseListenAddr, constant.DefaultKeyspaceGroupID), member.Name())
 }
 
+func bootstrapPDCluster(re *require.Assertions, cluster *tests.TestCluster) *tests.TestServer {
+	re.NoError(cluster.RunInitialServers())
+	leaderName := cluster.WaitLeader()
+	re.NotEmpty(leaderName)
+	leader := cluster.GetServer(leaderName)
+	re.NoError(leader.BootstrapCluster())
+	return leader
+}
+
 func TestTSOPath(t *testing.T) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/skipKeyspaceRegionCheck", "return"))
@@ -227,12 +228,7 @@ func checkTSOPath(re *require.Assertions, isKeyspaceGroupEnabled bool) {
 	}
 	re.NoError(err)
 	defer cluster.Destroy()
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-	leaderName := cluster.WaitLeader()
-	re.NotEmpty(leaderName)
-	pdLeader := cluster.GetServer(leaderName)
-	re.NoError(pdLeader.BootstrapCluster())
+	pdLeader := bootstrapPDCluster(re, cluster)
 	backendEndpoints := pdLeader.GetAddr()
 	client := pdLeader.GetEtcdClient()
 	if isKeyspaceGroupEnabled {
@@ -270,84 +266,71 @@ func getEtcdTimestampKeyNum(re *require.Assertions, client *clientv3.Client) int
 	return count
 }
 
-type PDServiceForward struct {
-	re               *require.Assertions
+type pdServiceForward struct {
 	ctx              context.Context
-	cancel           context.CancelFunc
 	cluster          *tests.TestCluster
 	pdLeader         *tests.TestServer
 	backendEndpoints string
 	pdClient         pd.Client
 }
 
-func NewPDServiceForward(re *require.Assertions) PDServiceForward {
-	suite := PDServiceForward{
-		re: re,
-	}
-	var err error
-	suite.ctx, suite.cancel = context.WithCancel(context.Background())
-	suite.cluster, err = tests.NewTestClusterWithKeyspaceGroup(suite.ctx, 3)
+func newPDServiceForward(t testing.TB) *pdServiceForward {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cluster, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 3)
 	re.NoError(err)
+	t.Cleanup(cluster.Destroy)
 
-	err = suite.cluster.RunInitialServers()
-	re.NoError(err)
+	leader := bootstrapPDCluster(re, cluster)
+	suite := &pdServiceForward{ctx: ctx, cluster: cluster, pdLeader: leader, backendEndpoints: leader.GetAddr()}
+	suite.addRegions(re)
 
-	leaderName := suite.cluster.WaitLeader()
-	re.NotEmpty(leaderName)
-	suite.pdLeader = suite.cluster.GetServer(leaderName)
-	suite.backendEndpoints = suite.pdLeader.GetAddr()
-	re.NoError(suite.pdLeader.BootstrapCluster())
-	suite.addRegions()
-
-	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/usePDServiceMode", "return(true)"))
-	suite.pdClient, err = pd.NewClientWithContext(context.Background(),
-		caller.TestComponent,
+	const serviceMode = "github.com/tikv/pd/client/servicediscovery/usePDServiceMode"
+	re.NoError(failpoint.Enable(serviceMode, "return(true)"))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(serviceMode)) })
+	suite.pdClient, err = pd.NewClientWithContext(context.Background(), caller.TestComponent,
 		[]string{suite.backendEndpoints}, pd.SecurityOption{}, opt.WithMaxErrorRetry(1))
 	re.NoError(err)
+	t.Cleanup(func() {
+		suite.pdClient.Close()
+		etcdClient := suite.pdLeader.GetEtcdClient()
+		testutil.Eventually(re, func() bool {
+			endpoints, err := discovery.Discover(etcdClient, mcs.TSOServiceName)
+			re.NoError(err)
+			return len(endpoints) == 0
+		})
+	})
 	return suite
 }
 
-func (suite *PDServiceForward) ShutDown() {
-	suite.pdClient.Close()
-	re := suite.re
-
-	etcdClient := suite.pdLeader.GetEtcdClient()
-	testutil.Eventually(re, func() bool {
-		endpoints, err := discovery.Discover(etcdClient, mcs.TSOServiceName)
-		re.NoError(err)
-		return len(endpoints) == 0
-	})
-	suite.cluster.Destroy()
-	suite.cancel()
-	re.NoError(failpoint.Disable("github.com/tikv/pd/client/servicediscovery/usePDServiceMode"))
+func (suite *pdServiceForward) startTSOCluster(t testing.TB, count int) *tests.TestTSOCluster {
+	re := require.New(t)
+	tc, err := tests.NewTestTSOCluster(suite.ctx, count, suite.backendEndpoints)
+	re.NoError(err)
+	t.Cleanup(tc.Destroy)
+	tc.WaitForDefaultPrimaryServing(re)
+	return tc
 }
 
 func TestForwardTSORelated(t *testing.T) {
 	re := require.New(t)
-	suite := NewPDServiceForward(re)
-	defer suite.ShutDown()
+	suite := newPDServiceForward(t)
 	leaderServer := suite.cluster.GetLeaderServer().GetServer()
 	cfg := leaderServer.GetMicroserviceConfig().Clone()
 	cfg.EnableTSODynamicSwitching = false
 	err := leaderServer.SetMicroserviceConfig(*cfg)
 	re.NoError(err)
 	suite.checkUnavailableTSO(re)
-	tc, err := tests.NewTestTSOCluster(suite.ctx, 1, suite.backendEndpoints)
-	re.NoError(err)
-	defer tc.Destroy()
-	tc.WaitForDefaultPrimaryServing(re)
+	suite.startTSOCluster(t, 1)
 	suite.checkAvailableTSO(re)
 }
 
 func TestForwardTSOWhenPrimaryChanged(t *testing.T) {
 	re := require.New(t)
-	suite := NewPDServiceForward(re)
-	defer suite.ShutDown()
+	suite := newPDServiceForward(t)
 
-	tc, err := tests.NewTestTSOCluster(suite.ctx, 2, suite.backendEndpoints)
-	re.NoError(err)
-	defer tc.Destroy()
-	tc.WaitForDefaultPrimaryServing(re)
+	tc := suite.startTSOCluster(t, 2)
 
 	// can use the tso-related interface with old primary
 	oldPrimary, exist := suite.pdLeader.GetServer().GetServicePrimaryAddr(suite.ctx, mcs.TSOServiceName)
@@ -367,8 +350,7 @@ func TestForwardTSOWhenPrimaryChanged(t *testing.T) {
 	suite.checkAvailableTSO(re)
 
 	// can use the tso-related interface with old primary again
-	err = tc.AddServer(oldPrimary)
-	re.NoError(err)
+	re.NoError(tc.AddServer(oldPrimary))
 	suite.checkAvailableTSO(re)
 	for addr := range tc.GetServers() {
 		if addr != oldPrimary {
@@ -387,13 +369,9 @@ func TestForwardTSOWhenPrimaryChanged(t *testing.T) {
 
 func TestForwardTSOWhenPrimaryAddrMissing(t *testing.T) {
 	re := require.New(t)
-	suite := NewPDServiceForward(re)
-	defer suite.ShutDown()
+	suite := newPDServiceForward(t)
 
-	tc, err := tests.NewTestTSOCluster(suite.ctx, 1, suite.backendEndpoints)
-	re.NoError(err)
-	defer tc.Destroy()
-	tc.WaitForDefaultPrimaryServing(re)
+	suite.startTSOCluster(t, 1)
 	primary, exist := suite.pdLeader.GetServer().GetServicePrimaryAddr(suite.ctx, mcs.TSOServiceName)
 	re.True(exist)
 
@@ -408,17 +386,12 @@ func TestForwardTSOWhenPrimaryAddrMissing(t *testing.T) {
 
 func TestResignTSOPrimaryForward(t *testing.T) {
 	re := require.New(t)
-	suite := NewPDServiceForward(re)
-	defer suite.ShutDown()
+	suite := newPDServiceForward(t)
 	// TODO: test random kill primary with 3 nodes
-	tc, err := tests.NewTestTSOCluster(suite.ctx, 2, suite.backendEndpoints)
-	re.NoError(err)
-	defer tc.Destroy()
-	tc.WaitForDefaultPrimaryServing(re)
+	tc := suite.startTSOCluster(t, 2)
 
 	for range 10 {
-		err = tc.ResignPrimary(constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID)
-		re.NoError(err)
+		re.NoError(tc.ResignPrimary(constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID))
 		tc.WaitForDefaultPrimaryServing(re)
 		var err error
 		for range 3 { // try 3 times
@@ -443,9 +416,7 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 	cluster, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1)
 	re.NoError(err)
 	defer cluster.Destroy()
-	re.NoError(cluster.RunInitialServers())
-	pdLeader := cluster.GetServer(cluster.WaitLeader())
-	re.NoError(pdLeader.BootstrapCluster())
+	pdLeader := bootstrapPDCluster(re, cluster)
 	tc, err := tests.NewTestTSOCluster(ctx, 3, pdLeader.GetAddr())
 	re.NoError(err)
 	defer tc.Destroy()
@@ -517,13 +488,9 @@ func TestGetTSAfterTSOPrimaryChanged(t *testing.T) {
 
 func TestResignAPIPrimaryForward(t *testing.T) {
 	re := require.New(t)
-	suite := NewPDServiceForward(re)
-	defer suite.ShutDown()
+	suite := newPDServiceForward(t)
 
-	tc, err := tests.NewTestTSOCluster(suite.ctx, 2, suite.backendEndpoints)
-	re.NoError(err)
-	defer tc.Destroy()
-	tc.WaitForDefaultPrimaryServing(re)
+	suite.startTSOCluster(t, 2)
 
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck", "return(true)"))
 	defer func() {
@@ -531,98 +498,64 @@ func TestResignAPIPrimaryForward(t *testing.T) {
 	}()
 
 	for range 10 {
-		err = suite.pdLeader.ResignLeader()
-		re.NoError(err)
+		re.NoError(suite.pdLeader.ResignLeader())
 		suite.pdLeader = suite.cluster.GetServer(suite.cluster.WaitLeader())
 		suite.backendEndpoints = suite.pdLeader.GetAddr()
-		_, _, err = suite.pdClient.GetTS(suite.ctx)
+		_, _, err := suite.pdClient.GetTS(suite.ctx)
 		re.NoError(err)
 	}
 }
 
-func TestForwardTSOUnexpectedToFollower1(t *testing.T) {
-	re := require.New(t)
-	suite := NewPDServiceForward(re)
-	defer suite.ShutDown()
-	suite.checkForwardTSOUnexpectedToFollower(func() {
-		// unary call will retry internally
-		// try to update gc safe point
-		min, err := suite.pdClient.UpdateServiceGCSafePoint(context.Background(), "a", 1000, 1) //nolint:staticcheck
-		re.NoError(err)
-		re.Equal(uint64(0), min)
-	})
-}
+func TestForwardTSOUnexpectedToFollower(t *testing.T) {
+	suite := newPDServiceForward(t)
+	tc := suite.startTSOCluster(t, 2)
+	for _, test := range []struct {
+		name  string
+		check func(*require.Assertions)
+	}{
+		{name: "GetTSAsync", check: func(re *require.Assertions) {
+			ctx, cancel := context.WithTimeout(suite.ctx, 5*time.Second)
+			defer cancel()
+			// The same future recovers after the follower rejects the forwarded request.
+			physical, logical, err := suite.pdClient.GetTSAsync(ctx).Wait()
+			re.NoError(err)
+			re.Positive(physical)
+			re.Positive(logical)
+		}},
+		{name: "ServiceGCSafePoint", check: suite.checkServiceGCSafePoint},
+		{name: "ExternalTimestamp", check: suite.checkExternalTimestamp},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			re := require.New(t)
+			primary := tc.GetPrimaryServer(constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID)
+			re.NotNil(primary)
+			var follower string
+			for addr := range tc.GetServers() {
+				if addr != primary.GetAddr() {
+					follower = addr
+					break
+				}
+			}
+			re.NotEmpty(follower)
+			server := suite.pdLeader.GetServer()
+			// Inject the follower address again before each request.
+			server.SetServicePrimaryAddr(mcs.TSOServiceName, follower)
+			addr, ok := server.GetServicePrimaryAddr(suite.ctx, mcs.TSOServiceName)
+			re.True(ok)
+			re.Equal(follower, addr)
 
-func TestForwardTSOUnexpectedToFollower2(t *testing.T) {
-	re := require.New(t)
-	suite := NewPDServiceForward(re)
-	defer suite.ShutDown()
-	suite.checkForwardTSOUnexpectedToFollower(func() {
-		// unary call will retry internally
-		// try to set external ts
-		ts, err := suite.pdClient.GetExternalTimestamp(suite.ctx)
-		re.NoError(err)
-		err = suite.pdClient.SetExternalTimestamp(suite.ctx, ts+1)
-		re.NoError(err)
-	})
-}
-
-func TestForwardTSOUnexpectedToFollower3(t *testing.T) {
-	re := require.New(t)
-	suite := NewPDServiceForward(re)
-	defer suite.ShutDown()
-	suite.checkForwardTSOUnexpectedToFollower(func() {
-		ctx, cancel := context.WithTimeout(suite.ctx, 5*time.Second)
-		defer cancel()
-		// The same future should recover after the follower rejects the forwarded request.
-		resp := suite.pdClient.GetTSAsync(ctx)
-		physical, logical, err := resp.Wait()
-		re.NoError(err)
-		re.Positive(physical)
-		re.Positive(logical)
-	})
-}
-
-func (suite *PDServiceForward) checkForwardTSOUnexpectedToFollower(checkTSO func()) {
-	re := suite.re
-	tc, err := tests.NewTestTSOCluster(suite.ctx, 2, suite.backendEndpoints)
-	re.NoError(err)
-	tc.WaitForDefaultPrimaryServing(re)
-
-	// get follower's address
-	servers := tc.GetServers()
-	oldPrimary := tc.GetPrimaryServer(constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID).GetAddr()
-	var follower string
-	for addr := range servers {
-		if addr != oldPrimary {
-			follower = addr
-			break
-		}
+			test.check(re)
+			suite.checkAvailableTSO(re)
+			addr, ok = server.GetServicePrimaryAddr(suite.ctx, mcs.TSOServiceName)
+			re.True(ok)
+			re.NotEqual(follower, addr)
+			re.Equal(primary.GetAddr(), addr)
+		})
 	}
-	re.NotEmpty(follower)
-
-	// write follower's address to cache to simulate cache is not updated.
-	suite.pdLeader.GetServer().SetServicePrimaryAddr(mcs.TSOServiceName, follower)
-	errorAddr, ok := suite.pdLeader.GetServer().GetServicePrimaryAddr(suite.ctx, mcs.TSOServiceName)
-	re.True(ok)
-	re.Equal(follower, errorAddr)
-
-	// test tso request
-	checkTSO()
-
-	// test tso request will success after cache is updated
-	suite.checkAvailableTSO(re)
-	newPrimary, exist2 := suite.pdLeader.GetServer().GetServicePrimaryAddr(suite.ctx, mcs.TSOServiceName)
-	re.True(exist2)
-	re.NotEqual(errorAddr, newPrimary)
-	re.Equal(oldPrimary, newPrimary)
-	tc.Destroy()
 }
 
-func (suite *PDServiceForward) addRegions() {
-	re := suite.re
-	leader := suite.cluster.GetServer(suite.cluster.WaitLeader())
-	rc := leader.GetServer().GetRaftCluster()
+func (suite *pdServiceForward) addRegions(re *require.Assertions) {
+	rc := suite.pdLeader.GetRaftCluster()
 	for i := range 3 {
 		region := &metapb.Region{
 			Id:       uint64(i*4 + 1),
@@ -635,44 +568,39 @@ func (suite *PDServiceForward) addRegions() {
 	}
 }
 
-func (suite *PDServiceForward) checkUnavailableTSO(re *require.Assertions) {
+func (suite *pdServiceForward) checkUnavailableTSO(re *require.Assertions) {
 	_, _, err := suite.pdClient.GetTS(suite.ctx)
 	re.Error(err)
-	// PD uses its wall clock for the service GC safe point TTL, so the update succeeds without TSO.
+	// PD uses its wall clock for the service GC safe point TTL.
+	suite.checkServiceGCSafePoint(re)
+	re.Error(suite.pdClient.SetExternalTimestamp(suite.ctx, 1000))
+}
+
+func (suite *pdServiceForward) checkAvailableTSO(re *require.Assertions) {
+	utils.WaitForTSOServiceAvailable(suite.ctx, re, suite.pdClient)
+	_, _, err := suite.pdClient.GetTS(suite.ctx)
+	re.NoError(err)
+	suite.checkServiceGCSafePoint(re)
+	suite.checkExternalTimestamp(re)
+}
+
+func (suite *pdServiceForward) checkServiceGCSafePoint(re *require.Assertions) {
 	min, err := suite.pdClient.UpdateServiceGCSafePoint(suite.ctx, "a", 1000, 1) //nolint:staticcheck
 	re.NoError(err)
 	re.Equal(uint64(0), min)
-	// try to set external ts
-	err = suite.pdClient.SetExternalTimestamp(suite.ctx, 1000)
-	re.Error(err)
 }
 
-func (suite *PDServiceForward) checkAvailableTSO(re *require.Assertions) {
-	utils.WaitForTSOServiceAvailable(suite.ctx, re, suite.pdClient)
-	// try to get ts
-	_, _, err := suite.pdClient.GetTS(suite.ctx)
-	re.NoError(err)
-	// try to update gc safe point
-	min, err := suite.pdClient.UpdateServiceGCSafePoint(context.Background(), "a", 1000, 1) //nolint:staticcheck
-	re.NoError(err)
-	re.Equal(uint64(0), min)
-	// try to set external ts
+func (suite *pdServiceForward) checkExternalTimestamp(re *require.Assertions) {
 	ts, err := suite.pdClient.GetExternalTimestamp(suite.ctx)
 	re.NoError(err)
-	err = suite.pdClient.SetExternalTimestamp(suite.ctx, ts+1)
-	re.NoError(err)
+	re.NoError(suite.pdClient.SetExternalTimestamp(suite.ctx, ts+1))
 }
 
 func TestForwardTsoConcurrently(t *testing.T) {
 	as := assert.New(t)
-	re := require.New(t)
-	suite := NewPDServiceForward(re)
-	defer suite.ShutDown()
+	suite := newPDServiceForward(t)
 
-	tc, err := tests.NewTestTSOCluster(suite.ctx, 2, suite.backendEndpoints)
-	re.NoError(err)
-	defer tc.Destroy()
-	tc.WaitForDefaultPrimaryServing(re)
+	suite.startTSOCluster(t, 2)
 
 	wg := sync.WaitGroup{}
 	for i := range 3 {
@@ -706,13 +634,9 @@ func TestForwardTsoConcurrently(t *testing.T) {
 func BenchmarkForwardTsoConcurrently(b *testing.B) {
 	as := assert.New(b)
 	re := require.New(b)
-	suite := NewPDServiceForward(re)
-	defer suite.ShutDown()
+	suite := newPDServiceForward(b)
 
-	tc, err := tests.NewTestTSOCluster(suite.ctx, 1, suite.backendEndpoints)
-	re.NoError(err)
-	defer tc.Destroy()
-	tc.WaitForDefaultPrimaryServing(re)
+	suite.startTSOCluster(b, 1)
 
 	initClients := func(num int) []pd.Client {
 		var clients []pd.Client
@@ -780,14 +704,8 @@ func (suite *CommonTestSuite) SetupSuite() {
 	suite.cluster, err = tests.NewTestClusterWithKeyspaceGroup(suite.ctx, 1)
 	re.NoError(err)
 
-	err = suite.cluster.RunInitialServers()
-	re.NoError(err)
-
-	leaderName := suite.cluster.WaitLeader()
-	re.NotEmpty(leaderName)
-	suite.pdLeader = suite.cluster.GetServer(leaderName)
+	suite.pdLeader = bootstrapPDCluster(re, suite.cluster)
 	suite.backendEndpoints = suite.pdLeader.GetAddr()
-	re.NoError(suite.pdLeader.BootstrapCluster())
 
 	suite.tsoCluster, err = tests.NewTestTSOCluster(suite.ctx, 1, suite.backendEndpoints)
 	re.NoError(err)
@@ -868,13 +786,8 @@ func TestTSOServiceSwitch(t *testing.T) {
 	re.NoError(err)
 	defer tc.Destroy()
 
-	err = tc.RunInitialServers()
-	re.NoError(err)
-	leaderName := tc.WaitLeader()
-	re.NotEmpty(leaderName)
-	pdLeader := tc.GetServer(leaderName)
+	pdLeader := bootstrapPDCluster(re, tc)
 	backendEndpoints := pdLeader.GetAddr()
-	re.NoError(pdLeader.BootstrapCluster())
 	pdClient, err := pd.NewClientWithContext(ctx, caller.TestComponent,
 		[]string{backendEndpoints}, pd.SecurityOption{})
 	re.NoError(err)
@@ -952,10 +865,7 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 	re.NoError(err)
 	defer tc.Destroy()
 
-	re.NoError(tc.RunInitialServers())
-	pdServer := tc.GetServer(tc.WaitLeader())
-	re.NotNil(pdServer)
-	re.NoError(pdServer.BootstrapCluster())
+	pdServer := bootstrapPDCluster(re, tc)
 	userKeyspace, err := pdServer.GetServer().GetKeyspaceManager().CreateKeyspace(&keyspace.CreateKeyspaceRequest{
 		Name: modeSwitchUserKeyspaceName,
 	})

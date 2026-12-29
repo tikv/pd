@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +62,7 @@ func TestResourceManagerRedirector(t *testing.T) {
 	suite.Run(t, new(resourceManagerRedirectorTestSuite))
 }
 
-func (suite *resourceManagerRedirectorTestSuite) SetupTest() {
+func (suite *resourceManagerRedirectorTestSuite) SetupSuite() {
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion", "return(true)"))
 	var err error
@@ -91,7 +92,7 @@ func (suite *resourceManagerRedirectorTestSuite) SetupTest() {
 	suite.waitForResourceManagerGroup(server.DefaultResourceGroupName)
 }
 
-func (suite *resourceManagerRedirectorTestSuite) TearDownTest() {
+func (suite *resourceManagerRedirectorTestSuite) TearDownSuite() {
 	suite.Require().NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion"))
 	suite.cancel()
 	suite.rmCluster.Destroy()
@@ -193,18 +194,7 @@ func (suite *resourceManagerRedirectorTestSuite) TestRedirectsKeyspaceServiceLim
 
 func (suite *resourceManagerRedirectorTestSuite) TestGRPCRedirectsResourceGroupRequests() {
 	re := suite.Require()
-	assertMetadataWriteRejected := func(err error) {
-		re.Error(err)
-		s, ok := status.FromError(err)
-		re.True(ok)
-		re.Equal(codes.FailedPrecondition, s.Code())
-		re.Contains(s.Message(), "resource group metadata writes must be handled by PD")
-	}
-
-	groupName := "redirector_grpc_group"
-	suite.createResourceGroupViaPD(groupName, 300)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(suite.ctx, 30*time.Second)
 	defer cancel()
 	pdConn, err := grpcutil.GetClientConn(ctx, suite.pdLeader.GetAddr(), nil)
 	re.NoError(err)
@@ -212,112 +202,60 @@ func (suite *resourceManagerRedirectorTestSuite) TestGRPCRedirectsResourceGroupR
 	rmConn, err := grpcutil.GetClientConn(ctx, suite.rmPrimary.GetAddr(), nil)
 	re.NoError(err)
 	defer rmConn.Close()
-
 	pdClient := rmpb.NewResourceManagerClient(pdConn)
 	rmClient := rmpb.NewResourceManagerClient(rmConn)
-	getReq := &rmpb.GetResourceGroupRequest{
-		ResourceGroupName: groupName,
-		KeyspaceId:        &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: suite.keyspaceID}},
-	}
-	pdResp, err := pdClient.GetResourceGroup(ctx, getReq)
-	re.NoError(err)
-	rmResp, err := rmClient.GetResourceGroup(ctx, getReq)
-	re.NoError(err)
-	re.Nil(pdResp.GetError())
-	re.Nil(rmResp.GetError())
-	re.NotNil(pdResp.GetGroup())
-	re.NotNil(rmResp.GetGroup())
-	re.Equal(rmResp.GetGroup().GetName(), pdResp.GetGroup().GetName())
-	re.Equal(rmResp.GetGroup().GetPriority(), pdResp.GetGroup().GetPriority())
-	rmSettings := rmResp.GetGroup().GetRUSettings().GetRU().GetSettings()
-	pdSettings := pdResp.GetGroup().GetRUSettings().GetRU().GetSettings()
-	re.Equal(rmSettings.GetFillRate(), pdSettings.GetFillRate())
-	re.Equal(rmSettings.GetBurstLimit(), pdSettings.GetBurstLimit())
 
-	addGroupName := "redirector_grpc_add_group"
-	addGroup := &rmpb.ResourceGroup{
-		Name:     addGroupName,
-		Mode:     rmpb.GroupMode_RUMode,
-		Priority: 7,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate:   400,
-					BurstLimit: 600,
-				},
-			},
-		},
-		KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: suite.keyspaceID}},
+	group := newResourceGroup("redirector_grpc_group", 400)
+	group.Priority = 7
+	group.RUSettings.RU.Settings.BurstLimit = 600
+	group.KeyspaceId = &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: suite.keyspaceID}}
+	getReq := &rmpb.GetResourceGroupRequest{ResourceGroupName: group.Name, KeyspaceId: group.KeyspaceId}
+	putReq := &rmpb.PutResourceGroupRequest{Group: group}
+	deleteReq := &rmpb.DeleteResourceGroupRequest{ResourceGroupName: group.Name, KeyspaceId: group.KeyspaceId}
+	assertMetadataWriteRejected := func(err error) {
+		re.Error(err)
+		re.Equal(codes.FailedPrecondition, status.Code(err))
+		re.Contains(status.Convert(err).Message(), "resource group metadata writes must be handled by PD")
 	}
-	_, err = rmClient.AddResourceGroup(ctx, &rmpb.PutResourceGroupRequest{Group: addGroup})
+	waitForMetadata := func() {
+		testutil.Eventually(re, func() bool {
+			rmResp, err := rmClient.GetResourceGroup(ctx, getReq)
+			return err == nil && rmResp.GetError() == nil && reflect.DeepEqual(group, rmResp.GetGroup())
+		}, testutil.WithWaitFor(10*time.Second), testutil.WithTickInterval(100*time.Millisecond))
+		pdResp, err := pdClient.GetResourceGroup(ctx, getReq)
+		re.NoError(err)
+		re.Nil(pdResp.GetError())
+		re.Equal(group, pdResp.GetGroup())
+	}
+
+	_, err = rmClient.AddResourceGroup(ctx, putReq)
 	assertMetadataWriteRejected(err)
-
-	addResp, err := pdClient.AddResourceGroup(ctx, &rmpb.PutResourceGroupRequest{Group: addGroup})
+	addResp, err := pdClient.AddResourceGroup(ctx, putReq)
 	re.NoError(err)
 	re.Nil(addResp.GetError())
 	re.Equal("Success!", addResp.GetBody())
+	waitForMetadata()
 
-	addGetReq := &rmpb.GetResourceGroupRequest{
-		ResourceGroupName: addGroupName,
-		KeyspaceId:        &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: suite.keyspaceID}},
-	}
-	pdAddGetResp, err := pdClient.GetResourceGroup(ctx, addGetReq)
-	re.NoError(err)
-	re.Nil(pdAddGetResp.GetError())
-	re.Equal(addGroupName, pdAddGetResp.GetGroup().GetName())
-	testutil.Eventually(re, func() bool {
-		rmAddGetResp, getErr := rmClient.GetResourceGroup(ctx, addGetReq)
-		if getErr != nil || rmAddGetResp.GetGroup() == nil {
-			return false
-		}
-		return addGroupName == rmAddGetResp.GetGroup().GetName() &&
-			pdAddGetResp.GetGroup().GetPriority() == rmAddGetResp.GetGroup().GetPriority() &&
-			pdAddGetResp.GetGroup().GetRUSettings().GetRU().GetSettings().GetFillRate() == rmAddGetResp.GetGroup().GetRUSettings().GetRU().GetSettings().GetFillRate()
-	}, testutil.WithWaitFor(10*time.Second), testutil.WithTickInterval(100*time.Millisecond))
-
-	addGroup.Priority = 9
-	addGroup.RUSettings.RU.Settings.FillRate = 800
-	addGroup.RUSettings.RU.Settings.BurstLimit = 900
-	_, err = rmClient.ModifyResourceGroup(ctx, &rmpb.PutResourceGroupRequest{Group: addGroup})
+	group.Priority = 9
+	group.RUSettings.RU.Settings.FillRate = 800
+	group.RUSettings.RU.Settings.BurstLimit = 900
+	_, err = rmClient.ModifyResourceGroup(ctx, putReq)
 	assertMetadataWriteRejected(err)
-
-	modifyResp, err := pdClient.ModifyResourceGroup(ctx, &rmpb.PutResourceGroupRequest{Group: addGroup})
+	modifyResp, err := pdClient.ModifyResourceGroup(ctx, putReq)
 	re.NoError(err)
 	re.Nil(modifyResp.GetError())
 	re.Equal("Success!", modifyResp.GetBody())
+	waitForMetadata()
 
-	pdModifyGetResp, err := pdClient.GetResourceGroup(ctx, addGetReq)
-	re.NoError(err)
-	re.Nil(pdModifyGetResp.GetError())
-	re.Equal(uint32(9), pdModifyGetResp.GetGroup().GetPriority())
-	re.Equal(uint64(800), pdModifyGetResp.GetGroup().GetRUSettings().GetRU().GetSettings().GetFillRate())
-	re.Equal(int64(900), pdModifyGetResp.GetGroup().GetRUSettings().GetRU().GetSettings().GetBurstLimit())
-	testutil.Eventually(re, func() bool {
-		rmModifyGetResp, getErr := rmClient.GetResourceGroup(ctx, addGetReq)
-		if getErr != nil || rmModifyGetResp.GetGroup() == nil {
-			return false
-		}
-		return pdModifyGetResp.GetGroup().GetPriority() == rmModifyGetResp.GetGroup().GetPriority() &&
-			pdModifyGetResp.GetGroup().GetRUSettings().GetRU().GetSettings().GetFillRate() == rmModifyGetResp.GetGroup().GetRUSettings().GetRU().GetSettings().GetFillRate() &&
-			pdModifyGetResp.GetGroup().GetRUSettings().GetRU().GetSettings().GetBurstLimit() == rmModifyGetResp.GetGroup().GetRUSettings().GetRU().GetSettings().GetBurstLimit()
-	}, testutil.WithWaitFor(10*time.Second), testutil.WithTickInterval(100*time.Millisecond))
-
-	_, err = rmClient.DeleteResourceGroup(ctx, &rmpb.DeleteResourceGroupRequest{
-		ResourceGroupName: addGroupName,
-		KeyspaceId:        &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: suite.keyspaceID}},
-	})
+	_, err = rmClient.DeleteResourceGroup(ctx, deleteReq)
 	assertMetadataWriteRejected(err)
-
-	deleteResp, err := pdClient.DeleteResourceGroup(ctx, &rmpb.DeleteResourceGroupRequest{
-		ResourceGroupName: addGroupName,
-		KeyspaceId:        &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: suite.keyspaceID}},
-	})
+	deleteResp, err := pdClient.DeleteResourceGroup(ctx, deleteReq)
 	re.NoError(err)
 	re.Nil(deleteResp.GetError())
 	re.Equal("Success!", deleteResp.GetBody())
 	testutil.Eventually(re, func() bool {
-		_, getErr := rmClient.GetResourceGroup(ctx, addGetReq)
-		return getErr != nil && strings.Contains(getErr.Error(), "resource group does not exist")
+		_, err := rmClient.GetResourceGroup(ctx, getReq)
+		return err != nil && strings.Contains(err.Error(), "resource group does not exist")
 	}, testutil.WithWaitFor(10*time.Second), testutil.WithTickInterval(100*time.Millisecond))
 }
 

@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -51,7 +50,6 @@ type serverTestSuite struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	cluster          *tests.TestCluster
-	pdLeader         *tests.TestServer
 	backendEndpoints string
 
 	tsoCleanup    context.CancelFunc
@@ -91,9 +89,9 @@ func (suite *serverTestSuite) setupCluster() {
 
 	leaderName := suite.cluster.WaitLeader()
 	re.NotEmpty(leaderName)
-	suite.pdLeader = suite.cluster.GetServer(leaderName)
-	suite.backendEndpoints = suite.pdLeader.GetAddr()
-	re.NoError(suite.pdLeader.BootstrapCluster())
+	leader := suite.cluster.GetServer(leaderName)
+	suite.backendEndpoints = leader.GetAddr()
+	re.NoError(leader.BootstrapCluster())
 	// make pd client can work
 	_, suite.tsoCleanup = tests.StartSingleTSOTestServer(suite.ctx, re, suite.backendEndpoints, tempurl.Alloc())
 
@@ -119,17 +117,11 @@ func (suite *serverTestSuite) tearDownCluster() {
 	if suite.cancel != nil {
 		suite.cancel()
 	}
-	if suite.routerCleanup != nil {
-		suite.routerCleanup()
-	}
 	if suite.tsoCleanup != nil {
 		suite.tsoCleanup()
 	}
 	if suite.cluster != nil {
 		suite.cluster.Destroy()
-	}
-	if suite.routerServer != nil {
-		suite.routerServer.Close()
 	}
 }
 
@@ -163,6 +155,13 @@ func (suite *serverTestSuite) TearDownTest() {
 	}
 }
 
+func (suite *serverTestSuite) newPDClient() pd.Client {
+	cli, err := pd.NewClientWithContext(suite.ctx, caller.TestComponent,
+		[]string{suite.backendEndpoints}, pd.SecurityOption{}, opt.WithEnableFollowerHandle(true))
+	suite.Require().NoError(err)
+	return cli
+}
+
 func (suite *serverTestSuite) TestStoreAPI() {
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/customTimeout", "return(true)"))
@@ -172,12 +171,10 @@ func (suite *serverTestSuite) TestStoreAPI() {
 
 	store1 := uint64(1)
 	// make sure pd server can't support store grpc request
-	cli, err := pd.NewClientWithContext(suite.ctx, caller.TestComponent,
-		[]string{suite.backendEndpoints}, pd.SecurityOption{}, opt.WithEnableFollowerHandle(true))
-	re.NoError(err)
-	_, err = cli.GetStore(suite.ctx, store1)
-	re.Error(err)
+	cli := suite.newPDClient()
 	defer cli.Close()
+	_, err := cli.GetStore(suite.ctx, store1)
+	re.Error(err)
 
 	storeOp := opt.WithAllowRouterServiceHandleStoreRequest()
 	// wait the router service watch the store info
@@ -207,74 +204,59 @@ func (suite *serverTestSuite) TestStoreAPI() {
 	}
 }
 
-func (suite *serverTestSuite) TestRouterServiceDown() {
+func (suite *serverTestSuite) TestRegionAPI() {
 	re := suite.Require()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/queryRegionMetError", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/server/queryRegionMetError"))
-	}()
-	cli, err := pd.NewClientWithContext(suite.ctx, caller.TestComponent,
-		[]string{suite.backendEndpoints}, pd.SecurityOption{}, opt.WithEnableFollowerHandle(true))
-	re.NoError(err)
-	defer cli.Close()
-	var r1 *router.Region
-	regionID := uint64(1)
+	const failPDRegionQuery = "github.com/tikv/pd/server/queryRegionMetError"
+	re.NoError(failpoint.Enable(failPDRegionQuery, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(failPDRegionQuery)) }()
+
+	suite.Run("Requests", func() {
+		re := suite.Require()
+		cli := suite.newPDClient()
+		defer cli.Close()
+		_, err := cli.GetRegionByID(suite.ctx, 1)
+		re.Error(err)
+
+		suite.checkRegionAPI(cli)
+		re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
+		suite.checkRegionAPI(cli)
+	})
+	suite.Run("RouterServiceDown", func() {
+		re := suite.Require()
+		cli := suite.newPDClient()
+		defer cli.Close()
+		suite.waitForRegion(cli, 1)
+		suite.routerCleanup()
+		suite.routerCleanup = nil
+		testutil.Eventually(re, func() bool {
+			return !suite.routerServer.IsReady()
+		})
+
+		_, err := cli.GetRegionByID(suite.ctx, 1, opt.WithAllowRouterServiceHandle())
+		re.Error(err)
+	})
+}
+
+func (suite *serverTestSuite) waitForRegion(cli pd.Client, regionID uint64) *router.Region {
+	re := suite.Require()
+	var region *router.Region
 	testutil.Eventually(re, func() bool {
-		r1, err = cli.GetRegionByID(suite.ctx, regionID, opt.WithAllowRouterServiceHandle())
+		var err error
+		region, err = cli.GetRegionByID(suite.ctx, regionID, opt.WithAllowRouterServiceHandle())
 		if err != nil {
 			return false
 		}
-		re.Equal(regionID, r1.Meta.Id)
+		re.Equal(regionID, region.Meta.Id)
 		return true
 	})
-	suite.routerCleanup()
-	testutil.Eventually(suite.Require(), func() bool {
-		return !suite.routerServer.IsReady()
-	})
-	suite.routerCleanup = nil
-
-	_, err = cli.GetRegionByID(suite.ctx, regionID)
-	re.Error(err)
-}
-
-func (suite *serverTestSuite) TestRegionAPI() {
-	re := suite.Require()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/queryRegionMetError", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/server/queryRegionMetError"))
-	}()
-	// make sure pd server can't support region grpc request
-	cli, err := pd.NewClientWithContext(suite.ctx, caller.TestComponent,
-		[]string{suite.backendEndpoints}, pd.SecurityOption{}, opt.WithEnableFollowerHandle(true))
-	re.NoError(err)
-	defer cli.Close()
-	_, err = cli.GetRegionByID(suite.ctx, 1)
-	re.Error(err)
-
-	// test region apis
-	suite.checkRegionAPI(cli)
-
-	// test region apis with router client enabled
-	re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
-	suite.checkRegionAPI(cli)
+	return region
 }
 
 func (suite *serverTestSuite) checkRegionAPI(cli pd.Client) {
 	re := suite.Require()
-
-	// get region by id
 	allowEnableRouterServiceOpt := opt.WithAllowRouterServiceHandle()
 	regionID := uint64(1)
-	var r1 *router.Region
-	var err error
-	testutil.Eventually(re, func() bool {
-		r1, err = cli.GetRegionByID(suite.ctx, regionID, allowEnableRouterServiceOpt)
-		if err != nil {
-			return false
-		}
-		re.Equal(regionID, r1.Meta.Id)
-		return true
-	})
+	r1 := suite.waitForRegion(cli, regionID)
 	r0, err := cli.GetRegionByID(suite.ctx, 0, allowEnableRouterServiceOpt)
 	re.NoError(err)
 	re.Nil(r0)
@@ -294,43 +276,34 @@ func (suite *serverTestSuite) checkRegionAPI(cli pd.Client) {
 	re.GreaterOrEqual(len(regionsResp), 10)
 }
 
+func (suite *serverTestSuite) checkRegionSync(region *core.RegionInfo) *core.RegionInfo {
+	re := suite.Require()
+	next := region.Clone(core.WithIncVersion())
+	re.NoError(suite.cluster.HandleRegionHeartbeat(next))
+	testutil.Eventually(re, func() bool {
+		synced := suite.routerServer.GetBasicCluster().GetRegion(next.GetID())
+		return synced != nil && synced.GetRegionEpoch().GetVersion() == next.GetRegionEpoch().GetVersion()
+	})
+	return next
+}
+
 func (suite *serverTestSuite) TestBasicSync() {
 	re := suite.Require()
-	tc := suite.routerServer.GetCluster()
-	newRegion := tc.GetBasicCluster().GetRegion(1)
-	epoch := newRegion.GetRegionEpoch()
-	re.Equal(uint64(1), epoch.GetVersion())
+	region := suite.routerServer.GetBasicCluster().GetRegion(1)
+	re.Equal(uint64(1), region.GetRegionEpoch().GetVersion())
+	region = suite.checkRegionSync(region)
 
-	// change region1 and ensure this changes can sync to the router server
-	newRegion = newRegion.Clone(core.WithIncVersion())
-	re.NoError(suite.cluster.HandleRegionHeartbeat(newRegion))
-	testutil.Eventually(re, func() bool {
-		newEpoch := tc.GetBasicCluster().GetRegion(1).GetRegionEpoch()
-		return newEpoch.GetVersion() == newRegion.GetRegionEpoch().GetVersion()
-	})
-
-	// resign pd leader to ensure router can reconnect to new leader
+	// Resign the PD leader to exercise reconnection to the next leader.
 	testutil.Eventually(re, func() bool {
 		return suite.cluster.ResignLeader() == nil
 	})
 	suite.cluster.WaitLeader()
-	newRegion = newRegion.Clone(core.WithIncVersion())
-	re.NoError(suite.cluster.HandleRegionHeartbeat(newRegion))
-	testutil.Eventually(re, func() bool {
-		newEpoch := tc.GetBasicCluster().GetRegion(1).GetRegionEpoch()
-		return newEpoch.GetVersion() == newRegion.GetRegionEpoch().GetVersion()
-	})
+	region = suite.checkRegionSync(region)
 
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/mcs/router/server/syncMetError", `1*return(true)`))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/mcs/router/server/syncMetError"))
-	}()
-	newRegion = newRegion.Clone(core.WithIncVersion())
-	re.NoError(suite.cluster.HandleRegionHeartbeat(newRegion))
-	testutil.Eventually(re, func() bool {
-		newEpoch := tc.GetBasicCluster().GetRegion(1).GetRegionEpoch()
-		return newEpoch.GetVersion() == newRegion.GetRegionEpoch().GetVersion()
-	})
+	const syncError = "github.com/tikv/pd/pkg/mcs/router/server/syncMetError"
+	re.NoError(failpoint.Enable(syncError, `1*return(true)`))
+	defer func() { re.NoError(failpoint.Disable(syncError)) }()
+	suite.checkRegionSync(region)
 
 	// test for http api and metrics
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -349,14 +322,7 @@ func (suite *serverTestSuite) TestBasicSync() {
 	defer func() { re.NoError(resp.Body.Close()) }()
 	body, err := io.ReadAll(resp.Body)
 	re.NoError(err)
-	lines := strings.Split(string(body), "\n")
-	var grpcMetrics []string
-	for _, line := range lines {
-		if strings.Contains(line, "grpc_server_handled_total") {
-			grpcMetrics = append(grpcMetrics, line)
-		}
-	}
-	re.NotEmpty(grpcMetrics)
+	re.Contains(string(body), "grpc_server_handled_total")
 }
 
 func (suite *serverTestSuite) TestSyncAfterFirstPDMemberStops() {
@@ -378,15 +344,7 @@ func (suite *serverTestSuite) TestSyncAfterFirstPDMemberStops() {
 		})
 		re.Equal(first.Name, suite.cluster.WaitLeaderChange(leaderName))
 	}
-	checkRegionSync := func() {
-		region = region.Clone(core.WithIncVersion())
-		re.NoError(suite.cluster.HandleRegionHeartbeat(region))
-		testutil.Eventually(re, func() bool {
-			synced := suite.routerServer.GetBasicCluster().GetRegion(region.GetID())
-			return synced != nil && synced.GetRegionEpoch().GetVersion() == region.GetRegionEpoch().GetVersion()
-		})
-	}
-	checkRegionSync()
+	region = suite.checkRegionSync(region)
 	// The router etcd client starts with suite.backendEndpoints as its only
 	// endpoint. Stopping that member before the client learns the others would
 	// fail the member list instead of the probe under test.
@@ -398,5 +356,5 @@ func (suite *serverTestSuite) TestSyncAfterFirstPDMemberStops() {
 	re.NotEmpty(suite.cluster.WaitLeaderChange(first.Name))
 	// Only the PD leader serves region sync, so the change reaches the router
 	// only after its scan gets past the stopped member to the new leader.
-	checkRegionSync()
+	suite.checkRegionSync(region)
 }
