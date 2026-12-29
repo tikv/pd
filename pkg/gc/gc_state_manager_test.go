@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"github.com/sasha-s/go-deadlock"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -177,45 +176,26 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 
 	// The bootstrap keyspace (DefaultKeyspaceID or SystemKeyspaceID) exists automatically after bootstrapping.
 	if opt.specifyInitialKeyspaces == nil {
-		id := new(uint32)
-		*id = 1
-		ks1, err := keyspaceManager.CreateKeyspaceByID(&keyspace.CreateKeyspaceByIDRequest{
-			ID:         id,
-			Name:       "ks1",
-			CreateTime: time.Now().Unix(),
-		})
-		re.NoError(err)
-		re.Equal(uint32(1), ks1.GetId())
-
-		*id = 2
-		ks2, err := createHistoricalGCKeyspaceByID(t, s, keyspaceManager, &keyspace.CreateKeyspaceByIDRequest{
-			ID:         id,
-			Name:       "ks2",
-			Config:     map[string]string{"gc_management_type": "keyspace_level"},
-			CreateTime: time.Now().Unix(),
-		})
-		re.NoError(err)
-		re.Equal(uint32(2), ks2.GetId())
-
-		*id = 3
-		ks3, err := keyspaceManager.CreateKeyspaceByID(&keyspace.CreateKeyspaceByIDRequest{
-			ID:         id,
-			Name:       "ks3",
-			CreateTime: time.Now().Unix(),
-		})
-		re.NoError(err)
-		re.Equal(uint32(3), ks3.GetId())
-
-		*id = 4
-		ks4, err := keyspaceManager.CreateKeyspaceByID(&keyspace.CreateKeyspaceByIDRequest{
-			ID:         id,
-			Name:       "ks4",
-			CreateTime: time.Now().Unix(),
-		})
-		re.NoError(err)
-		_, err = keyspaceManager.UpdateKeyspaceState("ks4", keyspacepb.KeyspaceState_DISABLED, time.Now().Unix())
-		re.NoError(err)
-		re.Equal(uint32(4), ks4.GetId())
+		for keyspaceID := uint32(1); keyspaceID <= 4; keyspaceID++ {
+			req := &keyspace.CreateKeyspaceByIDRequest{
+				ID:         new(keyspaceID),
+				Name:       fmt.Sprintf("ks%d", keyspaceID),
+				CreateTime: time.Now().Unix(),
+			}
+			var meta *keyspacepb.KeyspaceMeta
+			if keyspaceID == 2 {
+				req.Config = map[string]string{keyspace.GCManagementType: keyspace.KeyspaceLevelGC}
+				meta, err = createHistoricalGCKeyspaceByID(t, s, keyspaceManager, req)
+			} else {
+				meta, err = keyspaceManager.CreateKeyspaceByID(req)
+			}
+			re.NoError(err)
+			if keyspaceID == 4 {
+				_, err = keyspaceManager.UpdateKeyspaceState(req.Name, keyspacepb.KeyspaceState_DISABLED, time.Now().Unix())
+				re.NoError(err)
+			}
+			re.Equal(keyspaceID, meta.GetId())
+		}
 	} else {
 		for _, req := range opt.specifyInitialKeyspaces {
 			_, err := createHistoricalGCKeyspaceByID(t, s, keyspaceManager, req)
@@ -433,26 +413,13 @@ func (s *gcStateManagerTestSuite) TearDownTest() {
 	s.clean()
 }
 
-type gcStateCacheAccessCount struct {
-	hit     int
-	slowHit int
-	miss    int
-}
-
-type gcStateCacheAccessCounters struct {
-	sync.Mutex
-	gcStateCacheAccessCount
-}
-
-type gcStateCacheAccessCounterSnapshot struct {
-	gcStateCacheAccessCount
-}
-
-func (s *gcStateManagerTestSuite) ensureMarkedLeader() {
-	if !s.manager.nodeIsLeader() {
-		stopGCStateManager := s.manager.OnNodeBecomesLeader()
-		s.T().Cleanup(stopGCStateManager)
-	}
+// These tests exercise leadership and cache transitions without storage I/O.
+func newGCStateLeaderWithoutStorage(t *testing.T) *GCStateManager {
+	t.Helper()
+	m := NewGCStateManager(endpoint.GCStateProvider{}, config.PDServerConfig{}, nil, nil, nil, 0)
+	t.Cleanup(m.CloseBarrierMetrics)
+	t.Cleanup(m.OnNodeBecomesLeader())
+	return m
 }
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchRequiresActiveLeadership() {
@@ -495,78 +462,69 @@ func TestGCStateCachePreservesSafePointPair(t *testing.T) {
 }
 
 func TestGCStateLeadershipClearsCacheBeforeEnablingReads(t *testing.T) {
-	for _, replacingLeader := range []bool{false, true} {
-		name := "follower-promotion"
-		if replacingLeader {
-			name = "leader-replacement"
-		}
+	for _, name := range []string{"follower-promotion", "leader-replacement"} {
 		t.Run(name, func(t *testing.T) {
 			re := require.New(t)
-			_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
-			defer clean()
+			_, client, closeEtcd := etcdutil.NewTestEtcdCluster(t, 1, nil)
+			t.Cleanup(closeEtcd)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
 			provider := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()
-			manager := NewGCStateManager(provider, config.PDServerConfig{}, nil, nil, nil, 0)
-			defer manager.CloseBarrierMetrics()
-			if replacingLeader {
-				stop := manager.OnNodeBecomesLeader()
-				defer stop()
+			m := NewGCStateManager(provider, config.PDServerConfig{}, nil, nil, nil, 0)
+			t.Cleanup(m.CloseBarrierMetrics)
+			if name == "leader-replacement" {
+				t.Cleanup(m.OnNodeBecomesLeader())
 			}
 
-			writeSafePoint := func(safePoint uint64) {
-				re.NoError(provider.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
-					return wb.SetGCSafePoint(constant.NullKeyspaceID, safePoint)
+			const id = constant.NullKeyspaceID
+			writeSafePoints := func(gc uint64) {
+				re.NoError(provider.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
+					if err := wb.SetTxnSafePoint(id, gc+1); err != nil {
+						return err
+					}
+					return wb.SetGCSafePoint(id, gc)
 				}))
 			}
-			writeSafePoint(100)
-			// Reads can populate the cache even while this manager is a follower.
-			state, err := manager.GetGCState(context.Background(), constant.NullKeyspaceID, true)
+			writeSafePoints(100)
+			state, err := m.GetGCState(ctx, id, true)
 			re.NoError(err)
 			re.Equal(uint64(100), state.GCSafePoint)
-			// Another leader advances storage after the cached read.
-			writeSafePoint(200)
+			writeSafePoints(200)
 
-			resetReached := make(chan struct{})
-			releaseReset := make(chan struct{})
-			release := sync.OnceFunc(func() { close(releaseReset) })
+			resetting, release := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
 			const hook = "github.com/tikv/pd/pkg/gc/beforeLeaderGCStateCacheReset"
-			re.NoError(failpoint.EnableCall(hook, func() {
-				close(resetReached)
-				<-releaseReset
-			}))
-			defer func() { re.NoError(failpoint.Disable(hook)) }()
-			leaderReady := make(chan struct{})
-			var stopLeader func()
-			go func() {
-				stopLeader = manager.OnNodeBecomesLeader()
-				close(leaderReady)
-			}()
-			defer func() {
-				release()
-				select {
-				case <-leaderReady:
-					stopLeader()
-				case <-time.After(5 * time.Second):
-					t.Error("leadership initialization did not stop")
-				}
-			}()
-			select {
-			case <-resetReached:
-			case <-time.After(5 * time.Second):
-				t.Fatal("leadership initialization did not reach the cache reset")
-			}
+			re.NoError(failpoint.EnableCall(hook, func() { close(resetting); <-release }))
+			t.Cleanup(func() { re.NoError(failpoint.Disable(hook)) })
+			ready := make(chan func(), 1)
+			go func() { ready <- m.OnNodeBecomesLeader() }()
+			t.Cleanup(func() { resume(); (<-ready)() })
+			gcWarmupWait(t, resetting)
 
-			// Cache reads must remain disabled while the stale snapshot is present.
-			safePoint, err := manager.CompatibleLoadGCSafePoint(t.Context(), constant.NullKeyspaceID)
+			safePoint, err := m.CompatibleLoadGCSafePoint(ctx, id)
 			re.NoError(err)
 			re.Equal(uint64(200), safePoint)
-			release()
+			read := make(chan gcStateReadResult, 1)
+			go func() {
+				state, err := m.GetGCState(ctx, id, true)
+				read <- gcStateReadResult{state: state, err: err}
+			}()
 			select {
-			case <-leaderReady:
-			case <-time.After(5 * time.Second):
-				t.Fatal("leadership initialization did not finish")
+			case got := <-read:
+				t.Fatalf("read returned during cache reset: %+v", got)
+			case <-time.After(20 * time.Millisecond):
 			}
-			re.True(manager.nodeIsLeader())
-			safePoint, err = manager.CompatibleLoadGCSafePoint(t.Context(), constant.NullKeyspaceID)
+			resume()
+			select {
+			case got := <-read:
+				re.NoError(got.err)
+				re.Equal(uint64(201), got.state.TxnSafePoint)
+				re.Equal(uint64(200), got.state.GCSafePoint)
+			case <-ctx.Done():
+				t.Fatal("read did not finish after cache reset")
+			}
+			re.True(m.nodeIsLeader())
+			safePoint, err = m.CompatibleLoadGCSafePoint(ctx, id)
 			re.NoError(err)
 			re.Equal(uint64(200), safePoint)
 		})
@@ -768,37 +726,23 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchConcurrentCloseIsIdempotent() 
 	re.NotContains(registeredGCStateWatchers(s.manager), w.id)
 }
 
-func (s *gcStateManagerTestSuite) trackGCStateCacheAccessCounters() *gcStateCacheAccessCounters {
-	tracker := &gcStateCacheAccessCounters{}
-	failpointName := "github.com/tikv/pd/pkg/gc/getGCStateCacheAccess"
-	// Track cache access through a failpoint instead of reading Prometheus metrics directly.
-	// This keeps the test local to this suite and avoids adding a direct go.mod dependency
-	// on Prometheus' client_model package just for test assertions.
-	s.Require().NoError(failpoint.EnableCall(failpointName, func(result string) {
-		tracker.Lock()
-		defer tracker.Unlock()
-		switch result {
-		case "hit":
-			tracker.hit++
-		case "slow_hit":
-			tracker.slowHit++
-		case "miss":
-			tracker.miss++
-		default:
-			s.Require().FailNowf("unexpected GC state cache access result", "result: %s", result)
-		}
+func collectGCStateCacheAccesses(t *testing.T) func() map[string]int {
+	t.Helper()
+	const hook = "github.com/tikv/pd/pkg/gc/getGCStateCacheAccess"
+	var mu sync.Mutex
+	counts := make(map[string]int)
+	require.NoError(t, failpoint.EnableCall(hook, func(result string) {
+		mu.Lock()
+		defer mu.Unlock()
+		counts[result]++
 	}))
-	s.T().Cleanup(func() {
-		s.Require().NoError(failpoint.Disable(failpointName))
-	})
-	return tracker
-}
-
-func (c *gcStateCacheAccessCounters) snapshot() gcStateCacheAccessCounterSnapshot {
-	c.Lock()
-	defer c.Unlock()
-	return gcStateCacheAccessCounterSnapshot{
-		gcStateCacheAccessCount: c.gcStateCacheAccessCount,
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+	return func() map[string]int {
+		mu.Lock()
+		defer mu.Unlock()
+		collected := counts
+		counts = make(map[string]int)
+		return collected
 	}
 }
 
@@ -1013,96 +957,69 @@ func (s *gcStateManagerTestSuite) TestAdvanceGCSafePointBasic() {
 	}
 }
 
-func (s *gcStateManagerTestSuite) testCompatibleGCSafePointUpdateSequentiallyImpl(keyspaceID uint32, loadFunc func(keyspaceID uint32) (uint64, error)) {
-	ctx := s.T().Context()
-	re := s.Require()
-	curGCSafePoint := uint64(0)
-	// Update GC safe point with asc value.
-	for id := 10; id < 20; id++ {
-		safePoint, err := loadFunc(keyspaceID)
+func (s *gcStateManagerTestSuite) TestCompatibleUpdateGCSafePointSequentially() {
+	ctx, re := s.T().Context(), s.Require()
+	for _, keyspaceID := range s.keyspacePresets.manageable {
+		checkLoads := func(expected uint64) {
+			s.T().Helper()
+			legacy, err := s.manager.CompatibleLoadGCSafePoint(ctx, keyspaceID)
+			re.NoError(err)
+			re.Equal(expected, legacy)
+			state, err := s.manager.GetGCState(ctx, keyspaceID, true)
+			re.NoError(err)
+			re.Equal(expected, state.GCSafePoint)
+		}
+		var previous uint64
+		for target := uint64(10); target < 20; target++ {
+			checkLoads(previous)
+			_, _, err := s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, target)
+			re.ErrorIs(err, errs.ErrGCSafePointExceedsTxnSafePoint)
+			_, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, target, time.Now())
+			re.NoError(err)
+			old, next, err := s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, target)
+			re.NoError(err)
+			re.Equal(previous, old)
+			re.Equal(target, next)
+			previous = target
+		}
+		checkLoads(previous)
+		old, next, err := s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, previous-5)
 		re.NoError(err)
-		re.Equal(curGCSafePoint, safePoint)
-		previousGCSafePoint := curGCSafePoint
-		curGCSafePoint = uint64(id)
-		// Blocked by txn safe point.
-		_, _, err = s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, curGCSafePoint)
-		re.Error(err)
-		re.ErrorIs(err, errs.ErrGCSafePointExceedsTxnSafePoint)
-		_, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, curGCSafePoint, time.Now())
-		re.NoError(err)
-		oldGCSafePoint, newGCSafePoint, err := s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, curGCSafePoint)
-		re.NoError(err)
-		re.Equal(previousGCSafePoint, oldGCSafePoint)
-		re.Equal(curGCSafePoint, newGCSafePoint)
+		re.Equal(previous, old)
+		re.Equal(previous, next)
+		checkLoads(previous)
 	}
-
-	gcSafePoint, err := s.manager.CompatibleLoadGCSafePoint(s.T().Context(), keyspaceID)
-	re.NoError(err)
-	re.Equal(curGCSafePoint, gcSafePoint)
-	// Update with smaller value should be failed.
-	oldGCSafePoint, newGCSafePoint, err := s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, gcSafePoint-5)
-	re.NoError(err)
-	re.Equal(gcSafePoint, oldGCSafePoint)
-	re.Equal(gcSafePoint, newGCSafePoint)
-	curGCSafePoint, err = s.manager.CompatibleLoadGCSafePoint(s.T().Context(), keyspaceID)
-	re.NoError(err)
-	// Current GC safe point should not change since the update value was smaller
-	re.Equal(gcSafePoint, curGCSafePoint)
 }
 
-func (s *gcStateManagerTestSuite) TestCompatibleUpdateGCSafePointSequentiallyWithLegacyLoad() {
-	re := s.Require()
-
-	for _, keyspaceID := range s.keyspacePresets.manageable {
-		s.testCompatibleGCSafePointUpdateSequentiallyImpl(keyspaceID, func(keyspaceID uint32) (uint64, error) {
-			return s.manager.CompatibleLoadGCSafePoint(s.T().Context(), keyspaceID)
-		})
-	}
-
-	// Legacy load must bypass the local cache once this PD node is no longer leader.
+func (s *gcStateManagerTestSuite) TestCompatibleLoadGCSafePointAfterLeadershipLoss() {
+	ctx, re := s.T().Context(), s.Require()
 	const keyspaceID = uint32(2)
-	_, err := s.manager.AdvanceTxnSafePoint(s.T().Context(), keyspaceID, 200, time.Now())
+	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 200, time.Now())
 	re.NoError(err)
-	_, newGCSafePoint, err := s.manager.CompatibleUpdateGCSafePoint(s.T().Context(), keyspaceID, 100)
+	_, next, err := s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, 100)
 	re.NoError(err)
-	re.Equal(uint64(100), newGCSafePoint)
+	re.Equal(uint64(100), next)
+	safePoint, err := s.manager.CompatibleLoadGCSafePoint(ctx, keyspaceID)
+	re.NoError(err)
+	re.Equal(uint64(100), safePoint)
 
-	gcSafePoint, err := s.manager.CompatibleLoadGCSafePoint(s.T().Context(), keyspaceID)
-	re.NoError(err)
-	re.Equal(uint64(100), gcSafePoint)
-
-	cachedState, ok := s.manager.gcStateCache.load(keyspaceID)
+	cached, ok := s.manager.gcStateCache.load(keyspaceID)
 	re.True(ok)
-	re.Equal(uint64(100), cachedState.GCSafePoint)
-
-	ctx, cancel := context.WithCancel(s.T().Context())
+	re.Equal(uint64(100), cached.GCSafePoint)
+	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	gcSafePoint, err = s.manager.CompatibleLoadGCSafePoint(ctx, keyspaceID)
+	safePoint, err = s.manager.CompatibleLoadGCSafePoint(canceled, keyspaceID)
 	re.ErrorIs(err, context.Canceled)
-	re.Zero(gcSafePoint)
+	re.Zero(safePoint)
 
-	err = s.provider.RunInGCStateTransaction(s.T().Context(), func(wb *endpoint.GCStateWriteBatch) error {
+	re.NoError(s.provider.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
 		return wb.SetGCSafePoint(keyspaceID, 101)
-	})
+	}))
+	generation := s.manager.activeGeneration.Swap(nil)
+	defer s.manager.activeGeneration.Store(generation)
+	safePoint, err = s.manager.CompatibleLoadGCSafePoint(ctx, keyspaceID)
 	re.NoError(err)
-	oldGeneration := s.manager.activeGeneration.Swap(nil)
-	defer s.manager.activeGeneration.Store(oldGeneration)
-
-	gcSafePoint, err = s.manager.CompatibleLoadGCSafePoint(s.T().Context(), keyspaceID)
-	re.NoError(err)
-	re.Equal(uint64(101), gcSafePoint)
-}
-
-func (s *gcStateManagerTestSuite) TestCompatibleUpdateGCSafePointSequentiallyWithNewLoad() {
-	for _, keyspaceID := range s.keyspacePresets.manageable {
-		s.testCompatibleGCSafePointUpdateSequentiallyImpl(keyspaceID, func(keyspaceID uint32) (uint64, error) {
-			state, err := s.manager.GetGCState(context.Background(), keyspaceID, true)
-			if err != nil {
-				return 0, err
-			}
-			return state.GCSafePoint, nil
-		})
-	}
+	re.Equal(uint64(101), safePoint)
 }
 
 func (s *gcStateManagerTestSuite) testCompatibleGCSafePointUpdateConcurrentlyImpl(keyspaceID uint32) {
@@ -1168,104 +1085,71 @@ func (s *gcStateManagerTestSuite) TestCompatibleGCSafePointUpdateConcurrently() 
 }
 
 func (s *gcStateManagerTestSuite) TestCompatibleServiceGCSafePointUpdateNullKeyspace() {
-	keyspaceID := constant.NullKeyspaceID
-	ctx := s.T().Context()
-	as := assert.New(s.T())
-	re := s.Require()
-	gcWorkerServiceID := "gc_worker"
-	cdcServiceID := "cdc"
-	brServiceID := "br"
-	nativeBRServiceID := "native_br"
-	cdcServiceSafePoint := uint64(10)
-	gcWorkerSafePoint := uint64(8)
-	nativeBRSafePoint := gcTestTS(1)
-	brSafePoint := uint64(15)
+	ctx, re := s.T().Context(), s.Require()
+	const worker = keypath.GCWorkerServiceSafePointID
+	update := func(id string, ts uint64, ttl int64) (*endpoint.ServiceSafePoint, bool, error) {
+		return s.manager.CompatibleUpdateServiceGCSafePoint(ctx, constant.NullKeyspaceID, id, ts, ttl, time.Now())
+	}
 
-	wg := sync.WaitGroup{}
-	wg.Add(6)
-	// Updating the service safe point for cdc to 10 should success
-	go func() {
-		defer wg.Done()
-		min, updated, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, cdcServiceID, cdcServiceSafePoint, 10000, time.Now())
-		if !as.NoError(err) || !as.True(updated) || !as.NotNil(min) {
-			return
-		}
-		// The service will init the service safepoint to 0(<10 for cdc) for gc_worker.
-		as.Equal(gcWorkerServiceID, min.ServiceID)
-	}()
-
-	// Updating the service safe point for br to 15 should success
-	go func() {
-		defer wg.Done()
-		min, updated, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, brServiceID, brSafePoint, 10000, time.Now())
-		if !as.NoError(err) || !as.True(updated) || !as.NotNil(min) {
-			return
-		}
-		// the service will init the service safepoint to 0(<10 for cdc) for gc_worker.
-		as.Equal(gcWorkerServiceID, min.ServiceID)
-	}()
-
-	// Updating the service safe point to 8 for gc_worker should be success
-	go func() {
-		defer wg.Done()
-		// update with valid ttl for gc_worker should be success.
-		min, updated, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, gcWorkerServiceID, gcWorkerSafePoint, math.MaxInt64, time.Now())
-		if !as.NoError(err) || !as.True(updated) || !as.NotNil(min) {
-			return
-		}
-		// the current min safepoint should be 8 for gc_worker(cdc 10)
-		as.Equal(gcWorkerSafePoint, min.SafePoint)
-		as.Equal(gcWorkerServiceID, min.ServiceID)
-	}()
-
-	// Updating native_br registers a global barrier alongside the scoped service safe points.
-	go func() {
-		defer wg.Done()
-		minimum, updated, err := s.manager.UpdateServiceSafePointV1(ctx, nativeBRServiceID, nativeBRSafePoint, math.MaxInt64, time.Now())
-		if as.NoError(err) && as.True(updated) && as.NotNil(minimum) {
-			as.Equal(nativeBRSafePoint, minimum.SafePoint)
-		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		// Updating the service safe point of gc_worker's service with ttl not infinity should be failed.
-		_, updated, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, gcWorkerServiceID, 10000, 10, time.Now())
-		if !as.Error(err) {
-			return
-		}
-		as.False(updated)
-	}()
-
-	// Updating the service safe point with negative ttl should be failed.
-	go func() {
-		defer wg.Done()
-		brTTL := int64(-100)
-		_, updated, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, brServiceID, uint64(10000), brTTL, time.Now())
-		if !as.NoError(err) {
-			return
-		}
-		as.False(updated)
-	}()
-
+	cases := []struct {
+		service string
+		ts      uint64
+		ttl     int64
+		updated bool
+		fails   bool
+	}{
+		{"cdc", 10, 10000, true, false},
+		{"br", 15, 10000, true, false},
+		{worker, 8, math.MaxInt64, true, false},
+		{keypath.NativeBRServiceSafePointID, gcTestTS(1), math.MaxInt64, true, false},
+		{worker, 10000, 10, false, true},
+		{"br", 10000, -100, false, false},
+	}
+	results := make([]struct {
+		minimum *endpoint.ServiceSafePoint
+		updated bool
+		err     error
+	}, len(cases))
+	var wg sync.WaitGroup
+	for i, tc := range cases {
+		wg.Go(func() {
+			result := &results[i]
+			if tc.service == keypath.NativeBRServiceSafePointID {
+				result.minimum, result.updated, result.err = s.manager.UpdateServiceSafePointV1(ctx, tc.service, tc.ts, tc.ttl, time.Now())
+			} else {
+				result.minimum, result.updated, result.err = update(tc.service, tc.ts, tc.ttl)
+			}
+		})
+	}
 	wg.Wait()
-	// Updating the service safe point to 15(>10 for cdc) for gc_worker
-	gcWorkerSafePoint = uint64(15)
-	min, updated, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, gcWorkerServiceID, gcWorkerSafePoint, math.MaxInt64, time.Now())
+	for i, tc := range cases {
+		result := results[i]
+		if tc.fails {
+			re.Error(result.err)
+		} else {
+			re.NoError(result.err)
+		}
+		re.Equal(tc.updated, result.updated)
+		if tc.updated {
+			re.NotNil(result.minimum)
+			if tc.service != keypath.NativeBRServiceSafePointID {
+				re.Equal(worker, result.minimum.ServiceID)
+			}
+			if tc.service == worker || tc.service == keypath.NativeBRServiceSafePointID {
+				re.Equal(tc.ts, result.minimum.SafePoint)
+			}
+		}
+	}
+
+	minimum, updated, err := update(worker, 15, math.MaxInt64)
 	re.NoError(err)
 	re.True(updated)
-	re.Equal(cdcServiceID, min.ServiceID)
-	re.Equal(cdcServiceSafePoint, min.SafePoint)
-
-	// The value shouldn't be updated with current service safe point smaller than the min safe point.
-	brTTL := int64(100)
-	brSafePoint = min.SafePoint - 5
-	min, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, brServiceID, brSafePoint, brTTL, time.Now())
+	re.Equal("cdc", minimum.ServiceID)
+	re.Equal(uint64(10), minimum.SafePoint)
+	minimum, updated, err = update("br", minimum.SafePoint-5, 100)
 	re.NoError(err)
 	re.False(updated)
-
-	brSafePoint = min.SafePoint + 10
-	_, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, brServiceID, brSafePoint, brTTL, time.Now())
+	_, updated, err = update("br", minimum.SafePoint+10, 100)
 	re.NoError(err)
 	re.True(updated)
 }
@@ -1337,283 +1221,151 @@ func (s *gcStateManagerTestSuite) getAllGlobalGCBarriers() []*endpoint.GlobalGCB
 }
 
 func (s *gcStateManagerTestSuite) TestGCBarriers() {
-	ctx := s.T().Context()
-	re := s.Require()
-
-	now := time.Date(2025, 03, 06, 11, 50, 30, 0, time.Local)
-
-	for _, keyspaceID := range s.keyspacePresets.all {
-		re.Empty(s.getAllGCBarriers(keyspaceID))
+	ctx, re := s.T().Context(), s.Require()
+	now := time.Date(2025, 3, 6, 11, 50, 30, 0, time.Local)
+	forever := time.Duration(math.MaxInt64)
+	set := func(id uint32, name string, ts uint64, ttl time.Duration) *endpoint.GCBarrier {
+		s.T().Helper()
+		var expiry *time.Time
+		if ttl != forever {
+			expiry = new(now.Add(ttl))
+		}
+		expected := endpoint.NewGCBarrier(name, ts, expiry)
+		barrier, err := s.manager.SetGCBarrier(ctx, id, name, ts, ttl, now)
+		re.NoError(err)
+		re.Equal(expected, barrier)
+		return expected
+	}
+	deleteBarrier := func(id uint32, name string, expected *endpoint.GCBarrier) {
+		s.T().Helper()
+		barrier, err := s.manager.DeleteGCBarrier(ctx, id, name)
+		re.NoError(err)
+		re.Equal(expected, barrier)
+	}
+	requireAdvance := func(id uint32, old, target, next uint64, at time.Time, blocker string) {
+		s.T().Helper()
+		result, err := s.manager.AdvanceTxnSafePoint(ctx, id, target, at)
+		re.NoError(err)
+		re.Equal(old, result.OldTxnSafePoint)
+		re.Equal(target, result.Target)
+		re.Equal(next, result.NewTxnSafePoint)
+		switch blocker {
+		case "":
+			re.Empty(result.BlockerDescription)
+		case "any":
+			re.NotEmpty(result.BlockerDescription)
+		default:
+			re.Contains(result.BlockerDescription, fmt.Sprintf("BarrierID: %q", blocker))
+		}
 	}
 
-	// Test basic functionality within a single keyspace.
-	for _, keyspaceID := range s.keyspacePresets.manageable {
-		b, err := s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 10, time.Hour, now)
-		re.NoError(err)
-		expected := endpoint.NewGCBarrier("b1", 10, new(now.Add(time.Hour)))
-		re.Equal(expected, b)
-		re.Len(s.getAllGCBarriers(keyspaceID), 1)
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b1"))
-
-		// Empty barrierID is forbidden.
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "", 10, time.Hour, now)
-		re.Error(err)
-		re.ErrorIs(err, errs.ErrInvalidArgument)
-		_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "")
-		re.Error(err)
-		re.ErrorIs(err, errs.ErrInvalidArgument)
-
-		// Non-positive TTL is forbidden.
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 10, 0, now)
-		re.Error(err)
-		re.ErrorIs(err, errs.ErrInvalidArgument)
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b2", 10, 0, now)
-		re.Error(err)
-		re.ErrorIs(err, errs.ErrInvalidArgument)
-		// b1 is not changed.
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b1"))
-		// b2 still doesn't exist.
-		re.Nil(s.getGCBarrier(keyspaceID, "b2"))
-
-		// Updating the value of the existing GC barrier
-		b, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 15, time.Hour, now)
-		re.NoError(err)
-		expected = endpoint.NewGCBarrier("b1", 15, new(now.Add(time.Hour)))
-		re.Equal(expected, b)
-		re.Len(s.getAllGCBarriers(keyspaceID), 1)
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b1"))
-
-		b, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 15, time.Hour*2, now)
-		re.NoError(err)
-		expected = endpoint.NewGCBarrier("b1", 15, new(now.Add(time.Hour*2)))
-		re.Equal(expected, b)
-		re.Len(s.getAllGCBarriers(keyspaceID), 1)
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b1"))
-
-		// Allows shrinking the barrier ts.
-		b, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 10, time.Hour, now)
-		re.NoError(err)
-		expected = endpoint.NewGCBarrier("b1", 10, new(now.Add(time.Hour)))
-		re.Equal(expected, b)
-		re.Len(s.getAllGCBarriers(keyspaceID), 1)
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b1"))
-
-		// Never expiring
-		b, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 10, time.Duration(math.MaxInt64), now)
-		re.NoError(err)
-		expected = endpoint.NewGCBarrier("b1", 10, nil)
-		re.Equal(expected, b)
-		re.Len(s.getAllGCBarriers(keyspaceID), 1)
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b1"))
-
-		// GC barriers blocks the txn safe point.
-		res, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 5, now)
-		re.NoError(err)
-		re.Equal(uint64(0), res.OldTxnSafePoint)
-		re.Equal(uint64(5), res.NewTxnSafePoint)
-		re.Empty(res.BlockerDescription)
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 10, now)
-		re.NoError(err)
-		re.Equal(uint64(5), res.OldTxnSafePoint)
-		re.Equal(uint64(10), res.NewTxnSafePoint)
-		re.Empty(res.BlockerDescription)
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 15, now)
-		re.NoError(err)
-		re.Equal(uint64(10), res.OldTxnSafePoint)
-		re.Equal(uint64(10), res.NewTxnSafePoint)
-		re.Equal(uint64(15), res.Target)
-		re.Contains(res.BlockerDescription, "BarrierID: \"b1\"")
-		s.checkTxnSafePoint(keyspaceID, 10)
-
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 15, time.Hour, now)
-		re.NoError(err)
-		// AdvanceTxnSafePoint advances the txn safe point as much as possible.
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 20, now)
-		re.NoError(err)
-		re.Equal(uint64(10), res.OldTxnSafePoint)
-		re.Equal(uint64(15), res.NewTxnSafePoint)
-		re.Equal(uint64(20), res.Target)
-		re.Contains(res.BlockerDescription, "BarrierID: \"b1\"")
-
-		// Multiple GC barriers
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 20, time.Hour, now)
-		re.NoError(err)
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b2", 20, time.Hour, now)
-		re.NoError(err)
-		re.Len(s.getAllGCBarriers(keyspaceID), 2)
-		expected = endpoint.NewGCBarrier("b1", 20, new(now.Add(time.Hour)))
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b1"))
-		expected = endpoint.NewGCBarrier("b2", 20, new(now.Add(time.Hour)))
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b2"))
-
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 25, now)
-		re.NoError(err)
-		re.Equal(uint64(15), res.OldTxnSafePoint)
-		re.Equal(uint64(20), res.NewTxnSafePoint)
-		re.Equal(uint64(25), res.Target)
-		re.NotEmpty(res.BlockerDescription)
-
-		// When there are different GC barriers, block with the minimum one.
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 25, time.Hour, now)
-		re.NoError(err)
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b2", 27, time.Hour, now)
-		re.NoError(err)
-		re.Len(s.getAllGCBarriers(keyspaceID), 2)
-		expected = endpoint.NewGCBarrier("b1", 25, new(now.Add(time.Hour)))
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b1"))
-		expected = endpoint.NewGCBarrier("b2", 27, new(now.Add(time.Hour)))
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b2"))
-
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 30, now)
-		re.NoError(err)
-		re.Equal(uint64(20), res.OldTxnSafePoint)
-		re.Equal(uint64(25), res.NewTxnSafePoint)
-		re.Equal(uint64(30), res.Target)
-		re.Contains(res.BlockerDescription, "BarrierID: \"b1\"")
-
-		// Deleting GC barriers
-		b, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "b1")
-		re.NoError(err)
-		expected = endpoint.NewGCBarrier("b1", 25, new(now.Add(time.Hour)))
-		re.Equal(expected, b)
-		re.Len(s.getAllGCBarriers(keyspaceID), 1)
-
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 30, now)
-		re.NoError(err)
-		re.Equal(uint64(25), res.OldTxnSafePoint)
-		re.Equal(uint64(27), res.NewTxnSafePoint)
-		re.Equal(uint64(30), res.Target)
-		re.Contains(res.BlockerDescription, "BarrierID: \"b2\"")
-
-		b, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "b2")
-		re.NoError(err)
-		expected = endpoint.NewGCBarrier("b2", 27, new(now.Add(time.Hour)))
-		re.Equal(expected, b)
-		re.Empty(s.getAllGCBarriers(keyspaceID))
-
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 30, now)
-		re.NoError(err)
-		re.Equal(uint64(27), res.OldTxnSafePoint)
-		re.Equal(uint64(30), res.NewTxnSafePoint)
-		re.Equal(uint64(30), res.Target)
-		re.Empty(res.BlockerDescription)
-
-		// Deleting non-existing GC barrier.
-		b, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "b1")
-		re.NoError(err)
-		re.Nil(b)
-
-		// Test TTL
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b3", 40, time.Minute, now)
-		re.NoError(err)
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b4", 45, time.Minute*2, now)
-		re.NoError(err)
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b5", 50, time.Duration(math.MaxInt64), now)
-		re.NoError(err)
-
-		// Not expiring
-		for _, t := range []time.Time{now, now.Add(time.Second * 59), now.Add(time.Minute)} {
-			res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 60, t)
-			re.NoError(err)
-			re.Equal(uint64(40), res.NewTxnSafePoint)
-			re.Contains(res.BlockerDescription, "BarrierID: \"b3\"")
-			s.checkTxnSafePoint(keyspaceID, 40)
-			re.Len(s.getAllGCBarriers(keyspaceID), 3)
+	for _, id := range s.keyspacePresets.all {
+		re.Empty(s.getAllGCBarriers(id))
+	}
+	for _, id := range s.keyspacePresets.manageable {
+		initial := set(id, "b1", 10, time.Hour)
+		re.ElementsMatch([]*endpoint.GCBarrier{initial}, s.getAllGCBarriers(id))
+		for _, invalid := range []struct {
+			name string
+			ttl  time.Duration
+		}{{"", time.Hour}, {"b1", 0}, {"b2", 0}} {
+			_, err := s.manager.SetGCBarrier(ctx, id, invalid.name, 10, invalid.ttl, now)
+			re.ErrorIs(err, errs.ErrInvalidArgument)
 		}
+		_, err := s.manager.DeleteGCBarrier(ctx, id, "")
+		re.ErrorIs(err, errs.ErrInvalidArgument)
+		re.ElementsMatch([]*endpoint.GCBarrier{initial}, s.getAllGCBarriers(id))
 
-		// b3 expires
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 60, now.Add(time.Minute*2))
-		re.NoError(err)
-		re.Equal(uint64(45), res.NewTxnSafePoint)
-		re.Contains(res.BlockerDescription, "BarrierID: \"b4\"")
-		s.checkTxnSafePoint(keyspaceID, 45)
-		re.Len(s.getAllGCBarriers(keyspaceID), 2)
+		for _, change := range []struct {
+			ts  uint64
+			ttl time.Duration
+		}{{15, time.Hour}, {15, 2 * time.Hour}, {10, time.Hour}, {10, forever}} {
+			expected := set(id, "b1", change.ts, change.ttl)
+			re.ElementsMatch([]*endpoint.GCBarrier{expected}, s.getAllGCBarriers(id))
+		}
+		requireAdvance(id, 0, 5, 5, now, "")
+		requireAdvance(id, 5, 10, 10, now, "")
+		requireAdvance(id, 10, 15, 10, now, "b1")
+		s.checkTxnSafePoint(id, 10)
+		set(id, "b1", 15, time.Hour)
+		requireAdvance(id, 10, 20, 15, now, "b1")
 
-		// b4 expires, but b5 never expires.
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 60, now.Add(time.Hour*24*365*100))
-		re.NoError(err)
-		re.Equal(uint64(50), res.NewTxnSafePoint)
-		re.Contains(res.BlockerDescription, "BarrierID: \"b5\"")
-		s.checkTxnSafePoint(keyspaceID, 50)
-		re.Len(s.getAllGCBarriers(keyspaceID), 1)
+		for _, tc := range []struct {
+			old, first, second, target uint64
+			blocker                    string
+		}{{15, 20, 20, 25, "any"}, {20, 25, 27, 30, "b1"}} {
+			first := set(id, "b1", tc.first, time.Hour)
+			second := set(id, "b2", tc.second, time.Hour)
+			re.ElementsMatch([]*endpoint.GCBarrier{first, second}, s.getAllGCBarriers(id))
+			requireAdvance(id, tc.old, tc.target, tc.first, now, tc.blocker)
+		}
+		deleteBarrier(id, "b1", endpoint.NewGCBarrier("b1", 25, new(now.Add(time.Hour))))
+		re.Len(s.getAllGCBarriers(id), 1)
+		requireAdvance(id, 25, 30, 27, now, "b2")
+		deleteBarrier(id, "b2", endpoint.NewGCBarrier("b2", 27, new(now.Add(time.Hour))))
+		re.Empty(s.getAllGCBarriers(id))
+		requireAdvance(id, 27, 30, 30, now, "")
+		deleteBarrier(id, "b1", nil)
 
-		// Manually delete b5
-		b, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "b5")
-		re.NoError(err)
-		re.Equal("b5", b.BarrierID)
+		set(id, "b3", 40, time.Minute)
+		set(id, "b4", 45, 2*time.Minute)
+		last := set(id, "b5", 50, forever)
+		farFuture := 100 * 365 * 24 * time.Hour
+		for _, tc := range []struct {
+			elapsed   time.Duration
+			old, next uint64
+			blocker   string
+			remaining int
+		}{
+			{0, 30, 40, "b3", 3},
+			{59 * time.Second, 40, 40, "b3", 3},
+			{time.Minute, 40, 40, "b3", 3},
+			{2 * time.Minute, 40, 45, "b4", 2},
+			{farFuture, 45, 50, "b5", 1},
+		} {
+			requireAdvance(id, tc.old, 60, tc.next, now.Add(tc.elapsed), tc.blocker)
+			s.checkTxnSafePoint(id, tc.next)
+			re.Len(s.getAllGCBarriers(id), tc.remaining)
+		}
+		deleteBarrier(id, "b5", last)
+		requireAdvance(id, 50, 60, 60, now.Add(farFuture), "")
+		s.checkTxnSafePoint(id, 60)
+		re.Empty(s.getAllGCBarriers(id))
 
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 60, now.Add(time.Hour*24*365*100))
-		re.NoError(err)
-		re.Equal(uint64(60), res.NewTxnSafePoint)
-		s.checkTxnSafePoint(keyspaceID, 60)
-
-		re.Empty(s.getAllGCBarriers(keyspaceID))
-
-		// Disallows setting GC barrier before txn safe point.
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b6", 50, time.Hour, now)
-		re.Error(err)
+		_, err = s.manager.SetGCBarrier(ctx, id, "b6", 50, time.Hour, now)
 		re.ErrorIs(err, errs.ErrGCBarrierTSBehindTxnSafePoint)
-		re.Empty(s.getAllGCBarriers(keyspaceID))
-		// BarrierTS exactly equals to txn safe point is allowed.
-		b, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b6", 60, time.Hour, now)
-		re.NoError(err)
-		expected = endpoint.NewGCBarrier("b6", 60, new(now.Add(time.Hour)))
-		re.Equal(expected, b)
-		re.Len(s.getAllGCBarriers(keyspaceID), 1)
-		re.Equal(expected, s.getGCBarrier(keyspaceID, "b6"))
-
-		// Clear.
-		_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "b6")
-		re.NoError(err)
+		re.Empty(s.getAllGCBarriers(id))
+		atFloor := set(id, "b6", 60, time.Hour)
+		re.ElementsMatch([]*endpoint.GCBarrier{atFloor}, s.getAllGCBarriers(id))
+		deleteBarrier(id, "b6", atFloor)
 	}
 
-	// As a user API, it's allowed to be called in keyspaces without enabling keyspace-level GC, and it actually takes
-	// effect to the NullKeyspace.
-	for _, keyspaceID := range slices.Concat(s.keyspacePresets.unifiedGC, s.keyspacePresets.nullSynonyms) {
-		b, err := s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 100, time.Hour, now)
-		re.NoError(err)
-		expected := endpoint.NewGCBarrier("b1", 100, new(now.Add(time.Hour)))
-		re.Equal(expected, b)
-		for _, checkingKeyspaceID := range slices.Concat(s.keyspacePresets.unifiedGC, s.keyspacePresets.nullSynonyms) {
-			re.Len(s.getAllGCBarriers(checkingKeyspaceID), 1)
-			re.Equal(expected, s.getGCBarrier(checkingKeyspaceID, "b1"))
+	unified := slices.Concat(s.keyspacePresets.unifiedGC, s.keyspacePresets.nullSynonyms)
+	for _, id := range unified {
+		expected := set(id, "b1", 100, time.Hour)
+		for _, alias := range unified {
+			re.ElementsMatch([]*endpoint.GCBarrier{expected}, s.getAllGCBarriers(alias))
 		}
-
-		_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "b1")
-		re.NoError(err)
-		re.Empty(s.getAllGCBarriers(keyspaceID))
+		deleteBarrier(id, "b1", expected)
+		re.Empty(s.getAllGCBarriers(id))
 	}
-
-	// Fail when trying to set not-existing keyspace.
-	for _, keyspaceID := range s.keyspacePresets.notExisting {
-		_, err := s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 100, time.Hour, now)
-		re.Error(err)
+	for _, id := range s.keyspacePresets.notExisting {
+		_, err := s.manager.SetGCBarrier(ctx, id, "b1", 100, time.Hour, now)
 		re.ErrorIs(err, errs.ErrKeyspaceNotFound)
 	}
-
-	// Rejects reserved barrier ID: rejects "gc_worker".
-	for _, keyspaceID := range s.keyspacePresets.all {
-		_, err := s.manager.SetGCBarrier(ctx, keyspaceID, "gc_worker", 100, time.Hour, now)
-		re.Error(err)
+	for _, id := range s.keyspacePresets.all {
+		_, err := s.manager.SetGCBarrier(ctx, id, "gc_worker", 100, time.Hour, now)
 		re.ErrorIs(err, errs.ErrReservedGCBarrierID)
-		re.Nil(s.getGCBarrier(keyspaceID, "gc_worker"))
-		_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "gc_worker")
-		re.Error(err)
+		re.Nil(s.getGCBarrier(id, "gc_worker"))
+		_, err = s.manager.DeleteGCBarrier(ctx, id, "gc_worker")
 		re.ErrorIs(err, errs.ErrReservedGCBarrierID)
 	}
 
-	// Isolated between different keyspaces.
-	ks1 := s.keyspacePresets.manageable[0]
-	ks2 := s.keyspacePresets.manageable[1]
-	_, err := s.manager.SetGCBarrier(ctx, ks1, "b1", 200, time.Hour, now)
-	re.NoError(err)
-	expected := endpoint.NewGCBarrier("b1", 200, new(now.Add(time.Hour)))
-	re.Equal(expected, s.getGCBarrier(ks1, "b1"))
-	re.Nil(s.getGCBarrier(ks2, "b1"))
-	res, err := s.manager.AdvanceTxnSafePoint(ctx, ks2, 300, now)
-	re.NoError(err)
-	re.Equal(uint64(300), res.NewTxnSafePoint)
-	re.Empty(res.BlockerDescription)
+	first, second := s.keyspacePresets.manageable[0], s.keyspacePresets.manageable[1]
+	expected := set(first, "b1", 200, time.Hour)
+	re.Equal(expected, s.getGCBarrier(first, "b1"))
+	re.Nil(s.getGCBarrier(second, "b1"))
+	requireAdvance(second, 60, 300, 300, now, "")
 }
 
 func (s *gcStateManagerTestSuite) TestLoadAllGlobalGCBarriersWhileManagerLocked() {
@@ -1887,300 +1639,176 @@ func (s *gcStateManagerTestSuite) TestQueuedGlobalGCBarrierUsesCurrentTime() {
 }
 
 func (s *gcStateManagerTestSuite) TestTiDBMinStartTS() {
-	ctx := s.T().Context()
-	re := s.Require()
+	ctx, re := s.T().Context(), s.Require()
 
-	iter := func(ith int, v uint64) uint64 {
-		return gcTestTS(int64(ith*100) + int64(v))
-	}
+	for i, keyspaceID := range s.keyspacePresets.manageable {
+		ts := func(value int64) uint64 { return gcTestTS(int64(i*100) + value) }
+		now := time.Now().Truncate(time.Second)
+		var previous uint64
+		advance := func(target, next int64, blocker string) {
+			s.T().Helper()
+			result, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, ts(target), now)
+			re.NoError(err)
+			re.Equal(previous, result.OldTxnSafePoint)
+			re.Equal(ts(target), result.Target)
+			re.Equal(ts(next), result.NewTxnSafePoint)
+			if blocker == "" {
+				re.Empty(result.BlockerDescription)
+			} else {
+				re.Regexp(blocker, result.BlockerDescription)
+			}
+			previous = ts(next)
+		}
 
-	for ith, keyspaceID := range s.keyspacePresets.manageable {
-		setTestTSOWindow(s.T(), s.storage, int64(ith*100+25))
-		s.setTiDBMinStartTS(keyspaceID, "instance1", iter(ith, 10))
-		res, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 5), time.Now())
-		re.NoError(err)
-		re.Equal(uint64(0), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 5), res.NewTxnSafePoint)
-		re.Empty(res.BlockerDescription)
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 10), time.Now())
-		re.NoError(err)
-		re.Equal(iter(ith, 5), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 10), res.NewTxnSafePoint)
-		re.Empty(res.BlockerDescription)
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 15), time.Now())
-		re.NoError(err)
-		re.Equal(iter(ith, 10), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 10), res.NewTxnSafePoint)
-		re.Equal(iter(ith, 15), res.Target)
-		re.Regexp("TiDBMinStartTS.*instance1", res.BlockerDescription)
+		setTestTSOWindow(s.T(), s.storage, int64(i*100+25))
+		s.setTiDBMinStartTS(keyspaceID, "instance1", ts(10))
+		advance(5, 5, "")
+		advance(10, 10, "")
+		advance(15, 10, "TiDBMinStartTS.*instance1")
+		s.checkTxnSafePoint(keyspaceID, ts(10))
 
-		s.checkTxnSafePoint(keyspaceID, iter(ith, 10))
-
-		// Mixing multiple TiDB min start ts and GC barriers, global GC barriers.
-		s.setTiDBMinStartTS(keyspaceID, "instance1", iter(ith, 20))
-		s.setTiDBMinStartTS(keyspaceID, "instance2", iter(ith, 22))
-		s.setTiDBMinStartTS(keyspaceID, "instance3", iter(ith, 28))
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", iter(ith, 24), time.Hour, time.Now())
+		s.setTiDBMinStartTS(keyspaceID, "instance1", ts(20))
+		s.setTiDBMinStartTS(keyspaceID, "instance2", ts(22))
+		s.setTiDBMinStartTS(keyspaceID, "instance3", ts(28))
+		_, err := s.manager.SetGCBarrier(ctx, keyspaceID, "b1", ts(24), time.Hour, now)
 		re.NoError(err)
-		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b3", iter(ith, 30), time.Hour, time.Now())
+		_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b3", ts(30), time.Hour, now)
 		re.NoError(err)
-		_, err = s.manager.SetGlobalGCBarrier(context.Background(), "b2", iter(ith, 26), time.Hour, time.Now())
+		_, err = s.manager.SetGlobalGCBarrier(ctx, "b2", ts(26), time.Hour, now)
 		re.NoError(err)
 
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 32), time.Now())
-		re.NoError(err)
-		re.Equal(iter(ith, 10), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 20), res.NewTxnSafePoint)
-		re.Regexp("TiDBMinStartTS.*instance1", res.BlockerDescription)
-
+		advance(32, 20, "TiDBMinStartTS.*instance1")
 		s.deleteTiDBMinStartTS(keyspaceID, "instance1")
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 32), time.Now())
-		re.NoError(err)
-		re.Equal(iter(ith, 20), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 22), res.NewTxnSafePoint)
-		re.Regexp("TiDBMinStartTS.*instance2", res.BlockerDescription)
-
+		advance(32, 22, "TiDBMinStartTS.*instance2")
 		s.deleteTiDBMinStartTS(keyspaceID, "instance2")
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 32), time.Now())
-		re.NoError(err)
-		re.Equal(iter(ith, 22), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 24), res.NewTxnSafePoint)
-		re.Contains(res.BlockerDescription, `BarrierID: "b1"`)
-
+		advance(32, 24, `BarrierID: "b1"`)
 		_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "b1")
 		re.NoError(err)
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 32), time.Now())
+		advance(32, 26, `BarrierID: "b2"`)
+		_, err = s.manager.DeleteGlobalGCBarrier(ctx, "b2")
 		re.NoError(err)
-		re.Equal(iter(ith, 24), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 26), res.NewTxnSafePoint)
-		re.Contains(res.BlockerDescription, `BarrierID: "b2"`)
-
-		_, err = s.manager.DeleteGlobalGCBarrier(context.Background(), "b2")
-		re.NoError(err)
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 32), time.Now())
-		re.NoError(err)
-		re.Equal(iter(ith, 26), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 28), res.NewTxnSafePoint)
-		re.Regexp("TiDBMinStartTS.*instance3", res.BlockerDescription)
-
+		advance(32, 28, "TiDBMinStartTS.*instance3")
 		s.deleteTiDBMinStartTS(keyspaceID, "instance3")
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 32), time.Now())
-		re.NoError(err)
-		re.Equal(iter(ith, 28), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 30), res.NewTxnSafePoint)
-		re.Contains(res.BlockerDescription, `BarrierID: "b3"`)
-
+		advance(32, 30, `BarrierID: "b3"`)
 		_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "b3")
 		re.NoError(err)
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 32), time.Now())
-		re.NoError(err)
-		re.Equal(iter(ith, 30), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 32), res.NewTxnSafePoint)
-		re.Empty(res.BlockerDescription)
+		advance(32, 32, "")
 
-		// If there's a TiDB node in old version that writes the TiDBMinStartTS, it's possible that TiDBMinStartTS become
-		// lower than txn safe point (as it writes directly to etcd instead of checking constraints in a transaction).
-		// In this case, the txn safe point should neither be pushed nor go backward.
-		s.setTiDBMinStartTS(keyspaceID, "instance1", iter(ith, 25))
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 35), time.Now())
-		re.NoError(err)
-		re.Equal(iter(ith, 32), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 32), res.NewTxnSafePoint)
-		re.Equal(iter(ith, 35), res.Target)
-		re.Regexp("TiDBMinStartTS.*instance1", res.BlockerDescription)
-
+		// An older TiDB can still write a report behind the txn safe point.
+		s.setTiDBMinStartTS(keyspaceID, "instance1", ts(25))
+		advance(35, 32, "TiDBMinStartTS.*instance1")
 		s.deleteTiDBMinStartTS(keyspaceID, "instance1")
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 35), time.Now())
-		re.NoError(err)
-		re.Equal(iter(ith, 32), res.OldTxnSafePoint)
-		re.Equal(iter(ith, 35), res.NewTxnSafePoint)
-		re.Empty(res.BlockerDescription)
+		advance(35, 35, "")
 	}
 }
 
-func (s *gcStateManagerTestSuite) testServiceGCSafePointCompatibilityImpl(keyspaceID uint32) {
-	ctx := s.T().Context()
-	re := s.Require()
+func (s *gcStateManagerTestSuite) TestServiceGCSafePointCompatibility() {
+	for _, keyspaceID := range []uint32{constant.NullKeyspaceID, 2} {
+		s.Run(strconv.FormatUint(uint64(keyspaceID), 10), func() {
+			ctx, re := s.T().Context(), s.Require()
+			now := time.Unix(1741584577, 0)
+			update := func(id string, ts uint64, ttl int64, at time.Time, updated bool, minimum uint64, blocker string) {
+				s.T().Helper()
+				point, changed, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, id, ts, ttl, at)
+				re.NoError(err)
+				re.Equal(updated, changed)
+				if blocker != "" {
+					re.Equal(blocker, point.ServiceID)
+				}
+				if ttl != 0 {
+					re.Equal(minimum, point.SafePoint)
+				}
+			}
+			requireService := func(points []*endpoint.ServiceSafePoint, index int, id string, ts uint64, expires int64) {
+				s.T().Helper()
+				re.Equal(id, points[index].ServiceID)
+				re.Equal(ts, points[index].SafePoint)
+				re.Equal(expires, points[index].ExpiredAt)
+			}
+			load := func(count int) []*endpoint.ServiceSafePoint {
+				s.T().Helper()
+				_, points, err := s.provider.CompatibleLoadAllServiceGCSafePoints(ctx, keyspaceID)
+				re.NoError(err)
+				re.Len(points, count)
+				return points
+			}
 
-	var nowUnix int64 = 1741584577
-	now := time.Unix(nowUnix, 0)
+			update("svc1", 10, math.MaxInt64, now, true, 0, "gc_worker")
+			result, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 15, now)
+			re.NoError(err)
+			re.Equal(uint64(10), result.NewTxnSafePoint)
+			re.Equal(endpoint.NewGCBarrier("svc1", 10, nil), s.getGCBarrier(keyspaceID, "svc1"))
 
-	// Service safe points & GC barriers shares the same data storage and are mutually convertable.
-	minSsp, updated, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "svc1", 10, math.MaxInt64, now)
-	re.NoError(err)
-	re.True(updated)
-	re.Equal(uint64(0), minSsp.SafePoint)
-	re.Equal("gc_worker", minSsp.ServiceID)
+			barrier, err := s.manager.SetGCBarrier(ctx, keyspaceID, "svc1", 15, time.Hour, now)
+			re.NoError(err)
+			requireService(load(1), 0, "svc1", 15, now.Unix()+3600)
+			update("svc1", 8, math.MaxInt64, now, false, 10, "")
+			re.Equal(barrier, s.getGCBarrier(keyspaceID, "svc1"))
+			update("svc2", 8, math.MaxInt64, now, false, 10, "")
+			re.Nil(s.getGCBarrier(keyspaceID, "svc2"))
 
-	res, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 15, now)
-	re.NoError(err)
-	re.Equal(uint64(10), res.NewTxnSafePoint)
+			update("svc1", 12, math.MaxInt64, now, true, 10, "")
+			re.Equal(endpoint.NewGCBarrier("svc1", 12, nil), s.getGCBarrier(keyspaceID, "svc1"))
+			for _, at := range []time.Time{now, now.Add(time.Hour)} {
+				update("svc1", 12, 3600, at, true, 10, "")
+				requireService(load(1), 0, "svc1", 12, at.Unix()+3600)
+			}
 
-	expected := endpoint.NewGCBarrier("svc1", 10, nil)
-	re.Equal(expected, s.getGCBarrier(keyspaceID, "svc1"))
+			_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "gc_worker", 20, 3600, now)
+			re.Error(err)
+			update("gc_worker", 20, math.MaxInt64, now, true, 12, "svc1")
+			s.checkTxnSafePoint(keyspaceID, 12)
 
-	// SetGCBarrier can also affect service safe points.
-	_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "svc1", 15, time.Hour, now)
-	re.NoError(err)
-	_, allSsp, err := s.provider.CompatibleLoadAllServiceGCSafePoints(ctx, keyspaceID)
-	re.NoError(err)
-	re.Len(allSsp, 1)
-	re.Equal("svc1", allSsp[0].ServiceID)
-	re.Equal(uint64(15), allSsp[0].SafePoint)
-	re.Equal(nowUnix+3600, allSsp[0].ExpiredAt)
+			update("svc1", 12, 0, now, false, 0, "")
+			s.setTiDBMinStartTS(keyspaceID, "instance1", 14)
+			update("gc_worker", 20, math.MaxInt64, now, true, 14, "tidb_min_start_ts_instance1")
+			s.checkTxnSafePoint(keyspaceID, 14)
+			s.deleteTiDBMinStartTS(keyspaceID, "instance1")
+			update("gc_worker", 20, math.MaxInt64, now, true, 20, "gc_worker")
+			s.checkTxnSafePoint(keyspaceID, 20)
 
-	// Disallow decreasing behind the txn safe point. But it doesn't return error.
-	minSsp, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "svc1", 8, math.MaxInt64, now)
-	re.NoError(err)
-	re.False(updated)
-	re.Equal(uint64(10), minSsp.SafePoint)
-	expected = endpoint.NewGCBarrier("svc1", 15, new(now.Add(time.Hour)))
-	re.Equal(expected, s.getGCBarrier(keyspaceID, "svc1"))
+			// A persisted gc_worker record must follow the txn safe point in both layouts.
+			s.putLegacyGCWorkerServiceSafePoint(keyspaceID, 20)
+			update("svc1", 25, math.MaxInt64, now, true, 20, "gc_worker")
+			minimum, updated, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "gc_worker", 28, math.MaxInt64, now)
+			re.NoError(err)
+			re.True(updated)
+			re.Equal(uint64(25), minimum.SafePoint)
+			re.NotEqual("gc_worker", minimum.ServiceID)
+			points := load(2)
+			requireService(points, 0, "gc_worker", 25, math.MaxInt64)
+			requireService(points, 1, "svc1", 25, math.MaxInt64)
+			result, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 29, now)
+			re.NoError(err)
+			re.Equal(uint64(25), result.NewTxnSafePoint)
+			re.Contains(result.BlockerDescription, `BarrierID: "svc1"`)
+			requireService(load(2), 0, "gc_worker", 25, math.MaxInt64)
+			re.ElementsMatch([]*endpoint.GCBarrier{endpoint.NewGCBarrier("svc1", 25, nil)}, s.getAllGCBarriers(keyspaceID))
 
-	// Disallow inserting new service safe point before the txn safe point.
-	minSsp, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "svc2", 8, math.MaxInt64, now)
-	re.NoError(err)
-	re.False(updated)
-	re.Equal(uint64(10), minSsp.SafePoint)
-	re.Nil(s.getGCBarrier(keyspaceID, "svc2"))
+			_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "gc_worker", 30, time.Hour, now)
+			re.ErrorIs(err, errs.ErrReservedGCBarrierID)
+			_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "gc_worker")
+			re.ErrorIs(err, errs.ErrReservedGCBarrierID)
+		})
+	}
 
-	// But decreasing a service safe point to a value larger than the current txn safe point is allowed. Note that this
-	// behavior is not completely the same as old versions.
-	minSsp, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "svc1", 12, math.MaxInt64, now)
-	re.NoError(err)
-	re.True(updated)
-	re.Equal(uint64(10), minSsp.SafePoint)
-	expected = endpoint.NewGCBarrier("svc1", 12, nil)
-	re.Equal(expected, s.getGCBarrier(keyspaceID, "svc1"))
-
-	// Allows setting different TTL.
-	_, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "svc1", 12, 3600, now)
-	re.NoError(err)
-	re.True(updated)
-	_, allSsp, err = s.provider.CompatibleLoadAllServiceGCSafePoints(ctx, keyspaceID)
-	re.NoError(err)
-	re.Len(allSsp, 1)
-	re.Equal("svc1", allSsp[0].ServiceID)
-	re.Equal(uint64(12), allSsp[0].SafePoint)
-	re.Equal(nowUnix+3600, allSsp[0].ExpiredAt)
-	_, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "svc1", 12, 3600, now.Add(time.Hour))
-	re.NoError(err)
-	re.True(updated)
-	_, allSsp, err = s.provider.CompatibleLoadAllServiceGCSafePoints(ctx, keyspaceID)
-	re.NoError(err)
-	re.Len(allSsp, 1)
-	re.Equal(nowUnix+7200, allSsp[0].ExpiredAt)
-
-	// Internally calls AdvanceTxnSafePoint when simulating updating "gc_worker".
-	_, _, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "gc_worker", 20, 3600, now)
-	// Cannot use finite TTL for "gc_worker".
-	re.Error(err)
-	minSsp, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "gc_worker", 20, math.MaxInt64, now)
-	re.NoError(err)
-	re.True(updated)
-	re.Equal(uint64(12), minSsp.SafePoint)
-	re.Equal("svc1", minSsp.ServiceID)
-	s.checkTxnSafePoint(keyspaceID, 12)
-
-	// Deleting service safe point by passing zero TTL
-	_, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "svc1", 12, 0, now)
-	re.NoError(err)
-	// Deleting is regarded as not-updating. This is consistent with the behavior of the old UpdateServiceGCSafePoint API.
-	re.False(updated)
-	// And add a TiDBMinStartTS. Then it should also block updating "gc_worker".
-	// This behavior doesn't exist in old UpdateServiceGCSafePoint API, and is new here. In this case, it returns a
-	// simulated service safe point which doesn't actually exist.
-	s.setTiDBMinStartTS(keyspaceID, "instance1", 14)
-	minSsp, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "gc_worker", 20, math.MaxInt64, now)
-	re.NoError(err)
-	re.True(updated)
-	re.Equal(uint64(14), minSsp.SafePoint)
-	re.Equal("tidb_min_start_ts_instance1", minSsp.ServiceID)
-	s.checkTxnSafePoint(keyspaceID, 14)
-
-	// Delete the TiDBMinStartTS.
-	s.deleteTiDBMinStartTS(keyspaceID, "instance1")
-
-	// Then updating "gc_worker" won't be blocked.
-	minSsp, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "gc_worker", 20, math.MaxInt64, now)
-	re.NoError(err)
-	re.True(updated)
-	re.Equal(uint64(20), minSsp.SafePoint)
-	re.Equal("gc_worker", minSsp.ServiceID)
-	s.checkTxnSafePoint(keyspaceID, 20)
-
-	// If there's already old data written by the old version, there will exist a persisted "gc_worker" service safe
-	// point, in which case AdvanceTxnSafePoint needs to update it as well for guaranteeing the safety of
-	// rolling-upgrading and downgrading the cluster. Everytime AdvanceTxnSafePoint is called, the service safe point
-	// of "gc_worker" is updated to the same value as the txn safe point.
-	// This behavior only exist in the NullKeyspace.
-	re.NoError(s.provider.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
-		return wb.SetGCBarrier(keyspaceID, endpoint.NewGCBarrier("gc_worker", 20, nil))
-	}))
-	minSsp, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "svc1", 25, math.MaxInt64, now)
-	re.NoError(err)
-	re.True(updated)
-	re.Equal(uint64(20), minSsp.SafePoint)
-	re.Equal("gc_worker", minSsp.ServiceID)
-
-	minSsp, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, "gc_worker", 28, math.MaxInt64, now)
-	re.NoError(err)
-	re.True(updated)
-	re.Equal(uint64(25), minSsp.SafePoint)
-	re.NotEqual("gc_worker", minSsp.ServiceID)
-	_, allSsp, err = s.provider.CompatibleLoadAllServiceGCSafePoints(ctx, keyspaceID)
-	re.NoError(err)
-	re.Len(allSsp, 2)
-	re.Equal("gc_worker", allSsp[0].ServiceID)
-	re.Equal(uint64(25), allSsp[0].SafePoint)
-	re.Equal("svc1", allSsp[1].ServiceID)
-	re.Equal(uint64(25), allSsp[1].SafePoint)
-
-	res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 29, now)
-	re.NoError(err)
-	re.Equal(uint64(25), res.NewTxnSafePoint)
-	re.Contains(res.BlockerDescription, `BarrierID: "svc1"`)
-	_, allSsp, err = s.provider.CompatibleLoadAllServiceGCSafePoints(ctx, keyspaceID)
-	re.NoError(err)
-	re.Len(allSsp, 2)
-	re.Equal("gc_worker", allSsp[0].ServiceID)
-	re.Equal(uint64(25), allSsp[0].SafePoint)
-
-	// The service safe point "gc_worker" is ignored by GetGCState.
-	allBarriers := s.getAllGCBarriers(keyspaceID)
-	re.Len(allBarriers, 1)
-	re.Equal("svc1", allBarriers[0].BarrierID)
-
-	// The service safe point can't be controlled by SetGCBarrier and DeleteGCBarrier.
-	_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "gc_worker", 30, time.Duration(math.MaxInt64), now)
-	re.Error(err)
-	re.ErrorIs(err, errs.ErrReservedGCBarrierID)
-	_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "gc_worker")
-	re.Error(err)
-	re.ErrorIs(err, errs.ErrReservedGCBarrierID)
-
-	// It does not affect other self-manageable keyspaces.
-	for _, anotherKeyspaceID := range s.keyspacePresets.manageable {
-		if anotherKeyspaceID == keyspaceID {
-			continue
-		}
-		re.Equal(uint64(25), s.getGCBarrier(keyspaceID, "svc1").BarrierTS)
-		res, err = s.manager.AdvanceTxnSafePoint(ctx, anotherKeyspaceID, 30, now)
+	ctx, re := s.T().Context(), s.Require()
+	now := time.Unix(1741584577, 0)
+	for i, id := range s.keyspacePresets.manageable {
+		// The next scope must advance past this scope's replacement barrier.
+		target := uint64(30 + 10*i)
+		_, err := s.manager.DeleteGCBarrier(ctx, id, "svc1")
 		re.NoError(err)
-		re.Equal(uint64(30), res.NewTxnSafePoint)
-		minSsp, updated, err = s.manager.CompatibleUpdateServiceGCSafePoint(ctx, anotherKeyspaceID, "gc_worker", 35, math.MaxInt64, now)
+		result, err := s.manager.AdvanceTxnSafePoint(ctx, id, target, now)
+		re.NoError(err)
+		re.Equal(target, result.NewTxnSafePoint)
+		minimum, updated, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, id, "gc_worker", target+5, math.MaxInt64, now)
 		re.NoError(err)
 		re.True(updated)
-		re.Equal(uint64(35), minSsp.SafePoint)
+		re.Equal(target+5, minimum.SafePoint)
+		_, err = s.manager.SetGCBarrier(ctx, id, "svc1", target+5, time.Hour, now)
+		re.NoError(err)
 	}
-}
-
-func (s *gcStateManagerTestSuite) TestServiceGCSafePointCompatibilityForNullKeyspace() {
-	s.testServiceGCSafePointCompatibilityImpl(constant.NullKeyspaceID)
-}
-
-func (s *gcStateManagerTestSuite) TestServiceGCSafePointCompatibilityForNonNullKeyspace() {
-	s.testServiceGCSafePointCompatibilityImpl(2)
 }
 
 func (s *gcStateManagerTestSuite) TestLegacyGCWorkerBarrierExpiry() {
@@ -2441,77 +2069,43 @@ func (s *gcStateManagerTestSuite) TestGetGCStateWithGlobalGCBarriers() {
 	ctx := s.T().Context()
 	now := time.Now().Truncate(time.Second)
 
-	state, barriers, err := s.manager.GetGCStateWithGlobalGCBarriers(
-		context.Background(),
-		constant.NullKeyspaceID,
-		true,
-	)
-	re.NoError(err)
+	read := func(keyspaceID uint32, exclude bool) (GCState, []*endpoint.GlobalGCBarrier) {
+		s.T().Helper()
+		state, barriers, err := s.manager.GetGCStateWithGlobalGCBarriers(context.Background(), keyspaceID, exclude)
+		re.NoError(err)
+		return state, barriers
+	}
+
+	state, barriers := read(constant.NullKeyspaceID, true)
 	re.Equal(constant.NullKeyspaceID, state.KeyspaceID)
 	re.Zero(state.TxnSafePoint)
 	re.Zero(state.GCSafePoint)
 	re.Empty(state.GCBarriers)
 	re.Empty(barriers)
 
-	_, err = s.manager.SetGlobalGCBarrier(
-		ctx,
-		"active",
-		gcTestTS(20),
-		time.Hour,
-		now,
-	)
+	_, err := s.manager.SetGlobalGCBarrier(ctx, "active", gcTestTS(20), time.Hour, now)
 	re.NoError(err)
-	_, err = s.manager.SetGlobalGCBarrier(
-		ctx,
-		"expired",
-		gcTestTS(25),
-		time.Second,
-		now.Add(-2*time.Second),
-	)
+	_, err = s.manager.SetGlobalGCBarrier(ctx, "expired", gcTestTS(25), time.Second, now.Add(-2*time.Second))
 	re.NoError(err)
-	_, err = s.manager.SetGCBarrier(ctx,
-		constant.NullKeyspaceID,
-		"local",
-		25,
-		time.Hour,
-		now,
-	)
+	_, err = s.manager.SetGCBarrier(ctx, constant.NullKeyspaceID, "local", 25, time.Hour, now)
 	re.NoError(err)
 
-	state, barriers, err = s.manager.GetGCStateWithGlobalGCBarriers(
-		context.Background(),
-		constant.NullKeyspaceID,
-		true,
-	)
-	re.NoError(err)
-	re.Empty(state.GCBarriers)
-	re.ElementsMatch(
-		[]string{"active", "expired"},
-		globalGCBarrierIDs(barriers),
-	)
-
-	state, barriers, err = s.manager.GetGCStateWithGlobalGCBarriers(
-		context.Background(),
-		constant.NullKeyspaceID,
-		false,
-	)
-	re.NoError(err)
-	re.Len(state.GCBarriers, 1)
-	re.Equal("local", state.GCBarriers[0].BarrierID)
-	re.ElementsMatch(
-		[]string{"active", "expired"},
-		globalGCBarrierIDs(barriers),
-	)
+	expectedGlobal := []string{"active", "expired"}
+	for _, exclude := range []bool{true, false} {
+		state, barriers := read(constant.NullKeyspaceID, exclude)
+		if exclude {
+			re.Empty(state.GCBarriers)
+		} else {
+			re.Len(state.GCBarriers, 1)
+			re.Equal("local", state.GCBarriers[0].BarrierID)
+		}
+		re.ElementsMatch(expectedGlobal, globalGCBarrierIDs(barriers))
+	}
 
 	if !kerneltype.IsNextGen() {
-		state, barriers, err =
-			s.manager.GetGCStateWithGlobalGCBarriers(context.Background(), 1, true)
-		re.NoError(err)
+		state, barriers := read(1, true)
 		re.Equal(constant.NullKeyspaceID, state.KeyspaceID)
-		re.ElementsMatch(
-			[]string{"active", "expired"},
-			globalGCBarrierIDs(barriers),
-		)
+		re.ElementsMatch(expectedGlobal, globalGCBarrierIDs(barriers))
 	}
 }
 
@@ -2683,28 +2277,22 @@ func (s *gcStateManagerTestSuite) TestGetGCState() {
 		}
 	}
 
-	for _, keyspaceID := range s.keyspacePresets.manageable {
-		state, err := s.manager.GetGCState(context.Background(), keyspaceID, false)
+	checkState := func(keyspaceID uint32, exclude bool, expected GCState) {
+		s.T().Helper()
+		state, err := s.manager.GetGCState(context.Background(), keyspaceID, exclude)
 		re.NoError(err)
-		re.Equal(keyspaceID, state.KeyspaceID)
-		if keyspaceID == constant.NullKeyspaceID {
-			re.False(state.IsKeyspaceLevel)
-		} else {
-			re.True(state.IsKeyspaceLevel)
+		if len(expected.GCBarriers) == 0 {
+			re.Empty(state.GCBarriers)
+			state.GCBarriers = nil
 		}
-		re.Equal(uint64(0), state.TxnSafePoint)
-		re.Equal(uint64(0), state.GCSafePoint)
-		re.Empty(state.GCBarriers)
+		re.Equal(expected, state)
 	}
 
+	for _, keyspaceID := range s.keyspacePresets.manageable {
+		checkState(keyspaceID, false, GCState{KeyspaceID: keyspaceID, IsKeyspaceLevel: keyspaceID != constant.NullKeyspaceID})
+	}
 	for _, keyspaceID := range slices.Concat(s.keyspacePresets.unmanageable, s.keyspacePresets.nullSynonyms) {
-		state, err := s.manager.GetGCState(context.Background(), keyspaceID, false)
-		re.NoError(err)
-		re.Equal(constant.NullKeyspaceID, state.KeyspaceID)
-		re.False(state.IsKeyspaceLevel)
-		re.Equal(uint64(0), state.TxnSafePoint)
-		re.Equal(uint64(0), state.GCSafePoint)
-		re.Empty(state.GCBarriers)
+		checkState(keyspaceID, false, GCState{KeyspaceID: constant.NullKeyspaceID})
 	}
 
 	for _, keyspaceID := range s.keyspacePresets.notExisting {
@@ -2735,36 +2323,24 @@ func (s *gcStateManagerTestSuite) TestGetGCState() {
 	_, err = s.manager.SetGCBarrier(ctx, 2, "b3", 60, time.Duration(math.MaxInt64), now)
 	re.NoError(err)
 
-	state, err := s.manager.GetGCState(context.Background(), constant.NullKeyspaceID, false)
-	re.NoError(err)
-	re.Equal(constant.NullKeyspaceID, state.KeyspaceID)
-	re.False(state.IsKeyspaceLevel)
-	re.Equal(uint64(20), state.TxnSafePoint)
-	re.Equal(uint64(15), state.GCSafePoint)
-	re.Equal([]*endpoint.GCBarrier{
-		endpoint.NewGCBarrier("b1", 25, new(now.Add(time.Hour))),
-		endpoint.NewGCBarrier("b2", 25, new(now.Add(time.Hour*2))),
-	}, state.GCBarriers)
+	checkState(constant.NullKeyspaceID, false, GCState{
+		KeyspaceID:   constant.NullKeyspaceID,
+		TxnSafePoint: 20,
+		GCSafePoint:  15,
+		GCBarriers: []*endpoint.GCBarrier{
+			endpoint.NewGCBarrier("b1", 25, new(now.Add(time.Hour))),
+			endpoint.NewGCBarrier("b2", 25, new(now.Add(time.Hour*2))),
+		},
+	})
 
-	state, err = s.manager.GetGCState(context.Background(), 2, false)
-	re.NoError(err)
-	re.Equal(uint32(2), state.KeyspaceID)
-	re.True(state.IsKeyspaceLevel)
-	re.Equal(uint64(50), state.TxnSafePoint)
-	re.Equal(uint64(45), state.GCSafePoint)
-	re.Equal([]*endpoint.GCBarrier{
+	keyspaceState := GCState{KeyspaceID: 2, IsKeyspaceLevel: true, TxnSafePoint: 50, GCSafePoint: 45}
+	keyspaceState.GCBarriers = []*endpoint.GCBarrier{
 		endpoint.NewGCBarrier("b1", 55, new(now.Add(time.Hour))),
 		endpoint.NewGCBarrier("b3", 60, nil),
-	}, state.GCBarriers)
-
-	// Check excluding GC barriers
-	state, err = s.manager.GetGCState(context.Background(), 2, true)
-	re.NoError(err)
-	re.Equal(uint32(2), state.KeyspaceID)
-	re.True(state.IsKeyspaceLevel)
-	re.Equal(uint64(50), state.TxnSafePoint)
-	re.Equal(uint64(45), state.GCSafePoint)
-	re.Empty(state.GCBarriers)
+	}
+	checkState(2, false, keyspaceState)
+	keyspaceState.GCBarriers = nil
+	checkState(2, true, keyspaceState)
 
 	checkAllKeyspaceGCStates()
 }
@@ -2777,26 +2353,21 @@ func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesExcludingGCBarriers
 		re.NoError(err)
 	}
 
-	allStates, err := s.manager.GetAllKeyspacesGCStates(context.Background(), false)
-	re.NoError(err)
-	re.Len(allStates, len(s.keyspacePresets.all))
-
-	for _, keyspaceID := range s.keyspacePresets.manageable {
-		state, ok := allStates[keyspaceID]
-		re.True(ok)
-		re.Len(state.GCBarriers, 1)
-		re.Equal(fmt.Sprintf("b1-%d", keyspaceID), state.GCBarriers[0].BarrierID)
-		re.Equal(uint64(25), state.GCBarriers[0].BarrierTS)
-	}
-
-	allStates, err = s.manager.GetAllKeyspacesGCStates(context.Background(), true)
-	re.NoError(err)
-	re.Len(allStates, len(s.keyspacePresets.all))
-
-	for _, keyspaceID := range s.keyspacePresets.manageable {
-		state, ok := allStates[keyspaceID]
-		re.True(ok)
-		re.Empty(state.GCBarriers)
+	for _, exclude := range []bool{false, true} {
+		allStates, err := s.manager.GetAllKeyspacesGCStates(context.Background(), exclude)
+		re.NoError(err)
+		re.Len(allStates, len(s.keyspacePresets.all))
+		for _, keyspaceID := range s.keyspacePresets.manageable {
+			state, ok := allStates[keyspaceID]
+			re.True(ok)
+			if exclude {
+				re.Empty(state.GCBarriers)
+				continue
+			}
+			re.Len(state.GCBarriers, 1)
+			re.Equal(fmt.Sprintf("b1-%d", keyspaceID), state.GCBarriers[0].BarrierID)
+			re.Equal(uint64(25), state.GCBarriers[0].BarrierTS)
+		}
 	}
 }
 
@@ -2819,30 +2390,37 @@ func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesExcludingGCBarriers
 	_, ok = s.manager.gcStateCache.load(keyspaceIDArchived)
 	re.True(ok)
 
-	allStates, err := s.manager.GetAllKeyspacesGCStates(context.Background(), false)
-	re.NoError(err)
-	re.Len(allStates, len(s.keyspacePresets.all)-1)
-	_, ok = allStates[keyspaceIDArchived]
-	re.False(ok)
-	_, ok = s.manager.gcStateCache.load(keyspaceIDArchived)
-	re.True(ok)
+	for _, exclude := range []bool{false, true} {
+		allStates, err := s.manager.GetAllKeyspacesGCStates(context.Background(), exclude)
+		re.NoError(err)
+		re.Len(allStates, len(s.keyspacePresets.all)-1)
+		re.NotContains(allStates, keyspaceIDArchived)
+		_, ok := s.manager.gcStateCache.load(keyspaceIDArchived)
+		re.Equal(!exclude, ok)
+	}
+}
 
-	allStates, err = s.manager.GetAllKeyspacesGCStates(context.Background(), true)
-	re.NoError(err)
-	re.Len(allStates, len(s.keyspacePresets.all)-1)
-	_, ok = allStates[keyspaceIDArchived]
-	re.False(ok)
-	_, ok = s.manager.gcStateCache.load(keyspaceIDArchived)
-	re.False(ok)
+type gcStateReadResult struct {
+	state GCState
+	err   error
+}
+
+func (s *gcStateManagerTestSuite) startConcurrentCacheReads(keyspaceID uint32, count int) ([]gcStateReadResult, func()) {
+	results := make([]gcStateReadResult, count)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Go(func() {
+			state, err := s.manager.GetGCState(context.Background(), keyspaceID, true)
+			results[i] = gcStateReadResult{state: state, err: err}
+		})
+	}
+	return results, wg.Wait
 }
 
 func (s *gcStateManagerTestSuite) TestGetGCStateCacheMissConcurrent() {
 	re := s.Require()
-	s.ensureMarkedLeader()
-	tracker := s.trackGCStateCacheAccessCounters()
-
 	const keyspaceID = uint32(2)
-	before := tracker.snapshot()
+	cacheAccesses := collectGCStateCacheAccesses(s.T())
 
 	// Make every worker stop after the fast-path cache miss but before it can
 	// continue the slow path. Once released, every request is already past the
@@ -2851,13 +2429,7 @@ func (s *gcStateManagerTestSuite) TestGetGCStateCacheMissConcurrent() {
 	// interleaving around the cache update.
 	reachedSlowPath := make(chan struct{})
 	releaseSlowPath := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseWorkers := func() {
-		releaseOnce.Do(func() {
-			close(releaseSlowPath)
-		})
-	}
-	defer releaseWorkers()
+	releaseWorkers := sync.OnceFunc(func() { close(releaseSlowPath) })
 
 	const concurrency = 6
 	var reachedCount atomic.Int32
@@ -2868,24 +2440,12 @@ func (s *gcStateManagerTestSuite) TestGetGCStateCacheMissConcurrent() {
 		}
 		<-releaseSlowPath
 	}))
+	defer func() { re.NoError(failpoint.Disable(failpointName)) }()
+	results, wait := s.startConcurrentCacheReads(keyspaceID, concurrency)
 	defer func() {
-		re.NoError(failpoint.Disable(failpointName))
+		releaseWorkers()
+		wait()
 	}()
-
-	type result struct {
-		state GCState
-		err   error
-	}
-	results := make(chan result, concurrency)
-	var wg sync.WaitGroup
-	wg.Add(concurrency)
-	for range concurrency {
-		go func() {
-			defer wg.Done()
-			state, err := s.manager.GetGCState(context.Background(), keyspaceID, true)
-			results <- result{state: state, err: err}
-		}()
-	}
 
 	select {
 	case <-reachedSlowPath:
@@ -2894,27 +2454,20 @@ func (s *gcStateManagerTestSuite) TestGetGCStateCacheMissConcurrent() {
 	}
 	releaseWorkers()
 
-	wg.Wait()
-	close(results)
+	wait()
 
-	var first GCState
-	for i := range concurrency {
-		res := <-results
+	first := results[0].state
+	for _, res := range results {
 		re.NoError(res.err)
-		if i == 0 {
-			first = res.state
-			continue
-		}
 		re.Equal(first, res.state)
 	}
 
-	after := tracker.snapshot()
-	re.Equal(before.hit, after.hit)
-	re.Greater(after.miss, before.miss)
-	re.Equal(
-		before.miss+before.slowHit+concurrency,
-		after.miss+after.slowHit,
-	)
+	accesses := cacheAccesses()
+	re.Positive(accesses["miss"])
+	re.Equal(concurrency, accesses["miss"]+accesses["slow_hit"])
+	delete(accesses, "miss")
+	delete(accesses, "slow_hit")
+	re.Empty(accesses)
 
 	cachedState, ok := s.manager.gcStateCache.load(keyspaceID)
 	re.True(ok)
@@ -2924,53 +2477,29 @@ func (s *gcStateManagerTestSuite) TestGetGCStateCacheMissConcurrent() {
 
 func (s *gcStateManagerTestSuite) TestGetGCStateCacheHitConcurrent() {
 	re := s.Require()
-	s.ensureMarkedLeader()
-	tracker := s.trackGCStateCacheAccessCounters()
-
 	const keyspaceID = uint32(2)
 	// Warm the cache once. Every concurrent request below should then stay on
 	// the read-lock-protected fast path and avoid both slow hits and storage reads.
 	expected, err := s.manager.GetGCState(context.Background(), keyspaceID, true)
 	re.NoError(err)
 
-	before := tracker.snapshot()
+	cacheAccesses := collectGCStateCacheAccesses(s.T())
 
 	const concurrency = 6
-	type result struct {
-		state GCState
-		err   error
-	}
-	results := make(chan result, concurrency)
-	var wg sync.WaitGroup
-	wg.Add(concurrency)
-	for range concurrency {
-		go func() {
-			defer wg.Done()
-			state, err := s.manager.GetGCState(context.Background(), keyspaceID, true)
-			results <- result{state: state, err: err}
-		}()
-	}
-	wg.Wait()
-	close(results)
-
-	for res := range results {
+	results, wait := s.startConcurrentCacheReads(keyspaceID, concurrency)
+	wait()
+	for _, res := range results {
 		re.NoError(res.err)
 		re.Equal(expected, res.state)
 	}
 
-	after := tracker.snapshot()
-	re.Equal(before.hit+concurrency, after.hit)
-	re.Equal(before.slowHit, after.slowHit)
-	re.Equal(before.miss, after.miss)
+	re.Equal(map[string]int{"hit": concurrency}, cacheAccesses())
 }
 
 func (s *gcStateManagerTestSuite) TestGetGCStateReadFailureDoesNotPopulateCache() {
 	re := s.Require()
-	s.ensureMarkedLeader()
-	tracker := s.trackGCStateCacheAccessCounters()
-
 	const keyspaceID = uint32(2)
-	before := tracker.snapshot()
+	cacheAccesses := collectGCStateCacheAccesses(s.T())
 
 	// Corrupt only the persisted txn safe point. A failed load must return an
 	// error and, more importantly, must not install a zero-valued partial state
@@ -2983,10 +2512,7 @@ func (s *gcStateManagerTestSuite) TestGetGCStateReadFailureDoesNotPopulateCache(
 	_, ok := s.manager.gcStateCache.load(keyspaceID)
 	re.False(ok)
 
-	afterFailure := tracker.snapshot()
-	re.Equal(before.miss+1, afterFailure.miss)
-	re.Equal(before.hit, afterFailure.hit)
-	re.Equal(before.slowHit, afterFailure.slowHit)
+	re.Equal(map[string]int{"miss": 1}, cacheAccesses())
 
 	re.NoError(s.storage.Save(keypath.TxnSafePointPath(keyspaceID), "123"))
 
@@ -3001,18 +2527,12 @@ func (s *gcStateManagerTestSuite) TestGetGCStateReadFailureDoesNotPopulateCache(
 	re.True(ok)
 	re.Equal(uint64(123), cachedState.TxnSafePoint)
 
-	afterRecovery := tracker.snapshot()
-	re.Equal(before.miss+2, afterRecovery.miss)
-	re.Equal(before.hit, afterRecovery.hit)
-	re.Equal(before.slowHit, afterRecovery.slowHit)
+	re.Equal(map[string]int{"miss": 1}, cacheAccesses())
 }
 
 func (s *gcStateManagerTestSuite) TestDeleteGCBarrierWithoutCacheTriggersFreshRead() {
 	ctx := s.T().Context()
 	re := s.Require()
-	s.ensureMarkedLeader()
-	tracker := s.trackGCStateCacheAccessCounters()
-
 	const keyspaceID = uint32(2)
 	now := time.Now().Truncate(time.Second)
 	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 20, now)
@@ -3030,7 +2550,7 @@ func (s *gcStateManagerTestSuite) TestDeleteGCBarrierWithoutCacheTriggersFreshRe
 	_, ok = s.manager.gcStateCache.load(keyspaceID)
 	re.False(ok)
 
-	before := tracker.snapshot()
+	cacheAccesses := collectGCStateCacheAccesses(s.T())
 
 	// Since no cache exists, the first excludeGCBarriers read after deletion
 	// must miss and reload the safe points from storage.
@@ -3038,160 +2558,56 @@ func (s *gcStateManagerTestSuite) TestDeleteGCBarrierWithoutCacheTriggersFreshRe
 	re.NoError(err)
 	re.Equal(uint64(20), state.TxnSafePoint)
 
-	after := tracker.snapshot()
-	re.Equal(before.miss+1, after.miss)
-	re.Equal(before.hit, after.hit)
-	re.Equal(before.slowHit, after.slowHit)
+	re.Equal(map[string]int{"miss": 1}, cacheAccesses())
 }
 
-func (s *gcStateManagerTestSuite) TestDeleteGCBarrierKeepsWarmSafePointCacheUsable() {
-	ctx := s.T().Context()
-	re := s.Require()
-	s.ensureMarkedLeader()
-	tracker := s.trackGCStateCacheAccessCounters()
-
+func (s *gcStateManagerTestSuite) TestMutationsKeepWarmSafePointCacheUsable() {
+	ctx, re := s.T().Context(), s.Require()
 	const keyspaceID = uint32(2)
 	now := time.Now().Truncate(time.Second)
-	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 20, now)
+	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 50, now)
 	re.NoError(err)
-	_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 30, time.Hour, now)
-	re.NoError(err)
-
-	_, err = s.manager.GetGCState(context.Background(), keyspaceID, true)
-	re.NoError(err)
-
-	// The cache only stores safe points. Deleting a barrier does not change
-	// those values, so a warmed excludeGCBarriers cache should stay reusable.
-	beforeDelete := tracker.snapshot()
-	_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "b1")
-	re.NoError(err)
-
-	cachedState, ok := s.manager.gcStateCache.load(keyspaceID)
-	re.True(ok)
-	re.Equal(uint64(20), cachedState.TxnSafePoint)
-
-	state, err := s.manager.GetGCState(context.Background(), keyspaceID, true)
-	re.NoError(err)
-	re.Equal(uint64(20), state.TxnSafePoint)
-
-	afterRead := tracker.snapshot()
-	re.Equal(beforeDelete.hit+1, afterRead.hit)
-	re.Equal(beforeDelete.slowHit, afterRead.slowHit)
-	re.Equal(beforeDelete.miss, afterRead.miss)
-}
-
-func (s *gcStateManagerTestSuite) TestAdvanceGCSafePointUpdatesWarmCache() {
-	re := s.Require()
-	s.ensureMarkedLeader()
-	tracker := s.trackGCStateCacheAccessCounters()
-
-	const keyspaceID = uint32(2)
-	_, err := s.manager.AdvanceTxnSafePoint(s.T().Context(), keyspaceID, 50, time.Now())
-	re.NoError(err)
-
-	state, err := s.manager.GetGCState(context.Background(), keyspaceID, true)
+	state, err := s.manager.GetGCState(ctx, keyspaceID, true)
 	re.NoError(err)
 	re.Equal(uint64(0), state.GCSafePoint)
 
-	beforeAdvance := tracker.snapshot()
-	oldGCSafePoint, newGCSafePoint, err := s.manager.AdvanceGCSafePoint(s.T().Context(), keyspaceID, 40)
+	cacheAccesses := collectGCStateCacheAccesses(s.T())
+	requireWarm := func() {
+		s.T().Helper()
+		cached, ok := s.manager.gcStateCache.load(keyspaceID)
+		re.True(ok)
+		re.Equal(uint64(50), cached.TxnSafePoint)
+		re.Equal(uint64(40), cached.GCSafePoint)
+		state, err := s.manager.GetGCState(ctx, keyspaceID, true)
+		re.NoError(err)
+		re.Equal(uint64(50), state.TxnSafePoint)
+		re.Equal(uint64(40), state.GCSafePoint)
+		re.Equal(map[string]int{"hit": 1}, cacheAccesses())
+	}
+
+	old, next, err := s.manager.AdvanceGCSafePoint(ctx, keyspaceID, 40)
 	re.NoError(err)
-	re.Equal(uint64(0), oldGCSafePoint)
-	re.Equal(uint64(40), newGCSafePoint)
+	re.Zero(old)
+	re.Equal(uint64(40), next)
+	requireWarm()
 
-	state, err = s.manager.GetGCState(context.Background(), keyspaceID, true)
+	old, next, err = s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, 35)
 	re.NoError(err)
-	re.Equal(uint64(40), state.GCSafePoint)
+	re.Equal(uint64(40), old)
+	re.Equal(uint64(40), next)
+	requireWarm()
 
-	// AdvanceGCSafePoint is expected to patch an existing cache entry rather
-	// than invalidate it or force the next read through storage.
-	afterRead := tracker.snapshot()
-	re.Equal(beforeAdvance.hit+1, afterRead.hit)
-	re.Equal(beforeAdvance.slowHit, afterRead.slowHit)
-	re.Equal(beforeAdvance.miss, afterRead.miss)
-}
-
-func (s *gcStateManagerTestSuite) TestCompatibleUpdateGCSafePointSmallerTargetKeepsWarmCacheUsable() {
-	ctx := s.T().Context()
-	re := s.Require()
-	s.ensureMarkedLeader()
-	tracker := s.trackGCStateCacheAccessCounters()
-
-	const keyspaceID = uint32(2)
-	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 50, time.Now())
+	_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 60, time.Hour, now)
 	re.NoError(err)
-	_, _, err = s.manager.AdvanceGCSafePoint(ctx, keyspaceID, 40)
+	requireWarm()
+	state, err = s.manager.GetGCState(ctx, keyspaceID, false)
 	re.NoError(err)
+	re.Equal([]*endpoint.GCBarrier{endpoint.NewGCBarrier("b1", 60, new(now.Add(time.Hour)))}, state.GCBarriers)
+	cacheAccesses()
 
-	state, err := s.manager.GetGCState(context.Background(), keyspaceID, true)
+	_, err = s.manager.DeleteGCBarrier(ctx, keyspaceID, "b1")
 	re.NoError(err)
-	re.Equal(uint64(50), state.TxnSafePoint)
-	re.Equal(uint64(40), state.GCSafePoint)
-
-	beforeUpdate := tracker.snapshot()
-	oldGCSafePoint, newGCSafePoint, err := s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, 35)
-	re.NoError(err)
-	re.Equal(uint64(40), oldGCSafePoint)
-	re.Equal(uint64(40), newGCSafePoint)
-
-	cachedState, ok := s.manager.gcStateCache.load(keyspaceID)
-	re.True(ok)
-	re.Equal(uint64(50), cachedState.TxnSafePoint)
-	re.Equal(uint64(40), cachedState.GCSafePoint)
-
-	state, err = s.manager.GetGCState(context.Background(), keyspaceID, true)
-	re.NoError(err)
-	re.Equal(uint64(50), state.TxnSafePoint)
-	re.Equal(uint64(40), state.GCSafePoint)
-
-	afterRead := tracker.snapshot()
-	re.Equal(beforeUpdate.hit+1, afterRead.hit)
-	re.Equal(beforeUpdate.slowHit, afterRead.slowHit)
-	re.Equal(beforeUpdate.miss, afterRead.miss)
-}
-
-func (s *gcStateManagerTestSuite) TestSetGCBarrierKeepsWarmSafePointCacheUsable() {
-	ctx := s.T().Context()
-	re := s.Require()
-	s.ensureMarkedLeader()
-	tracker := s.trackGCStateCacheAccessCounters()
-
-	const keyspaceID = uint32(2)
-	now := time.Now().Truncate(time.Second)
-
-	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 25, now)
-	re.NoError(err)
-	_, _, err = s.manager.AdvanceGCSafePoint(ctx, keyspaceID, 10)
-	re.NoError(err)
-
-	state, err := s.manager.GetGCState(context.Background(), keyspaceID, true)
-	re.NoError(err)
-	re.Equal(uint64(25), state.TxnSafePoint)
-	re.Equal(uint64(10), state.GCSafePoint)
-
-	// Setting a barrier should not invalidate or mutate the safe-point-only
-	// cache entry. excludeGCBarriers reads should keep hitting the warmed cache.
-	beforeSet := tracker.snapshot()
-	_, err = s.manager.SetGCBarrier(ctx, keyspaceID, "b1", 30, time.Hour, now)
-	re.NoError(err)
-
-	state, err = s.manager.GetGCState(context.Background(), keyspaceID, true)
-	re.NoError(err)
-	re.Equal(uint64(25), state.TxnSafePoint)
-	re.Equal(uint64(10), state.GCSafePoint)
-
-	afterFirstRead := tracker.snapshot()
-	re.Equal(beforeSet.hit+1, afterFirstRead.hit)
-	re.Equal(beforeSet.slowHit, afterFirstRead.slowHit)
-	re.Equal(beforeSet.miss, afterFirstRead.miss)
-
-	// A full read still sees the barrier from storage, showing that the cache
-	// remains intentionally limited to safe points.
-	state, err = s.manager.GetGCState(context.Background(), keyspaceID, false)
-	re.NoError(err)
-	re.Equal([]*endpoint.GCBarrier{
-		endpoint.NewGCBarrier("b1", 30, new(now.Add(time.Hour))),
-	}, state.GCBarriers)
+	requireWarm()
 }
 
 func (s *gcStateManagerTestSuite) TestWeakenedConstraints() {
@@ -3231,7 +2647,7 @@ func (s *gcStateManagerTestSuite) TestWeakenedConstraints() {
 	}
 }
 
-func (s *gcStateManagerTestSuite) testDowngradeCompatibility(keyspaceID uint32) {
+func (s *gcStateManagerTestSuite) checkDowngradeCompatibility(keyspaceID uint32) {
 	ctx := s.T().Context()
 	re := s.Require()
 	now := time.Now()
@@ -3280,12 +2696,10 @@ func (s *gcStateManagerTestSuite) testDowngradeCompatibility(keyspaceID uint32) 
 	re.Equal(uint64(40), allGCStates[keyspaceID].GCBarriers[0].BarrierTS)
 }
 
-func (s *gcStateManagerTestSuite) TestDowngradeCompatibilityForNullKeyspace() {
-	s.testDowngradeCompatibility(constant.NullKeyspaceID)
-}
-
-func (s *gcStateManagerTestSuite) TestDowngradeCompatibilityForNonNullKeyspace() {
-	s.testDowngradeCompatibility(2)
+func (s *gcStateManagerTestSuite) TestDowngradeCompatibility() {
+	for _, keyspaceID := range []uint32{constant.NullKeyspaceID, 2} {
+		s.Run(strconv.FormatUint(uint64(keyspaceID), 10), func() { s.checkDowngradeCompatibility(keyspaceID) })
+	}
 }
 
 func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesConcurrentCallSharingResult() {
@@ -3524,39 +2938,35 @@ func TestGetAllKeysapcesGCStatesOnTooManyKeyspaces(t *testing.T) {
 	re.Equal(expectedKeyspaceIDs, keyspaceIDs)
 }
 
-func benchmarkGetAllKeyspacesGCStatesImpl(b *testing.B, excludeGCBarriers bool, keyspacesCount int, parallelism int) {
-	re := require.New(b)
-	fname := testutil.InitTempFileLogger(b, "info")
-
+func newGCStateBenchmarkManager(b *testing.B, keyspaces int) *GCStateManager {
+	b.Helper()
+	logFile := testutil.InitTempFileLogger(b, "info")
 	opt := newGCStateManagerForTestOptions{
-		specifyInitialKeyspaces: make([]*keyspace.CreateKeyspaceByIDRequest, 0, keyspacesCount),
-		serverNodes:             1,
 		etcdServerCfgModifier: func(cfg *embed.Config) {
-			cfg.LogOutputs = []string{fname}
+			cfg.LogOutputs = []string{logFile}
 			cfg.LogLevel = "error"
 		},
 		etcdClientCfgModifier: func(cfg *clientv3.Config) {
 			cfg.LogConfig.Level.SetLevel(zapcore.ErrorLevel)
 		},
 	}
-	createTime := time.Now().Unix()
-	for i := range keyspacesCount {
-		id := new(uint32)
-		*id = uint32(i + 1)
-		opt.specifyInitialKeyspaces = append(opt.specifyInitialKeyspaces, &keyspace.CreateKeyspaceByIDRequest{
-			ID:         id,
-			Name:       fmt.Sprintf("ks%d", *id),
-			Config:     map[string]string{keyspace.GCManagementType: keyspace.KeyspaceLevelGC},
-			CreateTime: createTime,
-		})
-	}
+	opt.generateKeyspacesByCount(keyspaces)
+	_, _, manager, clean, cancel := newGCStateManagerForTest(b, opt)
+	b.Cleanup(clean)
+	b.Cleanup(cancel)
+	return manager
+}
 
-	_, _, gcStateManager, clean, cancel := newGCStateManagerForTest(b, opt)
-	defer func() {
-		b.StopTimer()
-		cancel()
-		clean()
-	}()
+func benchmarkGCStateParallelismName(parallelism int) string {
+	if parallelism == 0 {
+		return "SingleThread"
+	}
+	return fmt.Sprintf("P%d", parallelism)
+}
+
+func benchmarkGetAllKeyspacesGCStatesImpl(b *testing.B, excludeGCBarriers bool, keyspacesCount int, parallelism int) {
+	re := require.New(b)
+	gcStateManager := newGCStateBenchmarkManager(b, keyspacesCount)
 
 	if parallelism == 0 {
 		for b.Loop() {
@@ -3583,104 +2993,22 @@ func benchmarkGetAllKeyspacesGCStatesImpl(b *testing.B, excludeGCBarriers bool, 
 	b.ReportMetric(1-float64(execCount)/float64(b.N), "reusing_rate")
 }
 
-func BenchmarkGetAllKeyspacesGCStates_KS1_SingleThread(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, false, 1, 0)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_KS1_P1(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, false, 1, 1)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_KS1_P8(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, false, 1, 8)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_KS1_P128(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, false, 1, 128)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_KS100_SingleThread(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, false, 100, 0)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_KS100_P1(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, false, 100, 1)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_KS100_P8(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, false, 100, 8)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_KS100_P128(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, false, 100, 128)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS1_SingleThread(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 1, 0)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS1_P1(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 1, 1)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS1_P8(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 1, 8)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS1_P128(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 1, 128)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS100_SingleThread(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 100, 0)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS100_P1(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 100, 1)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS100_P8(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 100, 8)
-}
-
-func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS100_P128(b *testing.B) {
-	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 100, 128)
+func BenchmarkGetAllKeyspacesGCStates(b *testing.B) {
+	for _, include := range []bool{true, false} {
+		for _, keyspaces := range []int{1, 100} {
+			for _, parallelism := range []int{0, 1, 8, 128} {
+				name := fmt.Sprintf("IncludeGCBarriers=%t/KS%d/%s", include, keyspaces, benchmarkGCStateParallelismName(parallelism))
+				b.Run(name, func(b *testing.B) {
+					benchmarkGetAllKeyspacesGCStatesImpl(b, !include, keyspaces, parallelism)
+				})
+			}
+		}
+	}
 }
 
 func benchmarkGetGCStateImpl(b *testing.B, excludeGCBarriers bool, keyspacesCount int, parallelism int, concurrentWriteThreads int) {
 	re := require.New(b)
-
-	fname := testutil.InitTempFileLogger(b, "info")
-
-	opt := newGCStateManagerForTestOptions{
-		specifyInitialKeyspaces: make([]*keyspace.CreateKeyspaceByIDRequest, 0, keyspacesCount),
-		serverNodes:             1,
-		etcdServerCfgModifier: func(cfg *embed.Config) {
-			cfg.LogOutputs = []string{fname}
-			cfg.LogLevel = "error"
-		},
-		etcdClientCfgModifier: func(cfg *clientv3.Config) {
-			cfg.LogConfig.Level.SetLevel(zapcore.ErrorLevel)
-		},
-	}
-	createTime := time.Now().Unix()
-	for i := range keyspacesCount {
-		id := new(uint32)
-		*id = uint32(i + 1)
-		opt.specifyInitialKeyspaces = append(opt.specifyInitialKeyspaces, &keyspace.CreateKeyspaceByIDRequest{
-			ID:         id,
-			Name:       fmt.Sprintf("ks%d", *id),
-			Config:     map[string]string{keyspace.GCManagementType: keyspace.KeyspaceLevelGC},
-			CreateTime: createTime,
-		})
-	}
-
-	_, _, gcStateManager, clean, cancel := newGCStateManagerForTest(b, opt)
-	defer func() {
-		b.StopTimer()
-		cancel()
-		clean()
-	}()
+	gcStateManager := newGCStateBenchmarkManager(b, keyspacesCount)
 
 	stopWriteCh := make(chan struct{}, 1)
 	var txnSafePointAlloc atomic.Uint64
@@ -3733,68 +3061,19 @@ func benchmarkGetGCStateImpl(b *testing.B, excludeGCBarriers bool, keyspacesCoun
 	b.StopTimer()
 }
 
-func BenchmarkGetGCState_ExcludeGCBarriers_KS1_SingleThread(b *testing.B) {
-	benchmarkGetGCStateImpl(b, true, 1, 0, 0)
-}
-
-func BenchmarkGetGCState_KS1_SingleThread(b *testing.B) {
-	benchmarkGetGCStateImpl(b, false, 1, 0, 0)
-}
-
-func BenchmarkGetGCState_ExcludeGCBarriers_KS1_W10_SingleThread(b *testing.B) {
-	benchmarkGetGCStateImpl(b, true, 1, 0, 10)
-}
-
-func BenchmarkGetGCState_KS1_W10_SingleThread(b *testing.B) {
-	benchmarkGetGCStateImpl(b, false, 1, 0, 10)
-}
-
-func BenchmarkGetGCState_ExcludeGCBarriers_KS1_P64(b *testing.B) {
-	benchmarkGetGCStateImpl(b, true, 1, 64, 0)
-}
-
-func BenchmarkGetGCState_KS1_P64(b *testing.B) {
-	benchmarkGetGCStateImpl(b, false, 1, 64, 0)
-}
-
-func BenchmarkGetGCState_ExcludeGCBarriers_KS1_P64_W10(b *testing.B) {
-	benchmarkGetGCStateImpl(b, true, 1, 64, 10)
-}
-
-func BenchmarkGetGCState_KS1_P64_W10(b *testing.B) {
-	benchmarkGetGCStateImpl(b, false, 1, 64, 10)
-}
-
-func BenchmarkGetGCState_ExcludeGCBarriers_KS128_SingleThread(b *testing.B) {
-	benchmarkGetGCStateImpl(b, true, 128, 0, 0)
-}
-
-func BenchmarkGetGCState_KS128_SingleThread(b *testing.B) {
-	benchmarkGetGCStateImpl(b, false, 128, 0, 0)
-}
-
-func BenchmarkGetGCState_ExcludeGCBarriers_KS128_W10_SingleThread(b *testing.B) {
-	benchmarkGetGCStateImpl(b, true, 128, 0, 10)
-}
-
-func BenchmarkGetGCState_KS128_W10_SingleThread(b *testing.B) {
-	benchmarkGetGCStateImpl(b, false, 128, 0, 10)
-}
-
-func BenchmarkGetGCState_ExcludeGCBarriers_KS128_P64(b *testing.B) {
-	benchmarkGetGCStateImpl(b, true, 128, 64, 0)
-}
-
-func BenchmarkGetGCState_KS128_P64(b *testing.B) {
-	benchmarkGetGCStateImpl(b, false, 128, 64, 0)
-}
-
-func BenchmarkGetGCState_ExcludeGCBarriers_KS128_P64_W10(b *testing.B) {
-	benchmarkGetGCStateImpl(b, true, 128, 64, 10)
-}
-
-func BenchmarkGetGCState_KS128_P64_W10(b *testing.B) {
-	benchmarkGetGCStateImpl(b, false, 128, 64, 10)
+func BenchmarkGetGCState(b *testing.B) {
+	for _, include := range []bool{true, false} {
+		for _, keyspaces := range []int{1, 128} {
+			for _, parallelism := range []int{0, 64} {
+				for _, writers := range []int{0, 10} {
+					name := fmt.Sprintf("IncludeGCBarriers=%t/KS%d/%s/W%d", include, keyspaces, benchmarkGCStateParallelismName(parallelism), writers)
+					b.Run(name, func(b *testing.B) {
+						benchmarkGetGCStateImpl(b, !include, keyspaces, parallelism, writers)
+					})
+				}
+			}
+		}
+	}
 }
 
 func TestLegacyGCModeWarmupAndIndexedWatch(t *testing.T) {

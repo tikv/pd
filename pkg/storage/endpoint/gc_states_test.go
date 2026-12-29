@@ -42,17 +42,24 @@ import (
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
-func newEtcdStorageEndpoint(t *testing.T) (se *StorageEndpoint, clean func()) {
-	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
-	kvBase := kv.NewEtcdKVBase(client)
-
-	s := NewStorageEndpoint(kvBase, nil)
-	return s, clean
+func newEtcdStorageEndpoint(t *testing.T, interceptors ...grpc.UnaryClientInterceptor) (*StorageEndpoint, *clientv3.Client) {
+	t.Helper()
+	var options etcdutil.TestEtcdClusterOptions
+	if len(interceptors) != 0 {
+		options.ClientCfgModifier = func(cfg *clientv3.Config) {
+			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(interceptors...))
+		}
+	}
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, &options)
+	t.Cleanup(clean)
+	return NewStorageEndpoint(kv.NewEtcdKVBase(client), nil), client
 }
 
 func TestMigrateNativeBRBarrier(t *testing.T) {
 	const id = keypath.NativeBRServiceSafePointID
 	source := keypath.ServiceGCSafePointPath(id)
+	store, client := newEtcdStorageEndpoint(t)
+	p := store.GetGCStateProvider()
 	expires := time.Now().Add(time.Hour).Unix()
 	for _, tc := range []struct {
 		name      string
@@ -66,11 +73,13 @@ func TestMigrateNativeBRBarrier(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
-			_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
-			defer clean()
-			store := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
-			p := store.GetGCStateProvider()
 			ctx := t.Context()
+			_, err := client.Txn(ctx).Then(
+				clientv3.OpDelete(source),
+				clientv3.OpDelete(keypath.GlobalGCBarrierPath(id)),
+				clientv3.OpDelete(keypath.GCStateRevisionPath()),
+			).Commit()
+			re.NoError(err)
 			re.NoError(store.Save(source, fmt.Sprintf(`{"service_id":"native_br","safe_point":100,"expired_at":%d}`, tc.expiresAt)))
 			if tc.existing {
 				re.NoError(p.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
@@ -98,12 +107,10 @@ func TestMigrateNativeBRBarrier(t *testing.T) {
 					re.Equal(tc.expiresAt, barrier.ExpirationTime.Time.Unix())
 				}
 			}
-			before, err := store.Load(keypath.GCStateRevisionPath())
-			re.NoError(err)
+			revisionKey := keypath.GCStateRevisionPath()
+			before := loadValue(re, store, revisionKey)
 			re.NoError(p.MigrateNativeBRBarrier(ctx, client))
-			after, err := store.Load(keypath.GCStateRevisionPath())
-			re.NoError(err)
-			re.Equal(before, after)
+			re.Equal(before, loadValue(re, store, revisionKey))
 		})
 	}
 }
@@ -124,7 +131,7 @@ func TestMigrateNativeBRBarrierCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var storageErr error
-			client := newTestEtcdClientWithInterceptor(t, func(rpcCtx context.Context, method string, req, reply any,
+			store, client := newEtcdStorageEndpoint(t, func(rpcCtx context.Context, method string, req, reply any,
 				cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 				read, _ := req.(*etcdserverpb.RangeRequest)
 				txn, _ := req.(*etcdserverpb.TxnRequest)
@@ -135,7 +142,6 @@ func TestMigrateNativeBRBarrierCancellation(t *testing.T) {
 				}
 				return invoke(rpcCtx, method, req, reply, cc, opts...)
 			})
-			store := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
 			re.NoError(store.Save(source, record))
 			err := store.GetGCStateProvider().MigrateNativeBRBarrier(ctx, client)
 			re.ErrorIs(storageErr, context.Canceled)
@@ -162,7 +168,8 @@ func TestMigrateNativeBRBarrierConflictsWithV1Renewal(t *testing.T) {
 	renewed := fmt.Sprintf(record, expires.Add(time.Hour).Unix())
 
 	var store *StorageEndpoint
-	client := newTestEtcdClientWithInterceptor(t, func(ctx context.Context, method string, req, reply any,
+	var client *clientv3.Client
+	store, client = newEtcdStorageEndpoint(t, func(ctx context.Context, method string, req, reply any,
 		cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		txn, _ := req.(*etcdserverpb.TxnRequest)
 		for _, op := range txn.GetSuccess() {
@@ -176,7 +183,6 @@ func TestMigrateNativeBRBarrierConflictsWithV1Renewal(t *testing.T) {
 		}
 		return invoker(ctx, method, req, reply, cc, opts...)
 	})
-	store = NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
 	provider := store.GetGCStateProvider()
 	re.NoError(store.Save(source, fmt.Sprintf(record, expires.Unix())))
 
@@ -191,9 +197,7 @@ func TestMigrateNativeBRBarrierConflictsWithV1Renewal(t *testing.T) {
 
 func TestMigrateNativeBRBarrierLeavesScopedBarrier(t *testing.T) {
 	re := require.New(t)
-	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
-	defer clean()
-	store := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	store, client := newEtcdStorageEndpoint(t)
 	p := store.GetGCStateProvider()
 	ctx := t.Context()
 	const id = keypath.NativeBRServiceSafePointID
@@ -298,9 +302,8 @@ func loadValue(re *require.Assertions, se *StorageEndpoint, key string) string {
 }
 
 func TestGCStateJSONUtil(t *testing.T) {
-	se, clean := newEtcdStorageEndpoint(t)
-	defer clean()
-	p := newGCStateProvider(se)
+	se, _ := newEtcdStorageEndpoint(t)
+	p := se.GetGCStateProvider()
 	re := require.New(t)
 
 	writeJSON := func(key string, value any) {
@@ -420,8 +423,7 @@ func TestGCStateTransactionCancellation(t *testing.T) {
 }
 
 func TestGCStateTransactionACID(t *testing.T) {
-	se, clean := newEtcdStorageEndpoint(t)
-	defer clean()
+	se, _ := newEtcdStorageEndpoint(t)
 	provider := se.GetGCStateProvider()
 	re := require.New(t)
 
@@ -647,49 +649,69 @@ func TestGCReadWithContextFallback(t *testing.T) {
 	re.ErrorIs(err, context.Canceled)
 }
 
-func TestGCSafePoint(t *testing.T) {
-	re := require.New(t)
-	se, clean := newEtcdStorageEndpoint(t)
-	defer clean()
+func TestGCSafePointStorage(t *testing.T) {
+	se, _ := newEtcdStorageEndpoint(t)
 	provider := se.GetGCStateProvider()
-	testData := []uint64{0, 1, 2, 233, 2333, 23333333333, math.MaxUint64}
-	keyspaceIDs := []uint32{constant.NullKeyspaceID, 0, 1000}
+	for _, tc := range []struct {
+		name   string
+		load   func(context.Context, uint32) (uint64, error)
+		set    func(*GCStateWriteBatch, uint32, uint64) error
+		encode func(uint32, uint64) (key, value string)
+	}{
+		{
+			name: "gc",
+			load: provider.LoadGCSafePoint,
+			set:  (*GCStateWriteBatch).SetGCSafePoint,
+			encode: func(id uint32, point uint64) (string, string) {
+				if id == constant.NullKeyspaceID {
+					return "/pd/0/gc/safe_point", strconv.FormatUint(point, 16)
+				}
+				return fmt.Sprintf("/pd/0/keyspaces/gc_safe_point/%08d", id),
+					fmt.Sprintf(`{"keyspace_id":%d,"safe_point":%d}`, id, point)
+			},
+		},
+		{
+			name: "txn",
+			load: provider.LoadTxnSafePoint,
+			set:  (*GCStateWriteBatch).SetTxnSafePoint,
+			encode: func(id uint32, point uint64) (string, string) {
+				key := "/tidb/store/gcworker/saved_safe_point"
+				if id != constant.NullKeyspaceID {
+					key = fmt.Sprintf("/keyspaces/tidb/%d/tidb/store/gcworker/saved_safe_point", id)
+				}
+				return key, strconv.FormatUint(point, 10)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			for _, id := range []uint32{constant.NullKeyspaceID, 0, 1000} {
+				res, err := tc.load(ctx, id)
+				re.NoError(err)
+				re.Zero(res)
 
-	for _, keyspaceID := range keyspaceIDs {
-		res, err := provider.LoadGCSafePoint(t.Context(), keyspaceID)
-		re.NoError(err)
-		re.Equal(uint64(0), res)
-		for _, gcSafePoint := range testData {
-			// For checking physical data representation.
-			expectedKey := "/pd/0/gc/safe_point"
-			expectedValue := strconv.FormatUint(gcSafePoint, 16)
-			if keyspaceID != constant.NullKeyspaceID {
-				expectedKey = fmt.Sprintf("/pd/0/keyspaces/gc_safe_point/%08d", keyspaceID)
-				expectedValue = fmt.Sprintf(`{"keyspace_id":%d,"safe_point":%d}`, keyspaceID, gcSafePoint)
+				for _, point := range []uint64{0, 1, 2, 233, 2333, 23333333333, math.MaxUint64} {
+					key, value := tc.encode(id, point)
+					// Check before the write to catch writes leaking from other keyspaces.
+					re.NotEqual(value, loadValue(re, se, key))
+					re.NoError(provider.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
+						return tc.set(wb, id, point)
+					}))
+					re.Equal(value, loadValue(re, se, key))
+
+					res, err := tc.load(ctx, id)
+					re.NoError(err)
+					re.Equal(point, res, "keyspaceID: %d, testData: %d", id, point)
+				}
 			}
-
-			// Check data representation before updating (to ensure not incorrectly updated when updating other keyspaces).
-			re.NotEqual(expectedValue, loadValue(re, se, expectedKey))
-
-			err = provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
-				return wb.SetGCSafePoint(keyspaceID, gcSafePoint)
-			})
-			re.NoError(err)
-
-			// Check data representation after updating.
-			re.Equal(expectedValue, loadValue(re, se, expectedKey))
-
-			newGCSafePoint, err := provider.LoadGCSafePoint(t.Context(), keyspaceID)
-			re.NoError(err)
-			re.Equal(gcSafePoint, newGCSafePoint)
-		}
+		})
 	}
 }
 
 func TestGCBarrier(t *testing.T) {
 	re := require.New(t)
-	se, clean := newEtcdStorageEndpoint(t)
-	defer clean()
+	se, _ := newEtcdStorageEndpoint(t)
 	provider := se.GetGCStateProvider()
 	expirationTime := time.Unix(1740127928, 0)
 
@@ -793,8 +815,7 @@ func TestGCBarrier(t *testing.T) {
 
 func TestGlobalGCBarrier(t *testing.T) {
 	re := require.New(t)
-	se, clean := newEtcdStorageEndpoint(t)
-	defer clean()
+	se, _ := newEtcdStorageEndpoint(t)
 	provider := se.GetGCStateProvider()
 	expirationTime := time.Unix(1740127928, 0)
 
@@ -894,46 +915,6 @@ func TestGCBarrierExpiring(t *testing.T) {
 	}
 }
 
-func TestTxnSafePoint(t *testing.T) {
-	re := require.New(t)
-	se, clean := newEtcdStorageEndpoint(t)
-	defer clean()
-	provider := se.GetGCStateProvider()
-
-	testData := []uint64{0, 1, 2, 233, 2333, 23333333333, math.MaxUint64}
-	keyspaceIDs := []uint32{constant.NullKeyspaceID, 0, 1000}
-
-	for _, keyspaceID := range keyspaceIDs {
-		res, err := provider.LoadTxnSafePoint(t.Context(), keyspaceID)
-		re.NoError(err)
-		re.Equal(uint64(0), res)
-
-		for _, txnSafePoint := range testData {
-			// For checking physical data representation.
-			expectedKey := "/tidb/store/gcworker/saved_safe_point"
-			expectedValue := strconv.FormatUint(txnSafePoint, 10)
-			if keyspaceID != constant.NullKeyspaceID {
-				expectedKey = fmt.Sprintf("/keyspaces/tidb/%d/tidb/store/gcworker/saved_safe_point", keyspaceID)
-			}
-
-			// Check data representation before updating (to ensure not incorrectly updated when updating other keyspaces).
-			re.NotEqual(expectedValue, loadValue(re, se, expectedKey))
-
-			err = provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
-				return wb.SetTxnSafePoint(keyspaceID, txnSafePoint)
-			})
-			re.NoError(err)
-
-			// Check data representation after updating.
-			re.Equal(expectedValue, loadValue(re, se, expectedKey))
-
-			newTxnSafePoint, err := provider.LoadTxnSafePoint(t.Context(), keyspaceID)
-			re.NoError(err)
-			re.Equal(newTxnSafePoint, txnSafePoint, "keyspaceID: %d, testData: %d", keyspaceID, txnSafePoint)
-		}
-	}
-}
-
 func mustSaveKey(re *require.Assertions, se *StorageEndpoint, key string, value string) {
 	err := se.Save(key, value)
 	re.NoError(err)
@@ -946,8 +927,7 @@ func mustRemoveKey(re *require.Assertions, se *StorageEndpoint, key string) {
 
 func TestTiDBMinStartTS(t *testing.T) {
 	re := require.New(t)
-	se, clean := newEtcdStorageEndpoint(t)
-	defer clean()
+	se, _ := newEtcdStorageEndpoint(t)
 	provider := se.GetGCStateProvider()
 
 	genKey := func(keyspaceID uint32, instanceIdentifier string) string {
@@ -993,8 +973,6 @@ func TestTiDBMinStartTS(t *testing.T) {
 }
 
 func TestDataPhysicalRepresentation(t *testing.T) {
-	re := require.New(t)
-
 	// The following data is possible to be stored by current version of PD. Test storing on them.
 	writableKvPairs := []kv.KeyValuePair{
 		{Key: "/pd/0/gc/safe_point", Value: "654882009e40000" /* 456139133457530880 */},
@@ -1006,10 +984,9 @@ func TestDataPhysicalRepresentation(t *testing.T) {
 		{Key: "/pd/0/keyspaces/service_safe_point/00003333/svc2", Value: `{"service_id":"svc2","expired_at":1740127928,"safe_point":456139133457530886,"keyspace_id":3333}`},
 	}
 
-	// Test storing
-	func() {
-		se, clean := newEtcdStorageEndpoint(t)
-		defer clean()
+	t.Run("storing", func(t *testing.T) {
+		re := require.New(t)
+		se, _ := newEtcdStorageEndpoint(t)
 		provider := se.GetGCStateProvider()
 		err := provider.RunInGCStateTransaction(t.Context(), func(wb *GCStateWriteBatch) error {
 			re.NoError(wb.SetGCSafePoint(constant.NullKeyspaceID, 456139133457530880))
@@ -1032,13 +1009,7 @@ func TestDataPhysicalRepresentation(t *testing.T) {
 		})
 
 		slices.SortFunc(expectedKeys, func(lhs, rhs kv.KeyValuePair) int {
-			if lhs.Key < rhs.Key {
-				return -1
-			}
-			if lhs.Key == rhs.Key {
-				return 0
-			}
-			return 1
+			return strings.Compare(lhs.Key, rhs.Key)
 		})
 
 		keys, values, err := se.LoadRange("/", clientv3.GetPrefixRangeEnd("/"), 0)
@@ -1049,7 +1020,7 @@ func TestDataPhysicalRepresentation(t *testing.T) {
 			re.Equal(expectedKeys[i].Key, key, "index: %d", i)
 			re.Equal(expectedKeys[i].Value, value, "index: %d", i)
 		}
-	}()
+	})
 
 	// The following data is only possible to be read by the current version, and might be written by old versions PD or
 	// other components (e.g., tidb).
@@ -1059,16 +1030,12 @@ func TestDataPhysicalRepresentation(t *testing.T) {
 		{Key: "/keyspaces/tidb/4444/tidb/server/minstartts/instance2", Value: "456139133457530888"},
 	}
 
-	// Test reading
-	func() {
-		se, clean := newEtcdStorageEndpoint(t)
-		defer clean()
+	t.Run("reading", func(t *testing.T) {
+		re := require.New(t)
+		se, _ := newEtcdStorageEndpoint(t)
 		provider := se.GetGCStateProvider()
 
-		var allKvPairs []kv.KeyValuePair
-		allKvPairs = append(allKvPairs, writableKvPairs...)
-		allKvPairs = append(allKvPairs, readableKvPairs...)
-		for _, kvPair := range allKvPairs {
+		for _, kvPair := range slices.Concat(writableKvPairs, readableKvPairs) {
 			err := se.Save(kvPair.Key, kvPair.Value)
 			re.NoError(err)
 		}
@@ -1125,5 +1092,5 @@ func TestDataPhysicalRepresentation(t *testing.T) {
 				KeyspaceID: constant.NullKeyspaceID,
 			},
 		}, ssps)
-	}()
+	})
 }

@@ -47,6 +47,18 @@ func (m *captureRegionRoundTripper) RoundTrip(req *http.Request) (*http.Response
 	}, nil
 }
 
+func runRegionKeyspaceID(t *testing.T, args ...string) string {
+	t.Helper()
+	cmd := NewRegionWithKeyspaceCommand()
+	cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
+	cmd.SetArgs(args)
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	require.NoError(t, cmd.Execute())
+	return out.String()
+}
+
 func TestRegionKeyspaceIDPath(t *testing.T) {
 	re := require.New(t)
 	rt := &captureRegionRoundTripper{body: `{"ok":true}`}
@@ -54,17 +66,10 @@ func TestRegionKeyspaceIDPath(t *testing.T) {
 	dialClient = &http.Client{Transport: rt}
 	defer func() { dialClient = oldClient }()
 
-	cmd := NewRegionWithKeyspaceCommand()
-	cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
-	cmd.SetArgs([]string{"id", "1"})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-
-	re.NoError(cmd.Execute())
+	out := runRegionKeyspaceID(t, "id", "1")
 	re.Equal("/pd/api/v1/regions/keyspace/id/1", rt.path)
 	re.Empty(rt.rawQuery)
-	re.Contains(out.String(), `{"ok":true}`)
+	re.Contains(out, `{"ok":true}`)
 }
 
 func TestRegionKeyspaceIDTableIDPath(t *testing.T) {
@@ -79,17 +84,10 @@ func TestRegionKeyspaceIDTableIDPath(t *testing.T) {
 	query.Set("key", string(startKey))
 	query.Set("end_key", string(endKey))
 
-	cmd := NewRegionWithKeyspaceCommand()
-	cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
-	cmd.SetArgs([]string{"id", "1", "table-id", "100"})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-
-	re.NoError(cmd.Execute())
+	out := runRegionKeyspaceID(t, "id", "1", "table-id", "100")
 	re.Equal("/pd/api/v1/regions/key", rt.path)
 	re.Equal(query.Encode(), rt.rawQuery)
-	re.Contains(out.String(), `{"ok":true}`)
+	re.Contains(out, `{"ok":true}`)
 }
 
 func TestRegionKeyspaceIDPathWithLimit(t *testing.T) {
@@ -99,17 +97,10 @@ func TestRegionKeyspaceIDPathWithLimit(t *testing.T) {
 	dialClient = &http.Client{Transport: rt}
 	defer func() { dialClient = oldClient }()
 
-	cmd := NewRegionWithKeyspaceCommand()
-	cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
-	cmd.SetArgs([]string{"id", "1", "16"})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-
-	re.NoError(cmd.Execute())
+	out := runRegionKeyspaceID(t, "id", "1", "16")
 	re.Equal("/pd/api/v1/regions/keyspace/id/1", rt.path)
 	re.Equal("limit=16", rt.rawQuery)
-	re.Contains(out.String(), `{"ok":true}`)
+	re.Contains(out, `{"ok":true}`)
 }
 
 func TestRegionKeyspaceIDTableIDPathWithLimit(t *testing.T) {
@@ -125,87 +116,45 @@ func TestRegionKeyspaceIDTableIDPathWithLimit(t *testing.T) {
 	query.Set("end_key", string(endKey))
 	query.Set("limit", "16")
 
-	cmd := NewRegionWithKeyspaceCommand()
-	cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
-	cmd.SetArgs([]string{"id", "1", "table-id", "100", "16"})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-
-	re.NoError(cmd.Execute())
+	out := runRegionKeyspaceID(t, "id", "1", "table-id", "100", "16")
 	re.Equal("/pd/api/v1/regions/key", rt.path)
 	re.Equal(query.Encode(), rt.rawQuery)
-	re.Contains(out.String(), `{"ok":true}`)
+	re.Contains(out, `{"ok":true}`)
 }
 
 func TestRegionKeyspaceIDInvalidKeyspaceID(t *testing.T) {
 	re := require.New(t)
 
-	cmd := NewRegionWithKeyspaceCommand()
-	cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
-	cmd.SetArgs([]string{"id", "invalid"})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-
-	re.NoError(cmd.Execute())
-	re.Contains(out.String(), "keyspace_id should be a number")
+	out := runRegionKeyspaceID(t, "id", "invalid")
+	re.Contains(out, "keyspace_id should be a number")
 }
 
 func TestRegionKeyspaceIDOutOfRangeKeyspaceID(t *testing.T) {
 	re := require.New(t)
 
-	cmd := NewRegionWithKeyspaceCommand()
-	cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
-	cmd.SetArgs([]string{"id", "16777216"})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-
-	re.NoError(cmd.Execute())
-	re.Contains(out.String(), "invalid keyspace id 16777216. It must be in the range of [0, 16777215]")
+	out := runRegionKeyspaceID(t, "id", "16777216")
+	re.Contains(out, "invalid keyspace id 16777216. It must be in the range of [0, 16777215]")
 }
 
 func TestRegionKeyspaceIDInvalidTableID(t *testing.T) {
 	re := require.New(t)
 
-	cmd := NewRegionWithKeyspaceCommand()
-	cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
-	cmd.SetArgs([]string{"id", "1", "table-id", "invalid"})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-
-	re.NoError(cmd.Execute())
-	re.Contains(out.String(), "table-id should be a number")
+	out := runRegionKeyspaceID(t, "id", "1", "table-id", "invalid")
+	re.Contains(out, "table-id should be a number")
 }
 
 func TestRegionKeyspaceIDInvalidLimit(t *testing.T) {
 	re := require.New(t)
 
-	cmd := NewRegionWithKeyspaceCommand()
-	cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
-	cmd.SetArgs([]string{"id", "1", "table-id", "100", "invalid"})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-
-	re.NoError(cmd.Execute())
-	re.Contains(out.String(), "limit should be a number")
+	out := runRegionKeyspaceID(t, "id", "1", "table-id", "100", "invalid")
+	re.Contains(out, "limit should be a number")
 }
 
 func TestRegionKeyspaceIDWrongTableIDLiteral(t *testing.T) {
 	re := require.New(t)
 
-	cmd := NewRegionWithKeyspaceCommand()
-	cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
-	cmd.SetArgs([]string{"id", "1", "table", "100"})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-
-	re.NoError(cmd.Execute())
-	re.Contains(out.String(), "the second argument should be table-id")
+	out := runRegionKeyspaceID(t, "id", "1", "table", "100")
+	re.Contains(out, "the second argument should be table-id")
 }
 
 func expectedTableRangeInKeyspace(keyspaceID uint32, tableID int64) (startKey, endKey []byte) {

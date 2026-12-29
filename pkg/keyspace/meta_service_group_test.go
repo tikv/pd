@@ -109,49 +109,32 @@ func (suite *metaServiceGroupTestSuite) TestGetAssignmentCountsInitialZero() {
 }
 
 func (suite *metaServiceGroupTestSuite) TestAssignToGroup() {
-	re := suite.Require()
 	suite.enableAllGroups()
-	request := 5
-	assigned, err := suite.manager.AssignToGroup(suite.ctx, request)
-	re.NoError(err)
-	re.NotEmpty(assigned, "expected some non-empty group name")
-
-	// Verify the returned group is one of the mockMetaServiceGroups keys.
-	_, isValid := mockMetaServiceGroups()[assigned]
-	re.True(isValid, "assigned group must be from mockMetaServiceGroups")
-
-	// Verify the chosen group's count increments by 'request'.
-	counts, err := suite.manager.GetAssignmentCounts(suite.ctx)
-	re.NoError(err)
-	re.Equal(request, counts[assigned], "chosen group's count should equal the requested increment")
-
-	// All other groups must remain at 0.
-	for grp := range mockMetaServiceGroups() {
-		if grp == assigned {
-			continue
-		}
-		re.Equal(0, counts[grp], "other groups should remain at 0")
-	}
+	assigned, err := suite.manager.AssignToGroup(suite.ctx, 5)
+	suite.Require().NoError(err)
+	suite.checkAssignment(assigned, 5)
 }
 
 func (suite *metaServiceGroupTestSuite) TestPickGroup() {
-	re := suite.Require()
 	suite.enableAllGroups()
 	assigned, err := suite.manager.PickGroup(suite.ctx)
-	re.NoError(err)
-	re.NotEmpty(assigned, "expected PickGroup to return a non-empty group")
+	suite.Require().NoError(err)
+	suite.checkAssignment(assigned, 1)
+}
 
-	_, isValid := mockMetaServiceGroups()[assigned]
-	re.True(isValid, "picked group must be from mockMetaServiceGroups")
-
+func (suite *metaServiceGroupTestSuite) checkAssignment(assigned string, increment int) {
+	suite.T().Helper()
+	re := suite.Require()
+	re.NotEmpty(assigned)
+	re.Contains(mockMetaServiceGroups(), assigned)
 	counts, err := suite.manager.GetAssignmentCounts(suite.ctx)
 	re.NoError(err)
-	re.Equal(1, counts[assigned], "picked group's count should be incremented once")
-	for grp := range mockMetaServiceGroups() {
-		if grp == assigned {
-			continue
+	for group := range mockMetaServiceGroups() {
+		expected := 0
+		if group == assigned {
+			expected = increment
 		}
-		re.Equal(0, counts[grp], "other groups should remain at 0")
+		re.Equal(expected, counts[group], group)
 	}
 }
 
@@ -168,19 +151,11 @@ func (suite *metaServiceGroupTestSuite) TestAttachEndpoints() {
 }
 
 func (suite *metaServiceGroupTestSuite) TestAttachEndpointsMissingGroup() {
-	re := suite.Require()
-	// MetaServiceGroupIDKey missing
-	configA := map[string]string{}
-	suite.manager.AttachEndpoints(configA)
-	_, existsA := configA[MetaServiceGroupAddressesKey]
-	re.False(existsA, "should not set metaServiceGroups if MetaServiceGroupIDKey is missing")
-
-	// MetaServiceGroupIDKey empty
-	configB := map[string]string{MetaServiceGroupIDKey: ""}
-	suite.manager.AttachEndpoints(configB)
-	valB, existsB := configB[MetaServiceGroupAddressesKey]
-	re.False(existsB, "should not set metaServiceGroups if MetaServiceGroupIDKey == \"\"")
-	re.Empty(valB, "value must be empty if metaServiceGroups key somehow exists")
+	for _, config := range []map[string]string{{}, {MetaServiceGroupIDKey: ""}} {
+		suite.manager.AttachEndpoints(config)
+		suite.Require().NotContains(config, MetaServiceGroupAddressesKey)
+		suite.Require().Empty(config[MetaServiceGroupAddressesKey])
+	}
 }
 
 func (suite *metaServiceGroupTestSuite) TestUpdateEndpoints() {
@@ -192,17 +167,6 @@ func (suite *metaServiceGroupTestSuite) TestUpdateEndpoints() {
 	config := map[string]string{MetaServiceGroupIDKey: "foo"}
 	suite.manager.AttachEndpoints(config)
 	re.Equal("foo.bar.local", config[MetaServiceGroupAddressesKey], "should read from updated metaServiceGroups map")
-}
-
-func (suite *metaServiceGroupTestSuite) TestGetGroupsReturnsCopy() {
-	re := suite.Require()
-	groups := suite.manager.GetGroups()
-	groups["etcd-group-0"] = "mutated"
-	delete(groups, "etcd-group-1")
-
-	currentGroups := suite.manager.GetGroups()
-	re.Equal(mockMetaServiceGroups()["etcd-group-0"], currentGroups["etcd-group-0"])
-	re.Equal(mockMetaServiceGroups()["etcd-group-1"], currentGroups["etcd-group-1"])
 }
 
 func (suite *metaServiceGroupTestSuite) TestUpdateEndpointsAndUpdateAssignment() {
@@ -305,11 +269,11 @@ func (suite *metaServiceGroupTestSuite) TestUpdateGroupsSafelyChecksNewGroupHeal
 	groups := mockMetaServiceGroups()
 	groups["healthy"] = endpoint
 	persisted := false
-	err := suite.manager.UpdateGroupsSafely(suite.ctx, groups, nil, func() error {
+	persist := func() error {
 		persisted = true
 		return nil
-	}, nil)
-	re.NoError(err)
+	}
+	re.NoError(suite.manager.UpdateGroupsSafely(suite.ctx, groups, nil, persist, nil))
 	re.True(persisted)
 	re.Equal(endpoint, suite.manager.GetGroups()["healthy"])
 	enabled := true
@@ -318,28 +282,17 @@ func (suite *metaServiceGroupTestSuite) TestUpdateGroupsSafelyChecksNewGroupHeal
 	re.NoError(err)
 	re.True(status["healthy"].Enabled)
 
-	updatedGroups := make(map[string]string, len(groups)+1)
-	maps.Copy(updatedGroups, groups)
-	updatedGroups["unhealthy"] = endpoint + ",http://127.0.0.1:1"
-	persisted = false
-	err = suite.manager.UpdateGroupsSafely(suite.ctx, updatedGroups, nil, func() error {
-		persisted = true
-		return nil
-	}, nil)
-	re.ErrorIs(err, errs.ErrMetaServiceGroupUnhealthy)
-	re.False(persisted)
-	_, exists := suite.manager.GetGroups()["unhealthy"]
-	re.False(exists)
-
-	updatedGroups["healthy"] = endpoint + ",http://127.0.0.1:1"
-	persisted = false
-	err = suite.manager.UpdateGroupsSafely(suite.ctx, updatedGroups, nil, func() error {
-		persisted = true
-		return nil
-	}, nil)
-	re.ErrorIs(err, errs.ErrMetaServiceGroupUnhealthy)
-	re.False(persisted)
-	re.Equal(endpoint, suite.manager.GetGroups()["healthy"])
+	updatedGroups := maps.Clone(groups)
+	unhealthy := endpoint + ",http://127.0.0.1:1"
+	for _, groupID := range []string{"unhealthy", "healthy"} {
+		updatedGroups[groupID] = unhealthy
+		persisted = false
+		re.ErrorIs(suite.manager.UpdateGroupsSafely(suite.ctx, updatedGroups, nil, persist, nil), errs.ErrMetaServiceGroupUnhealthy)
+		re.False(persisted)
+		current := suite.manager.GetGroups()
+		re.NotContains(current, "unhealthy")
+		re.Equal(endpoint, current["healthy"])
+	}
 }
 
 func (suite *metaServiceGroupTestSuite) TestUpdateGroupsSafelySkipsEmptyEndpoints() {
@@ -386,15 +339,12 @@ func (suite *metaServiceGroupTestSuite) TestUpdateGroupsSafelyRefreshesTLSConfig
 		},
 	)
 	groups := map[string]string{"healthy": groupEndpoint}
-	re.NoError(manager.UpdateGroupsSafely(suite.ctx, groups, nil, func() error {
-		return nil
-	}, nil))
+	persist := func() error { return nil }
+	re.NoError(manager.UpdateGroupsSafely(suite.ctx, groups, nil, persist, nil))
 	re.Equal(1, loads)
 
 	groups["healthy-2"] = groupEndpoint
-	err := manager.UpdateGroupsSafely(suite.ctx, groups, nil, func() error {
-		return nil
-	}, nil)
+	err := manager.UpdateGroupsSafely(suite.ctx, groups, nil, persist, nil)
 	re.ErrorIs(err, errs.ErrMetaServiceGroupUnhealthy)
 	re.Contains(err.Error(), "tls config reload failed")
 	re.Equal(2, loads)
@@ -429,6 +379,10 @@ func (suite *metaServiceGroupTestSuite) TestGroupMapsAreCopiedAtOwnershipBoundar
 	re.Equal("etcd-group-0.tidb-serverless.cluster.svc.local", groups["etcd-group-0"])
 	re.Contains(groups, "etcd-group-1")
 
+	groups["etcd-group-0"] = "mutated snapshot"
+	delete(groups, "etcd-group-1")
+	re.Equal(mockMetaServiceGroups(), manager.GetGroups())
+
 	updated := mockMetaServiceGroups()
 	re.NoError(manager.UpdateGroupsSafely(suite.ctx, updated, nil, func() error {
 		return nil
@@ -450,23 +404,15 @@ func (suite *metaServiceGroupTestSuite) TestAssignToGroupRejectsNegativeCount() 
 
 func (suite *metaServiceGroupTestSuite) TestReassignRejectsDisabledGroup() {
 	re := suite.Require()
-	// Groups are disabled by default, so reassigning a keyspace into one must be
-	// rejected.
-	err := suite.manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
-		return suite.manager.reassignKeyspaceLocked(txn, "", "etcd-group-0")
-	})
-	re.ErrorIs(err, errs.ErrMetaServiceGroupDisabled)
-	// An unknown group is still rejected as unknown.
-	err = suite.manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
-		return suite.manager.reassignKeyspaceLocked(txn, "", "nonexistent")
-	})
-	re.ErrorIs(err, errs.ErrUnknownMetaServiceGroup)
-	// Once enabled, the reassignment succeeds.
+	reassign := func(groupID string) error {
+		return suite.manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+			return suite.manager.reassignKeyspaceLocked(txn, "", groupID)
+		})
+	}
+	re.ErrorIs(reassign("etcd-group-0"), errs.ErrMetaServiceGroupDisabled)
+	re.ErrorIs(reassign("nonexistent"), errs.ErrUnknownMetaServiceGroup)
 	suite.enableAllGroups()
-	err = suite.manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
-		return suite.manager.reassignKeyspaceLocked(txn, "", "etcd-group-0")
-	})
-	re.NoError(err)
+	re.NoError(reassign("etcd-group-0"))
 }
 
 func (suite *metaServiceGroupTestSuite) enableAllGroups() {

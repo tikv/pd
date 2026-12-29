@@ -16,18 +16,13 @@ package gc
 
 import (
 	"context"
-	"maps"
 	"math"
-	"slices"
 	"strconv"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	clientv3 "go.etcd.io/etcd/client/v3"
 
 	pingcaperrors "github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -36,72 +31,8 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
-	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
-
-// Start without warmup so each API can be the very first consumer of a legacy T.
-func newDefaultGCMigrationFixture(t *testing.T, count int) (manager *GCStateManager, destination, source *clientv3.Client, cutoff int64) {
-	t.Helper()
-	return newGCMigrationFixture(t, count, nil, nil)
-}
-
-func newGCMigrationFixture(t *testing.T, count int, beforeCutoff func(destination, source *clientv3.Client), clientConfig etcdutil.CreateEtcdClientOpt) (manager *GCStateManager, destination, source *clientv3.Client, cutoff int64) {
-	t.Helper()
-	re := require.New(t)
-	ctx := context.Background()
-	_, source, closeSource := etcdutil.NewTestEtcdCluster(t, 1, nil)
-	t.Cleanup(closeSource)
-	opt := newGCStateManagerForTestOptions{
-		useNextGenGC:          true,
-		etcdClientCfgModifier: clientConfig,
-		metaServiceGroups:     map[string]string{"group1": strings.Join(source.Endpoints(), ",")},
-		beforeLeader: func(cli *clientv3.Client) {
-			destination = cli
-			for i := 1; i <= count; i++ {
-				key := keypath.TxnSafePointPath(uint32(i))
-				_, err := cli.Put(ctx, key, "10")
-				re.NoError(err)
-				_, err = source.Put(ctx, key, strconv.Itoa(100+i))
-				re.NoError(err)
-			}
-			if beforeCutoff != nil {
-				beforeCutoff(cli, source)
-			}
-			resp, err := cli.Put(ctx, keypath.GCMigrationCutoffPath(), "1")
-			re.NoError(err)
-			cutoff = resp.Header.Revision
-		},
-	}
-	opt.generateKeyspacesByCount(count)
-	_, _, manager, clean, cancel := newGCStateManagerForTest(t, opt)
-	t.Cleanup(clean)
-	t.Cleanup(cancel)
-	return manager, destination, source, cutoff
-}
-
-// Start a new generation with one worker after the foreground-only setup.
-func startSingleWorkerWarmup(m *GCStateManager) func() {
-	m.stopGCStateGeneration(m.activeGeneration.Load())
-	m.cfg.GCStateCacheWarmupConcurrency = 1
-	return m.OnNodeBecomesLeader()
-}
-
-func startIndexedGCMigrationWatch(t *testing.T, m *GCStateManager) func() {
-	t.Helper()
-	// Let the watch read cold safe points while the index still loads metadata.
-	const schedule = "github.com/tikv/pd/pkg/gc/beforeGCStateWarmupSchedule"
-	release := make(chan struct{})
-	require.NoError(t, failpoint.EnableCall(schedule, func() { <-release }))
-	stop := startSingleWorkerWarmup(m)
-	stopWatch := sync.OnceFunc(func() {
-		close(release)
-		stop()
-		require.NoError(t, failpoint.Disable(schedule))
-	})
-	t.Cleanup(stopWatch)
-	return stopWatch
-}
 
 func TestGCMigrationFirstGCOperation(t *testing.T) {
 	re := require.New(t)
@@ -136,36 +67,9 @@ func TestGCMigrationFirstGCOperation(t *testing.T) {
 		re.Equal(strconv.Itoa(100+i), string(resp.Kvs[0].Value))
 	}
 	// A new GC leader must serve the initialized T without consulting the old source.
-	key := keypath.TxnSafePointPath(1)
-	_, err = source.Put(ctx, key, "invalid")
-	re.NoError(err)
+	putMigrationValue(t, ctx, source, keypath.TxnSafePointPath(1), "invalid")
 	t.Cleanup(manager.OnNodeBecomesLeader())
-	state, err = manager.GetGCState(ctx, 1, true)
-	re.NoError(err)
-	re.Equal(uint64(101), state.TxnSafePoint)
-}
-
-func TestGCMigrationFailedScanPreservesCache(t *testing.T) {
-	re := require.New(t)
-	const failing, healthy uint32 = 1, 2
-	m, _, _, _ := newGCMigrationFixture(t, 2, func(_, source *clientv3.Client) {
-		_, err := source.Put(t.Context(), keypath.TxnSafePointPath(failing), "malformed")
-		re.NoError(err)
-	}, nil)
-	_, err := m.GetGCState(t.Context(), healthy, true)
-	re.NoError(err)
-	before, ok := m.gcStateCache.load(healthy)
-	re.True(ok)
-
-	// The scan reaches the failing keyspace before it visits the cached one.
-	for _, exclude := range []bool{false, true} {
-		states, err := m.GetAllKeyspacesGCStates(t.Context(), exclude)
-		re.ErrorContains(err, "invalid transaction safe point")
-		re.Nil(states)
-		after, ok := m.gcStateCache.load(healthy)
-		re.True(ok)
-		re.Equal(before, after)
-	}
+	requireGCStateTxnSafePoint(t, ctx, manager, 1, 101)
 }
 
 func TestGCMigrationRejectsInvalidBarrierID(t *testing.T) {
@@ -211,8 +115,7 @@ func TestGCMigrationFirstWatch(t *testing.T) {
 	re.NoError(err)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, err = source.Put(ctx, keypath.TxnSafePointPath(id), "invalid")
-	re.NoError(err)
+	putMigrationValue(t, ctx, source, keypath.TxnSafePointPath(id), "invalid")
 
 	startIndexedGCMigrationWatch(t, manager)
 	watcher, err := manager.WatchGCStates(ctx, false)
@@ -253,19 +156,14 @@ func TestGCMigrationWatchSkipsInvalidKeyspaces(t *testing.T) {
 		healthy
 	)
 	m, dest, source, _ := newDefaultGCMigrationFixture(t, int(healthy))
-	put := func(client *clientv3.Client, key, value string) {
-		t.Helper()
-		_, err := client.Put(t.Context(), key, value)
-		re.NoError(err)
-	}
-	put(source, keypath.TxnSafePointPath(badLegacyT), "invalid")
-	put(dest, keypath.TxnSafePointPath(emptyLocalT), "")
-	put(dest, keypath.TxnSafePointPath(badLocalT), "invalid")
-	put(dest, keypath.GCSafePointPath(badLocalG), "invalid")
-	put(dest, keypath.GCSafePointPath(gAboveCandidates), `{"safe_point":150}`)
+	putMigrationValue(t, t.Context(), source, keypath.TxnSafePointPath(badLegacyT), "invalid")
+	putMigrationValue(t, t.Context(), dest, keypath.TxnSafePointPath(emptyLocalT), "")
+	putMigrationValue(t, t.Context(), dest, keypath.TxnSafePointPath(badLocalT), "invalid")
+	putMigrationValue(t, t.Context(), dest, keypath.GCSafePointPath(badLocalG), "invalid")
+	putMigrationValue(t, t.Context(), dest, keypath.GCSafePointPath(gAboveCandidates), `{"safe_point":150}`)
 	// Writing T after the cutoff exercises validation of an already verified keyspace.
-	put(dest, keypath.TxnSafePointPath(gAboveVerifiedT), "110")
-	put(dest, keypath.GCSafePointPath(gAboveVerifiedT), `{"safe_point":150}`)
+	putMigrationValue(t, t.Context(), dest, keypath.TxnSafePointPath(gAboveVerifiedT), "110")
+	putMigrationValue(t, t.Context(), dest, keypath.GCSafePointPath(gAboveVerifiedT), `{"safe_point":150}`)
 	setKeyspaceConfigField(t, dest, invalidGroup, keyspace.MetaServiceGroupIDKey, "bad/group")
 	setKeyspaceConfigField(t, dest, unknownGroup, keyspace.MetaServiceGroupIDKey, "missing")
 
@@ -283,7 +181,9 @@ func TestGCMigrationWatchSkipsInvalidKeyspaces(t *testing.T) {
 		invalidGroup:     {"invalid meta-service group", nil},
 		unknownGroup:     {"unknown meta-service group", errs.ErrUnknownMetaServiceGroup},
 	}
+	skipped := make([]uint32, 0, len(failures))
 	for id, failure := range failures {
+		skipped = append(skipped, id)
 		_, err := m.GetGCState(t.Context(), id, true)
 		re.ErrorContains(err, failure.message, "keyspace %d", id)
 		if failure.cause != nil {
@@ -291,7 +191,7 @@ func TestGCMigrationWatchSkipsInvalidKeyspaces(t *testing.T) {
 		}
 	}
 	startIndexedGCMigrationWatch(t, m)
-	requireMigratedGCWatchUpdates(t, m, healthy, slices.Collect(maps.Keys(failures))...)
+	requireMigratedGCWatchUpdates(t, m, healthy, skipped...)
 }
 
 func requireMigratedGCWatchUpdates(t *testing.T, m *GCStateManager, healthy uint32, skipped ...uint32) {
@@ -327,38 +227,48 @@ func requireMigratedGCWatchState(t *testing.T, watcher *GCStateWatcher, id uint3
 	}
 }
 
-func TestGCMigrationWarmupSkipsInvalidKeyspace(t *testing.T) {
+func requireOnlySecondMigrationScopeCached(t *testing.T, m *GCStateManager) gcStateCacheEntry {
+	t.Helper()
+	_, ok := m.gcStateCache.load(1)
+	require.False(t, ok)
+	cached, ok := m.gcStateCache.load(2)
+	require.True(t, ok)
+	require.Equal(t, uint64(102), cached.TxnSafePoint)
+	return cached
+}
+
+func TestGCMigrationWithInvalidSource(t *testing.T) {
 	re := require.New(t)
 	const failing, healthy uint32 = 1, 2
 	m, _, source, _ := newDefaultGCMigrationFixture(t, 2)
-	_, err := source.Put(t.Context(), keypath.TxnSafePointPath(failing), "invalid")
-	re.NoError(err)
+	putMigrationValue(t, t.Context(), source, keypath.TxnSafePointPath(failing), "invalid")
+	requireGCStateTxnSafePoint(t, t.Context(), m, healthy, 102)
+
+	// A scan fails before visiting the healthy keyspace and must retain its cached value.
+	for _, exclude := range []bool{false, true} {
+		states, err := m.GetAllKeyspacesGCStates(t.Context(), exclude)
+		re.ErrorContains(err, "invalid transaction safe point")
+		re.Nil(states)
+		requireOnlySecondMigrationScopeCached(t, m)
+	}
+
 	t.Cleanup(startSingleWorkerWarmup(m))
 	gcWarmupWait(t, m.activeGeneration.Load().warmup.done)
-
-	_, ok := m.gcStateCache.load(failing)
-	re.False(ok)
-	cached, ok := m.gcStateCache.load(healthy)
-	re.True(ok)
-	re.Equal(uint64(102), cached.TxnSafePoint)
-	_, err = m.GetGCState(t.Context(), failing, true)
+	requireOnlySecondMigrationScopeCached(t, m)
+	_, err := m.GetGCState(t.Context(), failing, true)
 	var parseErr *strconv.NumError
 	re.ErrorAs(err, &parseErr)
 	re.Same(parseErr, pingcaperrors.Cause(err))
 
-	_, err = source.Put(t.Context(), keypath.TxnSafePointPath(failing), "101")
-	re.NoError(err)
-	state, err := m.GetGCState(t.Context(), failing, true)
-	re.NoError(err)
-	re.Equal(uint64(101), state.TxnSafePoint)
+	putMigrationValue(t, t.Context(), source, keypath.TxnSafePointPath(failing), "101")
+	requireGCStateTxnSafePoint(t, t.Context(), m, failing, 101)
 }
 
 func TestGCMigrationWatchAndWarmupKeepUnifiedScopeErrors(t *testing.T) {
 	re := require.New(t)
 	m, dest, _, _ := newDefaultGCMigrationFixture(t, 1)
 	key := keypath.TxnSafePointPath(constant.NullKeyspaceID)
-	_, err := dest.Put(t.Context(), key, "invalid")
-	re.NoError(err)
+	putMigrationValue(t, t.Context(), dest, key, "invalid")
 	stopWatch := startIndexedGCMigrationWatch(t, m)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -376,8 +286,7 @@ func TestGCMigrationWatchAndWarmupKeepUnifiedScopeErrors(t *testing.T) {
 		_, ok := m.gcStateCache.load(1)
 		return ok
 	}, 5*time.Second, 10*time.Millisecond)
-	_, err = dest.Put(t.Context(), key, "120")
-	re.NoError(err)
+	putMigrationValue(t, t.Context(), dest, key, "120")
 	gcWarmupWait(t, m.activeGeneration.Load().warmup.done)
 	cached, ok := m.gcStateCache.load(constant.NullKeyspaceID)
 	re.True(ok)
@@ -403,11 +312,7 @@ func TestGCMigrationWatchAndWarmupSkipUnavailableSource(t *testing.T) {
 	// Start the leader with a cold cache while only the external source is down.
 	t.Cleanup(startSingleWorkerWarmup(m))
 	gcWarmupWait(t, m.activeGeneration.Load().warmup.finished)
-	_, ok := m.gcStateCache.load(pending)
-	re.False(ok)
-	cached, ok := m.gcStateCache.load(migrated)
-	re.True(ok)
-	re.Equal(uint64(102), cached.TxnSafePoint)
+	cached := requireOnlySecondMigrationScopeCached(t, m)
 	re.Equal(uint64(80), cached.GCSafePoint)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -429,9 +334,7 @@ func TestGCMigrationWatchAndWarmupSkipUnavailableSource(t *testing.T) {
 	re.LessOrEqual(revision, cutoff)
 
 	unavailable.Store(false)
-	state, err := m.GetGCState(t.Context(), pending, true)
-	re.NoError(err)
-	re.Equal(uint64(101), state.TxnSafePoint)
+	requireGCStateTxnSafePoint(t, t.Context(), m, pending, 101)
 	value, revision = readLocalTxnSafePoint(t, m, pending)
 	re.Equal(uint64(101), value)
 	re.Greater(revision, cutoff)
@@ -446,8 +349,7 @@ func TestGCMigrationWatchAndWarmupSkipKeyspacesWithInvalidGroupConfig(t *testing
 	m, dest, _, cutoff := newDefaultGCMigrationFixture(t, 2)
 	_, err := m.GetGCState(t.Context(), migrated, true)
 	re.NoError(err)
-	_, err = dest.Put(t.Context(), keypath.ConfigPath(), "{")
-	re.NoError(err)
+	putMigrationValue(t, t.Context(), dest, keypath.ConfigPath(), "{")
 	_, err = m.GetGCState(t.Context(), pending, true)
 	re.ErrorIs(err, errs.ErrJSONUnmarshal)
 	stopWatch := startIndexedGCMigrationWatch(t, m)
@@ -457,11 +359,7 @@ func TestGCMigrationWatchAndWarmupSkipKeyspacesWithInvalidGroupConfig(t *testing
 	stopWatch()
 	t.Cleanup(startSingleWorkerWarmup(m))
 	gcWarmupWait(t, m.activeGeneration.Load().warmup.done)
-	_, ok := m.gcStateCache.load(pending)
-	re.False(ok)
-	cached, ok := m.gcStateCache.load(migrated)
-	re.True(ok)
-	re.Equal(uint64(102), cached.TxnSafePoint)
+	requireOnlySecondMigrationScopeCached(t, m)
 	ts, rev := readLocalTxnSafePoint(t, m, pending)
 	re.Equal(uint64(10), ts)
 	re.LessOrEqual(rev, cutoff)

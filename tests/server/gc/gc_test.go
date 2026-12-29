@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -667,6 +668,31 @@ func TestGCOperations(t *testing.T) {
 	re.Empty(optedInResp.GetGlobalGcBarriers().GetBarriers())
 	re.Equal(int64(1), combinedReadCount.Load())
 
+	checkHeader := func(header *pdpb.ResponseHeader, err error, wantError string) {
+		t.Helper()
+		re.NoError(err)
+		re.NotNil(header)
+		if wantError == "" {
+			re.Nil(header.Error)
+		} else {
+			re.NotNil(header.Error)
+			re.Contains(header.Error.Message, wantError)
+		}
+	}
+	checkState := func(state *pdpb.GCState, keyspaceID uint32) {
+		t.Helper()
+		re.Equal(keyspaceID, state.GetKeyspaceScope().GetKeyspaceId())
+		re.Equal(keyspaceID != constant.NullKeyspaceID, state.GetIsKeyspaceLevelGc())
+		re.Equal(uint64(15), state.GetTxnSafePoint())
+		re.Equal(uint64(8), state.GetGcSafePoint())
+		re.Len(state.GetGcBarriers(), 1)
+		barrier := state.GetGcBarriers()[0]
+		re.Equal("b1", barrier.GetBarrierId())
+		re.Equal(uint64(15), barrier.GetBarrierTs())
+		re.Greater(barrier.GetTtlSeconds(), int64(3500))
+		re.Less(barrier.GetTtlSeconds(), int64(3601))
+	}
+
 	testInKeyspace := func(keyspaceID uint32) {
 		{
 			// Successful advancement of txn safe point
@@ -676,9 +702,7 @@ func TestGCOperations(t *testing.T) {
 				Target:        10,
 			}
 			resp, err := grpcPDClient.AdvanceTxnSafePoint(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.Nil(resp.Header.Error)
+			checkHeader(resp.GetHeader(), err, "")
 			re.Equal(uint64(10), resp.GetNewTxnSafePoint())
 			re.Equal(uint64(0), resp.GetOldTxnSafePoint())
 			re.Empty(resp.GetBlockerDescription())
@@ -686,10 +710,7 @@ func TestGCOperations(t *testing.T) {
 			// Unsuccessful advancement of txn safe point (no backward)
 			req.Target = 9
 			resp, err = grpcPDClient.AdvanceTxnSafePoint(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.NotNil(resp.Header.Error)
-			re.Contains(resp.Header.Error.Message, "ErrDecreasingTxnSafePoint")
+			checkHeader(resp.GetHeader(), err, "ErrDecreasingTxnSafePoint")
 		}
 
 		{
@@ -700,68 +721,43 @@ func TestGCOperations(t *testing.T) {
 				Target:        8,
 			}
 			resp, err := grpcPDClient.AdvanceGCSafePoint(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.Nil(resp.Header.Error)
+			checkHeader(resp.GetHeader(), err, "")
 			re.Equal(uint64(8), resp.GetNewGcSafePoint())
 			re.Equal(uint64(0), resp.GetOldGcSafePoint())
 
 			// Unsuccessful advancement of GC safe point (exceeding txn safe point)
 			req.Target = 11
 			resp, err = grpcPDClient.AdvanceGCSafePoint(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.NotNil(resp.Header.Error)
-			re.Contains(resp.Header.Error.Message, "ErrGCSafePointExceedsTxnSafePoint")
+			checkHeader(resp.GetHeader(), err, "ErrGCSafePointExceedsTxnSafePoint")
 		}
 
-		{
-			// Successfully sets a GC barrier
-			req := &pdpb.SetGCBarrierRequest{
-				Header:        header,
-				KeyspaceScope: makeKeyspaceScope(keyspaceID),
-				BarrierId:     "b1",
-				BarrierTs:     15,
-				TtlSeconds:    3600,
+		for _, tc := range []struct {
+			id        string
+			ts        uint64
+			ttl       int64
+			wantError string
+		}{
+			{"b1", 15, 3600, ""},
+			{"b2", 14, math.MaxInt64, ""},
+			{"b3", 9, 3600, "ErrGCBarrierTSBehindTxnSafePoint"},
+		} {
+			resp, err := grpcPDClient.SetGCBarrier(ctx, &pdpb.SetGCBarrierRequest{
+				Header: header, KeyspaceScope: makeKeyspaceScope(keyspaceID),
+				BarrierId: tc.id, BarrierTs: tc.ts, TtlSeconds: tc.ttl,
+			})
+			checkHeader(resp.GetHeader(), err, tc.wantError)
+			if tc.wantError != "" {
+				continue
 			}
-			resp, err := grpcPDClient.SetGCBarrier(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.Nil(resp.Header.Error)
-			re.Equal("b1", resp.GetNewBarrierInfo().GetBarrierId())
-			re.Equal(uint64(15), resp.GetNewBarrierInfo().GetBarrierTs())
-			re.Greater(resp.GetNewBarrierInfo().GetTtlSeconds(), int64(3599))
-			re.Less(resp.GetNewBarrierInfo().GetTtlSeconds(), int64(3601))
-
-			// Successfully sets a GC barrier with infinite ttl.
-			req = &pdpb.SetGCBarrierRequest{
-				Header:        header,
-				KeyspaceScope: makeKeyspaceScope(keyspaceID),
-				BarrierId:     "b2",
-				BarrierTs:     14,
-				TtlSeconds:    math.MaxInt64,
+			barrier := resp.GetNewBarrierInfo()
+			re.Equal(tc.id, barrier.GetBarrierId())
+			re.Equal(tc.ts, barrier.GetBarrierTs())
+			if tc.ttl == math.MaxInt64 {
+				re.Equal(int64(math.MaxInt64), barrier.GetTtlSeconds())
+			} else {
+				re.Greater(barrier.GetTtlSeconds(), int64(3599))
+				re.Less(barrier.GetTtlSeconds(), int64(3601))
 			}
-			resp, err = grpcPDClient.SetGCBarrier(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.Nil(resp.Header.Error)
-			re.Equal("b2", resp.GetNewBarrierInfo().GetBarrierId())
-			re.Equal(uint64(14), resp.GetNewBarrierInfo().GetBarrierTs())
-			re.Equal(math.MaxInt64, int(resp.GetNewBarrierInfo().GetTtlSeconds()))
-
-			// Failed to set a GC barrier (below txn safe point)
-			req = &pdpb.SetGCBarrierRequest{
-				Header:        header,
-				KeyspaceScope: makeKeyspaceScope(keyspaceID),
-				BarrierId:     "b3",
-				BarrierTs:     9,
-				TtlSeconds:    3600,
-			}
-			resp, err = grpcPDClient.SetGCBarrier(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.NotNil(resp.Header.Error)
-			re.Contains(resp.Header.Error.Message, "ErrGCBarrierTSBehindTxnSafePoint")
 		}
 
 		{
@@ -772,9 +768,7 @@ func TestGCOperations(t *testing.T) {
 				BarrierId:     "b2",
 			}
 			resp, err := grpcPDClient.DeleteGCBarrier(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.Nil(resp.Header.Error)
+			checkHeader(resp.GetHeader(), err, "")
 			re.Equal("b2", resp.GetDeletedBarrierInfo().GetBarrierId())
 			re.Equal(uint64(14), resp.GetDeletedBarrierInfo().GetBarrierTs())
 			re.Equal(math.MaxInt64, int(resp.GetDeletedBarrierInfo().GetTtlSeconds()))
@@ -788,9 +782,7 @@ func TestGCOperations(t *testing.T) {
 				Target:        20,
 			}
 			resp, err := grpcPDClient.AdvanceTxnSafePoint(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.Nil(resp.Header.Error)
+			checkHeader(resp.GetHeader(), err, "")
 			re.Equal(uint64(15), resp.GetNewTxnSafePoint())
 			re.Equal(uint64(10), resp.GetOldTxnSafePoint())
 			re.Contains(resp.GetBlockerDescription(), "b1")
@@ -803,24 +795,12 @@ func TestGCOperations(t *testing.T) {
 				KeyspaceScope: makeKeyspaceScope(keyspaceID),
 			}
 			resp, err := grpcPDClient.GetGCState(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.Nil(resp.Header.Error)
-			re.Equal(keyspaceID, resp.GetGcState().GetKeyspaceScope().GetKeyspaceId())
-			re.Equal(keyspaceID != constant.NullKeyspaceID, resp.GetGcState().GetIsKeyspaceLevelGc())
-			re.Equal(uint64(15), resp.GetGcState().GetTxnSafePoint())
-			re.Equal(uint64(8), resp.GetGcState().GetGcSafePoint())
-			re.Len(resp.GetGcState().GetGcBarriers(), 1)
-			re.Equal("b1", resp.GetGcState().GetGcBarriers()[0].GetBarrierId())
-			re.Equal(uint64(15), resp.GetGcState().GetGcBarriers()[0].GetBarrierTs())
-			re.Greater(resp.GetGcState().GetGcBarriers()[0].GetTtlSeconds(), int64(3500))
-			re.Less(resp.GetGcState().GetGcBarriers()[0].GetTtlSeconds(), int64(3601))
+			checkHeader(resp.GetHeader(), err, "")
+			checkState(resp.GetGcState(), keyspaceID)
 
 			req.ExcludeGcBarriers = true
 			resp, err = grpcPDClient.GetGCState(ctx, req)
-			re.NoError(err)
-			re.NotNil(resp.Header)
-			re.Nil(resp.Header.Error)
+			checkHeader(resp.GetHeader(), err, "")
 			re.Empty(resp.GetGcState().GetGcBarriers())
 		}
 	}
@@ -832,9 +812,7 @@ func TestGCOperations(t *testing.T) {
 		Header: header,
 	}
 	resp, err := grpcPDClient.GetAllKeyspacesGCStates(ctx, req)
-	re.NoError(err)
-	re.NotNil(resp.Header)
-	re.Nil(resp.Header.Error)
+	checkHeader(resp.GetHeader(), err, "")
 	// The default keyspace will be included, so it has 3.
 	re.Len(resp.GetGcStates(), 3)
 	receivedKeyspaceIDs := make([]uint32, 0, 3)
@@ -843,40 +821,23 @@ func TestGCOperations(t *testing.T) {
 	}
 	slices.Sort(receivedKeyspaceIDs)
 
-	// Expected keyspace IDs differ between NextGen and Classic
-	var expectedKeyspaceIDs []uint32
+	defaultKeyspaceID := uint32(0)
 	if kerneltype.IsNextGen() {
-		expectedKeyspaceIDs = []uint32{ks1.GetId(), constant.SystemKeyspaceID, constant.NullKeyspaceID}
-	} else {
-		expectedKeyspaceIDs = []uint32{0, ks1.GetId(), constant.NullKeyspaceID}
+		defaultKeyspaceID = constant.SystemKeyspaceID
 	}
+	expectedKeyspaceIDs := []uint32{defaultKeyspaceID, ks1.GetId(), constant.NullKeyspaceID}
+	slices.Sort(expectedKeyspaceIDs)
 	re.Equal(expectedKeyspaceIDs, receivedKeyspaceIDs)
-
-	// As the same test logic was run on the two keyspaces, they should have the same result.
-	for _, gcState := range resp.GetGcStates() {
-		// Ignore the default keyspace which is not used in this test.
-		defaultKeyspaceID := uint32(0)
-		if kerneltype.IsNextGen() {
-			defaultKeyspaceID = constant.SystemKeyspaceID
+	for _, state := range resp.GetGcStates() {
+		id := state.GetKeyspaceScope().GetKeyspaceId()
+		if id != defaultKeyspaceID {
+			checkState(state, id)
 		}
-		if gcState.GetKeyspaceScope().GetKeyspaceId() == defaultKeyspaceID {
-			continue
-		}
-		re.Equal(gcState.GetKeyspaceScope().GetKeyspaceId() != constant.NullKeyspaceID, gcState.GetIsKeyspaceLevelGc())
-		re.Equal(uint64(15), gcState.GetTxnSafePoint())
-		re.Equal(uint64(8), gcState.GetGcSafePoint())
-		re.Len(gcState.GetGcBarriers(), 1)
-		re.Equal("b1", gcState.GetGcBarriers()[0].GetBarrierId())
-		re.Equal(uint64(15), gcState.GetGcBarriers()[0].GetBarrierTs())
-		re.Greater(gcState.GetGcBarriers()[0].GetTtlSeconds(), int64(3500))
-		re.Less(gcState.GetGcBarriers()[0].GetTtlSeconds(), int64(3601))
 	}
 
 	req.ExcludeGcBarriers = true
 	resp, err = grpcPDClient.GetAllKeyspacesGCStates(ctx, req)
-	re.NoError(err)
-	re.NotNil(resp.Header)
-	re.Nil(resp.Header.Error)
+	checkHeader(resp.GetHeader(), err, "")
 	for _, gcState := range resp.GetGcStates() {
 		re.Empty(gcState.GetGcBarriers())
 	}
@@ -901,6 +862,9 @@ func TestGCOperations(t *testing.T) {
 		}
 	}
 
+	compareBarrierID := func(a, b *pdpb.GlobalGCBarrierInfo) int {
+		return strings.Compare(a.GetBarrierId(), b.GetBarrierId())
+	}
 	var globalTS uint64
 	{
 		// Successfully sets a global GC barrier
@@ -911,9 +875,7 @@ func TestGCOperations(t *testing.T) {
 			TtlSeconds: 3600,
 		}
 		resp, err := grpcPDClient.SetGlobalGCBarrier(ctx, req)
-		re.NoError(err)
-		re.NotNil(resp.Header)
-		re.Nil(resp.Header.Error)
+		checkHeader(resp.GetHeader(), err, "")
 		re.Equal("b1", resp.GetNewBarrierInfo().GetBarrierId())
 		globalTS = resp.GetNewBarrierInfo().GetBarrierTs()
 		re.NotZero(globalTS)
@@ -930,9 +892,7 @@ func TestGCOperations(t *testing.T) {
 			TtlSeconds: math.MaxInt64,
 		}
 		resp, err := grpcPDClient.SetGlobalGCBarrier(ctx, req)
-		re.NoError(err)
-		re.NotNil(resp.Header)
-		re.Nil(resp.Header.Error)
+		checkHeader(resp.GetHeader(), err, "")
 		re.Equal("b2", resp.GetNewBarrierInfo().GetBarrierId())
 		re.Equal(globalTS+4, resp.GetNewBarrierInfo().GetBarrierTs())
 		re.Equal(math.MaxInt64, int(resp.GetNewBarrierInfo().GetTtlSeconds()))
@@ -950,15 +910,7 @@ func TestGCOperations(t *testing.T) {
 		re.Empty(resp.GetGcState().GetGcBarriers())
 
 		barriers := slices.Clone(resp.GetGlobalGcBarriers().GetBarriers())
-		slices.SortFunc(barriers, func(a, b *pdpb.GlobalGCBarrierInfo) int {
-			if a.GetBarrierId() < b.GetBarrierId() {
-				return -1
-			}
-			if a.GetBarrierId() > b.GetBarrierId() {
-				return 1
-			}
-			return 0
-		})
+		slices.SortFunc(barriers, compareBarrierID)
 		re.Equal("b1", barriers[0].GetBarrierId())
 		re.Equal(globalTS, barriers[0].GetBarrierTs())
 		re.GreaterOrEqual(barriers[0].GetTtlSeconds(), int64(3595))
@@ -1003,15 +955,7 @@ func TestGCOperations(t *testing.T) {
 	})
 	re.NoError(err)
 	barriersWithExpired := slices.Clone(expiredResp.GetGlobalGcBarriers().GetBarriers())
-	slices.SortFunc(barriersWithExpired, func(a, b *pdpb.GlobalGCBarrierInfo) int {
-		if a.GetBarrierId() < b.GetBarrierId() {
-			return -1
-		}
-		if a.GetBarrierId() > b.GetBarrierId() {
-			return 1
-		}
-		return 0
-	})
+	slices.SortFunc(barriersWithExpired, compareBarrierID)
 	re.Len(barriersWithExpired, 3)
 	re.Equal("b1", barriersWithExpired[0].GetBarrierId())
 	re.Equal("b2", barriersWithExpired[1].GetBarrierId())
@@ -1025,9 +969,7 @@ func TestGCOperations(t *testing.T) {
 			ExcludeGlobalGcBarriers: true,
 		}
 		resp, err := grpcPDClient.GetAllKeyspacesGCStates(ctx, req)
-		re.NoError(err)
-		re.NotNil(resp.Header)
-		re.Nil(resp.Header.Error)
+		checkHeader(resp.GetHeader(), err, "")
 		re.Empty(resp.GetGlobalGcBarriers())
 	}
 
@@ -1040,27 +982,26 @@ func TestGCOperations(t *testing.T) {
 			TtlSeconds: 3600,
 		}
 		resp, err := grpcPDClient.SetGlobalGCBarrier(ctx, req)
-		re.NoError(err)
-		re.NotNil(resp.Header)
-		re.NotNil(resp.Header.Error)
-		re.Contains(resp.Header.Error.Message, "ErrGlobalGCBarrierTSUnsafe")
+		checkHeader(resp.GetHeader(), err, "ErrGlobalGCBarrierTSUnsafe")
 	}
 
-	for _, keyspaceID := range []uint32{constant.NullKeyspaceID, ks1.GetId()} {
-		// Advance txn safe point reports the reason of being blocked
-		req := &pdpb.AdvanceTxnSafePointRequest{
-			Header:        header,
-			KeyspaceScope: makeKeyspaceScope(keyspaceID),
-			Target:        globalTS + 10,
+	checkGlobalBlocker := func(oldTS, newTS uint64, barrierID string) {
+		t.Helper()
+		for _, keyspaceID := range []uint32{constant.NullKeyspaceID, ks1.GetId()} {
+			// Advance txn safe point reports the reason of being blocked
+			req := &pdpb.AdvanceTxnSafePointRequest{
+				Header:        header,
+				KeyspaceScope: makeKeyspaceScope(keyspaceID),
+				Target:        globalTS + 10,
+			}
+			resp, err := grpcPDClient.AdvanceTxnSafePoint(ctx, req)
+			checkHeader(resp.GetHeader(), err, "")
+			re.Equal(newTS, resp.GetNewTxnSafePoint())
+			re.Equal(oldTS, resp.GetOldTxnSafePoint())
+			re.Contains(resp.GetBlockerDescription(), barrierID)
 		}
-		resp, err := grpcPDClient.AdvanceTxnSafePoint(ctx, req)
-		re.NoError(err)
-		re.NotNil(resp.Header)
-		re.Nil(resp.Header.Error)
-		re.Equal(globalTS, resp.GetNewTxnSafePoint())
-		re.Equal(uint64(15), resp.GetOldTxnSafePoint())
-		re.Contains(resp.GetBlockerDescription(), "b1")
 	}
+	checkGlobalBlocker(15, globalTS, "b1")
 
 	{
 		// Delete a global GC barrier
@@ -1069,9 +1010,7 @@ func TestGCOperations(t *testing.T) {
 			BarrierId: "b1",
 		}
 		resp, err := grpcPDClient.DeleteGlobalGCBarrier(ctx, req)
-		re.NoError(err)
-		re.NotNil(resp.Header)
-		re.Nil(resp.Header.Error)
+		checkHeader(resp.GetHeader(), err, "")
 		re.Equal("b1", resp.GetDeletedBarrierInfo().GetBarrierId())
 		re.Equal(globalTS, resp.GetDeletedBarrierInfo().GetBarrierTs())
 		// The TTL value decreases over time
@@ -1079,21 +1018,7 @@ func TestGCOperations(t *testing.T) {
 		re.LessOrEqual(resp.GetDeletedBarrierInfo().GetTtlSeconds(), int64(3600))
 	}
 
-	for _, keyspaceID := range []uint32{constant.NullKeyspaceID, ks1.GetId()} {
-		// Advance txn safe point reports the reason of being blocked
-		req := &pdpb.AdvanceTxnSafePointRequest{
-			Header:        header,
-			KeyspaceScope: makeKeyspaceScope(keyspaceID),
-			Target:        globalTS + 10,
-		}
-		resp, err := grpcPDClient.AdvanceTxnSafePoint(ctx, req)
-		re.NoError(err)
-		re.NotNil(resp.Header)
-		re.Nil(resp.Header.Error)
-		re.Equal(globalTS+4, resp.GetNewTxnSafePoint())
-		re.Equal(globalTS, resp.GetOldTxnSafePoint())
-		re.Contains(resp.GetBlockerDescription(), "b2")
-	}
+	checkGlobalBlocker(globalTS, globalTS+4, "b2")
 }
 
 func TestGetGCStateGlobalBarriersReturnsReadSnapshot(t *testing.T) {
@@ -1423,8 +1348,18 @@ func TestGetGCStateSlowPathReadsLatestStateIfLeaderLostBeforeRead(t *testing.T) 
 	re.Equal(uint64(20), res.resp.GetGcState().GetTxnSafePoint())
 }
 
-func TestGCReadRequestContextAtAPIEntryPoints(t *testing.T) {
+func TestGCRequestContextAtAPIEntryPoints(t *testing.T) {
 	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
+	t.Run("read", func(t *testing.T) {
+		checkGCReadRequestContext(t, leader)
+	})
+	t.Run("write", func(t *testing.T) {
+		checkGCWriteRequestContext(t, leader)
+	})
+}
+
+func checkGCReadRequestContext(t *testing.T, leader *tests.TestServer) {
+	t.Helper()
 	svr := leader.GetServer()
 	grpcServer := &server.GrpcServer{Server: svr}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1443,27 +1378,25 @@ func TestGCReadRequestContextAtAPIEntryPoints(t *testing.T) {
 	require.Nil(t, resp)
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 
-	check := func(ctx context.Context, code codes.Code) {
-		t.Run(code.String(), func(t *testing.T) {
+	for _, tc := range []struct {
+		ctx  context.Context
+		code codes.Code
+	}{{ctx, codes.Canceled}, {expired, codes.DeadlineExceeded}} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			checkRPC := func(resp any, err error) {
+				t.Helper()
+				require.Nil(t, resp)
+				require.Equal(t, tc.code, status.Code(err))
+			}
 			//nolint:staticcheck
-			legacy, err := grpcServer.GetGCSafePoint(ctx, &pdpb.GetGCSafePointRequest{Header: req.Header})
-			require.Nil(t, legacy)
-			require.Equal(t, code, status.Code(err))
+			checkRPC(grpcServer.GetGCSafePoint(tc.ctx, &pdpb.GetGCSafePointRequest{Header: req.Header}))
 			//nolint:staticcheck
-			v2, err := grpcServer.GetGCSafePointV2(ctx, &pdpb.GetGCSafePointV2Request{Header: req.Header})
-			require.Nil(t, v2)
-			require.Equal(t, code, status.Code(err))
+			checkRPC(grpcServer.GetGCSafePointV2(tc.ctx, &pdpb.GetGCSafePointV2Request{Header: req.Header}))
 			//nolint:staticcheck
-			allV2, err := grpcServer.GetAllGCSafePointV2(ctx, &pdpb.GetAllGCSafePointV2Request{Header: req.Header})
-			require.Nil(t, allV2)
-			require.Equal(t, code, status.Code(err))
-			all, err := grpcServer.GetAllKeyspacesGCStates(ctx, &pdpb.GetAllKeyspacesGCStatesRequest{Header: req.Header})
-			require.Nil(t, all)
-			require.Equal(t, code, status.Code(err))
+			checkRPC(grpcServer.GetAllGCSafePointV2(tc.ctx, &pdpb.GetAllGCSafePointV2Request{Header: req.Header}))
+			checkRPC(grpcServer.GetAllKeyspacesGCStates(tc.ctx, &pdpb.GetAllKeyspacesGCStatesRequest{Header: req.Header}))
 		})
 	}
-	check(ctx, codes.Canceled)
-	check(expired, codes.DeadlineExceeded)
 
 	v1, _, err := api.NewHandler(t.Context(), svr)
 	require.NoError(t, err)
@@ -1486,8 +1419,8 @@ func TestGCReadRequestContextAtAPIEntryPoints(t *testing.T) {
 }
 
 //nolint:staticcheck // Exercise both versions of the legacy GC write API.
-func TestGCWriteRequestContextAtAPIEntryPoints(t *testing.T) {
-	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
+func checkGCWriteRequestContext(t *testing.T, leader *tests.TestServer) {
+	t.Helper()
 	svr := leader.GetServer()
 	grpcServer := &server.GrpcServer{Server: svr}
 	header := testutil.NewRequestHeader(leader.GetClusterID())

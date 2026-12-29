@@ -45,6 +45,7 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
 const enabledKeyspaceTestPrefix = "/test/enabled-keyspaces/"
@@ -1331,5 +1332,102 @@ func TestEnabledKeyspaceIndexLegacyModes(t *testing.T) {
 		list, _, err = index.snapshotAtLeast(ctx, revision)
 		require.NoError(t, err)
 		require.Equal(t, keyspace.UnifiedGC, list[0].gcManagementType)
+	}
+}
+
+const gcConfigDiagnosticMessage = "GC keyspace configuration violations found during full load"
+
+func saveEnabledKeyspaceTestMeta(t *testing.T, client *clientv3.Client, meta *keyspacepb.KeyspaceMeta) int64 {
+	t.Helper()
+	value, err := proto.Marshal(meta)
+	require.NoError(t, err)
+	resp, err := client.Put(t.Context(), fmt.Sprintf("%s%08d", enabledKeyspaceTestPrefix, meta.GetId()), string(value))
+	require.NoError(t, err)
+	return resp.Header.Revision
+}
+
+func observeGCErrors(t *testing.T) *observer.ObservedLogs {
+	t.Helper()
+	core, logs := observer.New(zap.ErrorLevel)
+	t.Cleanup(log.ReplaceGlobals(zap.New(core), nil))
+	return logs
+}
+
+func TestEnabledKeyspaceIndexGCConfigDiagnostics(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(clean)
+	putEnabledKeyspaceTestIDs(t, client, enabledKeyspaceTestIDs(enabledKeyspacePageSize))
+	putEnabledKeyspaceTestWatermark(t, client, 12000)
+	firstPage := []map[string]string{
+		nil,
+		{keyspace.GCManagementType: "", "safe_point_version": ""},
+		{keyspace.GCManagementType: "invalid", "safe_point_version": "v2"},
+	}
+	var visibleRevision int64
+	for n := range 22 {
+		id, config := uint32(500*n+1), firstPage[2]
+		if n < len(firstPage) {
+			id, config = uint32(n+1), firstPage[n]
+		}
+		visibleRevision = saveEnabledKeyspaceTestMeta(t, client, &keyspacepb.KeyspaceMeta{
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}, Name: "history", State: keyspacepb.KeyspaceState_DISABLED,
+			Config: config,
+		})
+	}
+	logs := observeGCErrors(t)
+	diagnostics := func() []observer.LoggedEntry {
+		return logs.FilterMessage(gcConfigDiagnosticMessage).All()
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, _, err := newEnabledKeyspaceIndex(client, enabledKeyspaceTestPrefix).load(canceled, func([]enabledKeyspace) { cancel() })
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, diagnostics(), "a canceled load must discard its diagnostic samples")
+
+	index := startEnabledKeyspaceTestIndex(t, client)
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	snapshot, revision, err := index.snapshotAtLeast(ctx, visibleRevision)
+	require.NoError(t, err)
+	require.Equal(t, visibleRevision, revision)
+	require.Len(t, snapshot, enabledKeyspacePageSize-len(firstPage))
+	summaries := diagnostics()
+	if kerneltype.IsNextGen() {
+		require.Len(t, summaries, 1)
+		fields := summaries[0].ContextMap()
+		require.Equal(t, revision, fields["revision"])
+		require.EqualValues(t, 22, fields["violation-count"])
+		require.EqualValues(t, 2, fields["omitted-count"])
+		details := fields["details"].([]any)
+		require.Len(t, details, 20)
+		for n, config := range firstPage {
+			mode, hasMode := config[keyspace.GCManagementType]
+			legacy, hasLegacy := config["safe_point_version"]
+			reason := "effective gc mode does not match kernel"
+			if hasMode {
+				reason = "malformed gc_management_type; " + reason
+			}
+			require.Contains(t, details, map[string]any{
+				"keyspace-id": uint32(n + 1), "keyspace-name": "history", "effective-gc-mode": keyspace.UnifiedGC,
+				"gc-management-type-present": hasMode, "gc-management-type": mode,
+				"safe-point-version-present": hasLegacy, "safe-point-version": legacy,
+				"reason": reason,
+			})
+		}
+	} else {
+		require.Empty(t, summaries)
+	}
+	latest := putEnabledKeyspaceTestMeta(t, client, 2, keyspacepb.KeyspaceState_ENABLED, "invalid")
+	snapshot, _, err = index.snapshotAtLeast(ctx, latest)
+	require.NoError(t, err)
+	require.Contains(t, snapshot, enabledKeyspace{id: 2, gcManagementType: keyspace.UnifiedGC})
+	require.Len(t, diagnostics(), len(summaries), "incremental watch updates must not emit diagnostics")
+	_, revision, err = index.load(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, latest, revision)
+	if kerneltype.IsNextGen() {
+		reloaded := diagnostics()
+		require.Len(t, reloaded, 2)
+		require.Equal(t, latest, reloaded[1].ContextMap()["revision"])
 	}
 }

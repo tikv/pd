@@ -975,45 +975,7 @@ func pauseLeaseClose(t *testing.T, lease *election.Lease) (wait, resume func()) 
 // cached leader name is its own - so a member whose cleanup never finishes would
 // otherwise keep answering as the leader for as long as a storage stall lasts.
 func TestPDLeaderClearsIdentityBeforeBlockingCleanup(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-	// One member is enough: everything asserted below is this member's own
-	// in-memory state, and no peer has to take over for the assertions to mean
-	// what they say.
-	cluster, err := tests.NewTestCluster(ctx, 1)
-	re.NoError(err)
-	defer cluster.Destroy()
-	re.NoError(cluster.RunInitialServers())
-
-	leaderName := cluster.WaitLeader()
-	re.NotEmpty(leaderName)
-	leaderServer := cluster.GetServer(leaderName).GetServer()
-	re.True(leaderServer.IsServing())
-
-	// Pin the cleanup checkpoint to the term being given up.
-	oldLease := leaderServer.GetMember().GetLeadership().GetLease()
-	re.NotNil(oldLease)
-	oldLeaseID := oldLease.GetID()
-	re.NotEqual(clientv3.NoLease, oldLeaseID)
-
-	waitClose, resumeClose := pauseLeaseClose(t, oldLease)
-	// Release the checkpoint before the deferred cluster shutdown waits for it.
-	defer resumeClose()
-	// Fail renewals so the local deadline is what ends the term.
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/election/keepAliveFailed",
-		fmt.Sprintf("return(\"leader election@%s\")", leaderName)))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/election/keepAliveFailed"))
-	}()
-
-	// Observe the actual cleanup checkpoint: leaderValue is cleared before
-	// Close and cannot be used as a marker that cleanup is still blocked.
-	waitClose()
-	m := leaderServer.GetMember()
-	re.Nil(m.GetLeader())
-	re.Empty(m.GetLeadership().GetLeaderValue())
-	re.False(m.GetLeadership().Check())
-	re.Nil(m.GetLeadership().GetLease())
+	checkPDLeaderStepDown(t, false)
 }
 
 // TestPDLeaderResignsBeforeLoggingStepDown covers the other half of the same
@@ -1027,6 +989,11 @@ func TestPDLeaderClearsIdentityBeforeBlockingCleanup(t *testing.T) {
 // stalled volume it does not return - which is exactly when the member must not
 // still be answering as the leader.
 func TestPDLeaderResignsBeforeLoggingStepDown(t *testing.T) {
+	checkPDLeaderStepDown(t, true)
+}
+
+func checkPDLeaderStepDown(t *testing.T, checkLog bool) {
+	t.Helper()
 	re := require.New(t)
 	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
@@ -1047,7 +1014,10 @@ func TestPDLeaderResignsBeforeLoggingStepDown(t *testing.T) {
 	// Capture the log after the cluster is up, so that this replacement is the
 	// one that sticks. The test helper restores the previous global logger,
 	// closes the file, and removes its temporary directory during cleanup.
-	fname := testutil.InitTempFileLogger(t, "info")
+	var fname string
+	if checkLog {
+		fname = testutil.InitTempFileLogger(t, "info")
+	}
 
 	// Hold the step-down open until the identity and log assertions complete.
 	waitClose, resumeClose := pauseLeaseClose(t, oldLease)
@@ -1066,6 +1036,9 @@ func TestPDLeaderResignsBeforeLoggingStepDown(t *testing.T) {
 	re.Empty(m.GetLeadership().GetLeaderValue())
 	re.False(m.GetLeadership().Check())
 	re.Nil(m.GetLeadership().GetLease())
+	if !checkLog {
+		return
+	}
 
 	// The identity is gone, and the reason has not been written yet. Reverse the
 	// two in campaignLeader and the line is already there by the time the resign
@@ -1155,15 +1128,7 @@ func TestTSOAllocatorResignsBeforeBlockingReset(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			re := require.New(t)
-			ctx := t.Context()
-			cluster, err := tests.NewTestCluster(ctx, 1)
-			re.NoError(err)
-			t.Cleanup(cluster.Destroy)
-			re.NoError(cluster.RunInitialServers())
-
-			leaderName := cluster.WaitLeader()
-			re.NotEmpty(leaderName)
-			leader := cluster.GetServer(leaderName)
+			_, leader := startMemberTestCluster(t, 1)
 			svr := leader.GetServer()
 			resumeInitialization := func() {}
 			if early {
@@ -1236,7 +1201,7 @@ func TestTSOAllocatorResignsBeforeBlockingReset(t *testing.T) {
 				lease := m.GetLeadership().GetLease()
 				return lease != nil && lease != oldLease && svr.IsServing()
 			})
-			next := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
+			next := requestFreshEarlyTSO(t, client, leader.GetClusterID())
 			re.Negative(tsoutil.CompareTimestamp(previous, next))
 		})
 	}
@@ -1250,7 +1215,7 @@ func TestPDLeaderRejectsPromotionAfterWithdrawal(t *testing.T) {
 	leader := cluster.GetLeaderServer()
 	svr := leader.GetServer()
 	client := earlyTSOClient(t, leader)
-	previous := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
+	previous := requestFreshEarlyTSO(t, client, leader.GetClusterID())
 
 	const promotionHook = "github.com/tikv/pd/server/beforePDLeaderPromoted"
 	reachedPromotion := make(chan struct{})
@@ -1355,6 +1320,6 @@ func TestPDLeaderRejectsPromotionAfterWithdrawal(t *testing.T) {
 		lease := m.GetLeadership().GetLease()
 		return lease != nil && lease != oldLease && svr.IsServing()
 	})
-	next := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
+	next := requestFreshEarlyTSO(t, client, leader.GetClusterID())
 	re.Negative(tsoutil.CompareTimestamp(previous, next))
 }
