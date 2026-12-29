@@ -573,7 +573,7 @@ func TestConsumptionWorkerSkipsDefaultInit(t *testing.T) {
 			return ctx.Err()
 		}
 		m.wg.Add(1)
-		go m.backgroundMetricsFlush(ctx)
+		go m.backgroundMetricsFlush(ctx, false)
 		defer m.wg.Wait()
 		defer cancel()
 		synctest.Wait()
@@ -594,7 +594,7 @@ func TestBackgroundMetricsFlushResetsRUTimeline(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		m.wg.Add(1)
-		go m.backgroundMetricsFlush(ctx)
+		go m.backgroundMetricsFlush(ctx, false)
 		synctest.Wait()
 
 		timeline := m.metrics.ruTimeline
@@ -624,7 +624,7 @@ func TestBackgroundMetricsFlushLeavesQueueAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	m.wg.Add(1)
-	m.backgroundMetricsFlush(ctx)
+	m.backgroundMetricsFlush(ctx, false)
 	re.Len(m.consumptionDispatcher, 100)
 }
 

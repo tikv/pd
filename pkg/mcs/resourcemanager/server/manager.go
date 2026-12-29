@@ -370,12 +370,9 @@ func (m *Manager) Init(ctx context.Context) error {
 		return err
 	}
 	initialAllocationMetrics := isTokenAllocationMetricsEnabled(m.GetControllerConfig())
-	if initialAllocationMetrics {
-		m.drainAllSlotEvents()
-	}
 	m.wg.Add(1)
 	// Start the background metrics flusher.
-	go m.runBackgroundMetricsFlush(ctx, initialAllocationMetrics)
+	go m.backgroundMetricsFlush(ctx, initialAllocationMetrics)
 	if m.writeRole.AllowsStateWrite() {
 		m.wg.Add(1)
 		go func() {
@@ -851,17 +848,26 @@ func isTokenAllocationMetricsEnabled(cfg *ControllerConfig) bool {
 	return cfg != nil && cfg.EnableTokenAllocationMetrics
 }
 
-func (m *Manager) drainAllSlotEvents() {
+func (m *Manager) drainAllSlotEvents(ctx context.Context) {
 	for _, krgm := range m.getKeyspaceResourceGroupManagers() {
+		if ctx.Err() != nil {
+			return
+		}
 		for _, group := range krgm.getMutableResourceGroupList() {
+			if ctx.Err() != nil {
+				return
+			}
 			group.DrainSlotEvents()
 		}
 	}
 }
 
-func (m *Manager) syncTokenAllocationMetrics(cfg *ControllerConfig) {
+func (m *Manager) syncTokenAllocationMetrics(ctx context.Context, cfg *ControllerConfig) {
 	enabled := isTokenAllocationMetricsEnabled(cfg)
 	if enabled == m.metrics.allocationMetricsEnabled {
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	m.metrics.allocationMetricsEnabled = enabled
@@ -871,14 +877,10 @@ func (m *Manager) syncTokenAllocationMetrics(cfg *ControllerConfig) {
 		return
 	}
 	// Discard slot events accumulated while disabled so enabling starts clean.
-	m.drainAllSlotEvents()
+	m.drainAllSlotEvents(ctx)
 }
 
-func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
-	m.runBackgroundMetricsFlush(ctx, false)
-}
-
-func (m *Manager) runBackgroundMetricsFlush(ctx context.Context, initialAllocationMetrics bool) {
+func (m *Manager) backgroundMetricsFlush(ctx context.Context, initialAllocationMetrics bool) {
 	defer logutil.LogPanic()
 	defer m.wg.Done()
 	// Flushers of successive terms share the metrics and the RU timeline,
@@ -896,7 +898,7 @@ func (m *Manager) runBackgroundMetricsFlush(ctx context.Context, initialAllocati
 	m.metrics.resetAll()
 	m.metrics.allocationMetricsEnabled = initialAllocationMetrics
 	cfg := m.GetControllerConfig()
-	m.syncTokenAllocationMetrics(cfg)
+	m.syncTokenAllocationMetrics(ctx, cfg)
 	cleanUpTicker := time.NewTicker(metricsCleanupInterval)
 	defer cleanUpTicker.Stop()
 	metricsTicker := time.NewTicker(tickPerSecond)
@@ -941,7 +943,7 @@ func (m *Manager) runBackgroundMetricsFlush(ctx context.Context, initialAllocati
 				continue
 			}
 			cfg := m.GetControllerConfig()
-			m.syncTokenAllocationMetrics(cfg)
+			m.syncTokenAllocationMetrics(ctx, cfg)
 			m.metrics.ruTimeline.flush(time.Now())
 			// Prevent from holding the lock too long when there're many keyspaces and resource groups.
 			for _, krgm := range m.getKeyspaceResourceGroupManagers() {

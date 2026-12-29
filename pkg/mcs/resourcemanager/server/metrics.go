@@ -537,7 +537,7 @@ func (m *metrics) cleanupStaleMetrics(now time.Time) {
 		m.dropCounterMetrics(metricsKey(record))
 		groupKey := trackerKey{record.keyspaceID, record.groupName}
 		if !m.hasConsumptionRecord(record.keyspaceID, record.groupName) {
-			m.cleanupExpiredConsumptionGroup(groupKey)
+			m.cleanupExpiredConsumptionGroup(groupKey, now)
 		}
 	}
 }
@@ -558,16 +558,21 @@ func (m *metrics) getUnrecordedGroups() []trackerKey {
 	for key := range m.maxPerSecTrackerMap {
 		add(key)
 	}
-	for key := range m.gaugeMetricsMap {
-		add(trackerKey{key.keyspaceID, key.groupName})
-	}
 	for key := range m.requestMetricsMap {
 		add(key)
 	}
 	return keys
 }
 
-func (m *metrics) cleanupExpiredConsumptionGroup(key trackerKey) {
+func (m *metrics) cleanupExpiredConsumptionGroup(key trackerKey, now time.Time) {
+	gaugeKey := metricsKey{key.keyspaceID, key.groupName, ""}
+	if gm := m.gaugeMetricsMap[gaugeKey]; gm != nil && gm.hasFreshSlotSeries(now) {
+		return
+	}
+	m.dropGroupGaugesAndTracker(key)
+}
+
+func (m *metrics) dropGroupGaugesAndTracker(key trackerKey) {
 	if tracker := m.maxPerSecTrackerMap[key]; tracker != nil {
 		deleteMaxPerSecTrackerLabelValues(tracker.keyspaceName, key.groupName)
 		delete(m.maxPerSecTrackerMap, key)
@@ -581,7 +586,7 @@ func (m *metrics) cleanupExpiredConsumptionGroup(key trackerKey) {
 }
 
 func (m *metrics) cleanupDeletedGroup(key trackerKey) {
-	m.cleanupExpiredConsumptionGroup(key)
+	m.dropGroupGaugesAndTracker(key)
 	m.dropRequestMetrics(key)
 }
 
@@ -831,6 +836,10 @@ func (m *gaugeMetrics) createSlotSeries() {
 	m.slotCreatedCounter = slotEventsCounter.WithLabelValues(m.groupName, m.keyspaceName, slotCreatedEventLabel)
 	m.slotDeletedCounter = slotEventsCounter.WithLabelValues(m.groupName, m.keyspaceName, slotDeletedEventLabel)
 	m.slotExpiredCounter = slotEventsCounter.WithLabelValues(m.groupName, m.keyspaceName, slotExpiredEventLabel)
+}
+
+func (m *gaugeMetrics) hasFreshSlotSeries(now time.Time) bool {
+	return m.activeSlotCountGauge != nil && !m.lastSlotActivity.IsZero() && now.Sub(m.lastSlotActivity) <= metricsCleanupTimeout
 }
 
 func (m *gaugeMetrics) dropSlotSeries() {

@@ -25,8 +25,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage"
@@ -142,7 +145,7 @@ func holdScrape(re *require.Assertions, vec prometheus.Collector) func() {
 
 func enableTokenAllocationMetricsForTest(re *require.Assertions, m *Manager) {
 	re.NoError(m.UpdateControllerConfigItem("enable-token-allocation-metrics", "true"))
-	m.syncTokenAllocationMetrics(m.GetControllerConfig())
+	m.syncTokenAllocationMetrics(context.Background(), m.GetControllerConfig())
 }
 
 func addLifecycleTestGroup(re *require.Assertions, m *Manager, id uint32, name string) {
@@ -287,7 +290,18 @@ func TestSlotMetricsAreCreatedOnFirstSlotAndExpireAfterInactivity(t *testing.T) 
 	re.True(ok)
 	re.Zero(v)
 
+	// Expiring an old consumption record while slot activity is fresh preserves
+	// the bound slot counters; aging both lets cleanup remove them permanently.
 	m.metrics.insertConsumptionRecord(id, "g", defaultTypeLabel, time.Now().Add(-2*metricsCleanupTimeout))
+	m.cleanUpMetrics()
+	flush()
+	v, ok = gaugeValueChecked(re, slotMetric, ks, "g")
+	re.True(ok)
+	re.Zero(v)
+	re.Equal(1.0, promtestutil.ToFloat64(slotEventsCounter.WithLabelValues("g", ks, slotCreatedEventLabel)))
+
+	m.metrics.insertConsumptionRecord(id, "g", defaultTypeLabel, time.Now().Add(-2*metricsCleanupTimeout))
+	m.metrics.gaugeMetricsMap[metricsKey{id, "g", ""}].lastSlotActivity = time.Now().Add(-2 * metricsCleanupTimeout)
 	m.cleanUpMetrics()
 	flush()
 	_, ok = gaugeValueChecked(re, slotMetric, ks, "g")
@@ -812,6 +826,10 @@ func TestTokenAllocationMetricsHotToggle(t *testing.T) {
 	testutil.Eventually(re, func() bool {
 		return hasMetric("resource_manager_server_granted_tokens", map[string]string{newResourceGroupNameLabel: group, keyspaceNameLabel: ks}) &&
 			hasMetric("resource_manager_server_active_slot_count", map[string]string{newResourceGroupNameLabel: group, keyspaceNameLabel: ks}) &&
+			hasMetric("resource_manager_server_slot_events_total", map[string]string{
+				newResourceGroupNameLabel: group, keyspaceNameLabel: ks, slotEventLabel: slotCreatedEventLabel,
+			}) &&
+			promtestutil.ToFloat64(slotEventsCounter.WithLabelValues(group, ks, slotCreatedEventLabel)) == 1 &&
 			hasMetric("resource_manager_server_request_cause_total", map[string]string{
 				newResourceGroupNameLabel: group, keyspaceNameLabel: ks,
 				kindLabel: throttleKindLabel, "cause": serviceLimitCauseLabel,
@@ -820,12 +838,11 @@ func TestTokenAllocationMetricsHotToggle(t *testing.T) {
 				newResourceGroupNameLabel: group, typeLabel: priorityLabel, keyspaceNameLabel: unresolvedKS,
 			})
 	})
-	re.Equal(1.0, promtestutil.ToFloat64(slotEventsCounter.WithLabelValues(group, ks, slotCreatedEventLabel)))
 	re.Zero(keyspaceSeriesChecked(re, unresolvedKS)["server_slot_events_total"])
 	re.Zero(keyspaceSeriesChecked(re, unresolvedKS)["server_active_slot_count"])
 
-	// Disable at runtime while a backlog of observations arrives: all six
-	// families are purged while baseline metrics and metering stay intact.
+	// Disable at runtime and send new observations: all six families are purged
+	// and remain absent while baseline metrics and metering stay intact.
 	re.NoError(m.UpdateControllerConfigItem("enable-token-allocation-metrics", "false"))
 	for range 20 {
 		extra := &consumptionItem{keyspaceID: id, resourceGroupName: group}
@@ -904,4 +921,146 @@ func TestDeletedRequestOnlyGroupCleanedUp(t *testing.T) {
 	m.cleanUpMetrics()
 	re.Empty(m.metrics.requestMetricsMap)
 	re.Zero(countGroupSeriesChecked(re, ks, group))
+}
+
+func TestRequestMetricsOutliveLastConsumptionRecord(t *testing.T) {
+	re := require.New(t)
+	const id, ks, group = uint32(706), "req-outlives-record-ks", "g"
+	m := prepareManager()
+	enableTokenAllocationMetricsForTest(re, m)
+	t.Cleanup(m.metrics.resetAll)
+	prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(id), ks)
+	addLifecycleTestGroup(re, m, id, group)
+	item := &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 1}}
+	item.addRequest(requestMetricsObservation{grantedTokens: 10})
+	m.handleConsumption(t.Context(), item)
+	m.metrics.consumptionRecordMap[consumptionRecordKey{id, group, defaultTypeLabel}] = time.Now().Add(-2 * metricsCleanupTimeout)
+	m.cleanUpMetrics()
+	re.Empty(m.metrics.consumptionRecordMap)
+	re.Equal(uint64(1), grantSampleCount(re, ks, group))
+	// Boundary: kept before metricsCleanupTimeout, dropped after it.
+	now := time.Now()
+	m.metrics.requestMetricsMap[trackerKey{id, group}].lastObserved = now
+	m.metrics.cleanupStaleMetrics(now.Add(metricsCleanupTimeout - time.Minute))
+	re.Len(m.metrics.requestMetricsMap, 1)
+	m.metrics.cleanupStaleMetrics(now.Add(metricsCleanupTimeout + time.Minute))
+	re.Empty(m.metrics.requestMetricsMap)
+}
+
+func TestFreshSlotMetricsSurviveOldConsumptionExpiry(t *testing.T) {
+	for _, ephemeral := range []bool{false, true} {
+		name := "live-slot"
+		if ephemeral {
+			name = "ephemeral-release"
+		}
+		t.Run(name, func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			id := uint32(707)
+			if ephemeral {
+				id = 708
+			}
+			ks := "fresh-slot-expiry-" + name
+			const group = "g"
+			m := prepareManager()
+			enableTokenAllocationMetricsForTest(re, m)
+			t.Cleanup(m.metrics.resetAll)
+			prepareKeyspaceName(ctx, re, m, keyspaceIDValue(id), ks)
+			addLifecycleTestGroup(re, m, id, group)
+			krgm := m.getKeyspaceResourceGroupManager(id)
+			rg := krgm.getMutableResourceGroup(group)
+
+			// Record an old consumption report, then trigger a fresh slot event
+			// with no consumption payload.
+			m.handleConsumption(ctx, &consumptionItem{
+				keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 1},
+			})
+			m.metrics.consumptionRecordMap[consumptionRecordKey{id, group, defaultTypeLabel}] = time.Now().Add(-2 * metricsCleanupTimeout)
+			now := time.Now()
+			rg.RequestRU(now, 10, 1000, 1, nil, nil)
+			if ephemeral {
+				rg.RequestRU(now, 0, 1000, 1, nil, nil)
+			}
+			m.flushResourceGroupMetrics(ctx, krgm)
+			re.Equal(1.0, promtestutil.ToFloat64(slotEventsCounter.WithLabelValues(group, ks, slotCreatedEventLabel)))
+
+			// Expiring the old consumption record must keep the fresh slot counters.
+			m.cleanUpMetrics()
+			m.flushResourceGroupMetrics(ctx, krgm)
+			re.Empty(m.metrics.consumptionRecordMap)
+			re.True(hasMetric("resource_manager_server_slot_events_total", map[string]string{
+				newResourceGroupNameLabel: group, keyspaceNameLabel: ks, slotEventLabel: slotCreatedEventLabel,
+			}))
+			re.Equal(1.0, promtestutil.ToFloat64(slotEventsCounter.WithLabelValues(group, ks, slotCreatedEventLabel)))
+		})
+	}
+}
+
+func TestCanceledFlusherDoesNotDrainSuccessorSlotEvents(t *testing.T) {
+	re := require.New(t)
+	const (
+		id    = uint32(709)
+		ks    = "canceled-drain-ks"
+		group = "g"
+	)
+	enteredEnableLog := make(chan struct{})
+	releaseOldFlusher := make(chan struct{})
+	var pauseOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseOldFlusher) }) }
+	defer release()
+	logger := log.L().WithOptions(zap.Hooks(func(e zapcore.Entry) error {
+		if e.Message == "token allocation metrics updated" {
+			pauseOnce.Do(func() {
+				close(enteredEnableLog)
+				<-releaseOldFlusher
+			})
+		}
+		return nil
+	}))
+	t.Cleanup(log.ReplaceGlobals(logger, nil))
+
+	m := prepareManager()
+	t.Cleanup(m.close)
+	prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(id), ks)
+
+	// Hold flushMu through disabled Init A, then toggle enabled so flusher A
+	// pauses right before draining.
+	m.flushMu.Lock()
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	re.NoError(m.Init(ctxA))
+	re.NoError(m.UpdateControllerConfigItem("enable-token-allocation-metrics", "true"))
+	m.flushMu.Unlock()
+
+	select {
+	case <-enteredEnableLog:
+	case <-time.After(5 * time.Second):
+		re.FailNow("timed out waiting for flusher A to enter enable sync")
+	}
+
+	// Term B cancels A, initializes enabled, adds a group, and creates a slot.
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+	re.NoError(m.Init(ctxB))
+	addLifecycleTestGroup(re, m, id, group)
+	rg, err := m.GetMutableResourceGroup(id, group)
+	re.NoError(err)
+	rg.RequestRU(time.Now(), 10, 1000, 1, nil, nil)
+
+	// Resume canceled flusher A; it must exit without draining B's slot event.
+	release()
+
+	testutil.Eventually(re, func() bool {
+		return hasMetric("resource_manager_server_active_slot_count", map[string]string{newResourceGroupNameLabel: group, keyspaceNameLabel: ks})
+	})
+	// Follow with a consumption report on the same flusher goroutine so the
+	// preceding flushResourceGroupMetrics (including DrainSlotEvents) is done.
+	m.consumptionDispatcher <- &consumptionItem{
+		keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 3},
+	}
+	testutil.Eventually(re, func() bool {
+		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)) == 3
+	})
+	re.Equal(1.0, promtestutil.ToFloat64(activeSlotCountGauge.WithLabelValues(group, ks)))
+	re.Equal(1.0, promtestutil.ToFloat64(slotEventsCounter.WithLabelValues(group, ks, slotCreatedEventLabel)))
 }

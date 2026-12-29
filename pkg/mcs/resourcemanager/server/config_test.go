@@ -98,6 +98,7 @@ func TestEnableTokenAllocationMetricsConfigDecoding(t *testing.T) {
 	_, _, err = jsonutil.AddKeyValue(&decoded, "enable-token-allocation-metrics", "yes")
 	re.Error(err)
 	re.False(decoded.EnableTokenAllocationMetrics)
+	re.False(isTokenAllocationMetricsEnabled(nil))
 }
 
 func TestRedactInfoLogDefault(t *testing.T) {

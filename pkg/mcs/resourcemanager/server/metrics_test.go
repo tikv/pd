@@ -757,6 +757,33 @@ func TestSlotSeriesLifetimeWithoutConsumptionRecord(t *testing.T) {
 	re.Equal(1.0, testutil.ToFloat64(gm.slotExpiredCounter))
 }
 
+func TestSlotEventExtendsLifetime(t *testing.T) {
+	re := require.New(t)
+	const ks, group = "slot-event-ks", "slot-event-group"
+	t.Cleanup(func() { deleteDefaultLabelValuesForTest(ks, group) })
+	rg := &ResourceGroup{
+		Name: group,
+		Mode: rmpb.GroupMode_RUMode,
+		RUSettings: NewRequestUnitSettings(group, &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 200},
+		}),
+	}
+	gm := newGaugeMetrics(ks, group)
+	now := time.Now()
+	use := func() {
+		rg.RequestRU(time.Now(), 10, 1000, 1, nil, nil)
+		rg.RequestRU(time.Now(), 0, 1000, 1, nil, nil)
+	}
+	use()
+	gm.setSlots(rg, now)
+	use()
+	gm.setSlots(rg, now.Add(19*time.Minute))
+	gm.setSlots(rg, now.Add(21*time.Minute))
+	re.NotNil(gm.activeSlotCountGauge)
+	gm.setSlots(rg, now.Add(40*time.Minute))
+	re.Nil(gm.activeSlotCountGauge)
+}
+
 func deleteCounterMetricLabelValues(keyspaceName, groupName, ruLabelType string) {
 	deleteTypeCounterMetricLabelValues(keyspaceName, groupName, ruLabelType)
 	deleteSharedCounterMetricLabelValues(keyspaceName, groupName)
