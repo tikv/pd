@@ -48,12 +48,17 @@ func newLearnerConflictController(t *testing.T) (*Controller, *mockcluster.Clust
 	}
 	region := tc.AddLeaderRegion(1, 1, 2, 3)
 	tc.PutRegion(region.Clone(withAffinityTestRange("a", "b"), core.SetApproximateSize(1)))
+	c, oc := newAffinityControllers(t, tc)
+	c.affinityChecker.startTime = time.Now().Add(-2 * recentMergeTTL)
+	return c, tc, oc
+}
+
+func newAffinityControllers(t *testing.T, tc *mockcluster.Cluster) (*Controller, *operator.Controller) {
+	t.Helper()
 	stream := hbstream.NewTestHeartbeatStreams(t.Context(), tc, false)
 	t.Cleanup(stream.Close)
 	oc := operator.NewController(t.Context(), tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	c := NewController(t.Context(), tc, tc.GetCheckerConfig(), oc)
-	c.affinityChecker.startTime = time.Now().Add(-2 * recentMergeTTL)
-	return c, tc, oc
+	return NewController(t.Context(), tc, tc.GetCheckerConfig(), oc), oc
 }
 
 // newLearnerRule returns a rule that requires one learner, on one of stores if any.

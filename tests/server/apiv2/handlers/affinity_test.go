@@ -72,6 +72,12 @@ func (suite *affinityHandlerTestSuite) TearDownSuite() {
 	suite.env.Cleanup()
 }
 
+func (suite *affinityHandlerTestSuite) runHTTPTest(run func(*require.Assertions, string)) {
+	suite.env.RunTest(func(cluster *tests.TestCluster) {
+		run(suite.Require(), getAffinityGroupURL(cluster.GetLeaderServer().GetAddr()))
+	})
+}
+
 func (suite *affinityHandlerTestSuite) TestNextGenTiDBGroupIDs() {
 	suite.env.RunTest(func(cluster *tests.TestCluster) {
 		re := suite.Require()
@@ -107,21 +113,35 @@ func (suite *affinityHandlerTestSuite) TestNextGenTiDBGroupIDs() {
 			lower := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 42)
 			upper := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 43)
 			ranges := []handlers.AffinityKeyRange{{StartKey: lower[:], EndKey: upper[:]}}
-			mustCreateAffinityGroups(re, leader.GetAddr(), &handlers.CreateAffinityGroupsRequest{
+			mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, getAffinityGroupURL(leader.GetAddr()), &handlers.CreateAffinityGroupsRequest{
 				AffinityGroups: map[string]handlers.CreateAffinityGroupInput{id: {Ranges: ranges}},
 			})
 			outside := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 44)
-			status, message := doBatchModifyAffinityGroups(re, leader.GetAddr(), &handlers.BatchModifyAffinityGroupsRequest{
+			status, message := doAffinityJSON(re, http.MethodPatch, getAffinityGroupURL(leader.GetAddr()), &handlers.BatchModifyAffinityGroupsRequest{
 				Add: []handlers.GroupRangesModification{{ID: id, Ranges: []handlers.AffinityKeyRange{{StartKey: upper[:], EndKey: outside[:]}}}},
-			})
+			}, nil)
 			re.Equal(http.StatusBadRequest, status)
 			re.Contains(message, "transaction keyspace 42")
 			re.Equal(1, manager.GetAffinityGroupState(id).RangeCount)
 			status, state, message := doUpdateAffinityGroupPolicy(re, leader.GetAddr(), id, affinity.BalancePolicyFixed)
 			re.Equal(http.StatusOK, status, "%s", message)
 			re.Equal(affinity.BalancePolicyFixed, state.BalancePolicy)
-			mustForceDeleteAffinityGroup(re, leader.GetAddr(), id)
+			mustAffinityJSON[any](re, http.MethodDelete, getAffinityGroupURL(leader.GetAddr(), id)+"?force=true", nil)
 		}
+		local, foreign := affinityTableRanges(42, 100), affinityTableRanges(43, 100)
+		const custom = "custom-group"
+		status, message := doAffinityJSON(re, http.MethodPost, url, affinityCreateRequest(custom, append(local, foreign...)...), nil)
+		re.Equal(http.StatusBadRequest, status)
+		re.Contains(message, "key ranges must belong to transaction keyspace 42")
+		re.False(manager.IsGroupExist(custom))
+
+		mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, url, affinityCreateRequest(custom, local...))
+		status, message = doAffinityJSON(re, http.MethodPatch, url, &handlers.BatchModifyAffinityGroupsRequest{
+			Add: []handlers.GroupRangesModification{{ID: custom, Ranges: foreign}},
+		}, nil)
+		re.Equal(http.StatusBadRequest, status)
+		re.Contains(message, "key ranges must belong to transaction keyspace 42")
+		re.Equal(1, manager.GetAffinityGroupState(custom).RangeCount)
 	})
 }
 
@@ -151,12 +171,12 @@ func (suite *affinityHandlerTestSuite) TestNextGenPolicyInheritance() {
 			{"custom-target", source},
 			{"custom-target", "custom-source"},
 		} {
-			status, message := doCreateAffinityGroups(re, leader.GetAddr(), create(invalid.target, invalid.source))
+			status, message := doAffinityJSON(re, http.MethodPost, getAffinityGroupURL(leader.GetAddr()), create(invalid.target, invalid.source), nil)
 			re.Equal(http.StatusBadRequest, status)
 			re.Contains(message, "policy inheritance requires scoped TiDB groups in the same keyspace")
 			re.False(manager.IsGroupExist(invalid.target))
 		}
-		mustCreateAffinityGroups(re, leader.GetAddr(), create(replacement, source))
+		mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, getAffinityGroupURL(leader.GetAddr()), create(replacement, source))
 		re.Equal(affinity.BalancePolicyFixed, manager.GetAffinityGroupState(replacement).BalancePolicy)
 	})
 }
@@ -185,10 +205,7 @@ func (suite *affinityHandlerTestSuite) TearDownTest() {
 			re.NoError(err, "failed to cleanup affinity groups in TearDownTest")
 		}
 
-		testutil.Eventually(re, func() bool {
-			listResp := mustGetAllAffinityGroups(re, leader.GetAddr())
-			return len(listResp.AffinityGroups) == 0
-		})
+		waitForAffinityGroups(re, getAffinityGroupURL(leader.GetAddr()))
 	})
 }
 
@@ -199,6 +216,10 @@ func affinityTestKey(raw []byte) []byte {
 		return codec.EncodeBytes(append(codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, 1), raw...))
 	}
 	return raw
+}
+
+func affinityByteRange(start, end byte) []handlers.AffinityKeyRange {
+	return []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{start}), EndKey: affinityTestKey([]byte{end})}}
 }
 
 func affinityTableRanges(keyspaceID uint32, tableID int64) []handlers.AffinityKeyRange {
@@ -243,6 +264,22 @@ func doAffinityJSON(re *require.Assertions, method, url string, req, out any) (i
 	return resp.StatusCode, errorMsg
 }
 
+func mustAffinityJSON[T any](re *require.Assertions, method, url string, req any) *T {
+	result := new(T)
+	status, message := doAffinityJSON(re, method, url, req, result)
+	re.Equal(http.StatusOK, status, "%s %s: %s", method, url, message)
+	return result
+}
+
+func createAffinityGroups(re *require.Assertions, url string, groups map[string]handlers.CreateAffinityGroupInput) map[string]*affinity.GroupState {
+	return mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, url,
+		&handlers.CreateAffinityGroupsRequest{AffinityGroups: groups}).AffinityGroups
+}
+
+func affinityCreateRequest(id string, ranges ...handlers.AffinityKeyRange) *handlers.CreateAffinityGroupsRequest {
+	return &handlers.CreateAffinityGroupsRequest{AffinityGroups: map[string]handlers.CreateAffinityGroupInput{id: {Ranges: ranges}}}
+}
+
 func getAffinityGroupURL(serverAddr string, paths ...string) string {
 	var builder strings.Builder
 	builder.WriteString(serverAddr)
@@ -252,30 +289,6 @@ func getAffinityGroupURL(serverAddr string, paths ...string) string {
 		builder.WriteString(path)
 	}
 	return builder.String()
-}
-
-// mustCreateAffinityGroups creates affinity groups and expects success.
-func mustCreateAffinityGroups(re *require.Assertions, serverAddr string, req *handlers.CreateAffinityGroupsRequest) *handlers.AffinityGroupsResponse {
-	data, err := json.Marshal(req)
-	re.NoError(err)
-	var result handlers.AffinityGroupsResponse
-	err = testutil.CheckPostJSON(tests.TestDialClient, getAffinityGroupURL(serverAddr), data,
-		testutil.StatusOK(re), testutil.ExtractJSON(re, &result))
-	re.NoError(err)
-	return &result
-}
-
-// doCreateAffinityGroups creates affinity groups and returns status code and error message.
-func doCreateAffinityGroups(re *require.Assertions, serverAddr string, req *handlers.CreateAffinityGroupsRequest) (int, string) {
-	return doAffinityJSON(re, http.MethodPost, getAffinityGroupURL(serverAddr), req, nil)
-}
-
-// mustGetAllAffinityGroups gets all affinity groups and expects success.
-func mustGetAllAffinityGroups(re *require.Assertions, serverAddr string) *handlers.AffinityGroupsResponse {
-	var result handlers.AffinityGroupsResponse
-	err := testutil.ReadGetJSON(re, tests.TestDialClient, getAffinityGroupURL(serverAddr), &result)
-	re.NoError(err)
-	return &result
 }
 
 func tryGetAffinityGroups(url string) (handlers.AffinityGroupsResponse, http.Header, bool) {
@@ -341,51 +354,6 @@ func mustPutHealthyStore(re *require.Assertions, cluster *tests.TestCluster, sto
 	}
 }
 
-// mustGetAffinityGroup gets a specific affinity group and expects success.
-func mustGetAffinityGroup(re *require.Assertions, serverAddr, groupID string) *affinity.GroupState {
-	var result affinity.GroupState
-	err := testutil.ReadGetJSON(re, tests.TestDialClient, getAffinityGroupURL(serverAddr, groupID), &result)
-	re.NoError(err)
-	return &result
-}
-
-// doGetAffinityGroup gets a specific affinity group and returns status code and error message.
-func doGetAffinityGroup(re *require.Assertions, serverAddr, groupID string) (int, string) {
-	return doAffinityJSON(re, http.MethodGet, getAffinityGroupURL(serverAddr, groupID), nil, nil)
-}
-
-// mustBatchModifyAffinityGroups batch modifies affinity groups and expects success.
-func mustBatchModifyAffinityGroups(re *require.Assertions, serverAddr string, req *handlers.BatchModifyAffinityGroupsRequest) *handlers.AffinityGroupsResponse {
-	data, err := json.Marshal(req)
-	re.NoError(err)
-	var result handlers.AffinityGroupsResponse
-	err = testutil.CheckPatchJSON(tests.TestDialClient, getAffinityGroupURL(serverAddr), data,
-		testutil.StatusOK(re), testutil.ExtractJSON(re, &result))
-	re.NoError(err)
-	return &result
-}
-
-// doBatchModifyAffinityGroups batch modifies affinity groups and returns status code and error message.
-func doBatchModifyAffinityGroups(re *require.Assertions, serverAddr string, req *handlers.BatchModifyAffinityGroupsRequest) (int, string) {
-	return doAffinityJSON(re, http.MethodPatch, getAffinityGroupURL(serverAddr), req, nil)
-}
-
-// mustUpdateAffinityGroupPeers updates affinity group peers and expects success.
-func mustUpdateAffinityGroupPeers(re *require.Assertions, serverAddr, groupID string, req *handlers.UpdateAffinityGroupPeersRequest) *affinity.GroupState {
-	data, err := json.Marshal(req)
-	re.NoError(err)
-	var result affinity.GroupState
-	err = testutil.CheckPutJSON(tests.TestDialClient, getAffinityGroupURL(serverAddr, groupID), data,
-		testutil.StatusOK(re), testutil.ExtractJSON(re, &result))
-	re.NoError(err)
-	return &result
-}
-
-// doUpdateAffinityGroupPeers updates affinity group peers and returns status code and error message.
-func doUpdateAffinityGroupPeers(re *require.Assertions, serverAddr, groupID string, req *handlers.UpdateAffinityGroupPeersRequest) (int, string) {
-	return doAffinityJSON(re, http.MethodPut, getAffinityGroupURL(serverAddr, groupID), req, nil)
-}
-
 // doUpdateAffinityGroupPolicy updates the balance policy of a group and
 // returns the status code and the group state or the error message.
 func doUpdateAffinityGroupPolicy(re *require.Assertions, serverAddr, groupID string, policy affinity.BalancePolicy) (int, *affinity.GroupState, string) {
@@ -395,67 +363,32 @@ func doUpdateAffinityGroupPolicy(re *require.Assertions, serverAddr, groupID str
 	return code, &state, msg
 }
 
-// mustForceDeleteAffinityGroup force deletes an affinity group and expects success.
-func mustForceDeleteAffinityGroup(re *require.Assertions, serverAddr, groupID string) {
-	url := getAffinityGroupURL(serverAddr, groupID) + "?force=true"
-	err := testutil.CheckDelete(tests.TestDialClient, url, testutil.StatusOK(re))
-	re.NoError(err)
-}
-
-// doDeleteAffinityGroup deletes an affinity group and returns status code and error message.
-func doDeleteAffinityGroup(re *require.Assertions, serverAddr, groupID string, force bool) (int, string) {
-	url := getAffinityGroupURL(serverAddr, groupID)
-	if force {
-		url += "?force=true"
-	}
-	return doAffinityJSON(re, http.MethodDelete, url, nil, nil)
-}
-
-// mustBatchDeleteAffinityGroups batch deletes affinity groups and expects success.
-func mustBatchDeleteAffinityGroups(re *require.Assertions, serverAddr string, req *handlers.BatchDeleteAffinityGroupsRequest) {
-	data, err := json.Marshal(req)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, getAffinityGroupURL(serverAddr, "?delete"), data, testutil.StatusOK(re))
-	re.NoError(err)
-}
-
-// doBatchDeleteAffinityGroups batch deletes affinity groups and returns status code and error message.
-func doBatchDeleteAffinityGroups(re *require.Assertions, serverAddr string, req *handlers.BatchDeleteAffinityGroupsRequest) (int, string) {
-	return doAffinityJSON(re, http.MethodPost, getAffinityGroupURL(serverAddr, "?delete"), req, nil)
-}
-
 func (suite *affinityHandlerTestSuite) TestAffinityGroupLifecycle() {
 	suite.env.RunTest(func(cluster *tests.TestCluster) {
 		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
+		url := getAffinityGroupURL(cluster.GetLeaderServer().GetAddr())
+		groupURL, batchDeleteURL := url+"/group-1", url+"/?delete"
 
 		// Create two non-overlapping groups.
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"group-1": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}}},
-				"group-2": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x10}), EndKey: affinityTestKey([]byte{0x20})}}},
-			},
-		}
-		createResp := mustCreateAffinityGroups(re, serverAddr, &createReq)
-		re.Len(createResp.AffinityGroups, 2)
-		re.Equal(1, createResp.AffinityGroups["group-1"].RangeCount)
-		re.Equal(1, createResp.AffinityGroups["group-2"].RangeCount)
+		createResp := createAffinityGroups(re, url, map[string]handlers.CreateAffinityGroupInput{
+			"group-1": {Ranges: affinityByteRange(0x01, 0x10)},
+			"group-2": {Ranges: affinityByteRange(0x10, 0x20)},
+		})
+		re.Len(createResp, 2)
+		re.Equal(1, createResp["group-1"].RangeCount)
+		re.Equal(1, createResp["group-2"].RangeCount)
 
 		// Creating an overlapping group should be rejected.
 		overlapReq := handlers.CreateAffinityGroupsRequest{
 			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"group-overlap": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x05}), EndKey: affinityTestKey([]byte{0x0f})}}},
+				"group-overlap": {Ranges: affinityByteRange(0x05, 0x0f)},
 			},
 		}
-		statusCode, _ := doCreateAffinityGroups(re, serverAddr, &overlapReq)
+		statusCode, _ := doAffinityJSON(re, http.MethodPost, url, &overlapReq, nil)
 		re.Equal(http.StatusBadRequest, statusCode)
 
 		// Query all groups.
-		testutil.Eventually(re, func() bool {
-			listResp := mustGetAllAffinityGroups(re, serverAddr)
-			return len(listResp.AffinityGroups) == 2
-		})
+		waitForAffinityGroups(re, url, "group-1", "group-2")
 
 		// Update peers for group-1.
 		mustPutHealthyStore(re, cluster, &metapb.Store{Id: 1, State: metapb.StoreState_Up, NodeState: metapb.NodeState_Serving})
@@ -463,7 +396,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupLifecycle() {
 			LeaderStoreID: 1,
 			VoterStoreIDs: []uint64{1},
 		}
-		groupState := mustUpdateAffinityGroupPeers(re, serverAddr, "group-1", &updatePeersReq)
+		groupState := mustAffinityJSON[affinity.GroupState](re, http.MethodPut, groupURL, &updatePeersReq)
 		re.Equal(affinity.PhasePreparing, groupState.Phase)
 		re.Equal(updatePeersReq.LeaderStoreID, groupState.LeaderStoreID)
 		re.ElementsMatch(updatePeersReq.VoterStoreIDs, groupState.VoterStoreIDs)
@@ -471,31 +404,52 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupLifecycle() {
 		// Batch modify ranges: add one to group-1 and remove the only one from group-2.
 		patchReq := handlers.BatchModifyAffinityGroupsRequest{
 			Add: []handlers.GroupRangesModification{
-				{ID: "group-1", Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x20}), EndKey: affinityTestKey([]byte{0x30})}}},
+				{ID: "group-1", Ranges: affinityByteRange(0x20, 0x30)},
 			},
 			Remove: []handlers.GroupRangesModification{
-				{ID: "group-2", Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x10}), EndKey: affinityTestKey([]byte{0x20})}}},
+				{ID: "group-2", Ranges: affinityByteRange(0x10, 0x20)},
 			},
 		}
-		patchResp := mustBatchModifyAffinityGroups(re, serverAddr, &patchReq)
+		patchResp := mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPatch, url, &patchReq)
 		re.Contains(patchResp.AffinityGroups, "group-1")
 		re.Contains(patchResp.AffinityGroups, "group-2")
 
 		// Delete with ranges should be blocked unless force=true.
-		statusCode, _ = doDeleteAffinityGroup(re, serverAddr, "group-1", false)
+		statusCode, _ = doAffinityJSON(re, http.MethodDelete, groupURL, nil, nil)
 		re.Equal(http.StatusBadRequest, statusCode)
 
-		mustForceDeleteAffinityGroup(re, serverAddr, "group-1")
+		mustAffinityJSON[any](re, http.MethodDelete, groupURL+"?force=true", nil)
+		re.NoError(testutil.CheckGetUntilStatusCode(re, tests.TestDialClient, groupURL, http.StatusNotFound))
 
 		// Batch delete the remaining empty group.
 		batchDeleteReq := handlers.BatchDeleteAffinityGroupsRequest{IDs: []string{"group-2"}}
-		mustBatchDeleteAffinityGroups(re, serverAddr, &batchDeleteReq)
+		mustAffinityJSON[any](re, http.MethodPost, batchDeleteURL, &batchDeleteReq)
 
-		// Listing again should be empty.
-		testutil.Eventually(re, func() bool {
-			listResp := mustGetAllAffinityGroups(re, serverAddr)
-			return len(listResp.AffinityGroups) == 0
-		})
+		waitForAffinityGroups(re, url)
+
+		// A group with ranges and no peers also requires force, for either delete API.
+		for _, method := range []string{http.MethodDelete, http.MethodPost} {
+			const id = "force-delete"
+			mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, url, &handlers.CreateAffinityGroupsRequest{
+				AffinityGroups: map[string]handlers.CreateAffinityGroupInput{id: {Ranges: affinityByteRange(0x01, 0x10)}},
+			})
+			groupURL := url + "/" + id
+			if method == http.MethodDelete {
+				for _, force := range []string{"?force=false", ""} {
+					status, message := doAffinityJSON(re, method, groupURL+force, nil, nil)
+					re.Equal(http.StatusBadRequest, status, message)
+				}
+				mustAffinityJSON[any](re, method, groupURL+"?force=1", nil)
+			} else {
+				req := &handlers.BatchDeleteAffinityGroupsRequest{IDs: []string{id}}
+				status, message := doAffinityJSON(re, method, batchDeleteURL, req, nil)
+				re.Equal(http.StatusBadRequest, status, message)
+				req.Force = true
+				mustAffinityJSON[any](re, method, batchDeleteURL, req)
+			}
+			re.NoError(testutil.CheckGetUntilStatusCode(re, tests.TestDialClient, groupURL, http.StatusNotFound))
+			waitForAffinityGroups(re, url)
+		}
 	})
 }
 
@@ -507,12 +461,9 @@ func (suite *affinityHandlerTestSuite) TestAffinityFirstRegionWins() {
 
 		// Create a group without peer placement.
 		kr := handlers.AffinityKeyRange{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"first-win": {Ranges: []handlers.AffinityKeyRange{kr}},
-			},
-		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
+		createAffinityGroups(re, getAffinityGroupURL(serverAddr), map[string]handlers.CreateAffinityGroupInput{
+			"first-win": {Ranges: []handlers.AffinityKeyRange{kr}},
+		})
 
 		manager := leader.GetServer().GetRaftCluster().GetAffinityManager()
 		group := manager.GetAffinityGroupState("first-win")
@@ -547,59 +498,24 @@ func (suite *affinityHandlerTestSuite) TestAffinityFirstRegionWins() {
 }
 
 func (suite *affinityHandlerTestSuite) TestAffinityRemoveOnlyPatch() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
-
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"remove-only": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x02})}}},
-			},
-		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
+	suite.runHTTPTest(func(re *require.Assertions, url string) {
+		createAffinityGroups(re, url, map[string]handlers.CreateAffinityGroupInput{
+			"remove-only": {Ranges: affinityByteRange(0x01, 0x02)},
+		})
 
 		// Remove the only range.
 		patchReq := handlers.BatchModifyAffinityGroupsRequest{
 			Remove: []handlers.GroupRangesModification{
-				{ID: "remove-only", Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x02})}}},
+				{ID: "remove-only", Ranges: affinityByteRange(0x01, 0x02)},
 			},
 		}
-		mustBatchModifyAffinityGroups(re, serverAddr, &patchReq)
+		mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPatch, url, &patchReq)
 
 		// Verify range count cleared.
 		testutil.Eventually(re, func() bool {
-			state := mustGetAffinityGroup(re, serverAddr, "remove-only")
+			state := mustAffinityJSON[affinity.GroupState](re, http.MethodGet, url+"/"+"remove-only", nil)
 			return state.RangeCount == 0
 		})
-	})
-}
-
-func (suite *affinityHandlerTestSuite) TestAffinityBatchModifySameGroupInAddAndRemove() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
-
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"patch-success": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x05})}}},
-			},
-		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
-
-		patchReq := handlers.BatchModifyAffinityGroupsRequest{
-			Remove: []handlers.GroupRangesModification{
-				{ID: "patch-success", Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x05})}}},
-			},
-			Add: []handlers.GroupRangesModification{
-				{ID: "patch-success", Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x10}), EndKey: affinityTestKey([]byte{0x20})}}},
-			},
-		}
-		statusCode, errorMsg := doBatchModifyAffinityGroups(re, serverAddr, &patchReq)
-		re.Equal(http.StatusBadRequest, statusCode)
-		re.Contains(errorMsg, "patch-success")
-		re.Contains(errorMsg, "cannot appear in both add and remove")
 	})
 }
 
@@ -609,14 +525,11 @@ func (suite *affinityHandlerTestSuite) TestAffinityUpdatePolicy() {
 		serverAddr := cluster.GetLeaderServer().GetAddr()
 		const groupID = "policy"
 		keyRange := testutil.TxnKeyspaceRange([]byte{0x00}, []byte{0x10})
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				groupID: {Ranges: []handlers.AffinityKeyRange{handlers.AffinityKeyRange(keyRange)}},
-			},
-		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
+		createAffinityGroups(re, getAffinityGroupURL(serverAddr), map[string]handlers.CreateAffinityGroupInput{
+			groupID: {Ranges: []handlers.AffinityKeyRange{handlers.AffinityKeyRange(keyRange)}},
+		})
 		mustPutHealthyStore(re, cluster, &metapb.Store{Id: 1, State: metapb.StoreState_Up, NodeState: metapb.NodeState_Serving})
-		mustUpdateAffinityGroupPeers(re, serverAddr, groupID, &handlers.UpdateAffinityGroupPeersRequest{LeaderStoreID: 1, VoterStoreIDs: []uint64{1}})
+		mustAffinityJSON[affinity.GroupState](re, http.MethodPut, getAffinityGroupURL(serverAddr, groupID), &handlers.UpdateAffinityGroupPeersRequest{LeaderStoreID: 1, VoterStoreIDs: []uint64{1}})
 
 		for _, policy := range []affinity.BalancePolicy{affinity.BalancePolicyAuto, affinity.BalancePolicyFixed} {
 			statusCode, state, errorMsg := doUpdateAffinityGroupPolicy(re, serverAddr, groupID, policy)
@@ -624,21 +537,21 @@ func (suite *affinityHandlerTestSuite) TestAffinityUpdatePolicy() {
 			re.Equal(policy, state.BalancePolicy)
 			re.Equal(uint64(1), state.LeaderStoreID, "a policy update keeps the target")
 			re.Equal([]uint64{1}, state.VoterStoreIDs)
-			re.Equal(policy, mustGetAffinityGroup(re, serverAddr, groupID).BalancePolicy)
+			re.Equal(policy, mustAffinityJSON[affinity.GroupState](re, http.MethodGet, getAffinityGroupURL(serverAddr, groupID), nil).BalancePolicy)
 		}
 
 		for _, policy := range []affinity.BalancePolicy{"", "invalid"} {
 			statusCode, _, errorMsg := doUpdateAffinityGroupPolicy(re, serverAddr, groupID, policy)
 			re.Equal(http.StatusBadRequest, statusCode)
 			re.Contains(errorMsg, "invalid balance policy")
-			re.Equal(affinity.BalancePolicyFixed, mustGetAffinityGroup(re, serverAddr, groupID).BalancePolicy)
+			re.Equal(affinity.BalancePolicyFixed, mustAffinityJSON[affinity.GroupState](re, http.MethodGet, getAffinityGroupURL(serverAddr, groupID), nil).BalancePolicy)
 		}
 
 		url := getAffinityGroupURL(serverAddr, groupID, "policy")
 		for _, payload := range []string{`{}`, `{"balancePolicy":"auto"}`} {
 			err := testutil.CheckPatchJSON(tests.TestDialClient, url, []byte(payload), testutil.Status(re, http.StatusBadRequest))
 			re.NoError(err, "payload: %s", payload)
-			re.Equal(affinity.BalancePolicyFixed, mustGetAffinityGroup(re, serverAddr, groupID).BalancePolicy, "payload: %s", payload)
+			re.Equal(affinity.BalancePolicyFixed, mustAffinityJSON[affinity.GroupState](re, http.MethodGet, getAffinityGroupURL(serverAddr, groupID), nil).BalancePolicy, "payload: %s", payload)
 		}
 		statusCode, _, _ := doUpdateAffinityGroupPolicy(re, serverAddr, "missing", affinity.BalancePolicyFixed)
 		re.Equal(http.StatusNotFound, statusCode)
@@ -676,7 +589,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityUpdatePolicies() {
 				}},
 			}
 		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
+		mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, getAffinityGroupURL(serverAddr), &createReq)
 
 		pair := ids[:2]
 		for _, policy := range []affinity.BalancePolicy{affinity.BalancePolicyFixed, affinity.BalancePolicyFixed, affinity.BalancePolicyAuto} {
@@ -687,7 +600,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityUpdatePolicies() {
 			for _, id := range pair {
 				re.Equal(policy, states[id].BalancePolicy)
 				testutil.Eventually(re, func() bool {
-					return mustGetAffinityGroup(re, serverAddr, id).BalancePolicy == policy
+					return mustAffinityJSON[affinity.GroupState](re, http.MethodGet, getAffinityGroupURL(serverAddr, id), nil).BalancePolicy == policy
 				})
 			}
 		}
@@ -710,7 +623,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityUpdatePolicies() {
 		re.Equal(http.StatusNotFound, statusCode, errorMsg)
 		re.Contains(errorMsg, "missing")
 		for _, id := range pair {
-			re.Equal(affinity.BalancePolicyAuto, mustGetAffinityGroup(re, serverAddr, id).BalancePolicy)
+			re.Equal(affinity.BalancePolicyAuto, mustAffinityJSON[affinity.GroupState](re, http.MethodGet, getAffinityGroupURL(serverAddr, id), nil).BalancePolicy)
 		}
 
 		// Multi-transaction batch update across all groups.
@@ -736,13 +649,13 @@ func (suite *affinityHandlerTestSuite) TestAffinityCreateInheritPolicy() {
 			missing       = "_tidb_ks1_t_1004"
 			invalid       = "_tidb_ks1_t_1005"
 		)
-		mustCreateAffinityGroups(re, serverAddr, &handlers.CreateAffinityGroupsRequest{
+		mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, getAffinityGroupURL(serverAddr), &handlers.CreateAffinityGroupsRequest{
 			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{source: {Ranges: affinityTableRanges(1, 1001)}},
 		})
 		statusCode, _, errorMsg := doUpdateAffinityGroupPolicy(re, serverAddr, source, affinity.BalancePolicyFixed)
 		re.Equal(http.StatusOK, statusCode, errorMsg)
 
-		resp := mustCreateAffinityGroups(re, serverAddr, &handlers.CreateAffinityGroupsRequest{
+		resp := mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, getAffinityGroupURL(serverAddr), &handlers.CreateAffinityGroupsRequest{
 			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
 				replacement:   {Ranges: affinityTableRanges(1, 1002), InheritPolicyFrom: source},
 				withoutSource: {Ranges: affinityTableRanges(1, 1003), InheritPolicyFrom: missing},
@@ -751,14 +664,14 @@ func (suite *affinityHandlerTestSuite) TestAffinityCreateInheritPolicy() {
 		re.Equal(affinity.BalancePolicyFixed, resp.AffinityGroups[replacement].BalancePolicy)
 		re.Equal(affinity.BalancePolicy(""), resp.AffinityGroups[withoutSource].BalancePolicy)
 		testutil.Eventually(re, func() bool {
-			return mustGetAffinityGroup(re, serverAddr, replacement).BalancePolicy == affinity.BalancePolicyFixed
+			return mustAffinityJSON[affinity.GroupState](re, http.MethodGet, getAffinityGroupURL(serverAddr, replacement), nil).BalancePolicy == affinity.BalancePolicyFixed
 		})
 
-		statusCode, errorMsg = doCreateAffinityGroups(re, serverAddr, &handlers.CreateAffinityGroupsRequest{
+		statusCode, errorMsg = doAffinityJSON(re, http.MethodPost, getAffinityGroupURL(serverAddr), &handlers.CreateAffinityGroupsRequest{
 			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
 				invalid: {Ranges: affinityTableRanges(1, 1005), InheritPolicyFrom: "bad id"},
 			},
-		})
+		}, nil)
 		re.Equal(http.StatusBadRequest, statusCode, errorMsg)
 
 		skipURL := getAffinityGroupURL(serverAddr) + "?skip_exist_check=true"
@@ -780,58 +693,33 @@ func (suite *affinityHandlerTestSuite) TestAffinityCreateInheritPolicy() {
 	})
 }
 
-func (suite *affinityHandlerTestSuite) TestUpdatePeersLeaderNotInVoters() {
+func (suite *affinityHandlerTestSuite) TestAffinityRequestErrors() {
 	suite.env.RunTest(func(cluster *tests.TestCluster) {
 		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
-
-		// Prepare group.
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"mismatch": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x00}), EndKey: affinityTestKey([]byte{0x10})}}},
-			},
-		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
-
-		// Leader is not in voters
-		// Note: Using storeID 2 which doesn't exist in test environment.
-		// AdjustGroup validates store existence before checking leader-in-voters,
-		// so we expect "invalid affinity group content, leader must be in voter stores" error.
-		updateReq := handlers.UpdateAffinityGroupPeersRequest{
-			LeaderStoreID: 1,
-			VoterStoreIDs: []uint64{2},
-		}
-		statusCode, errorMsg := doUpdateAffinityGroupPeers(re, serverAddr, "mismatch", &updateReq)
-		re.Equal(http.StatusBadRequest, statusCode)
-		// Error comes from AdjustGroup - it checks store existence before leader-in-voters
-		re.Contains(errorMsg, "invalid affinity group content, leader must be in voter stores")
-	})
-}
-
-func (suite *affinityHandlerTestSuite) TestAffinityInvalidInputs() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		addr := cluster.GetLeaderServer().GetAddr()
-		baseURL := getAffinityGroupURL(addr)
+		baseURL := getAffinityGroupURL(cluster.GetLeaderServer().GetAddr())
 		groupID := "a-0_" + strings.Repeat("z", 60)
-		ranges := []handlers.AffinityKeyRange{
-			{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})},
-		}
-		create := func(id string) *handlers.CreateAffinityGroupsRequest {
+		ranges := affinityByteRange(0x01, 0x10)
+		create := func(id string, ranges []handlers.AffinityKeyRange) *handlers.CreateAffinityGroupsRequest {
 			return &handlers.CreateAffinityGroupsRequest{
 				AffinityGroups: map[string]handlers.CreateAffinityGroupInput{id: {Ranges: ranges}},
 			}
 		}
 
 		for _, id := range []string{"", "bad id", "bad@id", "bad.id", strings.Repeat("a", 65)} {
-			status, _ := doCreateAffinityGroups(re, addr, create(id))
+			status, _ := doAffinityJSON(re, http.MethodPost, baseURL, create(id, ranges), nil)
 			re.Equal(http.StatusBadRequest, status, "group ID %q", id)
 		}
-		mustCreateAffinityGroups(re, addr, create(groupID))
+		mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, baseURL, create(groupID, ranges))
 		mustPutHealthyStore(re, cluster, &metapb.Store{Id: 1, State: metapb.StoreState_Up, NodeState: metapb.NodeState_Serving})
 
-		const badID = "invalid group id"
+		const badID, missing = "invalid group id", "non-existent-group"
+		remove := func(id string, start, end byte) *handlers.BatchModifyAffinityGroupsRequest {
+			return &handlers.BatchModifyAffinityGroupsRequest{
+				Remove: []handlers.GroupRangesModification{{
+					ID: id, Ranges: affinityByteRange(start, end),
+				}},
+			}
+		}
 		for _, tc := range []struct {
 			name, method, suffix string
 			body                 any
@@ -840,7 +728,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityInvalidInputs() {
 		}{
 			{"empty body", http.MethodPost, "", nil, http.StatusBadRequest, ""},
 			{"empty create", http.MethodPost, "", &handlers.CreateAffinityGroupsRequest{}, http.StatusBadRequest, ""},
-			{"duplicate create", http.MethodPost, "", create(groupID), http.StatusConflict, ""},
+			{"duplicate create", http.MethodPost, "", create(groupID, ranges), http.StatusConflict, "already exists"},
 			{"invalid get", http.MethodGet, "/bad@id", nil, http.StatusBadRequest, badID},
 			{"invalid list", http.MethodGet, "?ids=" + groupID + "&ids=bad$id", nil, http.StatusBadRequest, ""},
 			{"invalid delete", http.MethodDelete, "/bad@id", nil, http.StatusBadRequest, badID},
@@ -868,97 +756,52 @@ func (suite *affinityHandlerTestSuite) TestAffinityInvalidInputs() {
 				Add: []handlers.GroupRangesModification{{ID: "ghost", Ranges: ranges}},
 			}, http.StatusNotFound, ""},
 			{"empty patch", http.MethodPatch, "", &handlers.BatchModifyAffinityGroupsRequest{}, http.StatusBadRequest, ""},
+			{"empty patch ranges", http.MethodPatch, "", &handlers.BatchModifyAffinityGroupsRequest{
+				Add: []handlers.GroupRangesModification{{ID: groupID, Ranges: []handlers.AffinityKeyRange{}}},
+			}, http.StatusBadRequest, "no key ranges provided"},
+			{"empty create ranges", http.MethodPost, "", &handlers.CreateAffinityGroupsRequest{
+				AffinityGroups: map[string]handlers.CreateAffinityGroupInput{"empty-ranges": {Ranges: []handlers.AffinityKeyRange{}}},
+			}, http.StatusBadRequest, "no key ranges provided"},
+			{"missing remove group", http.MethodPatch, "", remove(missing, 0x10, 0x20), http.StatusNotFound, "not found"},
+			{"missing remove range", http.MethodPatch, "", remove(groupID, 0x20, 0x30), http.StatusNotFound, "not found"},
+			{"missing delete group", http.MethodPost, "/?delete", &handlers.BatchDeleteAffinityGroupsRequest{
+				IDs: []string{missing},
+			}, http.StatusNotFound, "not found"},
+			{"missing leader", http.MethodPut, "/" + groupID, &handlers.UpdateAffinityGroupPeersRequest{
+				VoterStoreIDs: []uint64{1},
+			}, http.StatusBadRequest, "required"},
+			{"empty voters", http.MethodPut, "/" + groupID, &handlers.UpdateAffinityGroupPeersRequest{
+				LeaderStoreID: 1, VoterStoreIDs: []uint64{},
+			}, http.StatusBadRequest, "required"},
+			{"same ID in add and remove", http.MethodPatch, "", &handlers.BatchModifyAffinityGroupsRequest{
+				Add:    []handlers.GroupRangesModification{{ID: groupID, Ranges: affinityByteRange(0x10, 0x20)}},
+				Remove: []handlers.GroupRangesModification{{ID: groupID, Ranges: ranges}},
+			}, http.StatusBadRequest, "cannot appear in both add and remove"},
+			{"leader outside voters", http.MethodPut, "/" + groupID, &handlers.UpdateAffinityGroupPeersRequest{
+				LeaderStoreID: 1, VoterStoreIDs: []uint64{2},
+			}, http.StatusBadRequest, "invalid affinity group content, leader must be in voter stores"},
+			{"invalid skip_exist_check", http.MethodPost, "?skip_exist_check=not-bool",
+				create("invalid-bool", affinityByteRange(0x30, 0x40)), http.StatusBadRequest, ""},
+			{"reversed range", http.MethodPost, "", create("reversed-keys", affinityByteRange(0x10, 0x01)),
+				http.StatusBadRequest, "start_key must be less than end_key"},
+			{"equal endpoints", http.MethodPost, "", create("equal-keys", affinityByteRange(0x01, 0x01)),
+				http.StatusBadRequest, "start_key must be less than end_key"},
 		} {
 			status, message := doAffinityJSON(re, tc.method, baseURL+tc.suffix, tc.body, nil)
 			re.Equal(tc.status, status, "%s: %s", tc.name, message)
 			if tc.message != "" {
 				re.Contains(message, tc.message, tc.name)
 			}
-		}
-		testutil.Eventually(re, func() bool {
-			state := mustGetAffinityGroup(re, addr, groupID)
-			return state.RangeCount == 1
-		})
-	})
-}
-
-func (suite *affinityHandlerTestSuite) TestAffinityNotFoundAndEmptyInputs() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		addr := cluster.GetLeaderServer().GetAddr()
-		baseURL := getAffinityGroupURL(addr)
-		const existing, missing = "existing", "non-existent-group"
-		mustCreateAffinityGroups(re, addr, &handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				existing: {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}}},
-			},
-		})
-		remove := func(id string, start, end byte) *handlers.BatchModifyAffinityGroupsRequest {
-			return &handlers.BatchModifyAffinityGroupsRequest{
-				Remove: []handlers.GroupRangesModification{{
-					ID: id, Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{start}), EndKey: affinityTestKey([]byte{end})}},
-				}},
+			if tc.name == "duplicate create" || tc.name == "same ID in add and remove" {
+				re.Contains(message, groupID, tc.name)
 			}
 		}
-		for _, tc := range []struct {
-			name, method, suffix string
-			body                 any
-			status               int
-			message              string
-		}{
-			{"empty patch ranges", http.MethodPatch, "", &handlers.BatchModifyAffinityGroupsRequest{
-				Add: []handlers.GroupRangesModification{{ID: existing, Ranges: []handlers.AffinityKeyRange{}}},
-			}, http.StatusBadRequest, "no key ranges provided"},
-			{"empty create ranges", http.MethodPost, "", &handlers.CreateAffinityGroupsRequest{
-				AffinityGroups: map[string]handlers.CreateAffinityGroupInput{"empty-ranges": {Ranges: []handlers.AffinityKeyRange{}}},
-			}, http.StatusBadRequest, "no key ranges provided"},
-			{"missing remove group", http.MethodPatch, "", remove(missing, 0x10, 0x20), http.StatusNotFound, "not found"},
-			{"missing remove range", http.MethodPatch, "", remove(existing, 0x20, 0x30), http.StatusNotFound, "not found"},
-			{"missing delete group", http.MethodPost, "/?delete", &handlers.BatchDeleteAffinityGroupsRequest{
-				IDs: []string{missing},
-			}, http.StatusNotFound, "not found"},
-			{"missing leader", http.MethodPut, "/" + existing, &handlers.UpdateAffinityGroupPeersRequest{
-				VoterStoreIDs: []uint64{1},
-			}, http.StatusBadRequest, "required"},
-			{"empty voters", http.MethodPut, "/" + existing, &handlers.UpdateAffinityGroupPeersRequest{
-				LeaderStoreID: 1, VoterStoreIDs: []uint64{},
-			}, http.StatusBadRequest, "required"},
-		} {
-			status, message := doAffinityJSON(re, tc.method, baseURL+tc.suffix, tc.body, nil)
-			re.Equal(tc.status, status, "%s: %s", tc.name, message)
-			re.Contains(message, tc.message, tc.name)
-		}
 		testutil.Eventually(re, func() bool {
-			groups := mustGetAllAffinityGroups(re, addr).AffinityGroups
-			return len(groups) == 1 && groups[existing] != nil && groups[existing].RangeCount == 1
+			state := mustAffinityJSON[affinity.GroupState](re, http.MethodGet, baseURL+"/"+groupID, nil)
+			groups, _, ok := tryGetAffinityGroups(baseURL)
+			return state.RangeCount == 1 && ok && len(groups.AffinityGroups) == 1 &&
+				groups.AffinityGroups[groupID] != nil && groups.AffinityGroups[groupID].RangeCount == 1
 		})
-	})
-}
-
-// TestAffinityGroupDuplicateErrorMessage verifies that duplicate group creation
-// returns a clear error message.
-func (suite *affinityHandlerTestSuite) TestAffinityGroupDuplicateErrorMessage() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
-
-		// Create a group successfully.
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"test-group": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}}},
-			},
-		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
-
-		// Try to create the same group again, should get clear error message.
-		statusCode, errorMsg := doCreateAffinityGroups(re, serverAddr, &createReq)
-		re.Equal(http.StatusConflict, statusCode)
-
-		// Verify error message is not empty and contains useful information.
-		re.NotEmpty(errorMsg, "Error message should not be empty")
-		re.Contains(errorMsg, "test-group", "Error message should contain the group ID")
-		re.Contains(errorMsg, "already exists", "Error message should indicate the group already exists")
 	})
 }
 
@@ -977,32 +820,30 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupCreateDuplicateJSONMembe
 		first, second := input("a", "b"), input("c", "d")
 		start := base64.StdEncoding.EncodeToString(affinityTestKey([]byte("a")))
 		end := base64.StdEncoding.EncodeToString(affinityTestKey([]byte("b")))
-		duplicateBound := fmt.Appendf(nil, `{"affinity_groups":{"g1":{"ranges":[{"start_key":%q,"start_key":%q,"end_key":%q}]}}}`, start, start, end)
+		duplicateBound := fmt.Sprintf(`{"affinity_groups":{"g1":{"ranges":[{"start_key":%q,"start_key":%q,"end_key":%q}]}}}`, start, start, end)
 		for _, tc := range []struct {
 			name string
-			body []byte
+			body string
 		}{
-			{"affinity_groups", fmt.Appendf(nil, `{"affinity_groups":{"g1":%s},"affinity_groups":{"g2":%s}}`, first, second)},
-			{"g1", fmt.Appendf(nil, `{"affinity_groups":{"g1":%s,"g2":%s,"g1":%s}}`, first, second, first)},
+			{"affinity_groups", fmt.Sprintf(`{"affinity_groups":{"g1":%s},"affinity_groups":{"g2":%s}}`, first, second)},
+			{"g1", fmt.Sprintf(`{"affinity_groups":{"g1":%s,"g2":%s,"g1":%s}}`, first, second, first)},
 			{"start_key", duplicateBound},
 		} {
 			for _, suffix := range []string{"", "?skip_exist_check=true"} {
 				var message string
-				re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url+suffix, tc.body,
+				re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url+suffix, []byte(tc.body),
 					testutil.Status(re, http.StatusBadRequest), testutil.ExtractJSON(re, &message)))
 				re.Contains(message, "ErrAffinityGroupContent")
 				re.Contains(message, tc.name)
 			}
 		}
-		re.Empty(mustGetAllAffinityGroups(re, leader.GetAddr()).AffinityGroups)
+		re.Empty(mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodGet, getAffinityGroupURL(leader.GetAddr()), nil).AffinityGroups)
 		re.NoError(leader.GetServer().GetStorage().LoadAllAffinityGroups(func(id, _ string) {
 			suite.T().Errorf("rejected request stored affinity group %s", id)
 		}))
 
-		var created handlers.AffinityGroupsResponse
-		body := fmt.Appendf(nil, `{"affinity_groups":{"g1":%s,"G1":%s}}`, first, second)
-		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, body,
-			testutil.Status(re, http.StatusOK), testutil.ExtractJSON(re, &created)))
+		body := fmt.Sprintf(`{"affinity_groups":{"g1":%s,"G1":%s}}`, first, second)
+		created := mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, url, body)
 		re.Len(created.AffinityGroups, 2)
 		re.Contains(created.AffinityGroups, "g1")
 		re.Contains(created.AffinityGroups, "G1")
@@ -1011,92 +852,26 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupCreateDuplicateJSONMembe
 
 // TestAffinityGroupCreateSkipExistCheck verifies skip_exist_check ignores existing groups.
 func (suite *affinityHandlerTestSuite) TestAffinityGroupCreateSkipExistCheck() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
-
+	suite.runHTTPTest(func(re *require.Assertions, url string) {
 		// Create a baseline group.
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"existing": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}}},
-			},
-		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
+		createAffinityGroups(re, url, map[string]handlers.CreateAffinityGroupInput{
+			"existing": {Ranges: affinityByteRange(0x01, 0x10)},
+		})
 
 		// Create another group while including the existing one.
-		createReq = handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"existing": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}}},
-				"new":      {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x20}), EndKey: affinityTestKey([]byte{0x30})}}},
-			},
-		}
-		data, err := json.Marshal(createReq)
-		re.NoError(err)
-		var result handlers.AffinityGroupsResponse
-		err = testutil.CheckPostJSON(tests.TestDialClient, getAffinityGroupURL(serverAddr)+"?skip_exist_check=true", data,
-			testutil.StatusOK(re), testutil.ExtractJSON(re, &result))
-		re.NoError(err)
-		re.Contains(result.AffinityGroups, "existing")
-		re.Contains(result.AffinityGroups, "new")
+		result := createAffinityGroups(re, url+"?skip_exist_check=true", map[string]handlers.CreateAffinityGroupInput{
+			"existing": {Ranges: affinityByteRange(0x01, 0x10)},
+			"new":      {Ranges: affinityByteRange(0x20, 0x30)},
+		})
+		re.Contains(result, "existing")
+		re.Contains(result, "new")
 
-		waitForAffinityGroups(re, getAffinityGroupURL(serverAddr), "existing", "new")
-	})
-}
-
-// TestAffinityGroupCreateSkipExistCheckInvalidBool verifies invalid bool value is rejected.
-func (suite *affinityHandlerTestSuite) TestAffinityGroupCreateSkipExistCheckInvalidBool() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
-
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"group-1": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}}},
-			},
-		}
-		data, err := json.Marshal(createReq)
-		re.NoError(err)
-		err = testutil.CheckPostJSON(tests.TestDialClient, getAffinityGroupURL(serverAddr)+"?skip_exist_check=not-bool", data,
-			testutil.Status(re, http.StatusBadRequest))
-		re.NoError(err)
-	})
-}
-
-// TestAffinityInvalidKeyRanges tests various invalid key range scenarios.
-func (suite *affinityHandlerTestSuite) TestAffinityInvalidKeyRanges() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
-
-		// Test StartKey > EndKey
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"invalid-range": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x10}), EndKey: affinityTestKey([]byte{0x01})}}},
-			},
-		}
-		statusCode, errorMsg := doCreateAffinityGroups(re, serverAddr, &createReq)
-		re.Equal(http.StatusBadRequest, statusCode)
-		re.Contains(errorMsg, "start_key must be less than end_key")
-
-		// Test StartKey == EndKey
-		createReq = handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"equal-keys": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x01})}}},
-			},
-		}
-		statusCode, errorMsg = doCreateAffinityGroups(re, serverAddr, &createReq)
-		re.Equal(http.StatusBadRequest, statusCode)
-		re.Contains(errorMsg, "start_key must be less than end_key")
+		waitForAffinityGroups(re, url, "existing", "new")
 	})
 }
 
 func (suite *affinityHandlerTestSuite) TestAffinityOpenEndedKeyRanges() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		serverAddr := cluster.GetLeaderServer().GetAddr()
+	suite.runHTTPTest(func(re *require.Assertions, url string) {
 		key := affinityTestKey([]byte{0x61})
 
 		for _, tc := range []struct {
@@ -1107,11 +882,11 @@ func (suite *affinityHandlerTestSuite) TestAffinityOpenEndedKeyRanges() {
 			{"only-end", handlers.AffinityKeyRange{EndKey: key}},
 			{"whole", handlers.AffinityKeyRange{}},
 		} {
-			status, message := doCreateAffinityGroups(re, serverAddr, &handlers.CreateAffinityGroupsRequest{
+			status, message := doAffinityJSON(re, http.MethodPost, url, &handlers.CreateAffinityGroupsRequest{
 				AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
 					tc.groupID: {Ranges: []handlers.AffinityKeyRange{tc.keyRange}},
 				},
-			})
+			}, nil)
 			if kerneltype.IsNextGen() {
 				re.Equal(http.StatusBadRequest, status)
 				if tc.groupID == "whole" {
@@ -1122,52 +897,25 @@ func (suite *affinityHandlerTestSuite) TestAffinityOpenEndedKeyRanges() {
 				continue
 			}
 			re.Equal(http.StatusOK, status, message)
-			resp := mustBatchModifyAffinityGroups(re, serverAddr, &handlers.BatchModifyAffinityGroupsRequest{
+			resp := mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPatch, url, &handlers.BatchModifyAffinityGroupsRequest{
 				Remove: []handlers.GroupRangesModification{{ID: tc.groupID, Ranges: []handlers.AffinityKeyRange{tc.keyRange}}},
 			})
 			re.Zero(resp.AffinityGroups[tc.groupID].RangeCount)
-			mustForceDeleteAffinityGroup(re, serverAddr, tc.groupID)
+			mustAffinityJSON[any](re, http.MethodDelete, url+"/"+tc.groupID+"?force=true", nil)
 		}
-	})
-}
-
-// TestAffinityForceParameterVariants tests different values for the force parameter.
-func (suite *affinityHandlerTestSuite) TestAffinityForceParameterVariants() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
-
-		// Create a group with ranges
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"force-test": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}}},
-			},
-		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
-
-		// Test force=false (should fail because group has ranges)
-		statusCode, _ := doDeleteAffinityGroup(re, serverAddr, "force-test", false)
-		re.Equal(http.StatusBadRequest, statusCode)
-
-		// Test force=1 (should succeed with bool parsing)
-		mustForceDeleteAffinityGroup(re, serverAddr, "force-test")
 	})
 }
 
 // TestAffinityListFilters verifies that a prefix selects groups and can be combined with IDs.
 func (suite *affinityHandlerTestSuite) TestAffinityListFilters() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		serverAddr := cluster.GetLeaderServer().GetAddr()
-		mustCreateAffinityGroups(re, serverAddr, &handlers.CreateAffinityGroupsRequest{
+	suite.runHTTPTest(func(re *require.Assertions, url string) {
+		mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, url, &handlers.CreateAffinityGroupsRequest{
 			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"prefix-1":  {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}}},
-				"prefix-10": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x20}), EndKey: affinityTestKey([]byte{0x30})}}},
-				"other-1":   {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x40}), EndKey: affinityTestKey([]byte{0x50})}}},
+				"prefix-1":  {Ranges: affinityByteRange(0x01, 0x10)},
+				"prefix-10": {Ranges: affinityByteRange(0x20, 0x30)},
+				"other-1":   {Ranges: affinityByteRange(0x40, 0x50)},
 			},
 		})
-		url := getAffinityGroupURL(serverAddr)
 		waitForAffinityGroups(re, url+"?ids=prefix-1&ids=other-1&ids=missing", "prefix-1", "other-1")
 		waitForAffinityGroups(re, url+"?ids=&ids=prefix-10", "prefix-10")
 		waitForAffinityGroups(re, url+"?prefix=prefix-", "prefix-1", "prefix-10")
@@ -1206,16 +954,16 @@ func (suite *affinityHandlerTestSuite) TestAffinityForceDeleteLeftoverLabelRule(
 
 		for _, id := range []string{"leftover-single", "_tidb_ks1_t_9999"} {
 			putLeftover(id, 0x01, 0x02)
-			status, message := doDeleteAffinityGroup(re, serverAddr, id, false)
+			status, message := doAffinityJSON(re, http.MethodDelete, getAffinityGroupURL(serverAddr, id), nil, nil)
 			re.Equal(http.StatusNotFound, status, message)
 			ruleID := affinity.GetLabelRuleID(id)
 			re.NotNil(regionLabeler.GetLabelRule(ruleID))
 			for range 2 {
 				if id == "leftover-single" {
-					status, message = doDeleteAffinityGroup(re, serverAddr, id, true)
+					status, message = doAffinityJSON(re, http.MethodDelete, getAffinityGroupURL(serverAddr, id)+"?force=true", nil, nil)
 				} else {
-					status, message = doBatchDeleteAffinityGroups(re, serverAddr,
-						&handlers.BatchDeleteAffinityGroupsRequest{IDs: []string{id}, Force: true})
+					status, message = doAffinityJSON(re, http.MethodPost, getAffinityGroupURL(serverAddr, "?delete"),
+						&handlers.BatchDeleteAffinityGroupsRequest{IDs: []string{id}, Force: true}, nil)
 				}
 				re.Equal(http.StatusOK, status, message)
 				re.Nil(regionLabeler.GetLabelRule(ruleID))
@@ -1239,88 +987,46 @@ func (suite *affinityHandlerTestSuite) TestBatchModifyRequestOrder() {
 			}}}
 		}
 		ranges := []handlers.GroupRangesModification{op("z", "a", "b"), op("a", "c", "d"), op("z", "e", "f")}
-		added := mustBatchModifyAffinityGroups(re, addr, &handlers.BatchModifyAffinityGroupsRequest{Add: ranges})
+		added := mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPatch, getAffinityGroupURL(addr), &handlers.BatchModifyAffinityGroupsRequest{Add: ranges})
 		re.Equal(2, added.AffinityGroups["z"].RangeCount)
 		re.Equal(1, added.AffinityGroups["a"].RangeCount)
 		for _, ids := range [][2]string{{"z", "a"}, {"a", "z"}} {
 			remove := []handlers.GroupRangesModification{op(ids[0], "g", "h"), op(ids[1], "i", "j")}
 			for range 8 {
-				status, message := doBatchModifyAffinityGroups(re, addr, &handlers.BatchModifyAffinityGroupsRequest{Remove: remove})
+				status, message := doAffinityJSON(re, http.MethodPatch, getAffinityGroupURL(addr), &handlers.BatchModifyAffinityGroupsRequest{Remove: remove}, nil)
 				re.Equal(http.StatusNotFound, status)
 				re.Contains(message, "affinity group "+ids[0]+" not found")
 			}
 		}
-		removed := mustBatchModifyAffinityGroups(re, addr, &handlers.BatchModifyAffinityGroupsRequest{Remove: ranges})
+		removed := mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPatch, getAffinityGroupURL(addr), &handlers.BatchModifyAffinityGroupsRequest{Remove: ranges})
 		re.Zero(removed.AffinityGroups["z"].RangeCount)
 		re.Zero(removed.AffinityGroups["a"].RangeCount)
 	})
 }
 
-// TestBatchDeleteWithForce tests batch delete with force parameter.
-func (suite *affinityHandlerTestSuite) TestBatchDeleteWithForce() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
-
-		// Create a group with ranges
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"force-delete": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}}},
-			},
-		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
-
-		// Try to batch delete without force (should fail)
-		batchDeleteReq := handlers.BatchDeleteAffinityGroupsRequest{
-			IDs:   []string{"force-delete"},
-			Force: false,
-		}
-		statusCode, _ := doBatchDeleteAffinityGroups(re, serverAddr, &batchDeleteReq)
-		re.Equal(http.StatusBadRequest, statusCode)
-
-		// Try to batch delete with force (should succeed)
-		batchDeleteReq.Force = true
-		mustBatchDeleteAffinityGroups(re, serverAddr, &batchDeleteReq)
-
-		// Verify the group is deleted
-		testutil.Eventually(re, func() bool {
-			statusCode, _ = doGetAffinityGroup(re, serverAddr, "force-delete")
-			return statusCode == http.StatusNotFound
-		})
-	})
-}
-
 // TestBatchModifyOverlappingRanges tests adding overlapping ranges via batch modify.
 func (suite *affinityHandlerTestSuite) TestBatchModifyOverlappingRanges() {
-	suite.env.RunTest(func(cluster *tests.TestCluster) {
-		re := suite.Require()
-		leader := cluster.GetLeaderServer()
-		serverAddr := leader.GetAddr()
-
+	suite.runHTTPTest(func(re *require.Assertions, url string) {
 		// Create two groups with non-overlapping ranges
-		createReq := handlers.CreateAffinityGroupsRequest{
-			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"group-1": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x01}), EndKey: affinityTestKey([]byte{0x10})}}},
-				"group-2": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x20}), EndKey: affinityTestKey([]byte{0x30})}}},
-			},
-		}
-		mustCreateAffinityGroups(re, serverAddr, &createReq)
+		createAffinityGroups(re, url, map[string]handlers.CreateAffinityGroupInput{
+			"group-1": {Ranges: affinityByteRange(0x01, 0x10)},
+			"group-2": {Ranges: affinityByteRange(0x20, 0x30)},
+		})
 
 		// Try to add overlapping range to group-2 (overlaps with group-1's range)
 		patchReq := handlers.BatchModifyAffinityGroupsRequest{
 			Add: []handlers.GroupRangesModification{
-				{ID: "group-2", Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte{0x05}), EndKey: affinityTestKey([]byte{0x15})}}},
+				{ID: "group-2", Ranges: affinityByteRange(0x05, 0x15)},
 			},
 		}
-		statusCode, errorMsg := doBatchModifyAffinityGroups(re, serverAddr, &patchReq)
+		statusCode, errorMsg := doAffinityJSON(re, http.MethodPatch, url, &patchReq, nil)
 		re.Equal(http.StatusBadRequest, statusCode)
 		re.Contains(errorMsg, "overlap")
 
 		// Verify system state not polluted: both groups still have only 1 range each
 		var listResp *handlers.AffinityGroupsResponse
 		testutil.Eventually(re, func() bool {
-			listResp = mustGetAllAffinityGroups(re, serverAddr)
+			listResp = mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodGet, url, nil)
 			g1, ok1 := listResp.AffinityGroups["group-1"]
 			g2, ok2 := listResp.AffinityGroups["group-2"]
 			return ok1 && ok2 && g1.RangeCount == 1 && g2.RangeCount == 1
@@ -1364,7 +1070,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityForwardedHeader() {
 		re := suite.Require()
 		leader := cluster.GetLeaderServer()
 		serverAddr := leader.GetAddr()
-		mustCreateAffinityGroups(re, serverAddr, &handlers.CreateAffinityGroupsRequest{
+		mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, getAffinityGroupURL(serverAddr), &handlers.CreateAffinityGroupsRequest{
 			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
 				"forwarded-1": {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte("a")), EndKey: affinityTestKey([]byte("b"))}}},
 				"other":       {Ranges: []handlers.AffinityKeyRange{{StartKey: affinityTestKey([]byte("c")), EndKey: affinityTestKey([]byte("d"))}}},
@@ -1388,7 +1094,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 		re := suite.Require()
 		serverAddr := cluster.GetLeaderServer().GetAddr()
 		keyRange := testutil.TxnKeyspaceRange([]byte{0x20}, []byte{0x30})
-		created := mustCreateAffinityGroups(re, serverAddr, &handlers.CreateAffinityGroupsRequest{
+		created := mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, getAffinityGroupURL(serverAddr), &handlers.CreateAffinityGroupsRequest{
 			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
 				"targets": {Ranges: []handlers.AffinityKeyRange{handlers.AffinityKeyRange(keyRange)}},
 			},
@@ -1422,7 +1128,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 		re.Empty(result.PolicyMismatchGroupIDs)
 		want := pinned.Group
 		want.LeaderStoreID, want.VoterStoreIDs = 2, []uint64{1, 2, 3}
-		re.Equal(want, mustGetAffinityGroup(re, serverAddr, "targets").Group)
+		re.Equal(want, mustAffinityJSON[affinity.GroupState](re, http.MethodGet, getAffinityGroupURL(serverAddr, "targets"), nil).Group)
 		client := cluster.GetEtcdClient()
 		ctx := suite.T().Context()
 		stored, err := client.Get(ctx, keypath.AffinityGroupPath("targets"))
@@ -1448,7 +1154,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 		const scopedID = "_tidb_ks42_t_1001"
 		lower := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 42)
 		upper := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 43)
-		scoped := mustCreateAffinityGroups(re, serverAddr, &handlers.CreateAffinityGroupsRequest{
+		scoped := mustAffinityJSON[handlers.AffinityGroupsResponse](re, http.MethodPost, getAffinityGroupURL(serverAddr), &handlers.CreateAffinityGroupsRequest{
 			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
 				scopedID: {Ranges: []handlers.AffinityKeyRange{{StartKey: lower[:], EndKey: upper[:]}}},
 			},
@@ -1465,8 +1171,8 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 		var persisted affinity.Group
 		re.NoError(json.Unmarshal([]byte(value), &persisted))
 		re.Equal(expected, persisted)
-		re.Equal(expected, mustGetAffinityGroup(re, serverAddr, scopedID).Group)
-		re.Equal(want, mustGetAffinityGroup(re, serverAddr, "targets").Group)
+		re.Equal(expected, mustAffinityJSON[affinity.GroupState](re, http.MethodGet, getAffinityGroupURL(serverAddr, scopedID), nil).Group)
+		re.Equal(want, mustAffinityJSON[affinity.GroupState](re, http.MethodGet, getAffinityGroupURL(serverAddr, "targets"), nil).Group)
 
 		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, endpoint, []byte(`{}`), testutil.Status(re, http.StatusBadRequest)))
 
@@ -1496,7 +1202,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 			re.Contains(result.Error, "context canceled")
 			re.ElementsMatch(wantWritten, result.WrittenGroupIDs)
 			re.Len(result.WrittenRevisions, len(wantWritten))
-			re.Equal(expected, mustGetAffinityGroup(re, serverAddr, scopedID).Group)
+			re.Equal(expected, mustAffinityJSON[affinity.GroupState](re, http.MethodGet, getAffinityGroupURL(serverAddr, scopedID), nil).Group)
 		}
 	})
 }

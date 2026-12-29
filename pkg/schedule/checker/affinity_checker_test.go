@@ -1166,7 +1166,7 @@ func TestAffinityTargetStoreConditions(t *testing.T) {
 			default:
 				blocked = f.blockStore(store, tc.name) == balanceTemporarilyBlocked
 			}
-			counter := affinityCheckerTargetStoreRejectedCounter
+			counter := checkerCounter.WithLabelValues(affinityChecker, "target-store-rejected")
 			if blocked {
 				counter = affinityCheckerTargetStoreBlockedCounter
 			}
