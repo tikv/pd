@@ -152,12 +152,33 @@ func TestGCMigrationWriteRPCsAfterLeaderLoss(t *testing.T) {
 	t.Cleanup(func() { re.NoError(upgraded.Stop()) })
 	re.True(upgraded.WaitLeader())
 
-	// The RPC role check still succeeds while the GC manager's generation has
-	// already retired. Its fencing error must reach clients as Unavailable.
+	// An HTTP read that already passed the redirector must not borrow a
+	// replacement generation to start a lazy migration.
+	handler, _, err := apiv2.NewV2Handler(ctx, upgraded.GetServer())
+	re.NoError(err)
+	url := fmt.Sprintf("/pd/api/v2/gc/safepoint/%d", keyspace.GetBootstrapKeyspaceID())
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	response := httptest.NewRecorder()
+	point := enableBlockingFailpoint(re, "github.com/tikv/pd/server/apiv2/handlers/beforeLoadGCSafePoint")
+	defer point.releaseAndDisable(re)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.ServeHTTP(response, request)
+	}()
+	point.wait(re, "before reading the safe point from the HTTP handler")
 	manager := upgraded.GetServer().GetGCStateManager()
 	term, ok := upgraded.GetServer().GetMember().GetLeadership().CaptureTerm()
 	re.True(ok)
 	stop := manager.OnNodeBecomesLeader(term)
+	defer stop()
+	point.releaseAndDisable(re)
+	<-done
+	re.Equal(http.StatusServiceUnavailable, response.Code)
+	re.Contains(response.Body.String(), "not leader")
+
+	// The RPC role check still succeeds while the GC manager's generation has
+	// already retired. Its fencing error must reach clients as Unavailable.
 	stop()
 	re.True(upgraded.IsLeader())
 	client := newWatchGCStatesClient(t, upgraded.GetAddr())
@@ -278,7 +299,7 @@ func (p *blockingFailpoint) wait(re *require.Assertions, description string) {
 	select {
 	case <-p.reached:
 	case <-time.After(5 * time.Second):
-		re.FailNow("GetGCState did not reach the failpoint", description)
+		re.FailNow("request did not reach the failpoint", description)
 	}
 }
 
@@ -1231,20 +1252,61 @@ func TestGetGCStateRejectsOldLeaderAfterTransfer(t *testing.T) {
 	re.ErrorContains(err, "not leader")
 }
 
+func startClusterWithGCRequests(t *testing.T, cluster *tests.TestCluster) {
+	t.Helper()
+	re := require.New(t)
+	// TestServer.Run holds its lock throughout startup. Obtain the gRPC
+	// servers before starting either member so requests can race startup.
+	servers := make([]*server.GrpcServer, 0, len(cluster.GetServers()))
+	for _, node := range cluster.GetServers() {
+		servers = append(servers, &server.GrpcServer{Server: node.GetServer()})
+	}
+	point := enableBlockingFailpoint(re, "github.com/tikv/pd/server/delayStartServer")
+	started := make(chan error, 1)
+	go func() { started <- cluster.RunInitialServers() }()
+	defer func() {
+		point.releaseAndDisable(re)
+		re.NoError(<-started)
+	}()
+	select {
+	case <-point.reached:
+	case <-time.After(20 * time.Second):
+		t.Fatal("PD did not reach the startup publication barrier")
+	}
+	// At least one member has initialized its manager but neither has yet
+	// published it. The other member may still be assigning the field.
+	for _, s := range servers {
+		re.Zero(s.NewGCStateRequest())
+		_, err := s.AdvanceTxnSafePoint(t.Context(), &pdpb.AdvanceTxnSafePointRequest{})
+		re.ErrorIs(err, errs.ErrNotStarted)
+	}
+}
+
+func pauseTxnSafePointAdvance(t *testing.T, ctx context.Context, client pdpb.PDClient, req *pdpb.AdvanceTxnSafePointRequest, hook string) func() error {
+	t.Helper()
+	re := require.New(t)
+	point := enableBlockingFailpoint(re, hook)
+	t.Cleanup(func() { point.releaseAndDisable(re) })
+	written := make(chan error, 1)
+	go func() {
+		_, err := client.AdvanceTxnSafePoint(ctx, req)
+		written <- err
+	}()
+	point.wait(re, hook)
+	return func() error {
+		point.releaseAndDisable(re)
+		return <-written
+	}
+}
+
 func TestGCWriteRequestAdmission(t *testing.T) {
 	re := require.New(t)
 	cluster, err := tests.NewTestCluster(t.Context(), 2)
 	re.NoError(err)
 	t.Cleanup(cluster.Destroy)
+	startClusterWithGCRequests(t, cluster)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	// Capturing the generation must not bypass startup, header or bootstrap checks.
-	for _, node := range cluster.GetServers() {
-		s := &server.GrpcServer{Server: node.GetServer()}
-		_, err := s.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{})
-		re.ErrorIs(err, errs.ErrNotStarted)
-	}
-	re.NoError(cluster.RunInitialServers())
 	first := cluster.WaitLeader()
 	re.NotEmpty(first)
 	leader := cluster.GetServer(first)
@@ -1268,23 +1330,16 @@ func TestGCWriteRequestAdmission(t *testing.T) {
 	re.Nil(resp.GetHeader().GetError())
 	re.Equal(req.GetTarget(), resp.GetNewTxnSafePoint())
 
-	// Even the same member must not lend its new term to an old local RPC.
-	point := enableBlockingFailpoint(re, "github.com/tikv/pd/server/beforeAdvanceTxnSafePointCall")
-	defer point.releaseAndDisable(re)
+	// Pause after role validation but before entering the manager. Even the
+	// same member must not lend its new term to this old local RPC.
 	req.Target = 200
-	written := make(chan error, 1)
-	go func() {
-		_, err := client.AdvanceTxnSafePoint(ctx, req)
-		written <- err
-	}()
-	point.wait(re, "after role validation and before entering the GC manager")
+	resume := pauseTxnSafePointAdvance(t, ctx, client, req, "github.com/tikv/pd/server/beforeAdvanceTxnSafePointCall")
 	re.NoError(leader.ResignLeaderWithRetry())
 	second := cluster.WaitLeaderChange(first)
 	re.NotEmpty(second)
 	re.NoError(cluster.GetServer(second).ResignLeaderWithRetry())
 	re.Equal(first, cluster.WaitLeaderChange(second))
-	point.releaseAndDisable(re)
-	re.Equal(codes.Unavailable, status.Code(<-written))
+	re.Equal(codes.Unavailable, status.Code(resume()))
 	stored, err := leader.GetServer().GetStorage().GetGCStateProvider().LoadTxnSafePoint(ctx, constant.NullKeyspaceID)
 	re.NoError(err)
 	re.Equal(uint64(100), stored)
@@ -1293,7 +1348,7 @@ func TestGCWriteRequestAdmission(t *testing.T) {
 func TestAdvanceTxnSafePointRejectsOldLeaderAfterTransfer(t *testing.T) {
 	re := require.New(t)
 	cluster, req, cleanup := newGCStateLeaderTransitionCluster(t, withGCStateWarmup)
-	defer cleanup()
+	t.Cleanup(cleanup)
 	oldLeader := cluster.GetLeaderServer()
 	oldClient := newWatchGCStatesClient(t, oldLeader.GetAddr())
 	advanceWatchGCStatesTxnSafePoint(t, oldClient, req.Header, constant.NullKeyspaceID, 100)
@@ -1308,25 +1363,19 @@ func TestAdvanceTxnSafePointRejectsOldLeaderAfterTransfer(t *testing.T) {
 	// and a cache fill alone do not change that revision.
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	write := enableBlockingFailpoint(re, "github.com/tikv/pd/pkg/gc/txnSafePointKeyspaceLoaded")
-	defer write.releaseAndDisable(re)
-	written := make(chan error, 1)
-	go func() {
-		_, err := oldClient.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{
-			Header: req.Header, KeyspaceScope: req.KeyspaceScope, Target: 200,
-		})
-		written <- err
-	}()
-	write.wait(re, "in-flight advancement on old leader")
+	resume := pauseTxnSafePointAdvance(t, ctx, oldClient, &pdpb.AdvanceTxnSafePointRequest{
+		Header: req.Header, KeyspaceScope: req.KeyspaceScope, Target: 200,
+	}, "github.com/tikv/pd/pkg/gc/txnSafePointKeyspaceLoaded")
 	re.NoError(oldLeader.ResignLeaderWithRetry())
 	newLeader := cluster.WaitLeaderChange(oldLeader.GetConfig().Name)
 	re.NotEmpty(newLeader)
 	leader := cluster.GetServer(newLeader)
 	client := newWatchGCStatesClient(t, leader.GetAddr())
+	wantTxn, wantGC := uint64(100), uint64(90)
 	checkPair := func(state *pdpb.GCState) {
 		t.Helper()
-		re.Equal(uint64(100), state.GetTxnSafePoint())
-		re.Equal(uint64(90), state.GetGcSafePoint())
+		re.Equal(wantTxn, state.GetTxnSafePoint())
+		re.Equal(wantGC, state.GetGcSafePoint())
 	}
 	check := func(excludeLocal, includeGlobal bool) {
 		t.Helper()
@@ -1342,11 +1391,32 @@ func TestAdvanceTxnSafePointRejectsOldLeaderAfterTransfer(t *testing.T) {
 	before, err := leader.GetEtcdClient().Get(ctx, keypath.GCStateRevisionPath())
 	re.NoError(err)
 	re.Len(before.Kvs, 1)
-	write.releaseAndDisable(re)
-	re.Equal(codes.Unavailable, status.Code(<-written))
+	re.Equal(codes.Unavailable, status.Code(resume()))
 	after, err := leader.GetEtcdClient().Get(ctx, keypath.GCStateRevisionPath())
 	re.NoError(err)
 	re.Equal(before.Kvs, after.Kvs)
+	check(false, false) // The failed advance did not change the stored pair.
+
+	// Readers must observe the acknowledged value, even when it falls short
+	// of the requested target because of a barrier.
+	barrier, err := client.SetGCBarrier(ctx, &pdpb.SetGCBarrierRequest{
+		Header: req.Header, KeyspaceScope: req.KeyspaceScope, BarrierId: "cdc", BarrierTs: 140, TtlSeconds: 60,
+	})
+	re.NoError(err)
+	re.Nil(barrier.GetHeader().GetError())
+	txn, err := client.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{
+		Header: req.Header, KeyspaceScope: req.KeyspaceScope, Target: 200,
+	})
+	re.NoError(err)
+	re.Nil(txn.GetHeader().GetError())
+	re.Equal(uint64(140), txn.GetNewTxnSafePoint())
+	advance, err = client.AdvanceGCSafePoint(ctx, &pdpb.AdvanceGCSafePointRequest{
+		Header: req.Header, KeyspaceScope: req.KeyspaceScope, Target: 130,
+	})
+	re.NoError(err)
+	re.Nil(advance.GetHeader().GetError())
+	re.Equal(uint64(130), advance.GetNewGcSafePoint())
+	wantTxn, wantGC = txn.GetNewTxnSafePoint(), advance.GetNewGcSafePoint()
 	for _, excludeLocal := range []bool{false, true} {
 		for _, includeGlobal := range []bool{false, true} {
 			check(excludeLocal, includeGlobal)

@@ -61,14 +61,12 @@ func gcRequestContextError(ctx context.Context) error {
 	return nil
 }
 
-// Capture the generation before the local role check. A forwarded request
-// discards this handle and the destination captures its own. gRPC starts
-// before the server publishes gcStateManager through isRunning.
-func (s *GrpcServer) newGCStateRequest() gc.StateRequest {
-	if s.IsClosed() {
-		return gc.StateRequest{}
-	}
-	return s.gcStateManager.NewRequest()
+// Bind every RPC that can advance or migrate a safe point before validating
+// the local role. Forwarded requests use the destination's own binding.
+func (s *GrpcServer) gcUnaryMiddleware(ctx context.Context, req request, fn forwardFn) (gc.StateRequest, any, error) {
+	gcRequest := s.NewGCStateRequest()
+	rsp, err := s.unaryMiddleware(ctx, req, fn)
+	return gcRequest, rsp, err
 }
 
 // UpdateGCSafePoint implements gRPC PDServer.
@@ -96,11 +94,12 @@ func (s *GrpcServer) UpdateGCSafePoint(ctx context.Context, request *pdpb.Update
 	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(client).UpdateGCSafePoint(ctx, request)
 	}
-	gcRequest := s.newGCStateRequest()
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	gcRequest, rsp, err := s.gcUnaryMiddleware(ctx, request, fn)
+	if err != nil {
 		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.UpdateGCSafePointResponse), err
+	}
+	if rsp != nil {
+		return rsp.(*pdpb.UpdateGCSafePointResponse), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -222,11 +221,12 @@ func (s *GrpcServer) UpdateServiceGCSafePoint(ctx context.Context, request *pdpb
 	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(client).UpdateServiceGCSafePoint(ctx, request)
 	}
-	gcRequest := s.newGCStateRequest()
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	gcRequest, rsp, err := s.gcUnaryMiddleware(ctx, request, fn)
+	if err != nil {
 		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.UpdateServiceGCSafePointResponse), err
+	}
+	if rsp != nil {
+		return rsp.(*pdpb.UpdateServiceGCSafePointResponse), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -332,11 +332,12 @@ func (s *GrpcServer) UpdateGCSafePointV2(ctx context.Context, request *pdpb.Upda
 	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(client).UpdateGCSafePointV2(ctx, request)
 	}
-	gcRequest := s.newGCStateRequest()
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	gcRequest, rsp, err := s.gcUnaryMiddleware(ctx, request, fn)
+	if err != nil {
 		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.UpdateGCSafePointV2Response), err
+	}
+	if rsp != nil {
+		return rsp.(*pdpb.UpdateGCSafePointV2Response), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -412,11 +413,12 @@ func (s *GrpcServer) UpdateServiceSafePointV2(ctx context.Context, request *pdpb
 	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(client).UpdateServiceSafePointV2(ctx, request)
 	}
-	gcRequest := s.newGCStateRequest()
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	gcRequest, rsp, err := s.gcUnaryMiddleware(ctx, request, fn)
+	if err != nil {
 		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.UpdateServiceSafePointV2Response), err
+	}
+	if rsp != nil {
+		return rsp.(*pdpb.UpdateServiceSafePointV2Response), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -475,11 +477,12 @@ func (s *GrpcServer) GetAllGCSafePointV2(ctx context.Context, request *pdpb.GetA
 	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(client).GetAllGCSafePointV2(ctx, request)
 	}
-	gcRequest := s.newGCStateRequest()
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	gcRequest, rsp, err := s.gcUnaryMiddleware(ctx, request, fn)
+	if err != nil {
 		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.GetAllGCSafePointV2Response), err
+	}
+	if rsp != nil {
+		return rsp.(*pdpb.GetAllGCSafePointV2Response), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -748,11 +751,12 @@ func (s *GrpcServer) AdvanceGCSafePoint(ctx context.Context, request *pdpb.Advan
 	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(client).AdvanceGCSafePoint(ctx, request)
 	}
-	gcRequest := s.newGCStateRequest()
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	gcRequest, rsp, err := s.gcUnaryMiddleware(ctx, request, fn)
+	if err != nil {
 		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.AdvanceGCSafePointResponse), err
+	}
+	if rsp != nil {
+		return rsp.(*pdpb.AdvanceGCSafePointResponse), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -791,11 +795,12 @@ func (s *GrpcServer) AdvanceTxnSafePoint(ctx context.Context, request *pdpb.Adva
 	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(client).AdvanceTxnSafePoint(ctx, request)
 	}
-	gcRequest := s.newGCStateRequest()
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	gcRequest, rsp, err := s.gcUnaryMiddleware(ctx, request, fn)
+	if err != nil {
 		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.AdvanceTxnSafePointResponse), err
+	}
+	if rsp != nil {
+		return rsp.(*pdpb.AdvanceTxnSafePointResponse), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -837,11 +842,12 @@ func (s *GrpcServer) SetGCBarrier(ctx context.Context, request *pdpb.SetGCBarrie
 	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(client).SetGCBarrier(ctx, request)
 	}
-	gcRequest := s.newGCStateRequest()
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	gcRequest, rsp, err := s.gcUnaryMiddleware(ctx, request, fn)
+	if err != nil {
 		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.SetGCBarrierResponse), err
+	}
+	if rsp != nil {
+		return rsp.(*pdpb.SetGCBarrierResponse), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -926,11 +932,12 @@ func (s *GrpcServer) GetGCState(ctx context.Context, request *pdpb.GetGCStateReq
 	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(client).GetGCState(ctx, request)
 	}
-	gcRequest := s.newGCStateRequest()
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	gcRequest, rsp, err := s.gcUnaryMiddleware(ctx, request, fn)
+	if err != nil {
 		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.GetGCStateResponse), err
+	}
+	if rsp != nil {
+		return rsp.(*pdpb.GetGCStateResponse), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -999,11 +1006,12 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 	fn := func(ctx context.Context, client *grpc.ClientConn) (any, error) {
 		return pdpb.NewPDClient(client).GetAllKeyspacesGCStates(ctx, request)
 	}
-	gcRequest := s.newGCStateRequest()
-	if rsp, err := s.unaryMiddleware(ctx, request, fn); err != nil {
+	gcRequest, rsp, err := s.gcUnaryMiddleware(ctx, request, fn)
+	if err != nil {
 		return nil, err
-	} else if rsp != nil {
-		return rsp.(*pdpb.GetAllKeyspacesGCStatesResponse), err
+	}
+	if rsp != nil {
+		return rsp.(*pdpb.GetAllKeyspacesGCStatesResponse), nil
 	}
 
 	rc := s.GetRaftCluster()
@@ -1081,7 +1089,7 @@ func (s *GrpcServer) WatchGCStates(request *pdpb.WatchGCStatesRequest, stream pd
 	if !s.isLocalRequest(forwardedHost) {
 		return s.forwardWatchGCStates(request, stream, forwardedHost)
 	}
-	gcRequest := s.newGCStateRequest()
+	gcRequest := s.NewGCStateRequest()
 	if err := s.validateRequest(request.GetHeader()); err != nil {
 		return err
 	}

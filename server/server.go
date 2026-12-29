@@ -992,6 +992,15 @@ func (s *Server) GetGCStateManager() *gc.GCStateManager {
 	return s.gcStateManager
 }
 
+// NewGCStateRequest captures the generation before checking local leadership.
+// Embedded etcd can accept requests before isRunning publishes gcStateManager.
+func (s *Server) NewGCStateRequest() gc.StateRequest {
+	if s.IsClosed() {
+		return gc.StateRequest{}
+	}
+	return s.gcStateManager.NewRequest()
+}
+
 // GetHistoryHotRegionStorage returns the backend storage of historyHotRegion.
 func (s *Server) GetHistoryHotRegionStorage() *storage.HotRegionStorage {
 	return s.hotRegionStorage

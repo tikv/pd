@@ -21,16 +21,27 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/pingcap/failpoint"
+
 	"github.com/tikv/pd/pkg/audit"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/gc"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/apiv2/middlewares"
 )
 
+const gcStateRequestKey = "gc-state-request"
+
 // RegisterSafePoint registers GC safe point related handlers to router paths.
 func RegisterSafePoint(r *gin.RouterGroup) {
 	router := r.Group("gc/safepoint")
-	router.Use(middlewares.BootstrapChecker())
+	router.Use(func(c *gin.Context) {
+		// A read can trigger lazy migration. Bind before the first role
+		// check, even if this member is re-elected before the handler runs.
+		svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
+		c.Set(gcStateRequestKey, svr.NewGCStateRequest())
+		c.Next()
+	}, middlewares.Redirector(), middlewares.BootstrapChecker())
 	router.GET("/:keyspaceID", middlewares.Audit("LoadGCSafePoint", audit.PrometheusHistogram), LoadGCSafePoint)
 }
 
@@ -65,9 +76,10 @@ func LoadGCSafePoint(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, managerUninitializedErr)
 		return
 	}
-	request := manager.NewRequest()
+	failpoint.InjectCall("beforeLoadGCSafePoint")
 	var safePoint uint64
 	if svr.IsServing() {
+		request := c.MustGet(gcStateRequestKey).(gc.StateRequest)
 		state, readErr := request.GetGCState(c.Request.Context(), uint32(keyspaceID), true)
 		safePoint, err = state.GCSafePoint, readErr
 	} else {
