@@ -793,28 +793,27 @@ func TestConcurrentOperations(t *testing.T) {
 }
 
 // TestSyncOrderMatrix applies the events of the affinity group
-// watcher and the affinity label watcher in representative interleavings.
-// The region labeler, which another watcher syncs, still holds
+// watcher and the affinity label watcher in every order the two watchers can
+// deliver them. The region labeler, which another watcher syncs, still holds
 // the old rule. The group must end up with the ranges of the latest rule.
 func TestSyncOrderMatrix(t *testing.T) {
 	const id = "g"
 	old := GroupKeyRanges{GroupID: id, KeyRanges: testKeyRanges("a", "b")}
 	newer := GroupKeyRanges{GroupID: id, KeyRanges: testKeyRanges("c", "d")}
 	for _, tc := range []struct {
-		name, initial string
-		orders        []string
-		want          *GroupKeyRanges
+		name, initial, groups, rules string
+		want                         *GroupKeyRanges
 	}{
-		{"create and replay", "", []string{"ggrr", "rrgg"}, &old},
-		{"create then remove range", "", []string{"rRg", "grR"}, &GroupKeyRanges{GroupID: id}},
-		{"recreate with new range", "gr", []string{"GgRn", "RnGg", "GRng"}, &newer},
-		{"delete group", "gr", []string{"GR", "RG"}, nil},
+		{"create and replay", "", "gg", "rr", &old},
+		{"create then remove range", "", "g", "rR", &GroupKeyRanges{GroupID: id}},
+		{"recreate with new range", "gr", "Gg", "Rn", &newer},
+		{"delete group", "gr", "G", "R", nil},
 	} {
-		for _, order := range tc.orders {
-			t.Run(tc.name+"/"+order, func(t *testing.T) {
+		for _, order := range interleave([]rune(tc.groups), []rune(tc.rules)) {
+			t.Run(tc.name+"/"+string(order), func(t *testing.T) {
 				test := newTargetTest(t)
 				test.NoError(test.regionLabeler.SetLabelRule(MakeLabelRule(old)))
-				for _, event := range tc.initial + order {
+				for _, event := range tc.initial + string(order) {
 					switch event {
 					case 'g':
 						test.SyncGroupFromEtcd(&Group{ID: id, LeaderStoreID: 1, VoterStoreIDs: []uint64{1}})
@@ -849,6 +848,21 @@ func TestSyncOrderMatrix(t *testing.T) {
 			})
 		}
 	}
+}
+
+// interleave returns every merge of a and b that keeps the order within each.
+func interleave[T any](a, b []T) [][]T {
+	if len(a) == 0 || len(b) == 0 {
+		return [][]T{slices.Concat(a, b)}
+	}
+	var result [][]T
+	for _, rest := range interleave(a[1:], b) {
+		result = append(result, slices.Concat([]T{a[0]}, rest))
+	}
+	for _, rest := range interleave(a, b[1:]) {
+		result = append(result, slices.Concat([]T{b[0]}, rest))
+	}
+	return result
 }
 
 func TestExpireAffinityGroupIf(t *testing.T) {

@@ -454,9 +454,8 @@ func (m *Manager) InvalidCache(regionID uint64) {
 
 	m.RLock()
 	_, cached := m.regions[regionID]
-	groupsEmpty := len(m.groups) == 0
 	m.RUnlock()
-	if groupsEmpty || !cached {
+	if !cached {
 		return
 	}
 
