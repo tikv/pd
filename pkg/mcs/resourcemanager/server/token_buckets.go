@@ -43,7 +43,7 @@ const (
 	moderated                           // burstlimit is -2
 )
 
-func getBurstableMode(settings *rmpb.TokenLimitSettings) burstableMode {
+func getBurstableMode(settings *rmpb.TokenLimitSettings, logEnabled bool) burstableMode {
 	if settings == nil {
 		return limited
 	}
@@ -63,8 +63,10 @@ func getBurstableMode(settings *rmpb.TokenLimitSettings) burstableMode {
 	case burst > 0:
 		return limited
 	default:
-		log.Warn("invalid burst limit, fallback to limited mode",
-			zap.Int64("burst-limit", burst))
+		if logEnabled {
+			log.Warn("invalid burst limit, fallback to limited mode",
+				zap.Int64("burst-limit", burst))
+		}
 		return limited
 	}
 }
@@ -104,13 +106,28 @@ func (gtb *GroupTokenBucket) getBurstLimit() int64 {
 	return gtb.Settings.GetBurstLimit()
 }
 
-func (gtb *GroupTokenBucket) getBurstableMode() burstableMode {
+func (gtb *GroupTokenBucket) getBurstableMode(logEnabled bool) burstableMode {
 	// When override fill rate is set, it means the service limit is throttled,
 	// so the burst should work in the limited mode to prevent consuming extra tokens.
 	if gtb.overrideBurstLimit >= 0 {
 		return limited
 	}
-	return getBurstableMode(gtb.Settings)
+	return getBurstableMode(gtb.Settings, logEnabled)
+}
+
+// isBucketLowered reports whether an active override constrains the bucket
+// below its configured settings, where a non-positive burst setting is not a
+// finite token capacity.
+func (gtb *GroupTokenBucket) isBucketLowered() bool {
+	configuredFillRate := gtb.getFillRateSetting()
+	if !gtb.Initialized && configuredFillRate == 0 {
+		configuredFillRate = defaultRefillRate
+	}
+	if gtb.overrideFillRate >= 0 && gtb.overrideFillRate < configuredFillRate {
+		return true
+	}
+	setting := gtb.getBurstLimitSetting()
+	return gtb.overrideBurstLimit >= 0 && (setting <= 0 || gtb.overrideBurstLimit < setting)
 }
 
 func (gtb *GroupTokenBucket) clone() *GroupTokenBucket {
@@ -248,12 +265,10 @@ func (ts *tokenSlot) loanCoefficient(burstLimit int64) int {
 	return defaultLoanCoefficient
 }
 
-func (gtb *GroupTokenBucket) balanceSlotTokens(
-	now time.Time,
-	clientUniqueID uint64,
-	requiredToken, tokensForBalance float64,
-) {
-	gtb.balanceSlotTokensCore(now, time.Now(), clientUniqueID, requiredToken, tokensForBalance, true)
+type slotDemandSample struct {
+	clientID    uint64
+	ruPerSec    float64
+	initialized bool
 }
 
 func (gtb *GroupTokenBucket) balanceSlotTokensCore(
@@ -261,6 +276,8 @@ func (gtb *GroupTokenBucket) balanceSlotTokensCore(
 	clientUniqueID uint64,
 	requiredToken, tokensForBalance float64,
 	logEnabled bool,
+	captureDemands *[]slotDemandSample,
+	replayDemands []slotDemandSample,
 ) {
 	slot, exist := gtb.tokenSlots[clientUniqueID]
 	if !exist && requiredToken != 0 {
@@ -317,7 +334,7 @@ func (gtb *GroupTokenBucket) balanceSlotTokensCore(
 	// Balance the slots.
 	// If the burstable mode is rateControlled or unlimited, just make each slot even and allow them to burst.
 	evenRatio := 1 / float64(slotNum)
-	if mode := gtb.getBurstableMode(); mode == rateControlled || mode == unlimited {
+	if mode := gtb.getBurstableMode(logEnabled); mode == rateControlled || mode == unlimited {
 		for _, slot := range gtb.tokenSlots {
 			slot.fillRate = gtb.getFillRate() * evenRatio
 			slot.burstLimit = gtb.getBurstLimit()
@@ -326,7 +343,7 @@ func (gtb *GroupTokenBucket) balanceSlotTokensCore(
 	}
 	// If the slot number is 1, just treat it as the whole resource group.
 	if slotNum == 1 {
-		fillRate, burstLimit := gtb.getFillRateAndBurstLimit()
+		fillRate, burstLimit := gtb.getFillRateAndBurstLimitWithLog(logEnabled)
 		for _, slot := range gtb.tokenSlots {
 			// If fill rate is 0 (e.g. service limit throttled), don't grant any existing tokens.
 			if fillRate == 0 {
@@ -342,7 +359,7 @@ func (gtb *GroupTokenBucket) balanceSlotTokensCore(
 	}
 
 	var (
-		totalFillRate, totalBurstLimit = gtb.getFillRateAndBurstLimit()
+		totalFillRate, totalBurstLimit = gtb.getFillRateAndBurstLimitWithLog(logEnabled)
 		allocationBudget               = totalFillRate
 		basicFillRate                  = allocationBudget * evenRatio
 		allocatedFillRate              = 0.0
@@ -385,27 +402,58 @@ func (gtb *GroupTokenBucket) balanceSlotTokensCore(
 		allocationBudget = math.Min(allocationBudget, float64(gtb.overrideBurstLimit))
 		basicFillRate = allocationBudget * evenRatio
 	}
-	if gtb.grt == nil {
-		gtb.grt = newGroupRUTracker()
-	}
-	for clientUniqueID := range gtb.tokenSlots {
-		ruTracker := gtb.grt.getOrCreateRUTracker(clientUniqueID)
-		allocation := ruTracker.getRUPerSec()
+	applyDemand := func(id uint64, allocation float64, initialized bool) {
 		// If the RU demand is greater than the basic fill rate, allocate the basic fill rate first.
 		if allocation > basicFillRate {
 			// Record the extra demand for the high demand slots.
 			extraDemand := allocation - basicFillRate
 			extraDemandSum += extraDemand
-			extraDemandSlots[clientUniqueID] = extraDemand
+			extraDemandSlots[id] = extraDemand
 			// Allocate the basic fill rate.
 			allocation = basicFillRate
-		} else if !ruTracker.isInitialized() {
+		} else if !initialized {
 			// If the RU tracker is not initialized, just allocate the basic fill rate.
 			// This is to avoid that the new slot can't get any fill rate.
 			allocation = basicFillRate
 		}
-		allocationMap[clientUniqueID] = allocation
+		allocationMap[id] = allocation
 		allocatedFillRate += allocation
+	}
+	if len(replayDemands) > 0 {
+		// Reuse the live pass's exact demand values and iteration order so
+		// floating-point sums and concurrent demand updates cannot diverge.
+		for _, sample := range replayDemands {
+			if _, ok := gtb.tokenSlots[sample.clientID]; !ok {
+				continue
+			}
+			applyDemand(sample.clientID, sample.ruPerSec, sample.initialized)
+		}
+	} else {
+		if logEnabled && gtb.grt == nil {
+			gtb.grt = newGroupRUTracker()
+		}
+		for id := range gtb.tokenSlots {
+			var (
+				allocation  float64
+				initialized bool
+			)
+			if logEnabled {
+				ruTracker := gtb.grt.getOrCreateRUTracker(id)
+				allocation = ruTracker.getRUPerSec()
+				initialized = ruTracker.isInitialized()
+			} else if ruTracker := gtb.grt.getRUTracker(id); ruTracker != nil {
+				allocation = ruTracker.getRUPerSec()
+				initialized = ruTracker.isInitialized()
+			}
+			if captureDemands != nil {
+				*captureDemands = append(*captureDemands, slotDemandSample{
+					clientID:    id,
+					ruPerSec:    allocation,
+					initialized: initialized,
+				})
+			}
+			applyDemand(id, allocation, initialized)
+		}
 	}
 	remainingFillRate := allocationBudget - allocatedFillRate
 	// For the remaining fill rate, allocate it proportionally to the high demand slots.
@@ -447,8 +495,8 @@ func (gtb *GroupTokenBucket) balanceSlotTokensCore(
 	}
 }
 
-func (gtb *GroupTokenBucket) getFillRateAndBurstLimit() (fillRate float64, burstLimit int64) {
-	if gtb.getBurstableMode() == moderated {
+func (gtb *GroupTokenBucket) getFillRateAndBurstLimitWithLog(logEnabled bool) (fillRate float64, burstLimit int64) {
+	if gtb.getBurstableMode(logEnabled) == moderated {
 		fillRate = math.Min(gtb.getFillRate()+defaultModeratedBurstRate, UnlimitedRate)
 		burstLimit = int64(fillRate)
 		return
@@ -528,7 +576,7 @@ type bucketAttribution struct {
 	serviceTrickled bool
 }
 
-// updateTokens replenishes tokens based on elapsed time and balances token allocation across client slots.
+// updateTokensCore replenishes tokens based on elapsed time and balances token allocation across client slots.
 // It also handles burst limits, setting changes, and token preservation mechanisms.
 func (gtb *GroupTokenBucket) updateTokensCore(
 	now, expireRef time.Time,
@@ -536,11 +584,13 @@ func (gtb *GroupTokenBucket) updateTokensCore(
 	clientUniqueID uint64,
 	requiredToken float64,
 	logEnabled bool,
+	captureDemands *[]slotDemandSample,
+	replayDemands []slotDemandSample,
 ) {
 	var tokensForBalance float64
 	if !gtb.Initialized {
 		gtb.init(now)
-	} else if burst := float64(burstLimit); burst >= 0 && gtb.getBurstableMode() == limited {
+	} else if burst := float64(burstLimit); burst >= 0 && gtb.getBurstableMode(logEnabled) == limited {
 		// A zero-capacity service-limit override must still replenish tokens to repay loans.
 		if delta := now.Sub(*gtb.LastUpdate); delta > 0 {
 			totalNewTokens := gtb.getFillRate()*delta.Seconds() + gtb.reservedBurstTokens + gtb.reservedServiceTokens
@@ -562,13 +612,14 @@ func (gtb *GroupTokenBucket) updateTokensCore(
 		gtb.resetLoan()
 	}
 	// Balance each slots.
-	gtb.balanceSlotTokensCore(now, expireRef, clientUniqueID, requiredToken, tokensForBalance, logEnabled)
+	gtb.balanceSlotTokensCore(now, expireRef, clientUniqueID, requiredToken, tokensForBalance, logEnabled, captureDemands, replayDemands)
 }
 
 func (gtb *GroupTokenBucket) snapshotWithoutOverrides() *GroupTokenBucket {
 	settings := gtb.Settings
-	if !gtb.Initialized && settings != nil && settings.GetFillRate() == 0 {
-		// init() mutates Settings.FillRate when 0, so isolate the settings copy.
+	if !gtb.Initialized && settings != nil {
+		// Live init() checks effective getFillRate() == 0 (including a 0 override)
+		// and can overwrite Settings.FillRate, so isolate the settings copy.
 		settings = proto.Clone(settings).(*rmpb.TokenLimitSettings)
 	}
 	var tokenSlots map[uint64]*tokenSlot
@@ -608,9 +659,10 @@ func (gtb *GroupTokenBucket) simulateWithoutOverrides(
 	now, expireRef time.Time,
 	requiredToken float64,
 	targetPeriodMs, clientUniqueID uint64,
+	replayDemands []slotDemandSample,
 ) (grantedTokens float64, trickleDuration int64, ok bool) {
 	burstLimit := gtb.getBurstLimit()
-	gtb.updateTokensCore(now, expireRef, burstLimit, clientUniqueID, requiredToken, false)
+	gtb.updateTokensCore(now, expireRef, burstLimit, clientUniqueID, requiredToken, false, nil, replayDemands)
 	slot, exist := gtb.tokenSlots[clientUniqueID]
 	if !exist {
 		return 0, 0, false
@@ -662,14 +714,20 @@ func (gtb *GroupTokenBucket) request(
 	requiredToken float64,
 	targetPeriodMs, clientUniqueID uint64,
 ) (*rmpb.TokenBucket, int64, bucketAttribution) {
-	hasOverride := gtb.overrideFillRate >= 0 || gtb.overrideBurstLimit >= 0
+	lowered := requiredToken > 0 && gtb.isBucketLowered()
+	configuredUnlimited := gtb.getBurstLimitSetting() == UnlimitedBurstLimit
 	expireRef := time.Now()
-	var cf *GroupTokenBucket
-	if hasOverride && requiredToken > 0 {
+	var (
+		cf             *GroupTokenBucket
+		capturedDemand []slotDemandSample
+		capturePtr     *[]slotDemandSample
+	)
+	if lowered && !configuredUnlimited {
 		cf = gtb.snapshotWithoutOverrides()
+		capturePtr = &capturedDemand
 	}
 	burstLimit := gtb.getBurstLimit()
-	gtb.updateTokensCore(now, expireRef, burstLimit, clientUniqueID, requiredToken, true)
+	gtb.updateTokensCore(now, expireRef, burstLimit, clientUniqueID, requiredToken, true, capturePtr, nil)
 	slot, ok := gtb.tokenSlots[clientUniqueID]
 	if !ok {
 		return &rmpb.TokenBucket{
@@ -715,14 +773,20 @@ func (gtb *GroupTokenBucket) request(
 
 	var attr bucketAttribution
 	if requiredToken > 0 && (res.Tokens < requiredToken || trickleDuration > 0) {
-		if cf == nil {
+		switch {
+		case !lowered:
 			attr.groupLimited = res.Tokens < requiredToken
 			attr.groupTrickled = trickleDuration > 0
-		} else {
+		case configuredUnlimited:
+			// An un-overridden BurstLimit == -1 group always grants requiredToken
+			// with zero trickle, so any bucket constraint comes solely from overrides.
+			attr.serviceLimited = res.Tokens < requiredToken
+			attr.serviceTrickled = trickleDuration > 0
+		default:
 			if cf.grt == nil {
 				cf.grt = gtb.grt
 			}
-			cfGrant, cfTrickle, cfOK := cf.simulateWithoutOverrides(now, expireRef, requiredToken, targetPeriodMs, clientUniqueID)
+			cfGrant, cfTrickle, cfOK := cf.simulateWithoutOverrides(now, expireRef, requiredToken, targetPeriodMs, clientUniqueID, capturedDemand)
 			if !cfOK {
 				attr.groupLimited = res.Tokens < requiredToken
 				attr.groupTrickled = trickleDuration > 0
@@ -750,7 +814,7 @@ func (ts *tokenSlot) assignSlotTokensCore(requiredToken float64, targetPeriodMs 
 		Settings: &rmpb.TokenLimitSettings{BurstLimit: ts.burstLimit},
 		Tokens:   0.0,
 	}
-	if getBurstableMode(res.Settings) == unlimited {
+	if getBurstableMode(res.Settings, logDebug) == unlimited {
 		res.Tokens = requiredToken
 		return res, 0
 	}

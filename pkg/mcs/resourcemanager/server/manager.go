@@ -785,11 +785,6 @@ func (m *Manager) getKeyspaceNameByIDWithFresh(ctx context.Context, id uint32) (
 	return name, true, nil
 }
 
-func (m *Manager) getKeyspaceNameByID(ctx context.Context, id uint32) (string, error) {
-	name, _, err := m.getKeyspaceNameByIDWithFresh(ctx, id)
-	return name, err
-}
-
 // GetKeyspaceIDByName gets the keyspace ID by name.
 func (m *Manager) GetKeyspaceIDByName(ctx context.Context, name string) (*rmpb.KeyspaceIDValue, error) {
 	if len(name) == 0 {

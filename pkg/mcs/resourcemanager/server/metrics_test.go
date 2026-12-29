@@ -1050,3 +1050,146 @@ func TestOverrideGaugeRebind(t *testing.T) {
 	check(0, 50, map[string]float64{fillRateLabel: 0, burstLimitLabel: 50})
 	check(-1, -1, map[string]float64{})
 }
+
+func TestMultiClientNonBindingOverridesDoNotBlameServiceLimit(t *testing.T) {
+	t.Run("fractional-demands-lowered-nonbinding-burst", func(t *testing.T) {
+		re := require.New(t)
+		now := time.Now()
+		for range 1000 {
+			ru := NewRequestUnitSettings("frac", &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 300},
+			}).RU
+			ru.Initialized, ru.LastUpdate, ru.Tokens = true, &now, 0
+			ru.overrideBurstLimit = 150
+			ru.grt = newGroupRUTracker()
+			for i, ema := range []float64{65.1, 32.2, 59.9, 0} {
+				id := uint64(i + 1)
+				ru.tokenSlots[id] = newTokenSlot(id, now)
+				rt := ru.grt.getOrCreateRUTracker(id)
+				rt.initialized, rt.lastEMA, rt.lastSampleTime = true, ema, now
+			}
+			_, _, attr := ru.request(now, 1000, 1000, 3)
+			re.True(attr.groupLimited)
+			re.False(attr.serviceLimited)
+		}
+	})
+
+	t.Run("fifty-clients-equal-and-lowered-nonbinding-burst", func(t *testing.T) {
+		for _, overrideBurst := range []int64{20000, 19000} {
+			re := require.New(t)
+			const clients = 50
+			now := time.Now()
+			rg := &ResourceGroup{
+				Name: "g",
+				Mode: rmpb.GroupMode_RUMode,
+				RUSettings: NewRequestUnitSettings("g", &rmpb.TokenBucket{
+					Settings: &rmpb.TokenLimitSettings{FillRate: 10000, BurstLimit: 20000},
+				}),
+			}
+			ru := rg.RUSettings.RU
+			ru.Initialized, ru.LastUpdate, ru.Tokens = true, &now, 0
+			rg.overrideFillRateAndBurstLimit(-1, overrideBurst)
+			grt := newGroupRUTracker()
+			for c := uint64(1); c <= clients; c++ {
+				rt := grt.getOrCreateRUTracker(c)
+				rt.initialized, rt.lastEMA, rt.lastSampleTime = true, float64(c)*33.3, now
+			}
+			limited := 0
+			for step := range 4 * clients {
+				now = now.Add(100 * time.Millisecond)
+				c := uint64(step%clients + 1)
+				_, obs := rg.RequestRU(now, float64(c)*333.3, 5000, c, grt, nil)
+				re.False(obs.serviceLimited, "overrideBurst=%d step=%d", overrideBurst, step)
+				if obs.groupLimited {
+					limited++
+				}
+			}
+			re.Positive(limited)
+		}
+	})
+
+	t.Run("cold-zero-override-preserves-configured-fill", func(t *testing.T) {
+		re := require.New(t)
+		now := time.Now()
+		ru := NewRequestUnitSettings("cold-zero", &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 0},
+		}).RU
+		ru.overrideFillRate = 0
+		ru.overrideBurstLimit = 0
+		grant, trickle, attr := ru.request(now, 300, 1000, 1)
+		re.Zero(grant.GetTokens())
+		re.Equal(int64(1000), trickle)
+		re.True(attr.groupLimited, "configured 100/0 only grants 200 < 300")
+		re.True(attr.serviceLimited)
+		re.True(attr.groupTrickled)
+		re.True(attr.serviceTrickled)
+	})
+
+	t.Run("cold-default-fill-rate-with-zero-fill-override", func(t *testing.T) {
+		re := require.New(t)
+		now := time.Now()
+		ru := NewRequestUnitSettings("cold-default-fill", &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: 0, BurstLimit: 5000},
+		}).RU
+		ru.overrideFillRate = 0
+		grant, trickle, attr := ru.request(now, 300, 1000, 1)
+		re.Zero(grant.GetTokens())
+		re.Equal(int64(1000), trickle)
+		re.False(attr.groupLimited, "un-overridden init defaults FillRate=0 to defaultRefillRate")
+		re.True(attr.serviceLimited)
+		re.False(attr.groupTrickled)
+		re.True(attr.serviceTrickled)
+	})
+
+	t.Run("replay-has-no-tracker-or-log-side-effects", func(t *testing.T) {
+		re := require.New(t)
+		core, logs := observer.New(zap.InfoLevel)
+		logger, props, err := log.InitLogger(&log.Config{Level: "info"}, zap.WrapCore(func(zapcore.Core) zapcore.Core { return core }))
+		re.NoError(err)
+		t.Cleanup(log.ReplaceGlobals(logger, props))
+
+		now := time.Now()
+		ru := NewRequestUnitSettings("zero-fill-two-slots", &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: -3},
+		}).RU
+		ru.Initialized, ru.LastUpdate, ru.Tokens = true, &now, 0
+		ru.overrideFillRate = 0
+		ru.overrideBurstLimit = 0
+		ru.grt = newGroupRUTracker()
+		ru.grt.getOrCreateRUTracker(1)
+		ru.tokenSlots[1] = newTokenSlot(1, now)
+		ru.tokenSlots[2] = newTokenSlot(2, now)
+		beforeCount := len(ru.grt.ruTrackers)
+		logs.TakeAll()
+
+		_, _, attr := ru.request(now, 300, 1000, 1)
+		re.True(attr.serviceLimited)
+		re.Len(ru.grt.ruTrackers, beforeCount, "replay must not create trackers in live grt")
+		re.Empty(logs.FilterMessage("create ru tracker").All())
+		re.Empty(logs.FilterMessage("invalid burst limit, fallback to limited mode").All())
+	})
+
+	t.Run("multi-slot-reserved-tokens-preserved-in-snapshot", func(t *testing.T) {
+		re := require.New(t)
+		now := time.Now()
+		ru := NewRequestUnitSettings("reserved", &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 300},
+		}).RU
+		ru.Initialized, ru.LastUpdate, ru.Tokens = true, &now, 0
+		ru.reservedServiceTokens = 200
+		ru.overrideBurstLimit = 100
+		ru.grt = newGroupRUTracker()
+		for i, ema := range []float64{80, 20} {
+			id := uint64(i + 1)
+			ru.tokenSlots[id] = newTokenSlot(id, now)
+			rt := ru.grt.getOrCreateRUTracker(id)
+			rt.initialized, rt.lastEMA, rt.lastSampleTime = true, ema, now
+		}
+		grant, _, attr := ru.request(now.Add(time.Second), 250, 1000, 1)
+		re.Less(grant.GetTokens(), 250.0)
+		// Without the 100 burst cap, Tokens + reservedServiceTokens (200) + refill (100) = 300
+		// feeds slot 1 (80% share = 240 tokens) + loan >= 250, so group alone would not limit.
+		re.False(attr.groupLimited)
+		re.True(attr.serviceLimited)
+	})
+}

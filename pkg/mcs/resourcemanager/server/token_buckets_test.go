@@ -28,6 +28,14 @@ import (
 
 const testResourceGroupName = "test"
 
+func (gtb *GroupTokenBucket) balanceSlotTokens(
+	now time.Time,
+	clientUniqueID uint64,
+	requiredToken, tokensForBalance float64,
+) {
+	gtb.balanceSlotTokensCore(now, time.Now(), clientUniqueID, requiredToken, tokensForBalance, true, nil, nil)
+}
+
 func TestGroupTokenBucketUpdateAndPatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)

@@ -1355,6 +1355,11 @@ func TestKeyspaceServiceLimit(t *testing.T) {
 	re.Equal(DefaultResourceGroupName, krgm.getMutableResourceGroup(DefaultResourceGroupName).Name)
 }
 
+func (m *Manager) getKeyspaceNameByID(ctx context.Context, id uint32) (string, error) {
+	name, _, err := m.getKeyspaceNameByIDWithFresh(ctx, id)
+	return name, err
+}
+
 func TestKeyspaceNameLookup(t *testing.T) {
 	re := require.New(t)
 	m := prepareManager()

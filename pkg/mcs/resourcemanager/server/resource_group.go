@@ -389,6 +389,9 @@ func (rg *ResourceGroup) RequestRU(
 		}
 	}
 	trickleTimeMs := max(groupTrickleTimeMs, minTrickleTimeMs)
+	// Keep inclusive contributing-cause trickle attribution: any positive
+	// service-limiter pacing floor counts as a service_limit trickle cause even
+	// when groupTrickleTimeMs is larger.
 	observation := requestMetricsObservation{
 		grantedTokens:   tb.GetTokens(),
 		trickleTimeMs:   trickleTimeMs,

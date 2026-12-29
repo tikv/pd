@@ -810,6 +810,16 @@ func newGroupRUTracker() *groupRUTracker {
 	}
 }
 
+func (grt *groupRUTracker) getRUTracker(clientUniqueID uint64) *ruTracker {
+	if grt == nil {
+		return nil
+	}
+	grt.RLock()
+	rt := grt.ruTrackers[clientUniqueID]
+	grt.RUnlock()
+	return rt
+}
+
 func (grt *groupRUTracker) getOrCreateRUTracker(clientUniqueID uint64) *ruTracker {
 	grt.RLock()
 	rt := grt.ruTrackers[clientUniqueID]
