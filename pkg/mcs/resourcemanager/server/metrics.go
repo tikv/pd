@@ -454,6 +454,75 @@ func (m *metrics) bufferPendingConsumption(
 		return
 	}
 	id := consumptionInfo.keyspaceID
+	c := consumptionInfo.Consumption
+	var inc pendingConsumptionDelta
+	var hasDelta bool
+	if c.RRU > 0 {
+		inc.rru = c.RRU
+		hasDelta = true
+	}
+	if c.WRU > 0 {
+		inc.wru = c.WRU
+		hasDelta = true
+	}
+	if activeRU := calculateActiveRU(c, controllerConfig, id); activeRU > 0 {
+		inc.activeRU = activeRU
+		hasDelta = true
+	}
+	if c.TikvRUV2 > 0 {
+		inc.tikvRUV2 = c.TikvRUV2
+		hasDelta = true
+	}
+	if c.TidbRUV2 > 0 {
+		inc.tidbRUV2 = c.TidbRUV2
+		hasDelta = true
+	}
+	if c.TiflashRUV2 > 0 {
+		inc.tiflashRUV2 = c.TiflashRUV2
+		hasDelta = true
+	}
+	if ruv2 := c.TikvRUV2 + c.TidbRUV2 + c.TiflashRUV2; ruv2 > 0 {
+		inc.totalRUV2 = ruv2
+		hasDelta = true
+	}
+	if c.ReadBytes > 0 {
+		inc.readBytes = c.ReadBytes
+		hasDelta = true
+	}
+	if c.WriteBytes > 0 {
+		inc.writeBytes = c.WriteBytes
+		hasDelta = true
+	}
+	if c.TotalCpuTimeMs > 0 {
+		if sqlRU := calculateSQLRU(c, controllerConfig); sqlRU > 0 {
+			inc.sqlRU = sqlRU
+			inc.sqlCPUTimeMs = c.SqlLayerCpuTimeMs
+			hasDelta = true
+		}
+		if kvCPUTimeMs := c.TotalCpuTimeMs - c.SqlLayerCpuTimeMs; kvCPUTimeMs > 0 {
+			inc.kvCPUTimeMs = kvCPUTimeMs
+			hasDelta = true
+		}
+	}
+	if c.KvReadRpcCount > 0 {
+		inc.kvReadRPCCount = c.KvReadRpcCount
+		hasDelta = true
+	}
+	if c.KvWriteRpcCount > 0 {
+		inc.kvWriteRPCCount = c.KvWriteRpcCount
+		hasDelta = true
+	}
+	if c.ReadCrossAzTrafficBytes > 0 {
+		inc.readCrossAZTrafficBytes = float64(c.ReadCrossAzTrafficBytes)
+		hasDelta = true
+	}
+	if c.WriteCrossAzTrafficBytes > 0 {
+		inc.writeCrossAZTrafficBytes = float64(c.WriteCrossAzTrafficBytes)
+		hasDelta = true
+	}
+	if !hasDelta {
+		return
+	}
 	key := consumptionRecordKey{
 		keyspaceID: id,
 		groupName:  consumptionInfo.resourceGroupName,
@@ -473,55 +542,22 @@ func (m *metrics) bufferPendingConsumption(
 		byKey[key] = delta
 		m.pendingCount++
 	}
-	c := consumptionInfo.Consumption
-	if c.RRU > 0 {
-		delta.rru += c.RRU
-	}
-	if c.WRU > 0 {
-		delta.wru += c.WRU
-	}
-	if activeRU := calculateActiveRU(c, controllerConfig, id); activeRU > 0 {
-		delta.activeRU += activeRU
-	}
-	if c.TikvRUV2 > 0 {
-		delta.tikvRUV2 += c.TikvRUV2
-	}
-	if c.TidbRUV2 > 0 {
-		delta.tidbRUV2 += c.TidbRUV2
-	}
-	if c.TiflashRUV2 > 0 {
-		delta.tiflashRUV2 += c.TiflashRUV2
-	}
-	if ruv2 := c.TikvRUV2 + c.TidbRUV2 + c.TiflashRUV2; ruv2 > 0 {
-		delta.totalRUV2 += ruv2
-	}
-	if c.ReadBytes > 0 {
-		delta.readBytes += c.ReadBytes
-	}
-	if c.WriteBytes > 0 {
-		delta.writeBytes += c.WriteBytes
-	}
-	if c.TotalCpuTimeMs > 0 {
-		if sqlRU := calculateSQLRU(c, controllerConfig); sqlRU > 0 {
-			delta.sqlRU += sqlRU
-			delta.sqlCPUTimeMs += c.SqlLayerCpuTimeMs
-		}
-		if kvCPUTimeMs := c.TotalCpuTimeMs - c.SqlLayerCpuTimeMs; kvCPUTimeMs > 0 {
-			delta.kvCPUTimeMs += kvCPUTimeMs
-		}
-	}
-	if c.KvReadRpcCount > 0 {
-		delta.kvReadRPCCount += c.KvReadRpcCount
-	}
-	if c.KvWriteRpcCount > 0 {
-		delta.kvWriteRPCCount += c.KvWriteRpcCount
-	}
-	if c.ReadCrossAzTrafficBytes > 0 {
-		delta.readCrossAZTrafficBytes += float64(c.ReadCrossAzTrafficBytes)
-	}
-	if c.WriteCrossAzTrafficBytes > 0 {
-		delta.writeCrossAZTrafficBytes += float64(c.WriteCrossAzTrafficBytes)
-	}
+	delta.rru += inc.rru
+	delta.wru += inc.wru
+	delta.activeRU += inc.activeRU
+	delta.tikvRUV2 += inc.tikvRUV2
+	delta.tidbRUV2 += inc.tidbRUV2
+	delta.tiflashRUV2 += inc.tiflashRUV2
+	delta.totalRUV2 += inc.totalRUV2
+	delta.readBytes += inc.readBytes
+	delta.writeBytes += inc.writeBytes
+	delta.sqlRU += inc.sqlRU
+	delta.sqlCPUTimeMs += inc.sqlCPUTimeMs
+	delta.kvCPUTimeMs += inc.kvCPUTimeMs
+	delta.kvReadRPCCount += inc.kvReadRPCCount
+	delta.kvWriteRPCCount += inc.kvWriteRPCCount
+	delta.readCrossAZTrafficBytes += inc.readCrossAZTrafficBytes
+	delta.writeCrossAZTrafficBytes += inc.writeCrossAZTrafficBytes
 	if now.After(delta.lastUpdated) {
 		delta.lastUpdated = now
 	}

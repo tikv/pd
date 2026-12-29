@@ -357,17 +357,8 @@ func (rg *ResourceGroup) getSettingsCreateRevision() int64 {
 	return rg.settingsCreateRevision
 }
 
-// RequestRU requests the RU of the resource group. The observation describes the
-// grant and is only valid when the returned bucket is not nil.
-func (rg *ResourceGroup) RequestRU(
-	now time.Time,
-	requiredToken float64,
-	targetPeriodMs, clientUniqueID uint64,
-	grt *groupRUTracker, sl *serviceLimiter,
-) (*rmpb.GrantedRUTokenBucket, requestMetricsObservation) {
-	return rg.requestRUWithAttribution(now, requiredToken, targetPeriodMs, clientUniqueID, grt, sl, true)
-}
-
+// requestRUWithAttribution requests RU tokens from the resource group and, when
+// trackCause is true, populates throttling/trickle cause attribution.
 func (rg *ResourceGroup) requestRUWithAttribution(
 	now time.Time,
 	requiredToken float64,

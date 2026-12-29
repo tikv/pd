@@ -706,16 +706,9 @@ func (gtb *GroupTokenBucket) inspectAnomalies(
 	return isAnomaly
 }
 
-// request requests tokens from the corresponding slot and attributes any
-// throttling or trickle between configured group limits and service-limit overrides.
-func (gtb *GroupTokenBucket) request(
-	now time.Time,
-	requiredToken float64,
-	targetPeriodMs, clientUniqueID uint64,
-) (*rmpb.TokenBucket, int64, bucketAttribution) {
-	return gtb.requestWithAttribution(now, requiredToken, targetPeriodMs, clientUniqueID, true)
-}
-
+// requestWithAttribution requests tokens from the corresponding slot and, when
+// trackCause is true, attributes throttling or trickle between configured group
+// limits and service-limit overrides.
 func (gtb *GroupTokenBucket) requestWithAttribution(
 	now time.Time,
 	requiredToken float64,

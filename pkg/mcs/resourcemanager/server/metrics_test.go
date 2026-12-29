@@ -1305,8 +1305,17 @@ func TestFullGrantIsNotCountedAsThrottled(t *testing.T) {
 		sl.AvailableTokens, sl.LastUpdate = 20, now
 		res, obs := rg.RequestRU(now, 42.975, 1000, 1, nil, sl)
 		re.Equal(20.0, res.GetGrantedTokens().GetTokens())
-		re.InDelta(22.975, rg.RUSettings.RU.reservedServiceTokens, 1e-12)
+		re.Equal(42.975-20.0, rg.RUSettings.RU.reservedServiceTokens)
 		re.True(obs.serviceLimited)
 		re.False(obs.groupLimited)
 	})
+}
+
+func (rg *ResourceGroup) RequestRU(
+	now time.Time,
+	requiredToken float64,
+	targetPeriodMs, clientUniqueID uint64,
+	grt *groupRUTracker, sl *serviceLimiter,
+) (*rmpb.GrantedRUTokenBucket, requestMetricsObservation) {
+	return rg.requestRUWithAttribution(now, requiredToken, targetPeriodMs, clientUniqueID, grt, sl, true)
 }

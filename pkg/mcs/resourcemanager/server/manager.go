@@ -406,13 +406,22 @@ func (m *Manager) initControllerConfig(ctx context.Context) error {
 		log.Error("resource controller config load failed", zap.Error(err), zap.String("v", v))
 		return err
 	}
-	if err = json.Unmarshal([]byte(v), &m.controllerConfig); err != nil {
+	// Decode into a private copy before publishing under m.Lock so concurrent
+	// readers (such as a stepping-down flusher) never race with json.Unmarshal.
+	cfg := cloneControllerConfig(m.GetControllerConfig())
+	if cfg == nil {
+		cfg = &ControllerConfig{}
+	}
+	if err = json.Unmarshal([]byte(v), cfg); err != nil {
 		log.Warn("un-marshall controller config failed, fallback to default", zap.Error(err), zap.String("v", v))
 	}
+	m.Lock()
+	m.controllerConfig = cfg
+	m.Unlock()
 
 	// re-save the config to make sure the config has been persisted.
 	if m.writeRole.AllowsMetadataWrite() {
-		if err := m.storage.SaveControllerConfig(m.controllerConfig); err != nil {
+		if err := m.storage.SaveControllerConfig(cfg); err != nil {
 			return err
 		}
 	}
@@ -761,9 +770,13 @@ func (m *Manager) loadKeyspaceNameFromStorage(ctx context.Context, id uint32) (s
 		return "", err
 	}
 	if len(loadedName) == 0 {
-		return "", fmt.Errorf("got an empty keyspace name by id %d", id)
+		return "", errs.ErrKeyspaceNotExists.FastGenByArgs(id)
 	}
 	return loadedName, nil
+}
+
+func isKeyspaceNotExistsError(err error) bool {
+	return errs.ErrKeyspaceNotExists.Equal(err) || errs.ErrKeyspaceNotExistsByName.Equal(err)
 }
 
 func (m *Manager) updateKeyspaceNameLookup(id uint32, name string) {
@@ -989,16 +1002,24 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context, initialAllocationM
 			m.syncTokenAllocationMetrics(ctx, cfg)
 			m.metrics.ruTimeline.flush(time.Now())
 			// Prevent from holding the lock too long when there're many keyspaces and resource groups.
-			for _, krgm := range m.getKeyspaceResourceGroupManagers() {
+			krgms := m.getKeyspaceResourceGroupManagers()
+			var triedPending map[uint32]struct{}
+			if len(m.metrics.pendingConsumption) > 0 {
+				triedPending = make(map[uint32]struct{}, len(krgms))
+			}
+			for _, krgm := range krgms {
 				if ctx.Err() != nil {
 					break
+				}
+				if triedPending != nil {
+					triedPending[krgm.keyspaceID] = struct{}{}
 				}
 				// Conciliate the fill rates.
 				krgm.conciliateFillRates()
 				// Record the metrics.
 				m.flushResourceGroupMetrics(ctx, krgm)
 			}
-			m.flushPendingMetrics(ctx)
+			m.flushPendingMetrics(ctx, triedPending)
 			newPushMetricsConfig := getPushMetricsConfig(cfg)
 			if pushMetricsConfig != newPushMetricsConfig {
 				pushMetricsTicker = pushMetricsConfig.syncPushMetricsTicker(
@@ -1072,9 +1093,9 @@ func (m *Manager) handleConsumption(ctx context.Context, item *consumptionItem) 
 	}
 	metricsName, owned, err := m.resolveMetricsKeyspaceWithLoaded(ctx, id, loadedName, hasLoadedName)
 	if err != nil {
-		if errs.ErrKeyspaceNotExistsByName.Equal(err) {
+		if isKeyspaceNotExistsError(err) {
 			m.metrics.dropPendingKeyspace(id)
-		} else if item.Consumption != nil {
+		} else if item.Consumption != nil && ctx.Err() == nil {
 			m.metrics.bufferPendingConsumption(item, m.GetControllerConfig(), now)
 		}
 		return
@@ -1127,14 +1148,17 @@ func (m *Manager) cleanUpMetrics() {
 	}
 }
 
-func (m *Manager) flushPendingMetrics(ctx context.Context) {
+func (m *Manager) flushPendingMetrics(ctx context.Context, skip map[uint32]struct{}) {
 	for _, id := range m.metrics.pendingKeyspaceIDs() {
 		if ctx.Err() != nil {
 			return
 		}
+		if _, alreadyTried := skip[id]; alreadyTried {
+			continue
+		}
 		keyspaceName, owned, err := m.resolveMetricsKeyspace(ctx, id)
 		if err != nil {
-			if errs.ErrKeyspaceNotExistsByName.Equal(err) {
+			if isKeyspaceNotExistsError(err) {
 				m.metrics.dropPendingKeyspace(id)
 			}
 			continue
@@ -1150,7 +1174,7 @@ func (m *Manager) flushPendingMetrics(ctx context.Context) {
 func (m *Manager) flushResourceGroupMetrics(ctx context.Context, krgm *keyspaceResourceGroupManager) {
 	keyspaceName, owned, err := m.resolveMetricsKeyspace(ctx, krgm.keyspaceID)
 	if err != nil {
-		if errs.ErrKeyspaceNotExistsByName.Equal(err) {
+		if isKeyspaceNotExistsError(err) {
 			m.metrics.dropPendingKeyspace(krgm.keyspaceID)
 		}
 		return

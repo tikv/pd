@@ -1159,6 +1159,12 @@ func TestHandleConsumptionKeepsMeteringWhenMetricsValidationFails(t *testing.T) 
 		re.Equal(7.0, rg.RUConsumption.RRU)
 		re.Equal(7.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
 		re.Equal(7.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+		// Replaying populates both maxPerSecTracker and consumptionRecordMap so the
+		// series can still expire after metricsCleanupTimeout with no further reports.
+		re.Equal(7.0, m.metrics.maxPerSecTrackerMap[trackerKey{id, group}].rruSum)
+		re.Contains(m.metrics.consumptionRecordMap, consumptionRecordKey{id, group, defaultTypeLabel})
+		m.metrics.cleanupStaleMetrics(time.Now().Add(metricsCleanupTimeout + time.Minute))
+		re.Empty(m.metrics.counterMetricsMap)
 	})
 
 	t.Run("collision-check-error-keeps-metering", func(t *testing.T) {
@@ -1225,7 +1231,7 @@ func TestHandleConsumptionKeepsMeteringWhenMetricsValidationFails(t *testing.T) 
 		// Once storage recovers, flushPendingMetrics confirms oldID is displaced and
 		// discards its pending delta without touching newID's counter.
 		store.readErr = nil
-		m.flushPendingMetrics(ctx)
+		m.flushPendingMetrics(ctx, nil)
 		re.Zero(m.metrics.pendingCount)
 		re.Equal(newID, m.metricsKeyspaceOwnerByName[ks])
 		re.Equal(2.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
@@ -1244,6 +1250,130 @@ func TestHandleConsumptionKeepsMeteringWhenMetricsValidationFails(t *testing.T) 
 		re.Zero(m.metrics.pendingCount)
 		re.Empty(m.metrics.pendingConsumption)
 	})
+
+	t.Run("empty-reports-do-not-occupy-cap-and-deleted-keyspace-drops-pending", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		m := prepareManager()
+		t.Cleanup(m.metrics.resetAll)
+		store := &countingStorage{Storage: storage.NewStorageWithMemoryBackend()}
+		m.storage = store
+		now := time.Now()
+
+		// All-zero reports must not consume pending capacity.
+		for i := range maxPendingConsumptionEntries + 10 {
+			m.metrics.bufferPendingConsumption(&consumptionItem{
+				keyspaceID: uint32(10000 + i), resourceGroupName: "g", Consumption: &rmpb.Consumption{},
+			}, m.GetControllerConfig(), now)
+		}
+		re.Zero(m.metrics.pendingCount)
+
+		// Non-zero reports fill up to maxPendingConsumptionEntries; overflow keys are dropped.
+		for i := range maxPendingConsumptionEntries + 5 {
+			m.metrics.bufferPendingConsumption(&consumptionItem{
+				keyspaceID: uint32(20000 + i), resourceGroupName: "g", Consumption: &rmpb.Consumption{RRU: 1},
+			}, m.GetControllerConfig(), now)
+		}
+		re.Equal(maxPendingConsumptionEntries, m.metrics.pendingCount)
+
+		// A permanently deleted keyspace (missing metadata) drops its pending entry immediately.
+		m.metrics.resetAll()
+		const deletedID = uint32(725)
+		m.metrics.bufferPendingConsumption(&consumptionItem{
+			keyspaceID: deletedID, resourceGroupName: "g", Consumption: &rmpb.Consumption{RRU: 8},
+		}, m.GetControllerConfig(), now)
+		re.Equal(1, m.metrics.pendingCount)
+		m.flushPendingMetrics(ctx, nil)
+		re.Zero(m.metrics.pendingCount)
+	})
+}
+
+type handoverRaceStorage struct {
+	storage.Storage
+	armed          atomic.Bool
+	entered        atomic.Bool
+	enteredResolve chan struct{}
+	releaseResolve chan struct{}
+	onceEnter      sync.Once
+	onceRelease    sync.Once
+}
+
+func (s *handoverRaceStorage) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	if s.armed.CompareAndSwap(true, false) {
+		s.entered.Store(true)
+		s.onceEnter.Do(func() { close(s.enteredResolve) })
+		<-s.releaseResolve
+		return context.Canceled
+	}
+	return s.Storage.RunInTxn(ctx, f)
+}
+
+func (s *handoverRaceStorage) LoadControllerConfig() (string, error) {
+	v, err := s.Storage.LoadControllerConfig()
+	if s.entered.Load() {
+		s.onceRelease.Do(func() { close(s.releaseResolve) })
+	}
+	return v, err
+}
+
+func TestInitConcurrentWithCanceledFlusherPendingBuffer(t *testing.T) {
+	re := require.New(t)
+	const id, ks, group = uint32(726), "handover-race-ks", "g"
+	svc, _ := newCSETestService(t)
+	m := svc.manager
+	store := &handoverRaceStorage{
+		Storage:        storage.NewStorageWithMemoryBackend(),
+		enteredResolve: make(chan struct{}),
+		releaseResolve: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		store.onceRelease.Do(func() { close(store.releaseResolve) })
+		m.close()
+		m.metrics.resetAll()
+	})
+	m.storage = store
+	prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(id), ks)
+	addLifecycleTestGroup(re, m, id, group)
+	re.NoError(m.SetKeyspaceRUVersion(id, RUVersionV2))
+	gotID, err := m.GetKeyspaceIDByName(t.Context(), ks)
+	re.NoError(err)
+	re.Equal(id, gotID.GetValue())
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	re.NoError(m.Init(ctxA))
+
+	// Pause term A's flusher inside its first ownership check so Init B's
+	// initControllerConfig decodes controllerConfig concurrently with term A
+	// handling the canceled read.
+	store.armed.Store(true)
+	stream := &singleTokenStream{
+		ctx: t.Context(),
+		request: &rmpb.TokenBucketsRequest{
+			ClientUniqueId:        1,
+			TargetRequestPeriodMs: 1000,
+			Requests: []*rmpb.TokenBucketRequest{{
+				KeyspaceId:                  keyspaceIDValue(id),
+				ResourceGroupName:           group,
+				ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 7},
+				Request: &rmpb.TokenBucketRequest_RuItems{
+					RuItems: &rmpb.TokenBucketRequest_RequestRU{
+						RequestRU: []*rmpb.RequestUnitItem{{Type: rmpb.RequestUnitType_RU, Value: 10}},
+					},
+				},
+			}},
+		},
+	}
+	re.NoError(svc.AcquireTokenBuckets(stream))
+	select {
+	case <-store.enteredResolve:
+	case <-time.After(5 * time.Second):
+		re.FailNow("timed out waiting for flusher A to enter ownership check")
+	}
+
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+	re.NoError(m.Init(ctxB))
 }
 
 func TestDeletedRecreatedGroupDoesNotReceivePriorGenerationConsumption(t *testing.T) {
@@ -1283,6 +1413,15 @@ func TestDeletedRecreatedGroupDoesNotReceivePriorGenerationConsumption(t *testin
 	m.handleConsumption(ctx, staleItem)
 	re.Zero(newRG.RUConsumption.RRU)
 	re.Equal(12.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+
+	// Different pointer with the same non-zero create revision still matches.
+	sameRevA := &ResourceGroup{Name: group, settingsCreateRevision: 42}
+	sameRevB := &ResourceGroup{Name: group, settingsCreateRevision: 42}
+	diffRev := &ResourceGroup{Name: group, settingsCreateRevision: 43}
+	revItem := &consumptionItem{}
+	revItem.bindTargetGroup(sameRevA)
+	re.True(revItem.matchesGroupGeneration(sameRevB))
+	re.False(revItem.matchesGroupGeneration(diffRev))
 }
 
 func TestDisabledAllocationMetricsSkipsCauseAttribution(t *testing.T) {

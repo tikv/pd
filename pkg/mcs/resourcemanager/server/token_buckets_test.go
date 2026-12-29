@@ -788,3 +788,11 @@ func TestGroupTokenBucketRequestUnlimitedFillRateLoan(t *testing.T) {
 	re.InDelta(100, grant.Tokens, 1e-9)
 	re.Equal(int64(5000), trickle)
 }
+
+func (gtb *GroupTokenBucket) request(
+	now time.Time,
+	requiredToken float64,
+	targetPeriodMs, clientUniqueID uint64,
+) (*rmpb.TokenBucket, int64, bucketAttribution) {
+	return gtb.requestWithAttribution(now, requiredToken, targetPeriodMs, clientUniqueID, true)
+}
