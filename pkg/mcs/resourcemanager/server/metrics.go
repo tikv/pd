@@ -53,6 +53,8 @@ const (
 	ruPerSecLabel   = "ru_per_sec"
 	ruCapacityLabel = "ru_capacity"
 	priorityLabel   = "priority"
+
+	maxPendingConsumptionEntries = 4096
 )
 
 var (
@@ -298,6 +300,31 @@ type metrics struct {
 	requestMetricsMap map[trackerKey]*requestMetrics
 	// cached service limit metric labels for each keyspace.
 	serviceLimitMetricsMap map[uint32]string
+	// pendingConsumption buffers Prometheus RU/resource counter deltas when
+	// keyspace ownership validation hits a transient storage error. Replayed
+	// once ownership is confirmed; dropped on displacement, expiry, or reset.
+	pendingConsumption map[uint32]map[consumptionRecordKey]*pendingConsumptionDelta
+	pendingCount       int
+}
+
+type pendingConsumptionDelta struct {
+	rru                      float64
+	wru                      float64
+	activeRU                 float64
+	tikvRUV2                 float64
+	tidbRUV2                 float64
+	tiflashRUV2              float64
+	totalRUV2                float64
+	sqlRU                    float64
+	readBytes                float64
+	writeBytes               float64
+	readCrossAZTrafficBytes  float64
+	writeCrossAZTrafficBytes float64
+	kvCPUTimeMs              float64
+	sqlCPUTimeMs             float64
+	kvReadRPCCount           float64
+	kvWriteRPCCount          float64
+	lastUpdated              time.Time
 }
 
 // ruTypeLabels lists every RU type a consumption record can carry.
@@ -361,6 +388,7 @@ func newMetrics() *metrics {
 		gaugeMetricsMap:        make(map[metricsKey]*gaugeMetrics),
 		requestMetricsMap:      make(map[trackerKey]*requestMetrics),
 		serviceLimitMetricsMap: make(map[uint32]string),
+		pendingConsumption:     make(map[uint32]map[consumptionRecordKey]*pendingConsumptionDelta),
 	}
 }
 
@@ -407,6 +435,135 @@ func (m *metrics) getRequestMetrics(keyspaceID uint32, keyspaceName, groupName s
 	return m.requestMetricsMap[key]
 }
 
+func consumptionRULabelType(item *consumptionItem) string {
+	if item.isTiFlash {
+		return tiflashTypeLabel
+	}
+	if item.isBackground {
+		return backgroundTypeLabel
+	}
+	return defaultTypeLabel
+}
+
+func (m *metrics) bufferPendingConsumption(
+	consumptionInfo *consumptionItem,
+	controllerConfig *ControllerConfig,
+	now time.Time,
+) {
+	if consumptionInfo == nil || consumptionInfo.Consumption == nil {
+		return
+	}
+	id := consumptionInfo.keyspaceID
+	key := consumptionRecordKey{
+		keyspaceID: id,
+		groupName:  consumptionInfo.resourceGroupName,
+		ruType:     consumptionRULabelType(consumptionInfo),
+	}
+	byKey := m.pendingConsumption[id]
+	delta := byKey[key]
+	if delta == nil {
+		if m.pendingCount >= maxPendingConsumptionEntries {
+			return
+		}
+		if byKey == nil {
+			byKey = make(map[consumptionRecordKey]*pendingConsumptionDelta)
+			m.pendingConsumption[id] = byKey
+		}
+		delta = &pendingConsumptionDelta{}
+		byKey[key] = delta
+		m.pendingCount++
+	}
+	c := consumptionInfo.Consumption
+	if c.RRU > 0 {
+		delta.rru += c.RRU
+	}
+	if c.WRU > 0 {
+		delta.wru += c.WRU
+	}
+	if activeRU := calculateActiveRU(c, controllerConfig, id); activeRU > 0 {
+		delta.activeRU += activeRU
+	}
+	if c.TikvRUV2 > 0 {
+		delta.tikvRUV2 += c.TikvRUV2
+	}
+	if c.TidbRUV2 > 0 {
+		delta.tidbRUV2 += c.TidbRUV2
+	}
+	if c.TiflashRUV2 > 0 {
+		delta.tiflashRUV2 += c.TiflashRUV2
+	}
+	if ruv2 := c.TikvRUV2 + c.TidbRUV2 + c.TiflashRUV2; ruv2 > 0 {
+		delta.totalRUV2 += ruv2
+	}
+	if c.ReadBytes > 0 {
+		delta.readBytes += c.ReadBytes
+	}
+	if c.WriteBytes > 0 {
+		delta.writeBytes += c.WriteBytes
+	}
+	if c.TotalCpuTimeMs > 0 {
+		if sqlRU := calculateSQLRU(c, controllerConfig); sqlRU > 0 {
+			delta.sqlRU += sqlRU
+			delta.sqlCPUTimeMs += c.SqlLayerCpuTimeMs
+		}
+		if kvCPUTimeMs := c.TotalCpuTimeMs - c.SqlLayerCpuTimeMs; kvCPUTimeMs > 0 {
+			delta.kvCPUTimeMs += kvCPUTimeMs
+		}
+	}
+	if c.KvReadRpcCount > 0 {
+		delta.kvReadRPCCount += c.KvReadRpcCount
+	}
+	if c.KvWriteRpcCount > 0 {
+		delta.kvWriteRPCCount += c.KvWriteRpcCount
+	}
+	if c.ReadCrossAzTrafficBytes > 0 {
+		delta.readCrossAZTrafficBytes += float64(c.ReadCrossAzTrafficBytes)
+	}
+	if c.WriteCrossAzTrafficBytes > 0 {
+		delta.writeCrossAZTrafficBytes += float64(c.WriteCrossAzTrafficBytes)
+	}
+	if now.After(delta.lastUpdated) {
+		delta.lastUpdated = now
+	}
+}
+
+func (m *metrics) dropPendingKeyspace(keyspaceID uint32) {
+	if byKey := m.pendingConsumption[keyspaceID]; len(byKey) > 0 {
+		m.pendingCount -= len(byKey)
+		delete(m.pendingConsumption, keyspaceID)
+	}
+}
+
+func (m *metrics) pendingKeyspaceIDs() []uint32 {
+	if len(m.pendingConsumption) == 0 {
+		return nil
+	}
+	ids := make([]uint32, 0, len(m.pendingConsumption))
+	for id := range m.pendingConsumption {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (m *metrics) flushPendingKeyspace(keyspaceID uint32, keyspaceName string) {
+	if len(m.pendingConsumption) == 0 {
+		return
+	}
+	byKey := m.pendingConsumption[keyspaceID]
+	if len(byKey) == 0 {
+		return
+	}
+	delete(m.pendingConsumption, keyspaceID)
+	m.pendingCount -= len(byKey)
+	for key, delta := range byKey {
+		m.getMaxPerSecTracker(key.keyspaceID, keyspaceName, key.groupName).collectRU(delta.rru, delta.wru)
+		m.getCounterMetrics(key.keyspaceID, keyspaceName, key.groupName, key.ruType).addPending(delta)
+		if prev, ok := m.consumptionRecordMap[key]; !ok || delta.lastUpdated.After(prev) {
+			m.consumptionRecordMap[key] = delta.lastUpdated
+		}
+	}
+}
+
 func (m *metrics) recordConsumption(
 	consumptionInfo *consumptionItem,
 	controllerConfig *ControllerConfig,
@@ -415,13 +572,7 @@ func (m *metrics) recordConsumption(
 	keyspaceID := consumptionInfo.keyspaceID
 	keyspaceName := consumptionInfo.keyspaceName
 	groupName := consumptionInfo.resourceGroupName
-	ruLabelType := defaultTypeLabel
-	if consumptionInfo.isBackground {
-		ruLabelType = backgroundTypeLabel
-	}
-	if consumptionInfo.isTiFlash {
-		ruLabelType = tiflashTypeLabel
-	}
+	ruLabelType := consumptionRULabelType(consumptionInfo)
 	consumption := consumptionInfo.Consumption
 	if consumption == nil {
 		return
@@ -482,6 +633,12 @@ func (m *metrics) dropMatchingMetrics(matches func(uint32) bool) {
 			delete(m.serviceLimitMetricsMap, id)
 		}
 	}
+	for id, byKey := range m.pendingConsumption {
+		if matches(id) {
+			m.pendingCount -= len(byKey)
+			delete(m.pendingConsumption, id)
+		}
+	}
 }
 
 func (m *metrics) hasCounterMetrics(keyspaceID uint32, groupName string) bool {
@@ -524,6 +681,17 @@ func (m *metrics) dropAllocationMetrics() {
 }
 
 func (m *metrics) cleanupStaleMetrics(now time.Time) {
+	for id, byKey := range m.pendingConsumption {
+		for key, delta := range byKey {
+			if now.Sub(delta.lastUpdated) > metricsCleanupTimeout {
+				delete(byKey, key)
+				m.pendingCount--
+			}
+		}
+		if len(byKey) == 0 {
+			delete(m.pendingConsumption, id)
+		}
+	}
 	for key, rm := range m.requestMetricsMap {
 		if now.Sub(rm.lastObserved) > metricsCleanupTimeout {
 			m.dropRequestMetrics(key)
@@ -720,6 +888,60 @@ func (m *counterMetrics) add(consumption *rmpb.Consumption, controllerConfig *Co
 	}
 	if consumption.WriteCrossAzTrafficBytes > 0 {
 		m.WriteCrossAZTrafficMetrics.Add(float64(consumption.WriteCrossAzTrafficBytes))
+	}
+}
+
+func (m *counterMetrics) addPending(delta *pendingConsumptionDelta) {
+	if delta == nil {
+		return
+	}
+	if delta.rru > 0 {
+		m.RRUMetrics.Add(delta.rru)
+	}
+	if delta.wru > 0 {
+		m.WRUMetrics.Add(delta.wru)
+	}
+	if delta.activeRU > 0 {
+		m.ActiveRUMetrics.Add(delta.activeRU)
+	}
+	if delta.tikvRUV2 > 0 {
+		m.TiKVRUV2Metrics.Add(delta.tikvRUV2)
+	}
+	if delta.tidbRUV2 > 0 {
+		m.TiDBRUV2Metrics.Add(delta.tidbRUV2)
+	}
+	if delta.tiflashRUV2 > 0 {
+		m.TiFlashRUV2Metrics.Add(delta.tiflashRUV2)
+	}
+	if delta.totalRUV2 > 0 {
+		m.TotalRUV2Metrics.Add(delta.totalRUV2)
+	}
+	if delta.readBytes > 0 {
+		m.ReadByteMetrics.Add(delta.readBytes)
+	}
+	if delta.writeBytes > 0 {
+		m.WriteByteMetrics.Add(delta.writeBytes)
+	}
+	if delta.sqlRU > 0 {
+		m.SQLLayerRUMetrics.Add(delta.sqlRU)
+	}
+	if delta.sqlCPUTimeMs > 0 {
+		m.SQLCPUMetrics.Add(delta.sqlCPUTimeMs)
+	}
+	if delta.kvCPUTimeMs > 0 {
+		m.KvCPUMetrics.Add(delta.kvCPUTimeMs)
+	}
+	if delta.kvReadRPCCount > 0 {
+		m.ReadRequestCountMetrics.Add(delta.kvReadRPCCount)
+	}
+	if delta.kvWriteRPCCount > 0 {
+		m.WriteRequestCountMetrics.Add(delta.kvWriteRPCCount)
+	}
+	if delta.readCrossAZTrafficBytes > 0 {
+		m.ReadCrossAZTrafficMetrics.Add(delta.readCrossAZTrafficBytes)
+	}
+	if delta.writeCrossAZTrafficBytes > 0 {
+		m.WriteCrossAZTrafficMetrics.Add(delta.writeCrossAZTrafficBytes)
 	}
 }
 
@@ -1009,8 +1231,12 @@ func newMaxPerSecCostTracker(keyspaceName, groupName string, flushPeriod int) *m
 }
 
 func (t *maxPerSecCostTracker) collect(consume *rmpb.Consumption) {
-	t.rruSum += consume.RRU
-	t.wruSum += consume.WRU
+	t.collectRU(consume.RRU, consume.WRU)
+}
+
+func (t *maxPerSecCostTracker) collectRU(rru, wru float64) {
+	t.rruSum += rru
+	t.wruSum += wru
 }
 
 func (t *maxPerSecCostTracker) flushMetrics() {

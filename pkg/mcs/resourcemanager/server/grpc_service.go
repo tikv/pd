@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -273,6 +274,7 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 			if err != nil {
 				return err
 			}
+			item.bindTargetGroup(rg)
 			if reportOnly {
 				s.manager.consumptionDispatcher <- item
 				continue
@@ -294,9 +296,11 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 					)...)
 					grt := krgm.getOrCreateGroupRUTracker(rg.Name)
 					grt.sample(clientUniqueID, now, requiredToken)
-					tokens, obs := rg.RequestRU(now, requiredToken, targetPeriodMs, clientUniqueID, grt, krgm.getServiceLimiter())
+					allocationMetricsEnabled := s.manager.allocationMetricsEnabled.Load()
+					trackCause := allocationMetricsEnabled || log.L().Core().Enabled(zapcore.DebugLevel)
+					tokens, obs := rg.requestRUWithAttribution(now, requiredToken, targetPeriodMs, clientUniqueID, grt, krgm.getServiceLimiter(), trackCause)
 					if tokens != nil {
-						if requiredToken > 0 {
+						if allocationMetricsEnabled && requiredToken > 0 {
 							item.addRequest(obs)
 						}
 						resp.GrantedRUTokens = append(resp.GrantedRUTokens, tokens)

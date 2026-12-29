@@ -635,22 +635,21 @@ func (gtb *GroupTokenBucket) snapshotWithoutOverrides() *GroupTokenBucket {
 		copied := *gtb.LastUpdate
 		lastUpdate = &copied
 	}
-	return &GroupTokenBucket{
-		Settings: settings,
-		GroupTokenBucketState: GroupTokenBucketState{
-			Tokens:                gtb.Tokens,
-			LastUpdate:            lastUpdate,
-			Initialized:           gtb.Initialized,
-			resourceGroupName:     gtb.resourceGroupName,
-			grt:                   gtb.grt,
-			tokenSlots:            tokenSlots,
-			reservedBurstTokens:   gtb.reservedBurstTokens,
-			reservedServiceTokens: gtb.reservedServiceTokens,
-			overrideFillRate:      -1,
-			overrideBurstLimit:    -1,
-			settingChanged:        gtb.settingChanged,
-		},
+	cf := &GroupTokenBucket{Settings: settings}
+	cf.GroupTokenBucketState = GroupTokenBucketState{
+		Tokens:                gtb.Tokens,
+		LastUpdate:            lastUpdate,
+		Initialized:           gtb.Initialized,
+		resourceGroupName:     gtb.resourceGroupName,
+		grt:                   gtb.grt,
+		tokenSlots:            tokenSlots,
+		reservedBurstTokens:   gtb.reservedBurstTokens,
+		reservedServiceTokens: gtb.reservedServiceTokens,
+		overrideFillRate:      -1,
+		overrideBurstLimit:    -1,
+		settingChanged:        gtb.settingChanged,
 	}
+	return cf
 }
 
 // simulateWithoutOverrides evaluates the pre-request bucket state under the
@@ -714,7 +713,16 @@ func (gtb *GroupTokenBucket) request(
 	requiredToken float64,
 	targetPeriodMs, clientUniqueID uint64,
 ) (*rmpb.TokenBucket, int64, bucketAttribution) {
-	differentOverride := requiredToken > 0 && gtb.hasDifferentOverride()
+	return gtb.requestWithAttribution(now, requiredToken, targetPeriodMs, clientUniqueID, true)
+}
+
+func (gtb *GroupTokenBucket) requestWithAttribution(
+	now time.Time,
+	requiredToken float64,
+	targetPeriodMs, clientUniqueID uint64,
+	trackCause bool,
+) (*rmpb.TokenBucket, int64, bucketAttribution) {
+	differentOverride := trackCause && requiredToken > 0 && gtb.hasDifferentOverride()
 	configuredUnlimited := gtb.getBurstLimitSetting() == UnlimitedBurstLimit
 	expireRef := time.Now()
 	var (
@@ -772,7 +780,7 @@ func (gtb *GroupTokenBucket) request(
 	slot.lastTokenCapacity = slot.curTokenCapacity
 
 	var attr bucketAttribution
-	if requiredToken > 0 && (res.Tokens < requiredToken || trickleDuration > 0) {
+	if trackCause && requiredToken > 0 && (res.Tokens < requiredToken || trickleDuration > 0) {
 		switch {
 		case !differentOverride:
 			attr.groupLimited = res.Tokens < requiredToken

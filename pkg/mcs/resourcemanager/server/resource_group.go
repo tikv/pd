@@ -351,6 +351,12 @@ func FromProtoResourceGroup(group *rmpb.ResourceGroup) *ResourceGroup {
 	return rg
 }
 
+func (rg *ResourceGroup) getSettingsCreateRevision() int64 {
+	rg.RLock()
+	defer rg.RUnlock()
+	return rg.settingsCreateRevision
+}
+
 // RequestRU requests the RU of the resource group. The observation describes the
 // grant and is only valid when the returned bucket is not nil.
 func (rg *ResourceGroup) RequestRU(
@@ -358,6 +364,16 @@ func (rg *ResourceGroup) RequestRU(
 	requiredToken float64,
 	targetPeriodMs, clientUniqueID uint64,
 	grt *groupRUTracker, sl *serviceLimiter,
+) (*rmpb.GrantedRUTokenBucket, requestMetricsObservation) {
+	return rg.requestRUWithAttribution(now, requiredToken, targetPeriodMs, clientUniqueID, grt, sl, true)
+}
+
+func (rg *ResourceGroup) requestRUWithAttribution(
+	now time.Time,
+	requiredToken float64,
+	targetPeriodMs, clientUniqueID uint64,
+	grt *groupRUTracker, sl *serviceLimiter,
+	trackCause bool,
 ) (*rmpb.GrantedRUTokenBucket, requestMetricsObservation) {
 	rg.Lock()
 	if rg.RUSettings == nil || rg.RUSettings.RU == nil || rg.RUSettings.RU.Settings == nil {
@@ -369,7 +385,7 @@ func (rg *ResourceGroup) RequestRU(
 		rg.RUSettings.RU.grt = grt
 	}
 	// First, try to get tokens from the resource group.
-	tb, groupTrickleTimeMs, attr := rg.RUSettings.RU.request(now, requiredToken, targetPeriodMs, clientUniqueID)
+	tb, groupTrickleTimeMs, attr := rg.RUSettings.RU.requestWithAttribution(now, requiredToken, targetPeriodMs, clientUniqueID, trackCause)
 	if tb == nil {
 		rg.Unlock()
 		return nil, requestMetricsObservation{}
@@ -393,19 +409,21 @@ func (rg *ResourceGroup) RequestRU(
 	// service-limiter pacing floor counts as a service_limit trickle cause even
 	// when groupTrickleTimeMs is larger.
 	observation := requestMetricsObservation{
-		grantedTokens:   tb.GetTokens(),
-		trickleTimeMs:   trickleTimeMs,
-		serviceLimited:  directClip || attr.serviceLimited,
-		groupLimited:    attr.groupLimited,
-		serviceTrickled: minTrickleTimeMs > 0 || attr.serviceTrickled,
-		groupTrickled:   attr.groupTrickled,
+		grantedTokens: tb.GetTokens(),
+		trickleTimeMs: trickleTimeMs,
+	}
+	if trackCause {
+		observation.serviceLimited = directClip || attr.serviceLimited
+		observation.groupLimited = attr.groupLimited
+		observation.serviceTrickled = minTrickleTimeMs > 0 || attr.serviceTrickled
+		observation.groupTrickled = attr.groupTrickled
 	}
 	overrideFillRate := rg.RUSettings.RU.overrideFillRate
 	overrideBurstLimit := rg.RUSettings.RU.overrideBurstLimit
 	result := &rmpb.GrantedRUTokenBucket{GrantedTokens: tb, TrickleTimeMs: trickleTimeMs}
 	rg.Unlock()
 
-	if (observation.serviceLimited || observation.groupLimited || observation.trickleTimeMs > 0) &&
+	if trackCause && (observation.serviceLimited || observation.groupLimited || observation.trickleTimeMs > 0) &&
 		log.L().Core().Enabled(zapcore.DebugLevel) {
 		var keyspaceID uint32
 		if sl != nil {

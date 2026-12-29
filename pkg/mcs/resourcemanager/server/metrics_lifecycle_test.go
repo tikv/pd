@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/log"
@@ -1069,11 +1070,71 @@ func TestCanceledFlusherDoesNotDrainSuccessorSlotEvents(t *testing.T) {
 
 func TestHandleConsumptionKeepsMeteringWhenMetricsValidationFails(t *testing.T) {
 	t.Run("cached-lookup-survives-storage-error", func(t *testing.T) {
+		for _, enabled := range []bool{false, true} {
+			re := require.New(t)
+			ctx := t.Context()
+			id := uint32(710)
+			ks := "cached-metering-ks-off"
+			if enabled {
+				id = 715
+				ks = "cached-metering-ks-on"
+			}
+			const group = "g"
+			m := prepareManager()
+			m.controllerConfig.RequestUnit.CPUMsCost = defaultCPUMsCost
+			if enabled {
+				enableTokenAllocationMetricsForTest(re, m)
+			}
+			t.Cleanup(m.metrics.resetAll)
+			store := &countingStorage{Storage: storage.NewStorageWithMemoryBackend()}
+			m.storage = store
+			prepareKeyspaceName(ctx, re, m, keyspaceIDValue(id), ks)
+			addLifecycleTestGroup(re, m, id, group)
+			rg := m.getKeyspaceResourceGroupManager(id).getMutableResourceGroup(group)
+
+			// Admin GetKeyspaceIDByName populates the shared cache before storage fails.
+			gotID, err := m.GetKeyspaceIDByName(ctx, ks)
+			re.NoError(err)
+			re.Equal(id, gotID.GetValue())
+
+			store.readErr = context.DeadlineExceeded
+			item := &consumptionItem{
+				keyspaceID: id, resourceGroupName: group,
+				Consumption: &rmpb.Consumption{RRU: 11, WRU: 5, TotalCpuTimeMs: 6, SqlLayerCpuTimeMs: 3},
+			}
+			item.addRequest(requestMetricsObservation{grantedTokens: 5})
+			m.handleConsumption(ctx, item)
+
+			// Metering and group accounting use the cached name immediately, while
+			// Prometheus buffers the delta until a fresh metadata read confirms ownership.
+			re.Equal(11.0, rg.RUConsumption.RRU)
+			re.Equal(16.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+			re.Empty(m.metrics.counterMetricsMap)
+			re.Empty(m.metrics.requestMetricsMap)
+			re.NotContains(m.metricsKeyspaceNameByID, id)
+			re.Equal(1, m.metrics.pendingCount)
+
+			// Changing CPUMsCost before recovery must not alter the already-buffered SQL RU.
+			m.controllerConfig.RequestUnit.CPUMsCost = 99
+			// Once storage recovers, the buffered delta replays into Prometheus counters
+			// without double-counting metering or group stats.
+			store.readErr = nil
+			m.handleConsumption(ctx, &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 4}})
+			re.Equal(15.0, rg.RUConsumption.RRU)
+			re.Equal(20.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+			re.Zero(m.metrics.pendingCount)
+			re.Equal(15.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+			re.Equal(5.0, promtestutil.ToFloat64(writeRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+			re.InDelta(1.0, promtestutil.ToFloat64(sqlLayerRequestUnitCost.WithLabelValues(group, group, ks)), 1e-9)
+			re.InDelta(3.0, promtestutil.ToFloat64(kvCPUCost.WithLabelValues(group, group, defaultTypeLabel, ks)), 1e-9)
+		}
+	})
+
+	t.Run("tick-recovery-replays-pending-without-second-report", func(t *testing.T) {
 		re := require.New(t)
 		ctx := t.Context()
-		const id, ks, group = uint32(710), "cached-metering-ks", "g"
+		const id, ks, group = uint32(716), "tick-pending-ks", "g"
 		m := prepareManager()
-		enableTokenAllocationMetricsForTest(re, m)
 		t.Cleanup(m.metrics.resetAll)
 		store := &countingStorage{Storage: storage.NewStorageWithMemoryBackend()}
 		m.storage = store
@@ -1081,30 +1142,23 @@ func TestHandleConsumptionKeepsMeteringWhenMetricsValidationFails(t *testing.T) 
 		addLifecycleTestGroup(re, m, id, group)
 		rg := m.getKeyspaceResourceGroupManager(id).getMutableResourceGroup(group)
 
-		// Admin GetKeyspaceIDByName populates the shared cache before storage fails.
 		gotID, err := m.GetKeyspaceIDByName(ctx, ks)
 		re.NoError(err)
 		re.Equal(id, gotID.GetValue())
 
 		store.readErr = context.DeadlineExceeded
-		item := &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 11}}
-		item.addRequest(requestMetricsObservation{grantedTokens: 5})
-		m.handleConsumption(ctx, item)
-
-		// Metering and group accounting use the cached name, while Prometheus
-		// ownership waits for a fresh metadata read.
-		re.Equal(11.0, rg.RUConsumption.RRU)
-		re.Equal(11.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+		m.handleConsumption(ctx, &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 7}})
+		re.Equal(1, m.metrics.pendingCount)
 		re.Empty(m.metrics.counterMetricsMap)
-		re.Empty(m.metrics.requestMetricsMap)
-		re.NotContains(m.metricsKeyspaceNameByID, id)
 
-		// Once storage recovers, Prometheus metrics bind cleanly.
+		// Storage recovers with no second consumption report: the next periodic flush
+		// confirms ownership and replays the buffered delta into Prometheus/RU-push collectors.
 		store.readErr = nil
-		m.handleConsumption(ctx, &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 4}})
-		re.Equal(15.0, rg.RUConsumption.RRU)
-		re.Equal(15.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
-		re.Equal(4.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+		m.flushResourceGroupMetrics(ctx, m.getKeyspaceResourceGroupManager(id))
+		re.Zero(m.metrics.pendingCount)
+		re.Equal(7.0, rg.RUConsumption.RRU)
+		re.Equal(7.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+		re.Equal(7.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
 	})
 
 	t.Run("collision-check-error-keeps-metering", func(t *testing.T) {
@@ -1134,13 +1188,193 @@ func TestHandleConsumptionKeepsMeteringWhenMetricsValidationFails(t *testing.T) 
 		re.Equal(11.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
 		re.Equal(oldID, m.metricsKeyspaceOwnerByName[ks])
 		re.NotContains(m.metricsKeyspaceNameByID, newID)
+		re.Equal(1, m.metrics.pendingCount)
 
-		// Recovery completes takeover on the next report without losing earlier metering.
+		// Recovery completes takeover on the next report and replays the buffered
+		// 9 RRU for the confirmed new owner without carrying over oldID's 2 RRU.
 		store.readErr = nil
 		m.handleConsumption(ctx, &consumptionItem{keyspaceID: newID, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 3}})
 		re.Equal(12.0, newRG.RUConsumption.RRU)
 		re.Equal(14.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
 		re.Equal(newID, m.metricsKeyspaceOwnerByName[ks])
-		re.Equal(3.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+		re.Zero(m.metrics.pendingCount)
+		re.Equal(12.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
 	})
+
+	t.Run("displaced-retired-id-drops-pending-without-polluting-live-owner", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		const oldID, newID, ks, group = uint32(717), uint32(718), "retired-pending-ks", "g"
+		m := prepareManager()
+		t.Cleanup(m.metrics.resetAll)
+		store := &countingStorage{Storage: storage.NewStorageWithMemoryBackend()}
+		m.storage = store
+		prepareKeyspaceName(ctx, re, m, keyspaceIDValue(newID), ks)
+		addLifecycleTestGroup(re, m, newID, group)
+		m.handleConsumption(ctx, &consumptionItem{keyspaceID: newID, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 2}})
+		re.Equal(newID, m.metricsKeyspaceOwnerByName[ks])
+
+		// Simulate an unseen retired ID whose metadata still maps to ks while the
+		// reverse collision check transiently fails.
+		prepareKeyspaceName(ctx, re, m, keyspaceIDValue(oldID), ks)
+		re.NoError(m.storage.RunInTxn(ctx, func(tx kv.Txn) error { return m.storage.SaveKeyspaceID(tx, newID, ks) }))
+		store.afterRead = func() { store.readErr = context.DeadlineExceeded }
+		m.handleConsumption(ctx, &consumptionItem{keyspaceID: oldID, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 50}})
+		re.Equal(1, m.metrics.pendingCount)
+
+		// Once storage recovers, flushPendingMetrics confirms oldID is displaced and
+		// discards its pending delta without touching newID's counter.
+		store.readErr = nil
+		m.flushPendingMetrics(ctx)
+		re.Zero(m.metrics.pendingCount)
+		re.Equal(newID, m.metricsKeyspaceOwnerByName[ks])
+		re.Equal(2.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+	})
+
+	t.Run("stale-pending-delta-expires-on-cleanup", func(t *testing.T) {
+		re := require.New(t)
+		m := prepareManager()
+		t.Cleanup(m.metrics.resetAll)
+		old := time.Now().Add(-metricsCleanupTimeout - time.Minute)
+		m.metrics.bufferPendingConsumption(&consumptionItem{
+			keyspaceID: 719, resourceGroupName: "g", Consumption: &rmpb.Consumption{RRU: 6},
+		}, m.GetControllerConfig(), old)
+		re.Equal(1, m.metrics.pendingCount)
+		m.metrics.cleanupStaleMetrics(time.Now())
+		re.Zero(m.metrics.pendingCount)
+		re.Empty(m.metrics.pendingConsumption)
+	})
+}
+
+func TestDeletedRecreatedGroupDoesNotReceivePriorGenerationConsumption(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	const id, ks, group = uint32(720), "recreate-gen-ks", "g"
+	m := prepareManager()
+	t.Cleanup(m.metrics.resetAll)
+	prepareKeyspaceName(ctx, re, m, keyspaceIDValue(id), ks)
+	addLifecycleTestGroup(re, m, id, group)
+	oldRG := m.getKeyspaceResourceGroupManager(id).getMutableResourceGroup(group)
+
+	// In-place settings modification keeps the same generation and credits consumption.
+	inPlaceItem := &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 5}}
+	inPlaceItem.bindTargetGroup(oldRG)
+	re.NoError(m.ModifyResourceGroup(&rmpb.ResourceGroup{
+		Name:       group,
+		Mode:       rmpb.GroupMode_RUMode,
+		KeyspaceId: keyspaceIDValue(id),
+		Priority:   10,
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 150, BurstLimit: 300}},
+		},
+	}))
+	m.handleConsumption(ctx, inPlaceItem)
+	re.Equal(5.0, oldRG.RUConsumption.RRU)
+
+	// Bind a request to oldRG, then delete and recreate the same group name before
+	// handleConsumption runs. The new generation must not inherit oldRG's delta.
+	staleItem := &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 7}}
+	staleItem.bindTargetGroup(oldRG)
+	re.NoError(m.DeleteResourceGroup(id, group))
+	addLifecycleTestGroup(re, m, id, group)
+	newRG := m.getKeyspaceResourceGroupManager(id).getMutableResourceGroup(group)
+	re.NotSame(oldRG, newRG)
+
+	m.handleConsumption(ctx, staleItem)
+	re.Zero(newRG.RUConsumption.RRU)
+	re.Equal(12.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+}
+
+func TestDisabledAllocationMetricsSkipsCauseAttribution(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	const id, ks, group = uint32(721), "skip-attr-ks", "g"
+	svc, _ := newCSETestService(t)
+	m := svc.manager
+	t.Cleanup(m.metrics.resetAll)
+	prepareKeyspaceName(ctx, re, m, keyspaceIDValue(id), ks)
+	re.NoError(m.AddResourceGroup(&rmpb.ResourceGroup{
+		Name:       group,
+		Mode:       rmpb.GroupMode_RUMode,
+		KeyspaceId: keyspaceIDValue(id),
+		RUSettings: &rmpb.GroupRequestUnitSettings{
+			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 5000, BurstLimit: 15000}},
+		},
+	}))
+	krgm := m.getKeyspaceResourceGroupManager(id)
+	rg := krgm.getMutableResourceGroup(group)
+	now := time.Now()
+	rg.RUSettings.RU.Initialized, rg.RUSettings.RU.LastUpdate, rg.RUSettings.RU.Tokens = true, &now, 0
+	for c := uint64(1); c <= 20; c++ {
+		rg.RUSettings.RU.tokenSlots[c] = newTokenSlot(c, now)
+	}
+	rg.overrideFillRateAndBurstLimit(2500, 2500)
+
+	// Direct allocation parity: disabling cause tracking must return the exact
+	// same grant and trickle without populating cause flags or cloning slots.
+	rgCopy := rg.Clone(false)
+	rgCopy.RUSettings.RU.overrideFillRate = 2500
+	rgCopy.RUSettings.RU.overrideBurstLimit = 2500
+	resTracked, obsTracked := rg.requestRUWithAttribution(now, 50000, 1000, 1, nil, nil, true)
+	resUntracked, obsUntracked := rgCopy.requestRUWithAttribution(now, 50000, 1000, 1, nil, nil, false)
+	re.Equal(resTracked.GetGrantedTokens().GetTokens(), resUntracked.GetGrantedTokens().GetTokens())
+	re.Equal(resTracked.GetTrickleTimeMs(), resUntracked.GetTrickleTimeMs())
+	re.True(obsTracked.serviceLimited)
+	re.False(obsUntracked.serviceLimited)
+	re.False(obsUntracked.groupLimited)
+	re.False(obsUntracked.serviceTrickled)
+	re.False(obsUntracked.groupTrickled)
+
+	// RPC path with toggle OFF and debug OFF attaches no request observation.
+	core, entries := observer.New(zap.InfoLevel)
+	infoLogger, infoProps, err := log.InitLogger(&log.Config{Level: "info"}, zap.WrapCore(func(zapcore.Core) zapcore.Core { return core }))
+	re.NoError(err)
+	restoreInfo := log.ReplaceGlobals(infoLogger, infoProps)
+	defer restoreInfo()
+
+	makeStream := func() *singleTokenStream {
+		return &singleTokenStream{
+			ctx: ctx,
+			request: &rmpb.TokenBucketsRequest{
+				ClientUniqueId:        1,
+				TargetRequestPeriodMs: 1000,
+				Requests: []*rmpb.TokenBucketRequest{{
+					KeyspaceId:        keyspaceIDValue(id),
+					ResourceGroupName: group,
+					Request: &rmpb.TokenBucketRequest_RuItems{
+						RuItems: &rmpb.TokenBucketRequest_RequestRU{
+							RequestRU: []*rmpb.RequestUnitItem{{Type: rmpb.RequestUnitType_RU, Value: 50000}},
+						},
+					},
+				}},
+			},
+		}
+	}
+	re.NoError(svc.AcquireTokenBuckets(makeStream()))
+	item := <-m.consumptionDispatcher
+	re.False(item.hasRequest)
+	re.Empty(entries.FilterMessage("resource group token request is limited").All())
+
+	// Toggle OFF with debug ON still logs exact cause without attaching Prometheus observations.
+	debugCore, debugEntries := observer.New(zap.DebugLevel)
+	debugLogger, debugProps, err := log.InitLogger(&log.Config{Level: "debug"}, zap.WrapCore(func(zapcore.Core) zapcore.Core { return debugCore }))
+	re.NoError(err)
+	restoreDebug := log.ReplaceGlobals(debugLogger, debugProps)
+	defer restoreDebug()
+
+	re.NoError(svc.AcquireTokenBuckets(makeStream()))
+	item = <-m.consumptionDispatcher
+	re.False(item.hasRequest)
+	limitedLogs := debugEntries.FilterMessage("resource group token request is limited").FilterField(zap.String("resource-group", group)).All()
+	re.Len(limitedLogs, 1)
+	re.Equal(serviceLimitCauseLabel, limitedLogs[0].ContextMap()["cause"])
+
+	// Toggle ON attaches full request observations with exact service_limit cause.
+	enableTokenAllocationMetricsForTest(re, m)
+	re.NoError(svc.AcquireTokenBuckets(makeStream()))
+	item = <-m.consumptionDispatcher
+	re.True(item.hasRequest)
+	re.True(item.firstRequest.serviceLimited)
+	m.handleConsumption(ctx, item)
+	re.Equal(1.0, promtestutil.ToFloat64(requestCauseCounter.WithLabelValues(group, ks, throttleKindLabel, serviceLimitCauseLabel)))
 }

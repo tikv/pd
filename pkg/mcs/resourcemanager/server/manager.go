@@ -21,6 +21,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/push"
@@ -116,6 +117,9 @@ type Manager struct {
 	// terms so a retired ID cannot reclaim a reused name after resetAll.
 	metricsKeyspaceNameByID    map[uint32]string
 	metricsKeyspaceOwnerByName map[string]uint32
+	// allocationMetricsEnabled mirrors m.metrics.allocationMetricsEnabled for
+	// lock-free RPC-side gating of cause attribution and request observations.
+	allocationMetricsEnabled atomic.Bool
 	// metrics is the collection of metrics.
 	metrics *metrics
 	// ruCollector is used to collect the RU metering data.
@@ -146,7 +150,7 @@ type metadataWatcherProvider interface {
 }
 
 func newManagerBase(controllerConfig *ControllerConfig, writeRole ResourceGroupWriteRole) *Manager {
-	return &Manager{
+	m := &Manager{
 		writeRole:                  writeRole,
 		controllerConfig:           controllerConfig,
 		krgms:                      make(map[uint32]*keyspaceResourceGroupManager),
@@ -158,6 +162,8 @@ func newManagerBase(controllerConfig *ControllerConfig, writeRole ResourceGroupW
 		metrics:                    newMetrics(),
 		ruCollector:                newRUCollector(),
 	}
+	m.allocationMetricsEnabled.Store(isTokenAllocationMetricsEnabled(controllerConfig))
+	return m
 }
 
 // NewManager returns a new manager base on the given server,
@@ -370,6 +376,7 @@ func (m *Manager) Init(ctx context.Context) error {
 		return err
 	}
 	initialAllocationMetrics := isTokenAllocationMetricsEnabled(m.GetControllerConfig())
+	m.allocationMetricsEnabled.Store(initialAllocationMetrics)
 	m.wg.Add(1)
 	// Start the background metrics flusher.
 	go m.backgroundMetricsFlush(ctx, initialAllocationMetrics)
@@ -905,6 +912,7 @@ func (m *Manager) syncTokenAllocationMetrics(ctx context.Context, cfg *Controlle
 		return
 	}
 	m.metrics.allocationMetricsEnabled = enabled
+	m.allocationMetricsEnabled.Store(enabled)
 	log.Info("token allocation metrics updated", zap.Bool("enabled", enabled))
 	if !enabled {
 		m.metrics.dropAllocationMetrics()
@@ -931,6 +939,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context, initialAllocationM
 	}
 	m.metrics.resetAll()
 	m.metrics.allocationMetricsEnabled = initialAllocationMetrics
+	m.allocationMetricsEnabled.Store(initialAllocationMetrics)
 	cfg := m.GetControllerConfig()
 	m.syncTokenAllocationMetrics(ctx, cfg)
 	cleanUpTicker := time.NewTicker(metricsCleanupInterval)
@@ -989,6 +998,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context, initialAllocationM
 				// Record the metrics.
 				m.flushResourceGroupMetrics(ctx, krgm)
 			}
+			m.flushPendingMetrics(ctx)
 			newPushMetricsConfig := getPushMetricsConfig(cfg)
 			if pushMetricsConfig != newPushMetricsConfig {
 				pushMetricsTicker = pushMetricsConfig.syncPushMetricsTicker(
@@ -1055,15 +1065,25 @@ func (m *Manager) handleConsumption(ctx context.Context, item *consumptionItem) 
 		// Use the physical group selected by the RPC. Retrying default
 		// initialization here would stall accounting for every keyspace.
 		if krgm := m.getKeyspaceResourceGroupManager(id); krgm != nil {
-			if rg := krgm.getMutableResourceGroup(group); rg != nil {
+			if rg := krgm.getMutableResourceGroup(group); rg != nil && item.matchesGroupGeneration(rg) {
 				rg.UpdateRUConsumption(item.Consumption)
 			}
 		}
 	}
 	metricsName, owned, err := m.resolveMetricsKeyspaceWithLoaded(ctx, id, loadedName, hasLoadedName)
-	if err != nil || !owned {
+	if err != nil {
+		if errs.ErrKeyspaceNotExistsByName.Equal(err) {
+			m.metrics.dropPendingKeyspace(id)
+		} else if item.Consumption != nil {
+			m.metrics.bufferPendingConsumption(item, m.GetControllerConfig(), now)
+		}
 		return
 	}
+	if !owned {
+		m.metrics.dropPendingKeyspace(id)
+		return
+	}
+	m.metrics.flushPendingKeyspace(id, metricsName)
 	if item.Consumption != nil {
 		item.keyspaceName = metricsName
 		m.metrics.recordConsumption(item, m.GetControllerConfig(), now)
@@ -1107,11 +1127,39 @@ func (m *Manager) cleanUpMetrics() {
 	}
 }
 
+func (m *Manager) flushPendingMetrics(ctx context.Context) {
+	for _, id := range m.metrics.pendingKeyspaceIDs() {
+		if ctx.Err() != nil {
+			return
+		}
+		keyspaceName, owned, err := m.resolveMetricsKeyspace(ctx, id)
+		if err != nil {
+			if errs.ErrKeyspaceNotExistsByName.Equal(err) {
+				m.metrics.dropPendingKeyspace(id)
+			}
+			continue
+		}
+		if !owned {
+			m.metrics.dropPendingKeyspace(id)
+			continue
+		}
+		m.metrics.flushPendingKeyspace(id, keyspaceName)
+	}
+}
+
 func (m *Manager) flushResourceGroupMetrics(ctx context.Context, krgm *keyspaceResourceGroupManager) {
 	keyspaceName, owned, err := m.resolveMetricsKeyspace(ctx, krgm.keyspaceID)
-	if err != nil || !owned {
+	if err != nil {
+		if errs.ErrKeyspaceNotExistsByName.Equal(err) {
+			m.metrics.dropPendingKeyspace(krgm.keyspaceID)
+		}
 		return
 	}
+	if !owned {
+		m.metrics.dropPendingKeyspace(krgm.keyspaceID)
+		return
+	}
+	m.metrics.flushPendingKeyspace(krgm.keyspaceID, keyspaceName)
 	m.metrics.setOrRemoveServiceLimitMetrics(krgm.keyspaceID, keyspaceName, krgm.getServiceLimiter().getServiceLimit())
 
 	now := time.Now()

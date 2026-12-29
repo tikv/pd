@@ -66,6 +66,10 @@ type consumptionItem struct {
 	keyspaceID        uint32
 	keyspaceName      string
 	resourceGroupName string
+	// targetGroup and targetCreateRevision capture the physical group generation
+	// resolved by the RPC so delayed consumption does not credit a recreated group.
+	targetGroup          *ResourceGroup
+	targetCreateRevision int64
 	*rmpb.Consumption
 	isBackground bool
 	isTiFlash    bool
@@ -74,6 +78,27 @@ type consumptionItem struct {
 	hasRequest   bool
 	firstRequest requestMetricsObservation
 	moreRequests []requestMetricsObservation
+}
+
+func (item *consumptionItem) bindTargetGroup(rg *ResourceGroup) {
+	if rg == nil {
+		return
+	}
+	item.targetGroup = rg
+	item.targetCreateRevision = rg.getSettingsCreateRevision()
+}
+
+func (item *consumptionItem) matchesGroupGeneration(live *ResourceGroup) bool {
+	if item.targetGroup == nil {
+		return true
+	}
+	if live == item.targetGroup {
+		return true
+	}
+	if item.targetCreateRevision == 0 {
+		return false
+	}
+	return live.getSettingsCreateRevision() == item.targetCreateRevision
 }
 
 func (item *consumptionItem) addRequest(obs requestMetricsObservation) {

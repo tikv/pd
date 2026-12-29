@@ -1242,6 +1242,24 @@ func TestMultiClientNonBindingOverridesDoNotBlameServiceLimit(t *testing.T) {
 		re.False(attr.groupLimited)
 		re.True(attr.serviceLimited)
 	})
+
+	t.Run("unlimited-fill-finite-burst-lowered-override-trickle", func(t *testing.T) {
+		re := require.New(t)
+		now := time.Now()
+		ru := NewRequestUnitSettings("unlimited-fill-finite-burst", &rmpb.TokenBucket{
+			Settings: &rmpb.TokenLimitSettings{FillRate: UnlimitedRate, BurstLimit: 300},
+		}).RU
+		ru.Initialized, ru.LastUpdate, ru.Tokens = true, &now, 0
+		ru.overrideFillRate = 100
+		ru.overrideBurstLimit = 100
+		grant, trickle, attr := ru.request(now, 50, 1000, 1)
+		re.Equal(50.0, grant.GetTokens())
+		re.Equal(int64(1000), trickle)
+		re.False(attr.groupLimited)
+		re.False(attr.serviceLimited)
+		re.False(attr.groupTrickled, "configured UnlimitedRate clears trickle on positive grant")
+		re.True(attr.serviceTrickled)
+	})
 }
 
 func TestFullGrantIsNotCountedAsThrottled(t *testing.T) {
@@ -1271,4 +1289,24 @@ func TestFullGrantIsNotCountedAsThrottled(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("direct-service-clip-preserves-exact-reserve", func(t *testing.T) {
+		re := require.New(t)
+		now := time.Now()
+		rg := &ResourceGroup{
+			Name: "clip-reserve",
+			Mode: rmpb.GroupMode_RUMode,
+			RUSettings: NewRequestUnitSettings("clip-reserve", &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 300},
+			}),
+		}
+		rg.RUSettings.RU.Initialized, rg.RUSettings.RU.LastUpdate, rg.RUSettings.RU.Tokens = true, &now, 100.0/178.0
+		sl := newServiceLimiter(1, 100, nil)
+		sl.AvailableTokens, sl.LastUpdate = 20, now
+		res, obs := rg.RequestRU(now, 42.975, 1000, 1, nil, sl)
+		re.Equal(20.0, res.GetGrantedTokens().GetTokens())
+		re.InDelta(22.975, rg.RUSettings.RU.reservedServiceTokens, 1e-12)
+		re.True(obs.serviceLimited)
+		re.False(obs.groupLimited)
+	})
 }
