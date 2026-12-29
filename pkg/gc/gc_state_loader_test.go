@@ -122,7 +122,7 @@ func TestGCStateLeadershipGatesBeforeReset(t *testing.T) {
 	m.gcStateCache.store(2, gcStateCacheEntry{TxnSafePoint: 90, GCSafePoint: 70})
 	m.mu.Lock()
 	done := make(chan struct{})
-	go func() { m.OnNodeBecomesLeader(); close(done) }()
+	go func() { m.OnNodeBecomesLeader(m.activeGeneration.Load().term); close(done) }()
 	func() {
 		defer func() {
 			m.mu.Unlock()
@@ -217,9 +217,9 @@ func TestGCStateLeadershipCleanupIsolation(t *testing.T) {
 	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
 	defer clean()
 	defer cancel()
-	oldStop := m.OnNodeBecomesLeader()
+	oldStop := m.OnNodeBecomesLeader(m.activeGeneration.Load().term)
 	old := m.activeGeneration.Load()
-	newStop := m.OnNodeBecomesLeader()
+	newStop := m.OnNodeBecomesLeader(m.activeGeneration.Load().term)
 	defer newStop()
 	current := m.activeGeneration.Load()
 	require.NotSame(t, old, current)
@@ -328,7 +328,7 @@ func TestGCStateLoadJoinedWaiterRetriesAfterInvalidation(t *testing.T) {
 	}
 	foreground := make(chan foregroundResult, 1)
 	go func() {
-		state, err := m.getGCStateImpl(ctx, 2, true)
+		state, err := m.NewRequest().getGCStateImpl(ctx, 2, true)
 		foreground <- foregroundResult{state: state, err: err}
 	}()
 	select {
@@ -459,7 +459,7 @@ func TestGCStateLoadDirectFallback(t *testing.T) {
 			}
 			foreground := make(chan foregroundResult, 1)
 			go func() {
-				state, err := m.getGCStateImpl(ctx, 2, true)
+				state, err := m.NewRequest().getGCStateImpl(ctx, 2, true)
 				foreground <- foregroundResult{state: state, err: err}
 			}()
 			for _, target := range []uint64{80, 90} {
@@ -527,7 +527,7 @@ func TestGCStateLoadDirectFallback(t *testing.T) {
 					stopped = done
 					m.stopGCStateGeneration(generation)
 					close(done)
-					stop := m.OnNodeBecomesLeader()
+					stop := m.OnNodeBecomesLeader(generation.term)
 					defer stop()
 					m.gcStateCache.store(2, gcStateCacheEntry{TxnSafePoint: 120, GCSafePoint: 100})
 				} else {
@@ -562,12 +562,12 @@ func TestGCStateLoadDirectFallback(t *testing.T) {
 				require.ErrorIs(t, result.err, errs.ErrNotLeader)
 				gcWarmupWait(t, stopped)
 				if name == "retirement" {
-					stop := m.OnNodeBecomesLeader()
+					stop := m.OnNodeBecomesLeader(generation.term)
 					defer stop()
 					m.gcStateCache.store(2, gcStateCacheEntry{TxnSafePoint: 120, GCSafePoint: 100})
 				}
 				m.stopGCStateGeneration(generation)
-				state, err := m.getGCStateImpl(context.Background(), 2, true)
+				state, err := m.NewRequest().getGCStateImpl(context.Background(), 2, true)
 				require.NoError(t, err)
 				require.Equal(t, uint64(120), state.TxnSafePoint)
 				require.Equal(t, uint64(100), state.GCSafePoint)
@@ -602,7 +602,7 @@ func TestGCStateLoadDirectFallbackCancellationBeforeManagerLock(t *testing.T) {
 	}))
 	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
 	foreground := make(chan error, 1)
-	go func() { _, err := m.getGCStateImpl(ctx, 2, true); foreground <- err }()
+	go func() { _, err := m.NewRequest().getGCStateImpl(ctx, 2, true); foreground <- err }()
 	locked := false
 	defer func() {
 		if locked {
@@ -998,7 +998,7 @@ func TestGCStateLoadFailureWakesJoinedReaders(t *testing.T) {
 	_, ok := m.gcStateCache.load(2)
 	require.False(t, ok)
 	fail.Store(false)
-	state, err := m.getGCStateImpl(context.Background(), 2, true)
+	state, err := m.NewRequest().getGCStateImpl(context.Background(), 2, true)
 	require.NoError(t, err)
 	require.Equal(t, GCState{KeyspaceID: 2, IsKeyspaceLevel: true}, state)
 }
@@ -1211,7 +1211,7 @@ func TestGCStateLeadershipCancelsLoadBeforeLock(t *testing.T) {
 	})
 	generation := m.activeGeneration.Load()
 	loaded := make(chan error, 1)
-	go func() { _, err := m.getGCStateImpl(context.Background(), 2, true); loaded <- err }()
+	go func() { _, err := m.NewRequest().getGCStateImpl(context.Background(), 2, true); loaded <- err }()
 	<-entered
 	stopped := make(chan struct{})
 	go func() { m.stopGCStateGeneration(generation); close(stopped) }()
@@ -1224,9 +1224,9 @@ func TestGCStateLeadershipCancelsLoadBeforeLock(t *testing.T) {
 	<-stopped
 	require.False(t, m.nodeIsLeader())
 	block.Store(false)
-	stop := m.OnNodeBecomesLeader()
+	stop := m.OnNodeBecomesLeader(generation.term)
 	defer stop()
-	state, err := m.getGCStateImpl(context.Background(), 2, true)
+	state, err := m.NewRequest().getGCStateImpl(context.Background(), 2, true)
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), state.TxnSafePoint)
 }
@@ -1360,7 +1360,7 @@ func TestGCStateLoadCancelBeforePublication(t *testing.T) {
 	defer func() { require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead")) }()
 	generation := m.activeGeneration.Load()
 	loaded := make(chan error, 1)
-	go func() { _, err := m.getGCStateImpl(context.Background(), 2, true); loaded <- err }()
+	go func() { _, err := m.NewRequest().getGCStateImpl(context.Background(), 2, true); loaded <- err }()
 	<-read
 	stopped := make(chan struct{})
 	go func() { m.stopGCStateGeneration(generation); close(stopped) }()
@@ -1474,7 +1474,7 @@ func TestGCStateLoadMissBeforeFlightRetires(t *testing.T) {
 	unblock := func() { once.Do(func() { close(release) }) }
 	defer unblock()
 	owner := make(chan error, 1)
-	go func() { _, err := m.getGCStateImpl(context.Background(), 2, true); owner <- err }()
+	go func() { _, err := m.NewRequest().getGCStateImpl(context.Background(), 2, true); owner <- err }()
 	<-entered
 	missed := make(chan struct{})
 	resume := make(chan struct{})
@@ -1484,7 +1484,7 @@ func TestGCStateLoadMissBeforeFlightRetires(t *testing.T) {
 	require.NoError(t, failpoint.EnableCall("github.com/tikv/pd/pkg/gc/getGCStateBeforeSlowPath", func() { close(missed); <-resume }))
 	defer func() { require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/getGCStateBeforeSlowPath")) }()
 	waiter := make(chan error, 1)
-	go func() { _, err := m.getGCStateImpl(context.Background(), 2, true); waiter <- err }()
+	go func() { _, err := m.NewRequest().getGCStateImpl(context.Background(), 2, true); waiter <- err }()
 	<-missed
 	unblock()
 	require.NoError(t, <-owner)
@@ -1497,7 +1497,7 @@ func TestGCStateLeadershipResetWaitsForOldPublication(t *testing.T) {
 	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
 	defer clean()
 	defer cancel()
-	oldStop := m.OnNodeBecomesLeader()
+	oldStop := m.OnNodeBecomesLeader(m.activeGeneration.Load().term)
 	old := m.activeGeneration.Load()
 	read := make(chan struct{})
 	release := make(chan struct{})
@@ -1507,10 +1507,10 @@ func TestGCStateLeadershipResetWaitsForOldPublication(t *testing.T) {
 	require.NoError(t, failpoint.EnableCall("github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead", func(context.Context, *GCStateManager, []uint32) { close(read); <-release }))
 	defer func() { require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead")) }()
 	loaded := make(chan error, 1)
-	go func() { _, err := m.getGCStateImpl(context.Background(), 2, true); loaded <- err }()
+	go func() { _, err := m.NewRequest().getGCStateImpl(context.Background(), 2, true); loaded <- err }()
 	<-read
 	reset := make(chan func(), 1)
-	go func() { reset <- m.OnNodeBecomesLeader() }()
+	go func() { reset <- m.OnNodeBecomesLeader(m.activeGeneration.Load().term) }()
 	<-old.done
 	require.Nil(t, m.activeGeneration.Load(), "new generation cannot publish before old batch releases manager RLock")
 	unblock()
@@ -1568,7 +1568,7 @@ func TestGCStateLeadershipResetDisablesFastReads(t *testing.T) {
 		require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/beforeLeaderGCStateCacheReset"))
 	}()
 	reset := make(chan func(), 1)
-	go func() { reset <- m.OnNodeBecomesLeader() }()
+	go func() { reset <- m.OnNodeBecomesLeader(m.activeGeneration.Load().term) }()
 	<-resetting
 	// Legacy reads can finish without manager.mu and must bypass the old cache.
 	safePoint, err := m.CompatibleLoadGCSafePoint(t.Context(), 2)

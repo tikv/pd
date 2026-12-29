@@ -65,7 +65,16 @@ func LoadGCSafePoint(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, managerUninitializedErr)
 		return
 	}
-	gcState, err := manager.GetGCState(c.Request.Context(), uint32(keyspaceID), true)
+	request := manager.NewRequest()
+	var safePoint uint64
+	if svr.IsServing() {
+		state, readErr := request.GetGCState(c.Request.Context(), uint32(keyspaceID), true)
+		safePoint, err = state.GCSafePoint, readErr
+	} else {
+		// PD-Allow-follower-handle can reach this member after it has resigned
+		// but before RaftCluster.Stop has invalidated its cached safe points.
+		safePoint, err = manager.LoadGCSafePointForUser(c.Request.Context(), uint32(keyspaceID))
+	}
 	if err != nil {
 		statusCode := http.StatusInternalServerError
 		if errors.Is(err, errs.ErrNotLeader) {
@@ -76,6 +85,6 @@ func LoadGCSafePoint(c *gin.Context) {
 	}
 	c.IndentedJSON(http.StatusOK, &GCSafePoint{
 		KeyspaceID: uint32(keyspaceID),
-		SafePoint:  gcState.GCSafePoint,
+		SafePoint:  safePoint,
 	})
 }

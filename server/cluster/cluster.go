@@ -577,7 +577,7 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		go c.runKeyspaceAssignmentPatrol(keyspaceManager)
 	}
 
-	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesLeader()
+	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesLeader(term)
 
 	log.Info("start background jobs completed", zap.Duration("cost", time.Since(backgroundJobsStart)))
 	runnersStart := time.Now()
