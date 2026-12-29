@@ -85,23 +85,9 @@ func run(root string, args []string, stdout, stderr io.Writer, signals chan os.S
 		if _, err := exec.LookPath("failpoint-ctl"); err != nil {
 			return errMissingFailpoint
 		}
-		rewrite := func(action string) error {
-			targets := dirs
-			if action == "disable" {
-				targets = make([]string, 0, len(dirs))
-				for _, d := range dirs {
-					if info, statErr := os.Stat(d); statErr == nil && info.IsDir() {
-						targets = append(targets, d)
-					} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
-						return statErr
-					}
-				}
-				if len(targets) == 0 {
-					return nil
-				}
-			}
+		runCtl := func(action string, args ...string) error {
 			cmd := exec.Command("failpoint-ctl", action)
-			cmd.Args = append(cmd.Args, targets...)
+			cmd.Args = append(cmd.Args, args...)
 			cmd.Dir = root
 			var out bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &out
@@ -114,6 +100,39 @@ func run(root string, args []string, stdout, stderr io.Writer, signals chan os.S
 				return fmt.Errorf("failpoint-ctl %s: %w", action, err)
 			}
 			return nil
+		}
+		rewrite := func(action string) error {
+			if action != "disable" {
+				return runCtl(action, dirs...)
+			}
+			var statErrs []error
+			targets := make([]string, 0, len(dirs))
+			for _, d := range dirs {
+				if info, statErr := os.Stat(d); statErr == nil && info.IsDir() {
+					targets = append(targets, d)
+				} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+					statErrs = append(statErrs, statErr)
+				}
+			}
+			if len(targets) == 0 {
+				return errors.Join(statErrs...)
+			}
+			if err := runCtl("disable", targets...); err != nil {
+				var disableErrs []error
+				for _, d := range targets {
+					if info, statErr := os.Stat(d); errors.Is(statErr, fs.ErrNotExist) || (statErr == nil && !info.IsDir()) {
+						continue
+					} else if statErr != nil {
+						disableErrs = append(disableErrs, statErr)
+						continue
+					}
+					if dErr := runCtl("disable", d); dErr != nil {
+						disableErrs = append(disableErrs, dErr)
+					}
+				}
+				return errors.Join(append(statErrs, disableErrs...)...)
+			}
+			return errors.Join(statErrs...)
 		}
 		defer func() { err = errors.Join(err, rewrite("disable")) }()
 		// Let the rewriter finish before restoring its files, even after a signal.
@@ -215,8 +234,14 @@ func failpointDirs(root string) ([]string, error) {
 
 func walkSourceTree(root string, visit func(string, fs.DirEntry) error) error {
 	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || path == root {
+		if err != nil {
+			if path != root && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
+		}
+		if path == root {
+			return nil
 		}
 		name := entry.Name()
 		if entry.IsDir() && (name == ".git" || name == ".tools" || name == "bin" || name == "vendor" || strings.HasPrefix(name, ".dashboard")) {
@@ -228,8 +253,14 @@ func walkSourceTree(root string, visit func(string, fs.DirEntry) error) error {
 
 func checkResidue(root string) error {
 	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || path == root {
+		if err != nil {
+			if path != root && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
+		}
+		if path == root {
+			return nil
 		}
 		name := entry.Name()
 		if entry.IsDir() && name == ".git" {
