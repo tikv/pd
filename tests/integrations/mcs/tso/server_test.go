@@ -1087,6 +1087,13 @@ func startPDForServiceMode(
 		return nil, err
 	}
 
+	// TSO is stopped when entering normal mode, so avoid rebinding a released
+	// client port. On the switch back, the running TSO still needs this URL.
+	if len(services) == 0 {
+		cfg.ClientUrls = tempurl.Alloc()
+		cfg.AdvertiseClientUrls = cfg.ClientUrls
+	}
+
 	newServer, err := tests.NewTestServer(ctx, cfg, services)
 	if err != nil {
 		return nil, err
