@@ -68,7 +68,7 @@ jobs:
                       return "\n"
                   return ""
 
-              comment = r"<!--.*?-->"
+              comment = r"<!--(?:.*?-->|.*\Z)"
               markup = (comment + r"|^ {0,3}(?P<fence>(?P<marker>`|~)(?P=marker){2,})(?!(?P=marker))"
                         r"(?P<tag>[^\n]*)\n(?P<content>.*?)(?:(?P<closed>^ {0,3}(?P=fence)(?P=marker)*[ \t]*$)|\Z)")
               prose = re.sub(markup, remove_markup, body, flags=re.MULTILINE | re.DOTALL)
