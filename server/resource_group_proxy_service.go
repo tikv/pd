@@ -17,13 +17,12 @@ package server
 import (
 	"context"
 	"io"
-	"sync"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/kvproto/pkg/resource_manager"
-	"github.com/pingcap/log"
 
 	rm_server "github.com/tikv/pd/pkg/mcs/resourcemanager/server"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
@@ -36,28 +35,23 @@ type resourceGroupProxyServer struct {
 	metadataManager *rm_server.Manager
 }
 
-func (s *resourceGroupProxyServer) getResourceManagerDelegateClient(ctx context.Context) (resource_manager.ResourceManagerClient, error) {
+func (s *resourceGroupProxyServer) getResourceManagerDelegateConn(ctx context.Context) (*grpc.ClientConn, string, error) {
 	forwardedHost, ok := s.GetServicePrimaryAddr(ctx, constant.ResourceManagerServiceName)
 	if !ok || forwardedHost == "" {
-		return nil, status.Errorf(codes.Unavailable, "resource manager service is not available")
+		return nil, "", status.Errorf(codes.Unavailable, "resource manager service is not available")
 	}
 	if s.isLocalRequest(forwardedHost) {
-		return nil, status.Errorf(codes.Unavailable, "Microservice mode should not support resource manager requests")
+		return nil, "", status.Errorf(codes.Unavailable, "Microservice mode should not support resource manager requests")
 	}
-	client, err := s.getDelegateClient(ctx, forwardedHost)
-	if err != nil {
-		return nil, err
-	}
-	return resource_manager.NewResourceManagerClient(client), nil
+	conn, err := s.getDelegateClient(ctx, forwardedHost)
+	return conn, forwardedHost, err
 }
 
-func (s *resourceGroupProxyServer) closeClient(ctx context.Context) {
-	forwardedHost, ok := s.GetServicePrimaryAddr(ctx, constant.ResourceManagerServiceName)
-	if !ok || forwardedHost == "" {
-		log.Warn("resource manager service address is not found when closing delegate client")
-		return
+func (s *resourceGroupProxyServer) closeResourceManagerConnOnError(ctx context.Context, host string, conn *grpc.ClientConn, err error) {
+	// A canceled RPC does not invalidate the connection shared by other streams.
+	if ctx.Err() == nil && status.Code(err) != codes.Canceled && grpcutil.NeedRebuildConnection(err) {
+		s.closeDelegateClientConn(host, conn)
 	}
-	s.closeDelegateClient(forwardedHost)
 }
 
 func (s *resourceGroupProxyServer) getPDMetadataWriteDelegateClient(ctx context.Context) (resource_manager.ResourceManagerClient, string, error) {
@@ -85,15 +79,13 @@ func (s *resourceGroupProxyServer) getPDMetadataWriteDelegateClient(ctx context.
 
 // ListResourceGroups implements the resource_manager.ResourceManagerServer interface.
 func (s *resourceGroupProxyServer) ListResourceGroups(ctx context.Context, req *resource_manager.ListResourceGroupsRequest) (*resource_manager.ListResourceGroupsResponse, error) {
-	client, err := s.getResourceManagerDelegateClient(ctx)
+	conn, host, err := s.getResourceManagerDelegateConn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.ListResourceGroups(ctx, req)
+	resp, err := resource_manager.NewResourceManagerClient(conn).ListResourceGroups(ctx, req)
 	if err != nil {
-		if grpcutil.NeedRebuildConnection(err) {
-			s.closeClient(ctx)
-		}
+		s.closeResourceManagerConnOnError(ctx, host, conn, err)
 		return nil, err
 	}
 	return resp, nil
@@ -101,15 +93,13 @@ func (s *resourceGroupProxyServer) ListResourceGroups(ctx context.Context, req *
 
 // GetResourceGroup implements the resource_manager.ResourceManagerServer interface.
 func (s *resourceGroupProxyServer) GetResourceGroup(ctx context.Context, req *resource_manager.GetResourceGroupRequest) (*resource_manager.GetResourceGroupResponse, error) {
-	client, err := s.getResourceManagerDelegateClient(ctx)
+	conn, host, err := s.getResourceManagerDelegateConn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.GetResourceGroup(ctx, req)
+	resp, err := resource_manager.NewResourceManagerClient(conn).GetResourceGroup(ctx, req)
 	if err != nil {
-		if grpcutil.NeedRebuildConnection(err) {
-			s.closeClient(ctx)
-		}
+		s.closeResourceManagerConnOnError(ctx, host, conn, err)
 		return nil, err
 	}
 	return resp, nil
@@ -193,46 +183,38 @@ func (s *resourceGroupProxyServer) DeleteResourceGroup(ctx context.Context, req 
 
 // AcquireTokenBuckets implements the resource_manager.ResourceManagerServer interface.
 func (s *resourceGroupProxyServer) AcquireTokenBuckets(stream resource_manager.ResourceManager_AcquireTokenBucketsServer) error {
-	delegateClient, err := s.getResourceManagerDelegateClient(stream.Context())
+	ctx := stream.Context()
+	conn, host, err := s.getResourceManagerDelegateConn(ctx)
 	if err != nil {
 		return err
 	}
-	delegateStream, err := delegateClient.AcquireTokenBuckets(stream.Context())
+	forwardCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	delegateStream, err := resource_manager.NewResourceManagerClient(conn).AcquireTokenBuckets(forwardCtx)
 	if err != nil {
-		s.closeClient(stream.Context())
+		s.closeResourceManagerConnOnError(ctx, host, conn, err)
 		return err
 	}
-
-	errCh := make(chan error, 1)
-	var reportOnce sync.Once
-	reportErr := func(err error) {
-		if err != nil {
-			s.closeClient(stream.Context())
-		}
-		reportOnce.Do(func() {
-			errCh <- err
-		})
-	}
-	var wg sync.WaitGroup
-	wg.Add(1)
 
 	// client -> server
+	sendErr := make(chan error, 1)
 	go func() {
 		defer logutil.LogPanic()
-		defer wg.Done()
 		defer func() { _ = delegateStream.CloseSend() }()
 		for {
 			in, err := stream.Recv()
-			if err != nil {
-				if err == io.EOF {
-					// The client has finished sending messages.
-					break
-				}
-				reportErr(err)
-				return
+			if err == nil {
+				err = delegateStream.Send(in)
 			}
-			if err := delegateStream.Send(in); err != nil {
-				reportErr(err)
+			switch err {
+			case nil:
+				continue
+			case io.EOF:
+				// The client half-closed, or Recv will report the delegate's status.
+				return
+			default:
+				sendErr <- err
+				cancel()
 				return
 			}
 		}
@@ -242,21 +224,20 @@ func (s *resourceGroupProxyServer) AcquireTokenBuckets(stream resource_manager.R
 	for {
 		out, err := delegateStream.Recv()
 		if err != nil {
-			if err == io.EOF {
-				// The server has finished sending messages.
-				break
+			select {
+			case err := <-sendErr:
+				return err
+			default:
 			}
-			reportErr(err)
-			break
+			if err == io.EOF {
+				return nil
+			}
+			s.closeResourceManagerConnOnError(ctx, host, conn, err)
+			// Returning also unblocks the goroutine waiting for the next client request.
+			return err
 		}
 		if err := stream.Send(out); err != nil {
-			reportErr(err)
-			break
+			return err
 		}
 	}
-
-	wg.Wait()
-	reportErr(nil)
-
-	return <-errCh
 }
