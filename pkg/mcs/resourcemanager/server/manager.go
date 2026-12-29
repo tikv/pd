@@ -766,6 +766,30 @@ func (m *Manager) updateKeyspaceNameLookup(id uint32, name string) {
 	m.keyspaceIDLookup[name] = id
 }
 
+func (m *Manager) getKeyspaceNameByIDWithFresh(ctx context.Context, id uint32) (string, bool, error) {
+	if id == constant.NullKeyspaceID {
+		return "", false, nil
+	}
+	// Try to get the keyspace name from the cache first.
+	m.RLock()
+	name, ok := m.keyspaceNameLookup[id]
+	m.RUnlock()
+	if ok {
+		return name, false, nil
+	}
+	name, err := m.loadKeyspaceNameFromStorage(ctx, id)
+	if err != nil {
+		return "", false, err
+	}
+	m.updateKeyspaceNameLookup(id, name)
+	return name, true, nil
+}
+
+func (m *Manager) getKeyspaceNameByID(ctx context.Context, id uint32) (string, error) {
+	name, _, err := m.getKeyspaceNameByIDWithFresh(ctx, id)
+	return name, err
+}
+
 // GetKeyspaceIDByName gets the keyspace ID by name.
 func (m *Manager) GetKeyspaceIDByName(ctx context.Context, name string) (*rmpb.KeyspaceIDValue, error) {
 	if len(name) == 0 {
@@ -805,15 +829,28 @@ func (m *Manager) GetKeyspaceIDByName(ctx context.Context, name string) (*rmpb.K
 // read can establish ownership. On a name collision, confirm reverse ownership
 // before transferring so an unseen retired ID cannot evict its live successor.
 func (m *Manager) resolveMetricsKeyspace(ctx context.Context, id uint32) (string, bool, error) {
+	return m.resolveMetricsKeyspaceWithLoaded(ctx, id, "", false)
+}
+
+func (m *Manager) resolveMetricsKeyspaceWithLoaded(
+	ctx context.Context,
+	id uint32,
+	loadedName string,
+	hasLoadedName bool,
+) (string, bool, error) {
 	if id == constant.NullKeyspaceID {
 		return "", true, nil
 	}
 	if name, seen := m.metricsKeyspaceNameByID[id]; seen {
 		return name, m.metricsKeyspaceOwnerByName[name] == id, nil
 	}
-	name, err := m.loadKeyspaceNameFromStorage(ctx, id)
-	if err != nil {
-		return "", false, err
+	name := loadedName
+	if !hasLoadedName {
+		var err error
+		name, err = m.loadKeyspaceNameFromStorage(ctx, id)
+		if err != nil {
+			return "", false, err
+		}
 	}
 	if prev, ok := m.metricsKeyspaceOwnerByName[name]; ok && prev != id {
 		var (
@@ -840,7 +877,9 @@ func (m *Manager) resolveMetricsKeyspace(ctx context.Context, id uint32) (string
 	}
 	m.metricsKeyspaceNameByID[id] = name
 	m.metricsKeyspaceOwnerByName[name] = id
-	m.updateKeyspaceNameLookup(id, name)
+	if !hasLoadedName {
+		m.updateKeyspaceNameLookup(id, name)
+	}
 	return name, true, nil
 }
 
@@ -1003,18 +1042,20 @@ func (m *Manager) handleConsumption(ctx context.Context, item *consumptionItem) 
 		return
 	}
 	id, group := item.keyspaceID, item.resourceGroupName
-	name, owned, err := m.resolveMetricsKeyspace(ctx, id)
-	if err != nil {
-		return
-	}
 	now := time.Now()
+	var (
+		loadedName    string
+		hasLoadedName bool
+	)
 	if item.Consumption != nil {
+		name, fresh, err := m.getKeyspaceNameByIDWithFresh(ctx, id)
+		if err != nil {
+			return
+		}
+		loadedName, hasLoadedName = name, fresh
 		item.keyspaceName = name
 		if m.ruCollector != nil {
 			m.ruCollector.Collect(item)
-		}
-		if owned {
-			m.metrics.recordConsumption(item, m.GetControllerConfig(), now)
 		}
 		// Use the physical group selected by the RPC. Retrying default
 		// initialization here would stall accounting for every keyspace.
@@ -1024,8 +1065,16 @@ func (m *Manager) handleConsumption(ctx context.Context, item *consumptionItem) 
 			}
 		}
 	}
-	if owned && observeRequest {
-		rm := m.metrics.getRequestMetrics(id, name, group)
+	metricsName, owned, err := m.resolveMetricsKeyspaceWithLoaded(ctx, id, loadedName, hasLoadedName)
+	if err != nil || !owned {
+		return
+	}
+	if item.Consumption != nil {
+		item.keyspaceName = metricsName
+		m.metrics.recordConsumption(item, m.GetControllerConfig(), now)
+	}
+	if observeRequest {
+		rm := m.metrics.getRequestMetrics(id, metricsName, group)
 		rm.observe(item.firstRequest)
 		for _, obs := range item.moreRequests {
 			rm.observe(obs)

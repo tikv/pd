@@ -369,7 +369,7 @@ func (rg *ResourceGroup) RequestRU(
 		rg.RUSettings.RU.grt = grt
 	}
 	// First, try to get tokens from the resource group.
-	tb, groupTrickleTimeMs, serviceConstrained := rg.RUSettings.RU.request(now, requiredToken, targetPeriodMs, clientUniqueID)
+	tb, groupTrickleTimeMs, attr := rg.RUSettings.RU.request(now, requiredToken, targetPeriodMs, clientUniqueID)
 	if tb == nil {
 		rg.Unlock()
 		return nil, requestMetricsObservation{}
@@ -389,14 +389,13 @@ func (rg *ResourceGroup) RequestRU(
 		}
 	}
 	trickleTimeMs := max(groupTrickleTimeMs, minTrickleTimeMs)
-	groupLimited := grantedTokens < requiredToken
 	observation := requestMetricsObservation{
 		grantedTokens:   tb.GetTokens(),
 		trickleTimeMs:   trickleTimeMs,
-		serviceLimited:  directClip || (groupLimited && serviceConstrained),
-		groupLimited:    groupLimited,
-		serviceTrickled: minTrickleTimeMs > 0 || (groupTrickleTimeMs > 0 && serviceConstrained),
-		groupTrickled:   groupTrickleTimeMs > 0,
+		serviceLimited:  directClip || attr.serviceLimited,
+		groupLimited:    attr.groupLimited,
+		serviceTrickled: minTrickleTimeMs > 0 || attr.serviceTrickled,
+		groupTrickled:   attr.groupTrickled,
 	}
 	overrideFillRate := rg.RUSettings.RU.overrideFillRate
 	overrideBurstLimit := rg.RUSettings.RU.overrideBurstLimit

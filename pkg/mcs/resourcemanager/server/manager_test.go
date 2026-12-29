@@ -1355,26 +1355,6 @@ func TestKeyspaceServiceLimit(t *testing.T) {
 	re.Equal(DefaultResourceGroupName, krgm.getMutableResourceGroup(DefaultResourceGroupName).Name)
 }
 
-// Exercise both directions of the admin cache. The flusher must bypass it.
-func (m *Manager) getKeyspaceNameByID(ctx context.Context, id uint32) (string, error) {
-	if id == constant.NullKeyspaceID {
-		return "", nil
-	}
-	// Try to get the keyspace name from the cache first.
-	m.RLock()
-	name, ok := m.keyspaceNameLookup[id]
-	m.RUnlock()
-	if ok {
-		return name, nil
-	}
-	name, err := m.loadKeyspaceNameFromStorage(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	m.updateKeyspaceNameLookup(id, name)
-	return name, nil
-}
-
 func TestKeyspaceNameLookup(t *testing.T) {
 	re := require.New(t)
 	m := prepareManager()

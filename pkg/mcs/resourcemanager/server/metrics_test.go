@@ -855,43 +855,47 @@ func TestServiceLimitGrantAttribution(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(log.ReplaceGlobals(logger, props))
 	for _, tc := range []struct {
-		name                                        string
-		limit, high, demand                         float64
-		burst                                       int64
-		balance, available, ask, grant, reserved    float64
-		groupLimited, serviceLimited, groupTrickled bool
+		name                                                         string
+		limit, high, demand                                          float64
+		fillRate                                                     uint64
+		burst                                                        int64
+		balance, available, ask, grant, reserved                     float64
+		groupLimited, serviceLimited, groupTrickled, serviceTrickled bool
 	}{
-		{"priority-partial", 100, 60, 100, 200, 0, 500, 80, 40, 0, true, true, true},
-		{"priority-zero", 100, 100, 100, 200, 0, 500, 80, 0, 0, true, true, true},
-		{"priority-zero-with-tokens", 100, 100, 100, 200, 200, 500, 10, 0, 0, true, true, true},
-		{"priority-partial-trickle-only", 100, 60, 100, 200, 0, 500, 30, 30, 0, false, false, true},
-		{"unchanged", 100, 0, 100, 100, 0, 500, 300, 100, 0, true, false, true},
-		{"nonbinding", 150, 0, 250, 300, 0, 750, 300, 200, 0, true, false, true},
-		{"balance-capped", 150, 0, 250, 300, 300, 750, 500, 350, 0, true, true, true},
-		{"loan-reduced", 100, 0, 250, 300, 0, 500, 300, 100, 0, true, true, true},
-		{"rate-controlled-loan-reduced", 100, 0, 250, 0, 0, 500, 300, 100, 0, true, true, true},
-		{"unlimited", 1000, 0, 50, -1, 0, 5000, 300, 200, 0, true, true, true},
-		{"moderated", 1000, 0, 50, -2, 0, 5000, 300, 200, 0, true, true, true},
-		{"direct", 1000, 0, 50, 300, 100, 20, 80, 20, 60, false, true, false},
-		{"combined", 100, 60, 100, 200, 0, 20, 80, 20, 20, true, true, true},
-		{"unthrottled", 1000000, 0, 50, -1, 100, 100, 10, 10, 0, false, false, false},
+		{"default-service-throttled", 100, 0, 200, UnlimitedRate, UnlimitedBurstLimit, 0, 500, 300, 100, 0, false, true, false, true},
+		{"default-service-zero", 100, 100, 200, UnlimitedRate, UnlimitedBurstLimit, 0, 500, 10, 0, 0, false, true, false, true},
+		{"default-service-trickle-only", 1000, 0, 50, UnlimitedRate, UnlimitedBurstLimit, 0, 5000, 300, 300, 0, false, false, false, true},
+		{"priority-partial", 100, 60, 100, 100, 200, 0, 500, 80, 40, 0, false, true, true, true},
+		{"priority-zero", 100, 100, 100, 100, 200, 0, 500, 80, 0, 0, false, true, true, true},
+		{"priority-zero-with-tokens", 100, 100, 100, 100, 200, 200, 500, 10, 0, 0, false, true, false, true},
+		{"priority-partial-trickle-only", 100, 60, 100, 100, 200, 0, 500, 30, 30, 0, false, false, true, true},
+		{"unchanged", 100, 0, 100, 100, 100, 0, 500, 300, 100, 0, true, false, true, true},
+		{"nonbinding", 150, 0, 250, 100, 300, 0, 750, 300, 200, 0, true, false, true, true},
+		{"balance-capped", 150, 0, 250, 100, 300, 300, 750, 500, 350, 0, false, true, true, true},
+		{"loan-reduced", 100, 0, 250, 100, 300, 0, 500, 300, 100, 0, true, true, true, true},
+		{"rate-controlled-loan-reduced", 100, 0, 250, 100, 0, 0, 500, 300, 100, 0, true, true, true, true},
+		{"unlimited", 1000, 0, 50, 100, -1, 0, 5000, 300, 200, 0, false, true, false, true},
+		{"moderated", 1000, 0, 50, 100, -2, 0, 5000, 300, 200, 0, false, true, true, true},
+		{"direct", 1000, 0, 50, 100, 300, 100, 20, 80, 20, 60, false, true, false, true},
+		{"combined", 100, 60, 100, 100, 200, 0, 20, 80, 20, 20, false, true, true, true},
+		{"unthrottled", 1000000, 0, 50, 100, -1, 100, 100, 10, 10, 0, false, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
 			now := time.Now()
 			k := newKeyspaceResourceGroupManager(1, nil)
-			add := func(name string, priority uint32, demand float64, burst int64) *ResourceGroup {
+			add := func(name string, priority uint32, demand float64, fillRate uint64, burst int64) *ResourceGroup {
 				rg := &ResourceGroup{Name: name, Priority: priority, Mode: rmpb.GroupMode_RUMode,
-					RUSettings: NewRequestUnitSettings(name, &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: burst}})}
+					RUSettings: NewRequestUnitSettings(name, &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: fillRate, BurstLimit: burst}})}
 				k.groups[name] = rg
 				rt := k.getOrCreateGroupRUTracker(name).getOrCreateRUTracker(1)
 				rt.initialized, rt.lastEMA, rt.lastSampleTime = true, demand, now
 				return rg
 			}
 			if tc.high > 0 {
-				add("high", 16, tc.high, 100)
+				add("high", 16, tc.high, 100, 100)
 			}
-			rg := add(tc.name, 1, tc.demand, tc.burst)
+			rg := add(tc.name, 1, tc.demand, tc.fillRate, tc.burst)
 			k.setServiceLimitFromStorage(tc.limit)
 			k.conciliateFillRates()
 			sl := k.getServiceLimiter()
@@ -906,7 +910,7 @@ func TestServiceLimitGrantAttribution(t *testing.T) {
 			re.Equal(tc.groupLimited, obs.groupLimited)
 			re.Equal(tc.serviceLimited, obs.serviceLimited)
 			re.Equal(tc.groupTrickled, obs.groupTrickled)
-			re.Equal(tc.name != "unthrottled", obs.serviceTrickled)
+			re.Equal(tc.serviceTrickled, obs.serviceTrickled)
 			re.Equal(result.GetTrickleTimeMs(), obs.trickleTimeMs)
 			if tc.name == "priority-zero" {
 				re.Zero(ru.overrideFillRate)
@@ -947,25 +951,54 @@ func TestBurstOverrideAttributionUsesTargetSlot(t *testing.T) {
 		ru.tokenSlots[1] = newTokenSlot(1, now)
 		ru.tokenSlots[2] = newTokenSlot(2, now)
 		ru.tokenSlots[1].curTokenCapacity = 120
-		grant, _, constrained := ru.request(now, 300, 1000, client)
-		require.Equal(t, client == 1, constrained)
+		grant, _, attr := ru.request(now, 300, 1000, client)
+		require.True(t, attr.groupLimited)
+		require.Equal(t, client == 1, attr.serviceLimited)
 		require.Equal(t, map[uint64]float64{1: 175, 2: 100}[client], grant.GetTokens())
+	}
+
+	// Capping bucket Tokens during refill must not blame service_limit when the
+	// requesting slot remains at its minimum loan grant in both cases.
+	for _, overrideBurst := range []int64{-1, 150} {
+		now := time.Now()
+		rg := &ResourceGroup{
+			Name: "min-loan-slot",
+			Mode: rmpb.GroupMode_RUMode,
+			RUSettings: NewRequestUnitSettings("min-loan-slot", &rmpb.TokenBucket{
+				Settings: &rmpb.TokenLimitSettings{FillRate: 100, BurstLimit: 300},
+			}),
+		}
+		sl := newServiceLimiter(1, 150, nil)
+		sl.AvailableTokens, sl.LastUpdate = 750, now
+		rg.RequestRU(now, 99900, 1000, 1, nil, nil)
+		for range 12 {
+			rg.RequestRU(now, 1000, 1000, 2, nil, nil)
+		}
+		rg.RUSettings.RU.overrideBurstLimit = overrideBurst
+		result, obs := rg.RequestRU(now.Add(5*time.Second), 1000, 1000, 2, nil, sl)
+		require.Equal(t, 25.0, result.GetGrantedTokens().GetTokens())
+		require.Equal(t, int64(1000), result.GetTrickleTimeMs())
+		require.True(t, obs.groupLimited)
+		require.False(t, obs.serviceLimited)
+		require.True(t, obs.groupTrickled)
+		require.True(t, obs.serviceTrickled)
 	}
 
 	// Lowering burst when it does not change the actual grant or trickle must not
 	// be blamed on the service limit.
 	for _, tc := range []struct {
-		name            string
-		burst, override int64
-		initialized     bool
-		tokens, ask     float64
-		wantGrant       float64
-		wantConstrained bool
+		name               string
+		burst, override    int64
+		initialized        bool
+		tokens, ask        float64
+		wantGrant          float64
+		wantGroupLimited   bool
+		wantServiceLimited bool
 	}{
-		{"burst-halved-without-effect", 100, 50, true, 0, 300, 100, false},
-		{"loan-reduced-nonbinding-ask", 300, 100, true, 0, 80, 80, false},
-		{"rate-controlled-balance-capped", 0, 150, true, 300, 500, 350, true},
-		{"init-zero-burst-cap", 200, 0, false, 0, 1000, 200, true},
+		{"burst-halved-without-effect", 100, 50, true, 0, 300, 100, true, false},
+		{"loan-reduced-nonbinding-ask", 300, 100, true, 0, 80, 80, false, false},
+		{"limited-balance-capped", 300, 150, true, 300, 500, 350, false, true},
+		{"init-zero-burst-cap", 200, 0, false, 0, 1000, 200, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now()
@@ -976,9 +1009,10 @@ func TestBurstOverrideAttributionUsesTargetSlot(t *testing.T) {
 				ru.Initialized, ru.LastUpdate, ru.Tokens = true, &now, tc.tokens
 			}
 			ru.overrideBurstLimit = tc.override
-			grant, _, constrained := ru.request(now, tc.ask, 1000, 1)
+			grant, _, attr := ru.request(now, tc.ask, 1000, 1)
 			require.Equal(t, tc.wantGrant, grant.GetTokens())
-			require.Equal(t, tc.wantConstrained, constrained)
+			require.Equal(t, tc.wantGroupLimited, attr.groupLimited)
+			require.Equal(t, tc.wantServiceLimited, attr.serviceLimited)
 		})
 	}
 }

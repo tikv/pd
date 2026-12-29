@@ -1025,12 +1025,14 @@ func TestCanceledFlusherDoesNotDrainSuccessorSlotEvents(t *testing.T) {
 
 	// Hold flushMu through disabled Init A, then toggle enabled so flusher A
 	// pauses right before draining.
-	m.flushMu.Lock()
 	ctxA, cancelA := context.WithCancel(t.Context())
 	defer cancelA()
-	re.NoError(m.Init(ctxA))
-	re.NoError(m.UpdateControllerConfigItem("enable-token-allocation-metrics", "true"))
-	m.flushMu.Unlock()
+	func() {
+		m.flushMu.Lock()
+		defer m.flushMu.Unlock()
+		re.NoError(m.Init(ctxA))
+		re.NoError(m.UpdateControllerConfigItem("enable-token-allocation-metrics", "true"))
+	}()
 
 	select {
 	case <-enteredEnableLog:
@@ -1063,4 +1065,82 @@ func TestCanceledFlusherDoesNotDrainSuccessorSlotEvents(t *testing.T) {
 	})
 	re.Equal(1.0, promtestutil.ToFloat64(activeSlotCountGauge.WithLabelValues(group, ks)))
 	re.Equal(1.0, promtestutil.ToFloat64(slotEventsCounter.WithLabelValues(group, ks, slotCreatedEventLabel)))
+}
+
+func TestHandleConsumptionKeepsMeteringWhenMetricsValidationFails(t *testing.T) {
+	t.Run("cached-lookup-survives-storage-error", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		const id, ks, group = uint32(710), "cached-metering-ks", "g"
+		m := prepareManager()
+		enableTokenAllocationMetricsForTest(re, m)
+		t.Cleanup(m.metrics.resetAll)
+		store := &countingStorage{Storage: storage.NewStorageWithMemoryBackend()}
+		m.storage = store
+		prepareKeyspaceName(ctx, re, m, keyspaceIDValue(id), ks)
+		addLifecycleTestGroup(re, m, id, group)
+		rg := m.getKeyspaceResourceGroupManager(id).getMutableResourceGroup(group)
+
+		// Admin GetKeyspaceIDByName populates the shared cache before storage fails.
+		gotID, err := m.GetKeyspaceIDByName(ctx, ks)
+		re.NoError(err)
+		re.Equal(id, gotID.GetValue())
+
+		store.readErr = context.DeadlineExceeded
+		item := &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 11}}
+		item.addRequest(requestMetricsObservation{grantedTokens: 5})
+		m.handleConsumption(ctx, item)
+
+		// Metering and group accounting use the cached name, while Prometheus
+		// ownership waits for a fresh metadata read.
+		re.Equal(11.0, rg.RUConsumption.RRU)
+		re.Equal(11.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+		re.Empty(m.metrics.counterMetricsMap)
+		re.Empty(m.metrics.requestMetricsMap)
+		re.NotContains(m.metricsKeyspaceNameByID, id)
+
+		// Once storage recovers, Prometheus metrics bind cleanly.
+		store.readErr = nil
+		m.handleConsumption(ctx, &consumptionItem{keyspaceID: id, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 4}})
+		re.Equal(15.0, rg.RUConsumption.RRU)
+		re.Equal(15.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+		re.Equal(4.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+	})
+
+	t.Run("collision-check-error-keeps-metering", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		const oldID, newID, ks, group = uint32(711), uint32(712), "collision-metering-ks", "g"
+		m := prepareManager()
+		enableTokenAllocationMetricsForTest(re, m)
+		t.Cleanup(m.metrics.resetAll)
+		store := &countingStorage{Storage: storage.NewStorageWithMemoryBackend()}
+		m.storage = store
+		prepareKeyspaceName(ctx, re, m, keyspaceIDValue(oldID), ks)
+		addLifecycleTestGroup(re, m, oldID, group)
+		m.handleConsumption(ctx, &consumptionItem{keyspaceID: oldID, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 2}})
+		re.Equal(oldID, m.metricsKeyspaceOwnerByName[ks])
+
+		// Recreate the keyspace under newID; let LoadKeyspaceMeta succeed and
+		// fail the reverse LoadKeyspaceID collision check.
+		re.NoError(m.storage.RunInTxn(ctx, func(tx kv.Txn) error { return m.storage.RemoveKeyspace(tx, oldID, ks) }))
+		prepareKeyspaceName(ctx, re, m, keyspaceIDValue(newID), ks)
+		addLifecycleTestGroup(re, m, newID, group)
+		newRG := m.getKeyspaceResourceGroupManager(newID).getMutableResourceGroup(group)
+		store.afterRead = func() { store.readErr = context.DeadlineExceeded }
+
+		m.handleConsumption(ctx, &consumptionItem{keyspaceID: newID, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 9}})
+		re.Equal(9.0, newRG.RUConsumption.RRU)
+		re.Equal(11.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+		re.Equal(oldID, m.metricsKeyspaceOwnerByName[ks])
+		re.NotContains(m.metricsKeyspaceNameByID, newID)
+
+		// Recovery completes takeover on the next report without losing earlier metering.
+		store.readErr = nil
+		m.handleConsumption(ctx, &consumptionItem{keyspaceID: newID, resourceGroupName: group, Consumption: &rmpb.Consumption{RRU: 3}})
+		re.Equal(12.0, newRG.RUConsumption.RRU)
+		re.Equal(14.0, m.ruCollector.keyspaceRUMetering[ks].oltpRU)
+		re.Equal(newID, m.metricsKeyspaceOwnerByName[ks])
+		re.Equal(3.0, promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(group, group, defaultTypeLabel, ks)))
+	})
 }

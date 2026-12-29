@@ -572,6 +572,9 @@ func (m *metrics) cleanupExpiredConsumptionGroup(key trackerKey, now time.Time) 
 	m.dropGroupGaugesAndTracker(key)
 }
 
+// dropGroupGaugesAndTracker always removes the tracker and gauge entry together;
+// flushResourceGroupMetrics always creates the tracker before the gauge entry,
+// so getUnrecordedGroups only needs to scan maxPerSecTrackerMap and requestMetricsMap.
 func (m *metrics) dropGroupGaugesAndTracker(key trackerKey) {
 	if tracker := m.maxPerSecTrackerMap[key]; tracker != nil {
 		deleteMaxPerSecTrackerLabelValues(tracker.keyspaceName, key.groupName)
