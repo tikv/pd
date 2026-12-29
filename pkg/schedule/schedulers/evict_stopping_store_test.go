@@ -24,6 +24,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
+	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
@@ -45,7 +46,7 @@ func TestEvictStoppingStoreTestSuite(t *testing.T) {
 
 func (suite *evictStoppingStoreTestSuite) SetupTest() {
 	re := suite.Require()
-	suite.cancel, _, suite.tc, suite.oc = prepareSchedulersTest()
+	suite.cancel, _, suite.tc, suite.oc = prepareSchedulersTest(true)
 
 	// Add stores 1, 2, 3, 4
 	suite.tc.AddLeaderStore(1, 0)
@@ -104,6 +105,8 @@ func (suite *evictStoppingStoreTestSuite) TestEvictStoppingStoreRecovery() {
 	ops, _ := suite.es.Schedule(suite.tc, false)
 	re.NotEmpty(ops)
 	operatorutil.CheckMultiTargetTransferLeader(re, ops[0], operator.OpLeader, 1, []uint64{2})
+	inFlight := ops[0]
+	re.True(suite.oc.AddOperator(inFlight))
 
 	// Set store 1 as recovered (not stopping)
 	storeInfo = suite.tc.GetStore(1)
@@ -112,13 +115,42 @@ func (suite *evictStoppingStoreTestSuite) TestEvictStoppingStoreRecovery() {
 	})
 	suite.tc.PutStore(newStoreInfo)
 
-	// Should not generate evict leader operator after recovery
-	ops, _ = suite.es.Schedule(suite.tc, false)
+	es, tc := suite.es.(*evictStoppingStoreScheduler), suite.tc
+	target := &filter.StoreStateFilter{TransferLeader: true}
+	check := func(id uint64) {
+		re.Equal(id, es.conf.evictStore())
+		re.Equal(id != 0, tc.GetStore(1).EvictedAsStoppingStore())
+		re.Equal(id == 0, target.Target(tc.GetSchedulerConfig(), tc.GetStore(1)).IsOK())
+	}
+	tc.SetLeaderScheduleLimit(0)
+	failEvictionPersist(suite.T(), "1*return(true)")
+	for _, id := range []uint64{1, 0} {
+		ops, _ = suite.es.Schedule(suite.tc, false)
+		re.Empty(ops)
+		check(id)
+	}
+	re.True(tc.GetStore(1).AllowLeaderTransferIn())
+	re.True(suite.oc.RemoveOperator(inFlight))
+	re.Zero(suite.oc.OperatorCount(operator.OpLeader))
+	re.False(suite.bs.IsScheduleAllowed(tc))
+	tc.SetLeaderScheduleLimit(4)
+	ops, _ = es.Schedule(tc, false)
 	re.Empty(ops)
 
-	// Balance leader scheduler should work normally
+	// Balance leader scheduler should work normally.
+	tc.SetLeaderScheduleLimit(1)
 	ops, _ = suite.bs.Schedule(suite.tc, false)
 	re.NotEmpty(ops)
+
+	tc.SetLeaderScheduleLimit(0)
+	tc.PutStore(tc.GetStore(1).Clone(func(store *core.StoreInfo) { store.GetStoreStats().IsStopping = true }))
+	ops, _ = es.Schedule(tc, false)
+	re.NotEmpty(ops)
+	check(1)
+	failEvictionPersist(suite.T(), "return(true)")
+	es.CleanConfig(tc)
+	es.CleanConfig(tc)
+	check(0)
 }
 
 func (suite *evictStoppingStoreTestSuite) TestRemovedStoppingStore() {
@@ -134,6 +166,8 @@ func (suite *evictStoppingStoreTestSuite) TestRemovedStoppingStore() {
 	// Should generate evict leader operator
 	ops, _ := suite.es.Schedule(suite.tc, false)
 	re.NotEmpty(ops)
+	re.True(suite.oc.AddOperator(ops[0]))
+	suite.tc.SetLeaderScheduleLimit(0)
 
 	// Mark store 1 as removed
 	storeInfo = suite.tc.GetStore(1)
@@ -143,4 +177,112 @@ func (suite *evictStoppingStoreTestSuite) TestRemovedStoppingStore() {
 	// Should not panic and not generate any operators
 	ops, _ = suite.es.Schedule(suite.tc, false)
 	re.Empty(ops)
+	re.False(suite.tc.GetStore(1).EvictedAsStoppingStore())
 }
+<<<<<<< HEAD
+=======
+
+func (suite *evictStoppingStoreTestSuite) TestEvictedStoreMetricsCleanup() {
+	es := suite.es.(*evictStoppingStoreScheduler)
+	gauge := evictedStoppingStoreStatusGauge
+	for _, state := range []string{"recovered", "tombstone", "deleted"} {
+		suite.Run(state, func() {
+			re := suite.Require()
+			const storeID = 5
+			gauge.Reset()
+			suite.T().Cleanup(gauge.Reset)
+			suite.tc.AddLeaderStore(storeID, 0)
+			re.NoError(es.prepareEvictLeader(suite.tc, storeID))
+			metric := gauge.WithLabelValues("5")
+			metric.Set(1)
+			store := suite.tc.GetStore(storeID)
+			switch state {
+			case "tombstone":
+				suite.tc.PutStore(store.Clone(core.SetStoreState(metapb.StoreState_Tombstone)))
+				gauge.DeleteLabelValues("5") // Simulate metric cleanup before the scheduler runs.
+			case "deleted":
+				suite.tc.DeleteStore(store)
+			}
+
+			ops, _ := es.Schedule(suite.tc, false)
+			re.Empty(ops)
+			re.Zero(es.conf.evictStore())
+			if state == "recovered" {
+				re.Equal(1, promtestutil.CollectAndCount(gauge))
+				re.Zero(promtestutil.ToFloat64(metric))
+			} else {
+				re.Zero(promtestutil.CollectAndCount(gauge))
+			}
+		})
+	}
+}
+
+func (suite *evictStoppingStoreTestSuite) TestEvictionCleanupDoesNotRepublishAfterBury() {
+	es := suite.es.(*evictStoppingStoreScheduler)
+	gauge := evictedStoppingStoreStatusGauge
+	for _, state := range []string{"tombstone", "deleted"} {
+		suite.Run(state, func() {
+			re := suite.Require()
+			const storeID = 5
+			gauge.Reset()
+			suite.T().Cleanup(gauge.Reset)
+			suite.tc.AddLeaderStore(storeID, 0)
+			store := suite.tc.GetStore(storeID)
+			suite.tc.PutStore(store.Clone(func(store *core.StoreInfo) {
+				store.GetStoreStats().IsStopping = true
+			}))
+			ops, _ := es.Schedule(suite.tc, false)
+			re.Empty(ops)
+			re.Equal(uint64(storeID), es.conf.evictStore())
+			re.Equal(1, promtestutil.CollectAndCount(gauge))
+			racingCluster := &buryAfterEvictionStoreLookupCluster{
+				SchedulerCluster: suite.tc,
+				storeID:          storeID,
+				deleteRecord:     state == "deleted",
+			}
+
+			es.cleanupEvictLeader(racingCluster, false)
+
+			re.True(racingCluster.buried)
+			re.Zero(promtestutil.CollectAndCount(gauge))
+			re.Zero(es.conf.evictStore())
+		})
+	}
+}
+
+func (suite *evictStoppingStoreTestSuite) TestEvictionDoesNotPublishMetricsForRemovedStore() {
+	for _, state := range []string{"tombstone_before_lookup", "deleted_before_lookup", "tombstone_after_lookup", "deleted_after_lookup"} {
+		suite.Run(state, func() {
+			re := suite.Require()
+			const storeID = 5
+			gauge := evictedStoppingStoreStatusGauge
+			gauge.Reset()
+			suite.T().Cleanup(gauge.Reset)
+			suite.tc.AddLeaderStore(storeID, 0)
+			store := suite.tc.GetStore(storeID)
+			suite.tc.PutStore(store.Clone(func(store *core.StoreInfo) {
+				store.GetStoreStats().IsStopping = true
+			}))
+			backend := &evictionConfigSaveHook{ConfigStorage: storage.NewStorageWithMemoryBackend()}
+			scheduler, err := CreateScheduler(types.EvictStoppingStoreScheduler, suite.oc, backend, ConfigSliceDecoder(types.EvictStoppingStoreScheduler, nil), nil)
+			re.NoError(err)
+			cluster := &buryAfterEvictionStoreLookupCluster{
+				SchedulerCluster: suite.tc,
+				storeID:          storeID,
+				deleteRecord:     state == "deleted_before_lookup" || state == "deleted_after_lookup",
+			}
+			if state == "tombstone_before_lookup" || state == "deleted_before_lookup" {
+				backend.afterSave = func() {
+					cluster.GetStore(storeID)
+				}
+			}
+
+			ops, _ := scheduler.Schedule(cluster, false)
+
+			re.Empty(ops)
+			re.True(cluster.buried)
+			re.Zero(promtestutil.CollectAndCount(gauge))
+		})
+	}
+}
+>>>>>>> 64d2a8490f (schedulers: decouple automatic eviction from leader limits (#11850))
