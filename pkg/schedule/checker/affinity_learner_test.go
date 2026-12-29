@@ -102,7 +102,7 @@ func applyLearnerOperator(t *testing.T, tc *mockcluster.Cluster, op *operator.Op
 			}
 			return region
 		}
-		re.NoError(step.CheckInProgress(tc.GetBasicCluster(), tc.GetSharedConfig(), region, false), "%s", step)
+		re.NoError(step.CheckInProgress(tc.GetBasicCluster(), tc.GetSharedConfig(), region), "%s", step)
 		re.NotNil(step.GetCmd(region, true), "%s", step)
 		switch s := step.(type) {
 		case operator.AddLearner:

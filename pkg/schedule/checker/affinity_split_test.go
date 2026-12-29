@@ -77,7 +77,7 @@ func createAffinitySplitTestGroup(t *testing.T, manager *affinity.Manager, group
 }
 
 func setAffinitySplitStoreConfig(cluster *mockcluster.Cluster) {
-	cfg := &config.StoreConfig{RegionMaxSize: "24MiB", RegionSplitSize: "16MiB", RegionSplitKeys: 160000}
+	cfg := &config.StoreConfig{Coprocessor: config.Coprocessor{RegionMaxSize: "24MiB", RegionSplitSize: "16MiB", RegionSplitKeys: 160000}}
 	cfg.Adjust()
 	cluster.SetStoreConfig(cfg)
 }
@@ -521,7 +521,7 @@ func TestAffinitySplitIgnoresZeroSizeThreshold(t *testing.T) {
 			cluster, controller, _ := newAffinitySplitTest(t)
 			checker := controller.GetAffinityChecker()
 			checker.startTime = time.Now().Add(-recentMergeTTL)
-			cfg := &config.StoreConfig{RegionSplitSize: splitSize}
+			cfg := &config.StoreConfig{Coprocessor: config.Coprocessor{RegionSplitSize: splitSize}}
 			cfg.Adjust()
 			require.Zero(t, cfg.GetRegionSplitSize())
 			cluster.SetStoreConfig(cfg)

@@ -454,7 +454,7 @@ func (suite *operatorTestSuite) TestLimitTimeout() {
 		re.Equal(size, op.ApproximateSize)
 		re.True(op.Start())
 		op.SetStatusReachTime(STARTED, time.Now().Add(-6*time.Minute))
-		op.currentStep.Store(int32(op.Len()))
+		atomic.StoreInt32(&op.currentStep, int32(op.Len()))
 		re.False(op.CheckTimeout())
 		re.Equal(SUCCESS, op.Status())
 	}

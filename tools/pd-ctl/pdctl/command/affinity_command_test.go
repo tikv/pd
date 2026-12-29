@@ -173,7 +173,7 @@ type affinityTestClient struct {
 
 func (c *affinityTestClient) GetAffinityGroup(_ context.Context, groupID string) (*pd.AffinityGroupState, error) {
 	c.calledID = groupID
-	return &pd.AffinityGroupState{ID: groupID, RangeCount: c.rangeCount}, nil
+	return &pd.AffinityGroupState{AffinityGroup: pd.AffinityGroup{ID: groupID}, RangeCount: c.rangeCount}, nil
 }
 
 func (c *affinityTestClient) GetRegionLabelRulesByIDs(_ context.Context, ruleIDs []string) ([]*pd.LabelRule, error) {
@@ -213,12 +213,12 @@ func (c *affinityTestClient) recordGroupChange(groups map[string][]pd.AffinityGr
 	for id := range groups {
 		c.calledID = id
 	}
-	return map[string]*pd.AffinityGroupState{c.calledID: {ID: c.calledID}}, nil
+	return map[string]*pd.AffinityGroupState{c.calledID: {AffinityGroup: pd.AffinityGroup{ID: c.calledID}}}, nil
 }
 
 func (c *affinityTestClient) UpdateAffinityGroupPeers(_ context.Context, groupID string, _ uint64, _ []uint64) (*pd.AffinityGroupState, error) {
 	c.calledID = groupID
-	return &pd.AffinityGroupState{ID: groupID}, nil
+	return &pd.AffinityGroupState{AffinityGroup: pd.AffinityGroup{ID: groupID}}, nil
 }
 
 func TestAffinityCreateTiDBTableGroupRepairGuidance(t *testing.T) {
