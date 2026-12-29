@@ -22,10 +22,13 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/errors"
 
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
@@ -181,6 +184,142 @@ func TestGCStateReadOnlyTransactionRevision(t *testing.T) {
 		re.NoError(err)
 		re.Equal(before.Kvs, after.Kvs)
 		re.Equal(before.Header.Revision, after.Header.Revision)
+	}
+}
+
+func TestSafePointTransactionLeadership(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	var beforeCommit func() error
+	var reads, txns int
+	client := newTestEtcdClientWithInterceptor(t, func(ctx context.Context, method string, req, reply any,
+		cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		switch req.(type) {
+		case *etcdserverpb.RangeRequest:
+			reads++
+		case *etcdserverpb.TxnRequest:
+			txns++
+			if beforeCommit != nil {
+				if err := beforeCommit(); err != nil {
+					return err
+				}
+			}
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+	store := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	provider := store.GetGCStateProvider()
+	leader := election.NewLeadership(client, "leader", "gc", "pd1")
+	re.NoError(leader.Campaign(60, "pd1"))
+	defer leader.Reset()
+	term, ok := leader.CaptureTerm()
+	re.True(ok)
+	next, err := client.Grant(ctx, 60)
+	re.NoError(err)
+	re.ErrorIs(provider.RunInSafePointTransaction(ctx, election.LeadershipTerm{}, func(*GCStateWriteBatch) error {
+		t.Fatal("an empty term must fail before staging writes")
+		return nil
+	}), errs.ErrNotLeader)
+
+	revisionKey := keypath.GCStateRevisionPath()
+	for _, tc := range []struct {
+		name, value string
+		lease       clientv3.LeaseID
+		conflict    bool
+		wantErr     error
+	}{
+		{"unchanged", "pd1", term.LeaseID(), false, nil},
+		{"revision", "pd1", term.LeaseID(), true, errs.ErrEtcdTxnConflict},
+		{"missing", "", 0, false, errs.ErrNotLeader},
+		{"value", "pd2", term.LeaseID(), false, errs.ErrNotLeader},
+		{"lease", "pd1", next.ID, false, errs.ErrNotLeader},
+		{"lease-and-revision", "pd1", next.ID, true, errs.ErrNotLeader},
+	} {
+		for _, empty := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/empty=%t", tc.name, empty), func(t *testing.T) {
+				re := require.New(t)
+				_, err := client.Put(ctx, term.LeaderKey(), term.LeaderValue(), clientv3.WithLease(term.LeaseID()))
+				re.NoError(err)
+				re.NoError(store.Save(revisionKey, "1"))
+				re.NoError(store.Save(keypath.TxnSafePointPath(1), "100"))
+				// Change leadership only after the final transaction has been built.
+				beforeCommit = func() error {
+					if tc.conflict {
+						if _, err := client.Put(ctx, revisionKey, "3"); err != nil {
+							return err
+						}
+					}
+					if tc.value == "" {
+						_, err := client.Delete(ctx, term.LeaderKey())
+						return err
+					}
+					_, err := client.Put(ctx, term.LeaderKey(), tc.value, clientv3.WithLease(tc.lease))
+					return err
+				}
+				reads, txns = 0, 0
+				err = provider.RunInSafePointTransaction(ctx, term, func(wb *GCStateWriteBatch) error {
+					if empty {
+						return nil
+					}
+					return wb.SetTxnSafePoint(1, 200)
+				})
+				beforeCommit = nil
+				re.ErrorIs(err, tc.wantErr)
+				re.Equal(1, reads, "only the GC revision is read outside the transaction")
+				re.Equal(1, txns)
+				revision, err := store.Load(revisionKey)
+				re.NoError(err)
+				safePoint, err := provider.LoadTxnSafePoint(ctx, 1)
+				re.NoError(err)
+				wantRevision, wantSafePoint := "1", uint64(100)
+				if tc.conflict {
+					wantRevision = "3"
+				} else if tc.wantErr == nil && !empty {
+					wantRevision, wantSafePoint = "2", 200
+				}
+				re.Equal(wantRevision, revision)
+				re.Equal(wantSafePoint, safePoint)
+			})
+		}
+	}
+}
+
+func TestSafePointTransactionInvalidResponse(t *testing.T) {
+	var corrupt func(*etcdserverpb.TxnResponse)
+	client := newTestEtcdClientWithInterceptor(t, func(ctx context.Context, method string, req, reply any,
+		cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		err := invoke(ctx, method, req, reply, cc, opts...)
+		if resp, ok := reply.(*etcdserverpb.TxnResponse); err == nil && ok && !resp.Succeeded && corrupt != nil {
+			corrupt(resp)
+		}
+		return err
+	})
+	provider := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()
+	leader := election.NewLeadership(client, "leader", "gc", "pd1")
+	require.NoError(t, leader.Campaign(60, "pd1"))
+	defer leader.Reset()
+	term, ok := leader.CaptureTerm()
+	require.True(t, ok)
+	for _, tc := range []struct {
+		name    string
+		corrupt func(*etcdserverpb.TxnResponse)
+	}{
+		{"missing", func(resp *etcdserverpb.TxnResponse) { resp.Responses = nil }},
+		{"wrong-key", func(resp *etcdserverpb.TxnResponse) {
+			resp.Responses[0].GetResponseRange().Kvs[0].Key = []byte("other")
+		}},
+		{"multiple", func(resp *etcdserverpb.TxnResponse) {
+			r := resp.Responses[0].GetResponseRange()
+			r.Kvs = append(r.Kvs, r.Kvs[0])
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			corrupt = tc.corrupt
+			err := provider.RunInSafePointTransaction(t.Context(), term, func(wb *GCStateWriteBatch) error {
+				return wb.ExpectTxnSafePointRevision(1, 1)
+			})
+			require.ErrorIs(t, err, errs.ErrEtcdTxnInternal)
+		})
 	}
 }
 

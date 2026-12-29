@@ -162,7 +162,13 @@ func (ls *Leadership) CaptureTerm() (LeadershipTerm, bool) {
 		leaderValue: ls.GetLeaderValue(),
 		leaseID:     lease.GetID(),
 	}
-	return term, term.leaderKey != "" && term.leaderValue != "" && term.leaseID != 0
+	return term, term.Valid()
+}
+
+// Valid reports whether the snapshot contains a complete leadership term.
+// Only a comparison at commit can tell whether the term is still current.
+func (term LeadershipTerm) Valid() bool {
+	return term.leaderKey != "" && term.leaderValue != "" && term.leaseID != 0
 }
 
 // Comparisons returns the etcd comparisons that fence a transaction to the
@@ -172,6 +178,11 @@ func (term LeadershipTerm) Comparisons() []clientv3.Cmp {
 		clientv3.Compare(clientv3.Value(term.leaderKey), "=", term.leaderValue),
 		clientv3.Compare(clientv3.LeaseValue(term.leaderKey), "=", term.leaseID),
 	}
+}
+
+// LeaderKey returns the election key captured by the term.
+func (term LeadershipTerm) LeaderKey() string {
+	return term.leaderKey
 }
 
 // LeaderValue returns the leader value captured by the term.

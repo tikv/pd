@@ -36,6 +36,7 @@ const (
 	RawTxnCmpExists
 	RawTxnCmpNotExists
 	RawTxnCmpModRevisionEqual
+	RawTxnCmpLeaseEqual
 )
 
 // nolint:revive
@@ -54,6 +55,8 @@ type RawTxnCondition struct {
 	Value string
 	// The key modification revision to compare with when CmpType is RawTxnCmpModRevisionEqual.
 	ModRevision int64
+	// The lease attached to the key to compare with when CmpType is RawTxnCmpLeaseEqual.
+	LeaseID clientv3.LeaseID
 }
 
 // RawTxnOp represents an operation in a RawTxn's `Then` or `Else` branch and will be executed according to
@@ -73,6 +76,7 @@ type KeyValuePair struct {
 	Key         string
 	Value       string
 	ModRevision int64
+	LeaseID     clientv3.LeaseID
 }
 
 // RawTxnResponseItem represents a single result of a read operation in a RawTxn.

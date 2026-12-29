@@ -456,6 +456,8 @@ func (l *rawTxnWrapper) If(conditions ...RawTxnCondition) RawTxn {
 		switch c.CmpType {
 		case RawTxnCmpModRevisionEqual:
 			cmpList = append(cmpList, clientv3.Compare(clientv3.ModRevision(c.Key), "=", c.ModRevision))
+		case RawTxnCmpLeaseEqual:
+			cmpList = append(cmpList, clientv3.Compare(clientv3.LeaseValue(c.Key), "=", c.LeaseID))
 		case RawTxnCmpExists:
 			cmpList = append(cmpList, clientv3.Compare(clientv3.CreateRevision(c.Key), ">", 0))
 		case RawTxnCmpNotExists:
@@ -556,6 +558,7 @@ func (l *rawTxnWrapper) Commit() (RawTxnResponse, error) {
 					Key:         string(kv.Key),
 					Value:       string(kv.Value),
 					ModRevision: kv.ModRevision,
+					LeaseID:     clientv3.LeaseID(kv.Lease),
 				})
 			}
 			respItem = RawTxnResponseItem{
