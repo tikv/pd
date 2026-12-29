@@ -1003,6 +1003,8 @@ func TestClientMetricsRegistration(t *testing.T) {
 		metrics.OngoingRequestCountGauge.WithLabelValues("s1").Inc()
 		resourcegroupmetrics.FailedRequestCounter.WithLabelValues("rg", "rg", "err").Inc()
 		resourcegroupmetrics.FailedTokenRequestDuration.Observe(1)
+		resourcegroupmetrics.TokenConsumedByTypeCounter.WithLabelValues("rg", "rru", "charge").Inc()
+		resourcegroupmetrics.WriteByteCost.WithLabelValues("rg", "refund").Inc()
 		if err := breaker.Execute(func() (circuitbreaker.Overloading, error) {
 			return circuitbreaker.No, nil
 		}); err != nil {
@@ -1097,4 +1099,8 @@ func TestClientMetricsRegistration(t *testing.T) {
 	require.InDelta(t, want, failed.GetCounter().GetValue(), 0)
 	token := findMetric("resource_manager_client_token_request_duration", "type", "fail")
 	require.EqualValues(t, want, token.GetHistogram().GetSampleCount())
+	charged := findMetric("resource_manager_client_resource_group_consume_by_type", "direction", "charge")
+	require.InDelta(t, want, charged.GetCounter().GetValue(), 0)
+	refunded := findMetric("resource_manager_client_resource_write_byte_sum", "direction", "refund")
+	require.InDelta(t, want, refunded.GetCounter().GetValue(), 0)
 }
