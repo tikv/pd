@@ -247,7 +247,7 @@ func TestRangeConflictPreservesTarget(t *testing.T) {
 
 	rule := MakeLabelRule(GroupKeyRanges{GroupID: "b", KeyRanges: overlap})
 	re.NoError(manager.regionLabeler.SetLabelRule(rule))
-	re.NoError(manager.SyncKeyRangesFromEtcd(rule))
+	manager.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
 	manager.ReconcileRangeConflicts()
 	conflicted := manager.GetAffinityGroupState("a")
 
@@ -276,7 +276,7 @@ func TestRangeConflictPreservesTarget(t *testing.T) {
 	want.LeaderStoreID, want.VoterStoreIDs = 2, newVoters
 	re.True(check(want).rangeConflict)
 	re.NoError(manager.regionLabeler.DeleteLabelRule(rule.ID))
-	manager.SyncKeyRangesDeleteFromEtcd(rule.ID)
+	manager.SyncKeyRangesBatch([]LabelRuleChange{{ID: rule.ID}})
 	manager.ReconcileRangeConflicts()
 	state := check(want)
 	re.True(state.AffinitySchedulingAllowed)
