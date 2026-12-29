@@ -86,8 +86,22 @@ func run(root string, args []string, stdout, stderr io.Writer, signals chan os.S
 			return errMissingFailpoint
 		}
 		rewrite := func(action string) error {
+			targets := dirs
+			if action == "disable" {
+				targets = make([]string, 0, len(dirs))
+				for _, d := range dirs {
+					if info, statErr := os.Stat(d); statErr == nil && info.IsDir() {
+						targets = append(targets, d)
+					} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+						return statErr
+					}
+				}
+				if len(targets) == 0 {
+					return nil
+				}
+			}
 			cmd := exec.Command("failpoint-ctl", action)
-			cmd.Args = append(cmd.Args, dirs...)
+			cmd.Args = append(cmd.Args, targets...)
 			cmd.Dir = root
 			var out bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &out
@@ -213,8 +227,14 @@ func walkSourceTree(root string, visit func(string, fs.DirEntry) error) error {
 }
 
 func checkResidue(root string) error {
-	return walkSourceTree(root, func(path string, entry fs.DirEntry) error {
+	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || path == root {
+			return err
+		}
 		name := entry.Name()
+		if entry.IsDir() && name == ".git" {
+			return fs.SkipDir
+		}
 		if strings.Contains(name, "__failpoint_stash__") || strings.Contains(name, "__failpoint_binding__") {
 			return fmt.Errorf("ERROR: failpoint residue at %s", path)
 		}

@@ -143,7 +143,9 @@ fi
 [[ $GOWORK == "$PWD/fixture.work" ]] || exit 3
 [[ $1 == test && -f "$FIXTURE_IMPORTS/a.go__failpoint_stash__" && -f "$FIXTURE_RAW_IMPORTS/a.go__failpoint_stash__" && -f "$FIXTURE_IGNORED_IMPORTS/a.go__failpoint_stash__" ]] || exit 4
 case $FIXTURE_TEST_MODE in
-pass) printf 'ok\tfixture\t0.01s\n'; exit ;;
+pass)
+    [[ -z $FIXTURE_DELETE_IGNORED ]] || rm -rf "$FIXTURE_IGNORED_IMPORTS"
+    printf 'ok\tfixture\t0.01s\n'; exit ;;
 pipe)
     for i in $(seq 1 200); do
         printf '=== RUN   TestProgress_%d\n' "$i" || exit 1
@@ -271,10 +273,36 @@ done
 	t.Setenv("FIXTURE_TEST_MODE", "pass")
 	require.NoError(t, run(root, nil, io.Discard, io.Discard, nil))
 	requireRestored(t, allDirs...)
-	binding := filepath.Join(imports, "__failpoint_binding__.go")
-	fixtureFile(t, binding, "", 0o600)
-	require.ErrorContains(t, run(root, nil, io.Discard, io.Discard, nil), "failpoint residue")
-	require.NoError(t, os.Remove(binding))
+	for _, residueDir := range []string{imports, filepath.Join(root, "bin")} {
+		binding := filepath.Join(residueDir, "__failpoint_binding__.go")
+		fixtureFile(t, binding, "", 0o600)
+		require.ErrorContains(t, run(root, nil, io.Discard, io.Discard, nil), "failpoint residue")
+		require.NoError(t, os.Remove(binding))
+	}
+
+	t.Run("deleted failpoint directory during test", func(t *testing.T) {
+		t.Setenv("FIXTURE_DELETE_IGNORED", "1")
+		t.Cleanup(func() {
+			t.Setenv("FIXTURE_DELETE_IGNORED", "")
+			fixtureFile(t, filepath.Join(ignoredImports, "a.go"), quotedSrc, 0o600)
+		})
+		require.NoError(t, run(root, nil, io.Discard, io.Discard, nil))
+		surviving := []string{imports, rawImports}
+		slices.Sort(surviving)
+		var want strings.Builder
+		for _, dir := range allDirs {
+			want.WriteString("enable\x00" + dir + "\x00")
+		}
+		for _, dir := range surviving {
+			want.WriteString("disable\x00" + dir + "\x00")
+			require.NoFileExists(t, filepath.Join(dir, "a.go__failpoint_stash__"))
+		}
+		path := filepath.Join(root, "rewrites")
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, want.String(), string(data))
+		require.NoError(t, os.Remove(path))
+	})
 
 	t.Run("source archive", func(t *testing.T) {
 		require.NoError(t, os.Remove(filepath.Join(root, ".git")))
