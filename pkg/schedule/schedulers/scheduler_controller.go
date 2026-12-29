@@ -286,6 +286,51 @@ func (c *Controller) RemoveSchedulerHandler(name string) error {
 	return nil
 }
 
+// AddSchedulerFromWatch registers a scheduler watched from PD in the
+// scheduling service. If the scheduler-config watcher has already saved an
+// independent config in storage, it initializes the scheduler from that config
+// instead of creation args and skips writing the args-derived config back to
+// storage.
+func (c *Controller) AddSchedulerFromWatch(scheduler Scheduler) error {
+	c.Lock()
+	defer c.Unlock()
+
+	name := scheduler.GetName()
+	if _, ok := c.schedulers[name]; ok {
+		return errs.ErrSchedulerExisted.FastGenByArgs()
+	}
+
+	data, err := c.storage.LoadSchedulerConfig(name)
+	if err != nil {
+		return err
+	}
+	if data != "" {
+		scheduler, err = CreateScheduler(
+			scheduler.GetType(),
+			c.opController,
+			c.storage,
+			ConfigJSONDecoderForRestore([]byte(data)),
+			c.RemoveScheduler,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err := scheduler.PrepareConfig(c.cluster); err != nil {
+		// PrepareConfig may have partially applied itself (e.g. pausing some
+		// stores before failing on a missing store), so undo it before
+		// returning.
+		scheduler.CleanConfig(c.cluster)
+		return err
+	}
+	s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
+	c.wg.Add(1)
+	go c.runScheduler(s)
+	c.schedulers[s.GetName()] = s
+	return nil
+}
+
 // AddScheduler adds a scheduler.
 func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 	c.Lock()
@@ -329,7 +374,7 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 
 // RemoveScheduler removes a scheduler by name.
 func (c *Controller) RemoveScheduler(name string) error {
-	done, err := c.beginSchedulerRemoval(name, nil, nil)
+	done, err := c.beginSchedulerRemoval(name, nil, nil, true)
 	if err != nil {
 		return err
 	}
@@ -337,16 +382,17 @@ func (c *Controller) RemoveScheduler(name string) error {
 	return nil
 }
 
-// StartRemoveScheduler starts removing the given instance without waiting for it
-// to exit. Once the instance is unregistered, it signals the reconciliation
-// notifier without blocking. Use the same buffered notifier for repeated
-// requests and leave it open.
+// StartRemoveScheduler starts removing the given watched instance without
+// waiting for it to exit or modifying the watched scheduler config cache. Once
+// the instance is unregistered, it signals the reconciliation notifier without
+// blocking. Use the same buffered notifier for repeated requests and leave it
+// open.
 func (c *Controller) StartRemoveScheduler(scheduler *ScheduleController, notifier chan<- struct{}) error {
-	_, err := c.beginSchedulerRemoval(scheduler.GetName(), scheduler, notifier)
+	_, err := c.beginSchedulerRemoval(scheduler.GetName(), scheduler, notifier, false)
 	return err
 }
 
-func (c *Controller) beginSchedulerRemoval(name string, expected *ScheduleController, notifier chan<- struct{}) (<-chan struct{}, error) {
+func (c *Controller) beginSchedulerRemoval(name string, expected *ScheduleController, notifier chan<- struct{}, removeConfig bool) (<-chan struct{}, error) {
 	c.Lock()
 	defer c.Unlock()
 	if c.cluster == nil {
@@ -363,21 +409,23 @@ func (c *Controller) beginSchedulerRemoval(name string, expected *ScheduleContro
 		return done, nil
 	}
 
-	conf := c.cluster.GetSchedulerConfig()
-	conf.RemoveSchedulerCfg(s.GetType())
-	if err := conf.Persist(c.storage); err != nil {
-		log.Error("the option can not persist scheduler config", errs.ZapError(err))
-		return nil, err
-	}
+	if removeConfig {
+		conf := c.cluster.GetSchedulerConfig()
+		conf.RemoveSchedulerCfg(s.GetType())
+		if err := conf.Persist(c.storage); err != nil {
+			log.Error("the option can not persist scheduler config", errs.ZapError(err))
+			return nil, err
+		}
 
-	// nolint:errcheck
-	// SetDisable will not work now, because the config is removed. We can't
-	// remove the config in the future, if we want to use `Disable` of independent
-	// config.
-	_ = s.SetDisable(true)
-	if err := c.storage.RemoveSchedulerConfig(name); err != nil {
-		log.Error("can not remove the scheduler config", errs.ZapError(err))
-		return nil, err
+		// nolint:errcheck
+		// SetDisable will not work now, because the config is removed. We can't
+		// remove the config in the future, if we want to use `Disable` of independent
+		// config.
+		_ = s.SetDisable(true)
+		if err := c.storage.RemoveSchedulerConfig(name); err != nil {
+			log.Error("can not remove the scheduler config", errs.ZapError(err))
+			return nil, err
+		}
 	}
 
 	// Stop only after config deletion succeeds. Keep the name reserved until

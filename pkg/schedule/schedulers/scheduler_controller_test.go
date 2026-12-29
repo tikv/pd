@@ -383,3 +383,125 @@ func TestRemoveSchedulerWaitsForLoopAndCleanup(t *testing.T) {
 	}
 	re.Nil(c.GetScheduler(name))
 }
+
+func TestAddSchedulerFromWatchPreservesWatchedConfig(t *testing.T) {
+	cases := []struct {
+		name           string
+		typ            types.CheckerSchedulerType
+		watched        string
+		next           string
+		transferPaused func(*core.StoreInfo) bool
+	}{
+		{
+			name:    "evict-leader",
+			typ:     types.EvictLeaderScheduler,
+			watched: `{"store-id-ranges":{"1":[{"start-key":"","end-key":""}],"2":[{"start-key":"61","end-key":"62"}]},"batch":5}`,
+			next:    `{"store-id-ranges":{"2":[{"start-key":"","end-key":""}]},"batch":3}`,
+			transferPaused: func(s *core.StoreInfo) bool {
+				return !s.AllowLeaderTransferIn()
+			},
+		},
+		{
+			name:    "grant-leader",
+			typ:     types.GrantLeaderScheduler,
+			watched: `{"store-id-ranges":{"1":[{"start-key":"","end-key":""}],"2":[{"start-key":"61","end-key":"62"}]}}`,
+			next:    `{"store-id-ranges":{"2":[{"start-key":"","end-key":""}]}}`,
+			transferPaused: func(s *core.StoreInfo) bool {
+				return !s.AllowLeaderTransferOut()
+			},
+		},
+	}
+
+	for _, tcCase := range cases {
+		for _, order := range []string{"config-first", "registration-first"} {
+			t.Run(tcCase.name+"/"+order, func(t *testing.T) {
+				re := require.New(t)
+				cancel, _, tc, oc := prepareSchedulersTest()
+				defer cancel()
+				tc.AddLeaderStore(1, 0)
+				tc.AddLeaderStore(2, 0)
+
+				ctx, stop := context.WithCancel(t.Context())
+				c := NewController(ctx, tc, tc.GetStorage(), oc)
+				defer func() {
+					stop()
+					c.Wait()
+				}()
+
+				schedName := tcCase.typ.String()
+				s, err := CreateScheduler(tcCase.typ, oc, tc.GetStorage(),
+					ConfigSliceDecoder(tcCase.typ, []string{"1"}), c.RemoveScheduler)
+				re.NoError(err)
+
+				if order == "config-first" {
+					re.NoError(tc.GetStorage().SaveSchedulerConfig(schedName, []byte(tcCase.watched)))
+					re.ErrorIs(c.ReloadSchedulerConfig(schedName), errs.ErrSchedulerNotFound)
+					re.NoError(c.AddSchedulerFromWatch(s))
+				} else {
+					re.NoError(c.AddSchedulerFromWatch(s))
+					stored, err := tc.GetStorage().LoadSchedulerConfig(schedName)
+					re.NoError(err)
+					re.Empty(stored, "watched registration must not write creation args back to storage")
+					re.NoError(tc.GetStorage().SaveSchedulerConfig(schedName, []byte(tcCase.watched)))
+					re.NoError(c.ReloadSchedulerConfig(schedName))
+				}
+
+				stored, err := tc.GetStorage().LoadSchedulerConfig(schedName)
+				re.NoError(err)
+				re.JSONEq(tcCase.watched, stored)
+				active, err := c.GetScheduler(schedName).EncodeConfig()
+				re.NoError(err)
+				re.JSONEq(tcCase.watched, string(active))
+				re.True(tcCase.transferPaused(tc.GetStore(1)))
+				re.True(tcCase.transferPaused(tc.GetStore(2)))
+
+				// Watched removal must not delete a newer watched config already saved in storage.
+				re.NoError(tc.GetStorage().SaveSchedulerConfig(schedName, []byte(tcCase.next)))
+				removed := make(chan struct{}, 1)
+				re.NoError(c.StartRemoveScheduler(c.GetScheduler(schedName), removed))
+				select {
+				case <-removed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for watched scheduler removal")
+				}
+				re.Nil(c.GetScheduler(schedName))
+				re.False(tcCase.transferPaused(tc.GetStore(1)))
+				re.False(tcCase.transferPaused(tc.GetStore(2)))
+
+				stored, err = tc.GetStorage().LoadSchedulerConfig(schedName)
+				re.NoError(err)
+				re.JSONEq(tcCase.next, stored)
+			})
+		}
+	}
+}
+
+func TestAddSchedulerFromWatchRollbackOnPrepareFailure(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+	tc.AddLeaderStore(1, 0)
+
+	ctx, stop := context.WithCancel(t.Context())
+	c := NewController(ctx, tc, tc.GetStorage(), oc)
+	defer func() {
+		stop()
+		c.Wait()
+	}()
+
+	name := types.EvictLeaderScheduler.String()
+	const watched = `{"store-id-ranges":{"1":[{"start-key":"","end-key":""}],"99":[{"start-key":"","end-key":""}]},"batch":5}`
+	re.NoError(tc.GetStorage().SaveSchedulerConfig(name, []byte(watched)))
+
+	s, err := CreateScheduler(types.EvictLeaderScheduler, oc, tc.GetStorage(),
+		ConfigSliceDecoder(types.EvictLeaderScheduler, []string{"1"}), c.RemoveScheduler)
+	re.NoError(err)
+
+	re.ErrorIs(c.AddSchedulerFromWatch(s), errs.ErrStoreNotFound)
+	re.Nil(c.GetScheduler(name))
+	re.True(tc.GetStore(1).AllowLeaderTransferIn(), "leader-transfer pause applied before failure must be rolled back")
+
+	stored, err := tc.GetStorage().LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.JSONEq(watched, stored, "failed watched registration must preserve cached config")
+}

@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/ratelimit"
@@ -529,4 +530,89 @@ func TestSchedulingRunDoesNotRegisterBeforeBind(t *testing.T) {
 	resp, err := client.Get(t.Context(), keypath.RegistryPath(constant.SchedulingServiceName, occupiedAddr))
 	re.NoError(err)
 	re.Empty(resp.Kvs)
+}
+
+func TestUpdateSchedulerPreservesWatchedConfig(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	schedulers.Register()
+
+	cfg, err := GenerateConfig(&config.Config{})
+	re.NoError(err)
+	cfg.Schedule.Schedulers = nil
+	persistConfig := config.NewPersistConfig(cfg, nil)
+	basicCluster := core.NewBasicCluster()
+	for id := uint64(1); id <= 2; id++ {
+		basicCluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: id, NodeState: metapb.NodeState_Serving}))
+	}
+	hbStreams := hbstream.NewHeartbeatStreams(ctx, constant.SchedulingServiceName, basicCluster)
+	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	cluster, err := NewCluster(ctx, persistConfig, store, basicCluster, hbStreams, nil, nil, "")
+	re.NoError(err)
+	coordinator := cluster.GetCoordinator()
+	controller := coordinator.GetSchedulersController()
+	t.Cleanup(func() {
+		cluster.StopBackgroundJobs()
+		controller.Wait()
+		cluster.cleanupRuntimeResources()
+	})
+
+	coordinator.InitSchedulers(true)
+	cluster.heartbeatRunner.Start(ctx)
+	cluster.miscRunner.Start(ctx)
+	cluster.logRunner.Start(ctx)
+	cluster.running.Store(true)
+	cluster.wg.Add(1)
+	go cluster.updateScheduler()
+
+	typ := types.EvictLeaderScheduler
+	name := typ.String()
+	// The scheduler-config watcher saves both stores before updateScheduler
+	// registers the scheduler from its single-store creation args.
+	const watched = `{"store-id-ranges":{"1":[{"start-key":"","end-key":""}],"2":[{"start-key":"","end-key":""}]},"batch":5}`
+	re.NoError(store.SaveSchedulerConfig(name, []byte(watched)))
+	re.ErrorIs(controller.ReloadSchedulerConfig(name), errs.ErrSchedulerNotFound)
+
+	decl := sc.SchedulerConfig{
+		Type: types.SchedulerTypeCompatibleMap[typ],
+		Args: []string{"1"},
+	}
+	persistConfig.SetSchedulers(sc.SchedulerConfigs{decl})
+	testutil.Eventually(re, func() bool {
+		return controller.GetScheduler(name) != nil
+	}, testutil.WithWaitFor(5*time.Second))
+
+	stored, err := store.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.JSONEq(watched, stored)
+	active, err := controller.GetScheduler(name).EncodeConfig()
+	re.NoError(err)
+	re.JSONEq(watched, string(active))
+	re.False(basicCluster.GetStore(1).AllowLeaderTransferIn())
+	re.False(basicCluster.GetStore(2).AllowLeaderTransferIn())
+
+	// Removing or disabling the scheduler must not delete a newer watched config
+	// already in storage, and re-enabling must restore that watched config.
+	const next = `{"store-id-ranges":{"2":[{"start-key":"","end-key":""}]},"batch":3}`
+	re.NoError(store.SaveSchedulerConfig(name, []byte(next)))
+	persistConfig.SetSchedulers(nil)
+	testutil.Eventually(re, func() bool {
+		return controller.GetScheduler(name) == nil &&
+			basicCluster.GetStore(1).AllowLeaderTransferIn() &&
+			basicCluster.GetStore(2).AllowLeaderTransferIn()
+	}, testutil.WithWaitFor(5*time.Second))
+
+	stored, err = store.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.JSONEq(next, stored)
+
+	persistConfig.SetSchedulers(sc.SchedulerConfigs{decl})
+	testutil.Eventually(re, func() bool {
+		return controller.GetScheduler(name) != nil
+	}, testutil.WithWaitFor(5*time.Second))
+	active, err = controller.GetScheduler(name).EncodeConfig()
+	re.NoError(err)
+	re.JSONEq(next, string(active))
+	re.True(basicCluster.GetStore(1).AllowLeaderTransferIn())
+	re.False(basicCluster.GetStore(2).AllowLeaderTransferIn())
 }
