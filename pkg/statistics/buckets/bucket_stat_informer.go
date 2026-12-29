@@ -123,11 +123,8 @@ func (b *BucketTreeItem) cloneBucketItemByRange(startKey, endKey []byte) *Bucket
 	for _, stat := range b.stats {
 		//  insert if the stat has debris with the key range.
 		left := keyutil.MaxKey(stat.StartKey, startKey)
-		right := keyutil.MinKey(stat.EndKey, endKey)
-		if len(endKey) == 0 {
-			right = stat.EndKey
-		}
-		if bytes.Compare(left, right) < 0 {
+		right := keyutil.MinEndKey(stat.EndKey, endKey)
+		if bytes.Compare(left, right) < 0 || len(right) == 0 {
 			copy := stat.clone()
 			copy.StartKey = left
 			copy.EndKey = right
@@ -142,7 +139,7 @@ func (b *BucketTreeItem) cloneBucketItemByRange(startKey, endKey []byte) *Bucket
 // rule2: if the cross buckets are not hot, it will inherit the coldest one.
 // rule3: if some cross buckets are hot and the others are cold, it will inherit the hottest one.
 func (b *BucketTreeItem) inherit(origins []*BucketTreeItem) {
-	if len(origins) == 0 || len(b.stats) == 0 || bytes.Compare(b.endKey, origins[0].startKey) < 0 {
+	if len(origins) == 0 || len(b.stats) == 0 || (len(b.endKey) > 0 && bytes.Compare(b.endKey, origins[0].startKey) < 0) {
 		return
 	}
 
@@ -157,7 +154,7 @@ func (b *BucketTreeItem) inherit(origins []*BucketTreeItem) {
 	for p1, p2 := 0, 0; p1 < len(newItems) && p2 < len(oldItems); {
 		newItem, oldItem := newItems[p1], oldItems[p2]
 		left := keyutil.MaxKey(newItem.StartKey, oldItem.StartKey)
-		right := keyutil.MinKey(newItem.EndKey, oldItem.EndKey)
+		right := keyutil.MinEndKey(newItem.EndKey, oldItem.EndKey)
 
 		// bucket should inherit the old bucket hot degree if they have some intersection.
 		// skip if the left is equal to the right key, such as [10 20] [20 30].
@@ -177,7 +174,8 @@ func (b *BucketTreeItem) inherit(origins []*BucketTreeItem) {
 			}
 		}
 		// move the left item to the next, old should move first if they are equal.
-		if bytes.Compare(newItem.EndKey, oldItem.EndKey) > 0 || len(newItem.EndKey) == 0 {
+		if (len(oldItem.EndKey) > 0 && (len(newItem.EndKey) == 0 || bytes.Compare(newItem.EndKey, oldItem.EndKey) > 0)) ||
+			(len(oldItem.EndKey) == 0 && len(newItem.EndKey) == 0) {
 			p2++
 		} else {
 			p1++
