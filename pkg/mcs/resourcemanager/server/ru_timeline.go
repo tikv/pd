@@ -66,11 +66,6 @@ type ruTimelineGroup struct {
 	sources      map[uint64]*ruSource
 }
 
-type ruTimelineLabelKey struct {
-	groupName    string
-	keyspaceName string
-}
-
 // ruTimeline merges the RU timelines that clients report into per-group
 // timelines and publishes the busiest second of each closed window. It is best
 // effort: a window sums whatever its clients reported in time, a second that
@@ -80,7 +75,6 @@ type ruTimelineLabelKey struct {
 // schedules windows, while values come from client seconds.
 type ruTimeline struct {
 	groups      map[trackerKey]*ruTimelineGroup
-	labelRefs   map[ruTimelineLabelKey]int
 	sourceCount int
 	// since is the first second of this term. The first 30 seconds wait for
 	// clients to replay their unacknowledged seconds before publishing.
@@ -93,24 +87,17 @@ type ruTimeline struct {
 }
 
 func newRUTimeline() *ruTimeline {
-	return &ruTimeline{
-		groups:    make(map[trackerKey]*ruTimelineGroup),
-		labelRefs: make(map[ruTimelineLabelKey]int),
-	}
+	return &ruTimeline{groups: make(map[trackerKey]*ruTimelineGroup)}
 }
 
-func (t *ruTimeline) retainLabel(groupName, keyspaceName string) {
-	t.labelRefs[ruTimelineLabelKey{groupName: groupName, keyspaceName: keyspaceName}]++
-}
-
-func (t *ruTimeline) releaseLabel(groupName, keyspaceName string) bool {
-	k := ruTimelineLabelKey{groupName: groupName, keyspaceName: keyspaceName}
-	if t.labelRefs[k] > 1 {
-		t.labelRefs[k]--
-		return false
+func (t *ruTimeline) dropKeyspace(keyspaceID uint32) {
+	for key, g := range t.groups {
+		if key.keyspaceID == keyspaceID {
+			ruPeakPerSec.DeleteLabelValues(key.groupName, g.keyspaceName)
+			t.sourceCount -= len(g.sources)
+			delete(t.groups, key)
+		}
 	}
-	delete(t.labelRefs, k)
-	return true
 }
 
 // reset ends the term. A published group is still retained, because a group
@@ -120,37 +107,6 @@ func (t *ruTimeline) reset() {
 		ruPeakPerSec.DeleteLabelValues(key.groupName, g.keyspaceName)
 	}
 	*t = *newRUTimeline()
-}
-
-// rebind moves a group to the current display name of its keyspace, either
-// from the fallback to the resolved name, or back once the name belongs to
-// another keyspace. The next flush publishes the retained seconds again.
-func (t *ruTimeline) rebind(key trackerKey, keyspaceName string) {
-	g := t.groups[key]
-	if g == nil || g.keyspaceName == keyspaceName {
-		return
-	}
-	if t.releaseLabel(key.groupName, g.keyspaceName) {
-		ruPeakPerSec.DeleteLabelValues(key.groupName, g.keyspaceName)
-	}
-	g.keyspaceName = keyspaceName
-	t.retainLabel(key.groupName, keyspaceName)
-}
-
-// rebindOwners moves retained real-name groups whose keyspace no longer owns
-// that name back to their current display label before flush publishes peaks.
-func (t *ruTimeline) rebindOwners(resolve func(uint32) string) {
-	if resolve == nil {
-		return
-	}
-	for key, g := range t.groups {
-		if isFallbackKeyspaceName(g.keyspaceName) {
-			continue
-		}
-		if owned := resolve(key.keyspaceID); owned != g.keyspaceName {
-			t.rebind(key, owned)
-		}
-	}
 }
 
 func (t *ruTimeline) record(item *consumptionItem, now time.Time) {
@@ -185,10 +141,6 @@ func (t *ruTimeline) record(item *consumptionItem, now time.Time) {
 		lastOffset = off
 	}
 	key := trackerKey{item.keyspaceID, item.resourceGroupName}
-	if !isFallbackKeyspaceName(item.keyspaceName) {
-		// Only periodic rebind/rebindOwners moves a group back to fallback.
-		t.rebind(key, item.keyspaceName)
-	}
 	g := t.groups[key]
 	var source *ruSource
 	if g != nil {
@@ -202,7 +154,6 @@ func (t *ruTimeline) record(item *consumptionItem, now time.Time) {
 		if g == nil {
 			g = &ruTimelineGroup{keyspaceName: item.keyspaceName, sources: make(map[uint64]*ruSource)}
 			t.groups[key] = g
-			t.retainLabel(key.groupName, g.keyspaceName)
 		}
 		source = &ruSource{}
 		g.sources[item.clientUniqueID] = source
@@ -274,11 +225,8 @@ func (t *ruTimeline) flush(now time.Time) {
 			peak, ok := g.summarize(start)
 			if !ok {
 				// Not even a zero watermark in the window: withdraw the series
-				// instead of exposing a stale peak, unless another group still
-				// shares this label.
-				if t.labelRefs[ruTimelineLabelKey{groupName: key.groupName, keyspaceName: g.keyspaceName}] <= 1 {
-					ruPeakPerSec.DeleteLabelValues(key.groupName, g.keyspaceName)
-				}
+				// instead of exposing a stale peak.
+				ruPeakPerSec.DeleteLabelValues(key.groupName, g.keyspaceName)
 				continue
 			}
 			ruPeakPerSec.WithLabelValues(key.groupName, g.keyspaceName).Set(peak)
@@ -301,9 +249,6 @@ func (t *ruTimeline) flush(now time.Time) {
 		}
 		if len(g.sources) == 0 {
 			delete(t.groups, key)
-			if t.releaseLabel(key.groupName, g.keyspaceName) {
-				ruPeakPerSec.DeleteLabelValues(key.groupName, g.keyspaceName)
-			}
 		}
 	}
 }

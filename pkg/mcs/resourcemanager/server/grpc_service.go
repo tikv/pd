@@ -212,10 +212,6 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 		if err != nil {
 			return errors.WithStack(err)
 		}
-		var metricsTerm uint64
-		if s.manager != nil {
-			metricsTerm = s.manager.metrics.currentTerm()
-		}
 		if err := s.checkServing(); err != nil {
 			return err
 		}
@@ -272,15 +268,15 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 				log.Warn("resource group not found", requestFields...)
 				continue
 			}
-			// Send the consumption to update the metrics.
-			err = s.manager.dispatchConsumption(clientUniqueID, rg.Name, req)
+			// Reject invalid flags before sampling demand or debiting tokens.
+			item, err := newConsumptionItem(clientUniqueID, rg.Name, req)
 			if err != nil {
 				return err
 			}
 			if reportOnly {
+				s.manager.consumptionDispatcher <- item
 				continue
 			}
-			keyspaceName, displaced, lookupRev := s.manager.getCachedKeyspaceMetricsLabel(keyspaceID)
 			now := time.Now()
 			resp := &rmpb.TokenBucketResponse{
 				ResourceGroupName: resourceGroupName,
@@ -288,35 +284,29 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 			}
 			switch rg.Mode {
 			case rmpb.GroupMode_RUMode:
-				var tokens *rmpb.GrantedRUTokenBucket
 				for _, re := range req.GetRuItems().GetRequestRU() {
-					if re.Type == rmpb.RequestUnitType_RU {
-						requiredToken := re.GetValue()
-						log.Debug("process ru token request", append(requestFields,
-							zap.Float64("required-token", requiredToken),
-						)...)
-						// Sample the latest RU demand.
-						grt := krgm.getOrCreateGroupRUTracker(rg.Name)
-						grt.sample(clientUniqueID, now, requiredToken)
-						metrics := s.manager.metrics.getRequestMetricsResolved(
-							metricsTerm, keyspaceID, rg.Name, now,
-							keyspaceName, displaced, lookupRev,
-							s.manager.getCachedKeyspaceMetricsLabel,
-							s.manager.keyspaceLookupRev.Load,
-						)
-						// Request the tokens from the resource group.
-						tokens = rg.RequestRU(now, requiredToken, targetPeriodMs, clientUniqueID, keyspaceName, grt, krgm.getServiceLimiter(), metrics)
-					}
-					if tokens == nil {
+					if re == nil || re.Type != rmpb.RequestUnitType_RU {
 						continue
 					}
-					resp.GrantedRUTokens = append(resp.GrantedRUTokens, tokens)
+					requiredToken := re.GetValue()
+					log.Debug("process ru token request", append(requestFields,
+						zap.Float64("required-token", requiredToken),
+					)...)
+					grt := krgm.getOrCreateGroupRUTracker(rg.Name)
+					grt.sample(clientUniqueID, now, requiredToken)
+					tokens, obs := rg.RequestRU(now, requiredToken, targetPeriodMs, clientUniqueID, grt, krgm.getServiceLimiter())
+					if tokens != nil {
+						item.addRequest(obs)
+						resp.GrantedRUTokens = append(resp.GrantedRUTokens, tokens)
+					}
 				}
 			case rmpb.GroupMode_RawMode:
 				log.Warn("not supports the resource type",
 					append(requestFields, zap.String("mode", rmpb.GroupMode_name[int32(rmpb.GroupMode_RawMode)]))...)
+				s.manager.consumptionDispatcher <- item
 				continue
 			}
+			s.manager.consumptionDispatcher <- item
 			log.Debug("finish token request from", requestFields...)
 			resps.Responses = append(resps.Responses, resp)
 		}

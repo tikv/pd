@@ -224,9 +224,14 @@ func (rg *ResourceGroup) GetSlotMetrics() SlotMetrics {
 		return SlotMetrics{}
 	}
 	ru := rg.RUSettings.RU
-	loan := ru.getTokenLoan()
+	var loan float64
+	for _, slot := range ru.tokenSlots {
+		if slot.curTokenCapacity < 0 {
+			loan -= slot.curTokenCapacity
+		}
+	}
 	return SlotMetrics{
-		Used:      ru.slotUsed || len(ru.tokenSlots) > 0 || loan != 0 || ru.slotsCreated != 0 || ru.slotsDeleted != 0 || ru.slotsExpired != 0,
+		Used:      ru.slotUsed || len(ru.tokenSlots) > 0 || ru.slotsCreated != 0 || ru.slotsDeleted != 0 || ru.slotsExpired != 0,
 		SlotCount: len(ru.tokenSlots),
 		TokenLoan: loan,
 	}
@@ -331,64 +336,64 @@ func FromProtoResourceGroup(group *rmpb.ResourceGroup) *ResourceGroup {
 	return rg
 }
 
-// RequestRU requests the RU of the resource group.
+// RequestRU requests the RU of the resource group. The observation describes the
+// grant and is only valid when the returned bucket is not nil.
 func (rg *ResourceGroup) RequestRU(
 	now time.Time,
 	requiredToken float64,
 	targetPeriodMs, clientUniqueID uint64,
-	keyspaceName string,
 	grt *groupRUTracker, sl *serviceLimiter,
-	metrics *requestMetrics,
-) *rmpb.GrantedRUTokenBucket {
+) (*rmpb.GrantedRUTokenBucket, requestMetricsObservation) {
 	rg.Lock()
-	if rg.RUSettings == nil || rg.RUSettings.RU.Settings == nil {
+	if rg.RUSettings == nil || rg.RUSettings.RU == nil || rg.RUSettings.RU.Settings == nil {
 		rg.Unlock()
-		return nil
+		return nil, requestMetricsObservation{}
 	}
 	// Inject the group RU tracker into the resource group.
 	if rg.RUSettings.RU.grt == nil {
 		rg.RUSettings.RU.grt = grt
 	}
 	// First, try to get tokens from the resource group.
-	tb, trickleTimeMs := rg.RUSettings.RU.request(now, requiredToken, targetPeriodMs, clientUniqueID)
+	tb, groupTrickleTimeMs, serviceConstrained := rg.RUSettings.RU.request(now, requiredToken, targetPeriodMs, clientUniqueID)
 	if tb == nil {
 		rg.Unlock()
-		return nil
+		return nil, requestMetricsObservation{}
 	}
 	// Then, try to apply the service limit.
 	grantedTokens := tb.GetTokens()
 	if grantedTokens > 0 {
 		rg.balanceInUse = true
 	}
-	groupTrickleTimeMs := trickleTimeMs
 	limitedTokens, minTrickleTimeMs := sl.applyServiceLimit(now, grantedTokens)
-	serviceLimited := limitedTokens < grantedTokens
-	if serviceLimited {
+	directClip := limitedTokens < grantedTokens
+	if directClip {
 		tb.Tokens = limitedTokens
 		// Retain the unused tokens for the later requests if it has a burst limit.
 		if rg.getBurstLimitLocked() > 0 {
 			rg.RUSettings.RU.reservedServiceTokens += grantedTokens - limitedTokens
 		}
 	}
-	if trickleTimeMs < minTrickleTimeMs {
-		trickleTimeMs = minTrickleTimeMs
-	}
+	trickleTimeMs := max(groupTrickleTimeMs, minTrickleTimeMs)
 	groupLimited := grantedTokens < requiredToken
 	observation := requestMetricsObservation{
 		grantedTokens:   tb.GetTokens(),
 		trickleTimeMs:   trickleTimeMs,
-		serviceLimited:  serviceLimited,
+		serviceLimited:  directClip || (groupLimited && serviceConstrained),
 		groupLimited:    groupLimited,
-		serviceTrickled: minTrickleTimeMs > 0,
+		serviceTrickled: minTrickleTimeMs > 0 || (groupTrickleTimeMs > 0 && serviceConstrained),
 		groupTrickled:   groupTrickleTimeMs > 0,
 	}
 	overrideFillRate := rg.RUSettings.RU.overrideFillRate
+	overrideBurstLimit := rg.RUSettings.RU.overrideBurstLimit
 	result := &rmpb.GrantedRUTokenBucket{GrantedTokens: tb, TrickleTimeMs: trickleTimeMs}
 	rg.Unlock()
 
-	metrics.observe(observation)
 	if (observation.serviceLimited || observation.groupLimited || observation.trickleTimeMs > 0) &&
 		log.L().Core().Enabled(zapcore.DebugLevel) {
+		var keyspaceID uint32
+		if sl != nil {
+			keyspaceID = sl.keyspaceID
+		}
 		serviceLimit := sl.getServiceLimit()
 		if observation.serviceLimited || observation.groupLimited {
 			sampledRUPerSec := 0.0
@@ -401,13 +406,14 @@ func (rg *ResourceGroup) RequestRU(
 			}
 			log.Debug("resource group token request is limited",
 				zap.String("resource-group", rg.Name),
-				zap.String("keyspace-name", keyspaceName),
+				zap.Uint32("keyspace-id", keyspaceID),
 				zap.Uint64("client-unique-id", clientUniqueID),
 				zap.Float64("required-token", requiredToken),
 				zap.Float64("granted-token", observation.grantedTokens),
 				zap.Int64("trickle-ms", observation.trickleTimeMs),
 				zap.Float64("sampled-ru-per-sec", sampledRUPerSec),
 				zap.Float64("override-fill-rate", overrideFillRate),
+				zap.Int64("override-burst-limit", overrideBurstLimit),
 				zap.Float64("service-limit", serviceLimit),
 				zap.String("cause", cause),
 			)
@@ -419,7 +425,7 @@ func (rg *ResourceGroup) RequestRU(
 			}
 			log.Debug("resource group token request is trickled",
 				zap.String("resource-group", rg.Name),
-				zap.String("keyspace-name", keyspaceName),
+				zap.Uint32("keyspace-id", keyspaceID),
 				zap.Uint64("client-unique-id", clientUniqueID),
 				zap.Float64("required-token", requiredToken),
 				zap.Float64("granted-token", observation.grantedTokens),
@@ -429,7 +435,7 @@ func (rg *ResourceGroup) RequestRU(
 			)
 		}
 	}
-	return result
+	return result, observation
 }
 
 // IntoProtoResourceGroup converts a ResourceGroup to a rmpb.ResourceGroup.

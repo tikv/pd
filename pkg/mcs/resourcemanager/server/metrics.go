@@ -15,16 +15,10 @@
 package server
 
 import (
-	"context"
-	"maps"
 	"math"
-	"slices"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 )
@@ -286,20 +280,8 @@ var (
 		}, []string{newResourceGroupNameLabel, keyspaceNameLabel, kindLabel, "cause"})
 )
 
-// metrics has two locks, taken in the order flushMu, seriesMu, mu.
+// Only backgroundMetricsFlush accesses these caches, under Manager.flushMu.
 type metrics struct {
-	// seriesMu guards seriesRefs and the caches, and serializes creating and
-	// deleting the series they own. Series that only the flusher uses, such as
-	// slots, overrides and the RU peak, can also change outside of it. Creating
-	// or deleting a series waits while its vector is being scraped, so a token
-	// RPC takes seriesMu only when its group has no request metrics yet. It is
-	// never held across a resource group lock or a storage call, so Init can
-	// take it while a previous flusher is stuck.
-	seriesMu sync.Mutex
-	// mu guards activeTerm, requestMetricsMap and consumptionRecordMap for
-	// token RPCs. It is never held across a series operation. Changing
-	// activeTerm or requestMetricsMap also requires seriesMu.
-	mu         sync.RWMutex
 	ruTimeline *ruTimeline
 	// record update time of each resource group metrics.
 	consumptionRecordMap map[consumptionRecordKey]time.Time
@@ -307,62 +289,21 @@ type metrics struct {
 	maxPerSecTrackerMap map[trackerKey]*maxPerSecCostTracker
 	// cached counter metrics for each keyspace, resource group and RU type.
 	counterMetricsMap map[metricsKey]*counterMetrics
-	// cached gauge metrics for each keyspace, resource group and RU type.
+	// cached gauge metrics for each keyspace and resource group.
 	gaugeMetricsMap map[metricsKey]*gaugeMetrics
 	// cached request metrics for each keyspace and resource group.
-	requestMetricsMap map[requestMetricsKey]*requestMetrics
+	requestMetricsMap map[trackerKey]*requestMetrics
 	// cached service limit metric labels for each keyspace.
 	serviceLimitMetricsMap map[uint32]string
-	// seriesRefs counts the cached metrics that share the same label values.
-	seriesRefs map[seriesKey]int
-	// activeTerm identifies the term that owns the series, and is 0 between
-	// terms. Token RPCs publish outside the metrics flusher and can outlive
-	// their term, so they carry the one they started in.
-	activeTerm, lastTerm uint64
-}
-
-type seriesKind uint8
-
-const (
-	counterTypeSeries seriesKind = iota
-	counterSharedSeries
-	gaugeSeries
-	maxPerSecSeries
-	requestSeries
-	serviceLimitSeries
-)
-
-type seriesKey struct {
-	kind                            seriesKind
-	keyspaceName, groupName, ruType string
 }
 
 // ruTypeLabels lists every RU type a consumption record can carry.
 var ruTypeLabels = [...]string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel}
 
-func (m *metrics) retainSeriesLocked(key seriesKey) {
-	m.seriesRefs[key]++
-}
-
-// releaseSeriesLocked reports whether the last reference was released.
-func (m *metrics) releaseSeriesLocked(key seriesKey) bool {
-	if m.seriesRefs[key] > 1 {
-		m.seriesRefs[key]--
-		return false
-	}
-	delete(m.seriesRefs, key)
-	return true
-}
-
 type consumptionRecordKey struct {
 	keyspaceID uint32
 	groupName  string
 	ruType     string
-}
-
-type staleConsumptionRecord struct {
-	key        consumptionRecordKey
-	lastUpdate time.Time
 }
 
 type metricsKey struct {
@@ -372,11 +313,6 @@ type metricsKey struct {
 }
 
 type trackerKey struct {
-	keyspaceID uint32
-	groupName  string
-}
-
-type requestMetricsKey struct {
 	keyspaceID uint32
 	groupName  string
 }
@@ -420,28 +356,13 @@ func newMetrics() *metrics {
 		maxPerSecTrackerMap:    make(map[trackerKey]*maxPerSecCostTracker),
 		counterMetricsMap:      make(map[metricsKey]*counterMetrics),
 		gaugeMetricsMap:        make(map[metricsKey]*gaugeMetrics),
-		requestMetricsMap:      make(map[requestMetricsKey]*requestMetrics),
+		requestMetricsMap:      make(map[trackerKey]*requestMetrics),
 		serviceLimitMetricsMap: make(map[uint32]string),
-		seriesRefs:             make(map[seriesKey]int),
-		activeTerm:             1,
-		lastTerm:               1,
 	}
-}
-
-func (m *metrics) currentTerm() uint64 {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.activeTerm
 }
 
 // insertConsumptionRecord inserts the consumption record.
 func (m *metrics) insertConsumptionRecord(keyspaceID uint32, groupName string, ruType string, now time.Time) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.insertConsumptionRecordLocked(keyspaceID, groupName, ruType, now)
-}
-
-func (m *metrics) insertConsumptionRecordLocked(keyspaceID uint32, groupName string, ruType string, now time.Time) {
 	key := consumptionRecordKey{
 		keyspaceID: keyspaceID,
 		groupName:  groupName,
@@ -451,209 +372,36 @@ func (m *metrics) insertConsumptionRecordLocked(keyspaceID uint32, groupName str
 }
 
 func (m *metrics) getMaxPerSecTracker(keyspaceID uint32, keyspaceName, groupName string) *maxPerSecCostTracker {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	key := trackerKey{keyspaceID, groupName}
-	tracker := m.maxPerSecTrackerMap[key]
+	tracker := m.maxPerSecTrackerMap[trackerKey{keyspaceID, groupName}]
 	if tracker == nil {
-		if m.seriesRefs[seriesKey{maxPerSecSeries, keyspaceName, groupName, ""}] > 0 {
-			// The name moved to this keyspace before the retired one rebound.
-			// Detach and reset the shared gauges so an idle successor starts at zero.
-			deleteMaxPerSecTrackerLabelValues(keyspaceName, groupName)
-		}
 		tracker = newMaxPerSecCostTracker(keyspaceName, groupName, defaultCollectIntervalSec)
-		m.maxPerSecTrackerMap[key] = tracker
-		m.retainSeriesLocked(tracker.series())
-	} else if !tracker.matchLabels(keyspaceName, groupName) {
-		if m.releaseSeriesLocked(tracker.series()) {
-			tracker.deleteLabelValues()
-		}
-		if m.seriesRefs[seriesKey{maxPerSecSeries, keyspaceName, groupName, ""}] > 0 {
-			deleteMaxPerSecTrackerLabelValues(keyspaceName, groupName)
-		}
-		tracker.setLabels(keyspaceName, groupName)
-		m.retainSeriesLocked(tracker.series())
+		m.maxPerSecTrackerMap[trackerKey{keyspaceID, groupName}] = tracker
 	}
 	return tracker
 }
 
 func (m *metrics) getCounterMetrics(keyspaceID uint32, keyspaceName, groupName, ruType string) *counterMetrics {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
 	key := metricsKey{keyspaceID, groupName, ruType}
-	cm := m.counterMetricsMap[key]
-	if !cm.matchLabels(keyspaceName, groupName, ruType) {
-		m.dropCounterMetricsLocked(key)
-		cm = newCounterMetrics(keyspaceName, groupName, ruType)
-		m.counterMetricsMap[key] = cm
-		m.retainSeriesLocked(cm.typeSeries())
-		m.retainSeriesLocked(cm.sharedSeries())
+	if m.counterMetricsMap[key] == nil {
+		m.counterMetricsMap[key] = newCounterMetrics(keyspaceName, groupName, ruType)
 	}
-	return cm
+	return m.counterMetricsMap[key]
 }
 
 func (m *metrics) getGaugeMetrics(keyspaceID uint32, keyspaceName, groupName string) *gaugeMetrics {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
 	key := metricsKey{keyspaceID, groupName, ""}
-	gm := m.gaugeMetricsMap[key]
-	if !gm.matchLabels(keyspaceName, groupName) {
-		m.dropGaugeMetricsLocked(key)
-		if m.seriesRefs[seriesKey{gaugeSeries, keyspaceName, groupName, ""}] > 0 {
-			// The name moved to this keyspace and the retired one has not been
-			// relabeled yet. Start without its values, because an idle group
-			// does not write every gauge.
-			deleteGaugeMetricLabelValues(keyspaceName, groupName)
-		}
-		gm = newGaugeMetrics(keyspaceName, groupName)
-		m.gaugeMetricsMap[key] = gm
-		m.retainSeriesLocked(gm.series())
+	if m.gaugeMetricsMap[key] == nil {
+		m.gaugeMetricsMap[key] = newGaugeMetrics(keyspaceName, groupName)
 	}
-	return gm
+	return m.gaugeMetricsMap[key]
 }
 
-func (m *metrics) getRequestMetrics(term uint64, keyspaceID uint32, keyspaceName, groupName string, now time.Time) *requestMetrics {
-	return m.getRequestMetricsResolved(term, keyspaceID, groupName, now, keyspaceName, false, 0, nil, nil)
-}
-
-func (m *metrics) getRequestMetricsResolved(
-	term uint64,
-	keyspaceID uint32,
-	groupName string,
-	now time.Time,
-	keyspaceName string,
-	displaced bool,
-	rev uint64,
-	resolve func(uint32) (string, bool, uint64),
-	currentRev func() uint64,
-) *requestMetrics {
-	key := requestMetricsKey{keyspaceID: keyspaceID, groupName: groupName}
-	for {
-		if currentRev != nil && currentRev() != rev {
-			keyspaceName, displaced, rev = resolve(keyspaceID)
-			continue
-		}
-		allowFallbackReuse := !displaced
-		if rm, ok := m.getCachedRequestMetrics(term, key, keyspaceName, now, allowFallbackReuse); ok {
-			return rm
-		}
-		m.seriesMu.Lock()
-		// The term and the cache entry cannot change while seriesMu is held.
-		if currentRev != nil && currentRev() != rev {
-			m.seriesMu.Unlock()
-			keyspaceName, displaced, rev = resolve(keyspaceID)
-			continue
-		}
-		if rm, ok := m.getCachedRequestMetrics(term, key, keyspaceName, now, allowFallbackReuse); ok {
-			m.seriesMu.Unlock()
-			return rm
-		}
-		m.dropRequestMetricsLocked(key)
-		rm := newRequestMetrics(keyspaceName, groupName)
-		rm.lastRecordUnix.Store(now.UnixNano())
-		m.retainSeriesLocked(rm.series())
-		m.mu.Lock()
-		m.requestMetricsMap[key] = rm
-		m.insertConsumptionRecordLocked(keyspaceID, groupName, defaultTypeLabel, now)
-		m.mu.Unlock()
-		m.seriesMu.Unlock()
-		return rm
+func (m *metrics) getRequestMetrics(keyspaceID uint32, keyspaceName, groupName string) *requestMetrics {
+	key := trackerKey{keyspaceID, groupName}
+	if m.requestMetricsMap[key] == nil {
+		m.requestMetricsMap[key] = newRequestMetrics(keyspaceName, groupName)
 	}
-}
-
-// getCachedRequestMetrics never waits for a scrape. It reports false when the
-// caller has to create the metrics, and returns nil for an ended term.
-func (m *metrics) getCachedRequestMetrics(term uint64, key requestMetricsKey, keyspaceName string, now time.Time, allowFallbackReuse bool) (*requestMetrics, bool) {
-	m.mu.RLock()
-	active, rm := m.activeTerm, m.requestMetricsMap[key]
-	m.mu.RUnlock()
-	if term == 0 || term != active {
-		return nil, true
-	}
-	if !rm.matchesRequest(keyspaceName, key.groupName, allowFallbackReuse) {
-		return nil, false
-	}
-	if !rm.shouldTouchRecord(now) {
-		return rm, true
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	// Cleanup or a new term can remove the entry between the two locks.
-	if m.requestMetricsMap[key] != rm {
-		return nil, term != m.activeTerm
-	}
-	if rm.shouldTouchRecord(now) {
-		rm.lastRecordUnix.Store(now.UnixNano())
-		m.insertConsumptionRecordLocked(key.keyspaceID, key.groupName, defaultTypeLabel, now)
-	}
-	return rm, true
-}
-
-// The drop helpers remove one cache entry and the series only it still used.
-func (m *metrics) dropCounterMetricsLocked(key metricsKey) {
-	cm := m.counterMetricsMap[key]
-	if cm == nil {
-		return
-	}
-	delete(m.counterMetricsMap, key)
-	if m.releaseSeriesLocked(cm.typeSeries()) {
-		cm.deleteTypeLabelValues()
-	}
-	if m.releaseSeriesLocked(cm.sharedSeries()) {
-		deleteSharedCounterMetricLabelValues(cm.keyspaceName, cm.groupName)
-	}
-}
-
-func (m *metrics) dropGaugeMetricsLocked(key metricsKey) {
-	gm := m.gaugeMetricsMap[key]
-	if gm == nil {
-		return
-	}
-	delete(m.gaugeMetricsMap, key)
-	if m.releaseSeriesLocked(gm.series()) {
-		gm.deleteLabelValues()
-	}
-}
-
-func (m *metrics) dropRequestMetricsLocked(key requestMetricsKey) {
-	m.mu.Lock()
-	rm := m.requestMetricsMap[key]
-	delete(m.requestMetricsMap, key)
-	m.mu.Unlock()
-	m.releaseRequestMetricsLocked(rm)
-}
-
-// releaseRequestMetricsLocked runs after rm has left requestMetricsMap.
-func (m *metrics) releaseRequestMetricsLocked(rm *requestMetrics) {
-	if rm != nil && m.releaseSeriesLocked(rm.series()) {
-		rm.deleteLabelValues()
-	}
-}
-
-func (m *metrics) dropMaxPerSecTrackerLocked(key trackerKey) {
-	tracker := m.maxPerSecTrackerMap[key]
-	if tracker == nil {
-		return
-	}
-	delete(m.maxPerSecTrackerMap, key)
-	if m.releaseSeriesLocked(tracker.series()) {
-		tracker.deleteLabelValues()
-	}
-}
-
-func (m *metrics) getStaleConsumptionRecords(now time.Time) []staleConsumptionRecord {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	records := make([]staleConsumptionRecord, 0)
-	for r, lastTime := range m.consumptionRecordMap {
-		if now.Sub(lastTime) > metricsCleanupTimeout {
-			records = append(records, staleConsumptionRecord{
-				key:        r,
-				lastUpdate: lastTime,
-			})
-		}
-	}
-	return records
+	return m.requestMetricsMap[key]
 }
 
 func (m *metrics) recordConsumption(
@@ -681,172 +429,110 @@ func (m *metrics) recordConsumption(
 	m.insertConsumptionRecord(keyspaceID, groupName, ruLabelType, now)
 }
 
-// resetAll removes this manager's metric series without consulting storage.
+// resetAll removes only this manager's series, without consulting storage.
 func (m *metrics) resetAll() {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	m.mu.RLock()
-	term := m.activeTerm
-	m.mu.RUnlock()
-	m.resetRequestMetricsLocked(term)
-	m.resetFlushedLocked()
-}
-
-// beginTerm starts a term for token RPCs after removing the request series of
-// the previous one. Init calls it before the manager serves, so no grant of
-// the new term is lost while the previous flusher is still running.
-func (m *metrics) beginTerm(ctx context.Context) (uint64, error) {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	m.resetRequestMetricsLocked(0)
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	m.lastTerm++
-	m.mu.Lock()
-	m.activeTerm = m.lastTerm
-	m.mu.Unlock()
-	return m.lastTerm, nil
-}
-
-// endRequestTerm revokes term and deletes its request series without waiting
-// for flushMu. It is idempotent and leaves a newer term untouched.
-func (m *metrics) endRequestTerm(term uint64) {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	if m.activeTerm == term {
-		m.resetRequestMetricsLocked(0)
-	}
-}
-
-// endTerm removes the series of a finished flusher. The request series are
-// kept if a later term already owns them.
-func (m *metrics) endTerm(term uint64) {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	if m.activeTerm == term {
-		m.resetRequestMetricsLocked(0)
-	}
-	m.resetFlushedLocked()
-}
-
-// resetFlushed removes everything a flusher publishes. Only the goroutine that
-// holds flushMu may call it, because the RU timeline has no lock.
-func (m *metrics) resetFlushed() {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	m.resetFlushedLocked()
-}
-
-func (m *metrics) resetRequestMetricsLocked(term uint64) {
-	m.mu.Lock()
-	old := m.requestMetricsMap
-	m.requestMetricsMap = make(map[requestMetricsKey]*requestMetrics)
-	m.activeTerm = term
-	m.mu.Unlock()
-	for _, rm := range old {
-		m.releaseRequestMetricsLocked(rm)
-	}
-}
-
-func (m *metrics) resetFlushedLocked() {
 	m.ruTimeline.reset()
-	for _, metric := range m.counterMetricsMap {
-		metric.deleteLabelValues()
+	m.dropMatchingMetrics(func(uint32) bool { return true })
+	// Release emptied map storage after a leadership term.
+	*m = *newMetrics()
+}
+
+// dropKeyspaceMetrics runs once on name takeover, before any new children
+// are bound. Ordinary per-group expiry never scans the other keyspaces.
+func (m *metrics) dropKeyspaceMetrics(id uint32) {
+	m.ruTimeline.dropKeyspace(id)
+	m.dropMatchingMetrics(func(other uint32) bool { return id == other })
+}
+
+func (m *metrics) dropMatchingMetrics(matches func(uint32) bool) {
+	for key := range m.consumptionRecordMap {
+		if matches(key.keyspaceID) {
+			delete(m.consumptionRecordMap, key)
+		}
 	}
-	for _, metric := range m.gaugeMetricsMap {
-		metric.deleteLabelValues()
+	for key, cm := range m.counterMetricsMap {
+		if matches(key.keyspaceID) {
+			deleteTypeCounterMetricLabelValues(cm.keyspaceName, key.groupName, key.ruType)
+			deleteSharedCounterMetricLabelValues(cm.keyspaceName, key.groupName)
+			delete(m.counterMetricsMap, key)
+		}
 	}
-	for _, tracker := range m.maxPerSecTrackerMap {
-		tracker.deleteLabelValues()
+	for key := range m.maxPerSecTrackerMap {
+		if matches(key.keyspaceID) {
+			m.cleanupDeletedGroup(key)
+		}
 	}
-	for _, keyspaceName := range m.serviceLimitMetricsMap {
-		serviceLimit.DeleteLabelValues(keyspaceName)
+	// Partial initialization and request-only groups need no tracker.
+	for key := range m.gaugeMetricsMap {
+		if matches(key.keyspaceID) {
+			m.cleanupDeletedGroup(trackerKey{key.keyspaceID, key.groupName})
+		}
 	}
-	m.counterMetricsMap = make(map[metricsKey]*counterMetrics)
-	m.gaugeMetricsMap = make(map[metricsKey]*gaugeMetrics)
-	m.maxPerSecTrackerMap = make(map[trackerKey]*maxPerSecCostTracker)
-	m.serviceLimitMetricsMap = make(map[uint32]string)
-	maps.DeleteFunc(m.seriesRefs, func(key seriesKey, _ int) bool { return key.kind != requestSeries })
-	// The next term can already have request metrics; keep their records so
-	// that they still expire.
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.consumptionRecordMap = make(map[consumptionRecordKey]time.Time, len(m.requestMetricsMap))
-	for key, rm := range m.requestMetricsMap {
-		m.insertConsumptionRecordLocked(key.keyspaceID, key.groupName, defaultTypeLabel, time.Unix(0, rm.lastRecordUnix.Load()))
+	for key := range m.requestMetricsMap {
+		if matches(key.keyspaceID) {
+			m.cleanupDeletedGroup(key)
+		}
+	}
+	for id, name := range m.serviceLimitMetricsMap {
+		if matches(id) {
+			serviceLimit.DeleteLabelValues(name)
+			delete(m.serviceLimitMetricsMap, id)
+		}
 	}
 }
 
-func (m *metrics) cleanupAllMetrics(r consumptionRecordKey) {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	m.mu.Lock()
-	rm, last := m.detachConsumptionRecordLocked(r)
-	m.mu.Unlock()
-	m.dropDetachedRecordMetricsLocked(r, rm, last)
-}
-
-func (m *metrics) cleanupStaleMetrics(r staleConsumptionRecord) bool {
-	return m.cleanupStaleMetricsForTerm(0, r)
-}
-
-func (m *metrics) cleanupStaleMetricsForTerm(term uint64, r staleConsumptionRecord) bool {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	m.mu.Lock()
-	if term != 0 && m.activeTerm != term {
-		m.mu.Unlock()
-		return false
+func (m *metrics) hasCounterMetrics(keyspaceID uint32, groupName string) bool {
+	for _, ruType := range ruTypeLabels {
+		if _, ok := m.counterMetricsMap[metricsKey{keyspaceID, groupName, ruType}]; ok {
+			return true
+		}
 	}
-	lastUpdate, ok := m.consumptionRecordMap[r.key]
-	if !ok || !lastUpdate.Equal(r.lastUpdate) {
-		m.mu.Unlock()
-		return false
-	}
-	rm, last := m.detachConsumptionRecordLocked(r.key)
-	m.mu.Unlock()
-	m.dropDetachedRecordMetricsLocked(r.key, rm, last)
-	return true
+	return false
 }
 
-// detachConsumptionRecordLocked removes the consumption record and, when
-// applicable, its requestMetrics cache entry together under mu so a token RPC
-// either refreshes the record first or creates new metrics afterwards.
-func (m *metrics) detachConsumptionRecordLocked(r consumptionRecordKey) (*requestMetrics, bool) {
-	delete(m.consumptionRecordMap, r)
-	last := !m.hasConsumptionRecordLocked(r.keyspaceID, r.groupName)
-	var rm *requestMetrics
-	if r.ruType == defaultTypeLabel || last {
-		key := requestMetricsKey{r.keyspaceID, r.groupName}
-		rm = m.requestMetricsMap[key]
+func (m *metrics) dropCounterMetrics(key metricsKey) {
+	cm := m.counterMetricsMap[key]
+	if cm == nil {
+		return
+	}
+	delete(m.counterMetricsMap, key)
+	deleteTypeCounterMetricLabelValues(cm.keyspaceName, key.groupName, key.ruType)
+	if !m.hasCounterMetrics(key.keyspaceID, key.groupName) {
+		deleteSharedCounterMetricLabelValues(cm.keyspaceName, key.groupName)
+	}
+}
+
+func (m *metrics) dropRequestMetrics(key trackerKey) {
+	if rm := m.requestMetricsMap[key]; rm != nil {
+		deleteRequestMetricLabelValues(rm.keyspaceName, key.groupName)
 		delete(m.requestMetricsMap, key)
 	}
-	return rm, last
 }
 
-func (m *metrics) dropDetachedRecordMetricsLocked(r consumptionRecordKey, rm *requestMetrics, last bool) {
-	m.releaseRequestMetricsLocked(rm)
-	m.dropCounterMetricsLocked(metricsKey(r))
-	if last {
-		for _, ruType := range ruTypeLabels {
-			m.dropCounterMetricsLocked(metricsKey{r.keyspaceID, r.groupName, ruType})
+func (m *metrics) cleanupStaleMetrics(now time.Time) {
+	for record, last := range m.consumptionRecordMap {
+		if now.Sub(last) <= metricsCleanupTimeout {
+			continue
 		}
-		m.dropLiveMetricsLocked(trackerKey{r.keyspaceID, r.groupName})
+		delete(m.consumptionRecordMap, record)
+		m.dropCounterMetrics(metricsKey(record))
+		groupKey := trackerKey{record.keyspaceID, record.groupName}
+		lastRecord := !m.hasConsumptionRecord(record.keyspaceID, record.groupName)
+		if record.ruType == defaultTypeLabel || lastRecord {
+			m.dropRequestMetrics(groupKey)
+		}
+		if lastRecord {
+			m.cleanupDeletedGroup(groupKey)
+		}
 	}
 }
 
-// getUnrecordedGroups returns the groups whose series exist only because they
-// were flushed while alive. Every flushed group has a max-per-sec tracker, so
-// maxPerSecTrackerMap is a superset of gaugeMetricsMap.
+// A periodic flush creates a tracker before binding gauges, even for groups
+// that have never requested tokens or reported consumption.
 func (m *metrics) getUnrecordedGroups() []trackerKey {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	m.mu.RLock()
-	defer m.mu.RUnlock()
 	var keys []trackerKey
 	for key := range m.maxPerSecTrackerMap {
-		if !m.hasConsumptionRecordLocked(key.keyspaceID, key.groupName) {
+		if !m.hasConsumptionRecord(key.keyspaceID, key.groupName) {
 			keys = append(keys, key)
 		}
 	}
@@ -854,24 +540,19 @@ func (m *metrics) getUnrecordedGroups() []trackerKey {
 }
 
 func (m *metrics) cleanupDeletedGroup(key trackerKey) {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	m.mu.RLock()
-	hasRecord := m.hasConsumptionRecordLocked(key.keyspaceID, key.groupName)
-	m.mu.RUnlock()
-	if hasRecord {
-		return
+	if tracker := m.maxPerSecTrackerMap[key]; tracker != nil {
+		deleteMaxPerSecTrackerLabelValues(tracker.keyspaceName, key.groupName)
+		delete(m.maxPerSecTrackerMap, key)
 	}
-	m.dropLiveMetricsLocked(key)
+	gaugeKey := metricsKey{key.keyspaceID, key.groupName, ""}
+	if gm := m.gaugeMetricsMap[gaugeKey]; gm != nil {
+		deleteGaugeMetricLabelValues(gm.keyspaceName, key.groupName)
+		delete(m.gaugeMetricsMap, gaugeKey)
+	}
+	m.dropRequestMetrics(key)
 }
 
-// dropLiveMetricsLocked removes the series that every live group has.
-func (m *metrics) dropLiveMetricsLocked(key trackerKey) {
-	m.dropGaugeMetricsLocked(metricsKey{key.keyspaceID, key.groupName, ""})
-	m.dropMaxPerSecTrackerLocked(key)
-}
-
-func (m *metrics) hasConsumptionRecordLocked(keyspaceID uint32, groupName string) bool {
+func (m *metrics) hasConsumptionRecord(keyspaceID uint32, groupName string) bool {
 	for _, ruType := range ruTypeLabels {
 		if _, ok := m.consumptionRecordMap[consumptionRecordKey{keyspaceID, groupName, ruType}]; ok {
 			return true
@@ -882,8 +563,6 @@ func (m *metrics) hasConsumptionRecordLocked(keyspaceID uint32, groupName string
 
 type counterMetrics struct {
 	keyspaceName               string
-	groupName                  string
-	ruLabelType                string
 	RRUMetrics                 prometheus.Counter
 	WRUMetrics                 prometheus.Counter
 	ActiveRUMetrics            prometheus.Counter
@@ -905,8 +584,6 @@ type counterMetrics struct {
 func newCounterMetrics(keyspaceName, groupName, ruLabelType string) *counterMetrics {
 	return &counterMetrics{
 		keyspaceName:               keyspaceName,
-		groupName:                  groupName,
-		ruLabelType:                ruLabelType,
 		RRUMetrics:                 readRequestUnitCost.WithLabelValues(groupName, groupName, ruLabelType, keyspaceName),
 		WRUMetrics:                 writeRequestUnitCost.WithLabelValues(groupName, groupName, ruLabelType, keyspaceName),
 		ActiveRUMetrics:            activeRequestUnitCost.WithLabelValues(groupName, groupName, ruLabelType, keyspaceName),
@@ -924,62 +601,6 @@ func newCounterMetrics(keyspaceName, groupName, ruLabelType string) *counterMetr
 		ReadRequestCountMetrics:    requestCount.WithLabelValues(groupName, groupName, readTypeLabel, keyspaceName),
 		WriteRequestCountMetrics:   requestCount.WithLabelValues(groupName, groupName, writeTypeLabel, keyspaceName),
 	}
-}
-
-func (m *counterMetrics) matchLabels(keyspaceName, groupName, ruLabelType string) bool {
-	return m != nil && m.keyspaceName == keyspaceName && m.groupName == groupName && m.ruLabelType == ruLabelType
-}
-
-func (m *counterMetrics) deleteLabelValues() {
-	if m == nil {
-		return
-	}
-	deleteCounterMetricLabelValues(m.keyspaceName, m.groupName, m.ruLabelType)
-}
-
-func (m *counterMetrics) deleteTypeLabelValues() {
-	if m == nil {
-		return
-	}
-	deleteTypeCounterMetricLabelValues(m.keyspaceName, m.groupName, m.ruLabelType)
-}
-
-func (m *counterMetrics) typeSeries() seriesKey {
-	return seriesKey{counterTypeSeries, m.keyspaceName, m.groupName, m.ruLabelType}
-}
-
-func (m *counterMetrics) sharedSeries() seriesKey {
-	return seriesKey{counterSharedSeries, m.keyspaceName, m.groupName, ""}
-}
-
-func (m *gaugeMetrics) series() seriesKey {
-	return seriesKey{gaugeSeries, m.keyspaceName, m.groupName, ""}
-}
-
-func (m *requestMetrics) series() seriesKey {
-	return seriesKey{requestSeries, m.keyspaceName, m.groupName, ""}
-}
-
-func (t *maxPerSecCostTracker) series() seriesKey {
-	return seriesKey{maxPerSecSeries, t.keyspaceName, t.groupName, ""}
-}
-
-// newPushRUGatherer gathers the RU counters for the push endpoint, which only
-// ever received resolved keyspace names. Fallback names stay on the scrape path.
-func newPushRUGatherer() prometheus.Gatherer {
-	registry := prometheus.NewRegistry()
-	registry.MustRegister(readRequestUnitCost, writeRequestUnitCost, sqlLayerRequestUnitCost)
-	return prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
-		families, err := registry.Gather()
-		for _, family := range families {
-			family.Metric = slices.DeleteFunc(family.GetMetric(), func(metric *dto.Metric) bool {
-				return slices.ContainsFunc(metric.GetLabel(), func(label *dto.LabelPair) bool {
-					return label.GetName() == keyspaceNameLabel && isFallbackKeyspaceName(label.GetValue())
-				})
-			})
-		}
-		return slices.DeleteFunc(families, func(family *dto.MetricFamily) bool { return len(family.GetMetric()) == 0 }), err
-	})
 }
 
 func calculateSQLRU(consumption *rmpb.Consumption, controllerConfig *ControllerConfig) float64 {
@@ -1063,14 +684,12 @@ func (m *counterMetrics) add(consumption *rmpb.Consumption, controllerConfig *Co
 
 type requestMetrics struct {
 	keyspaceName                string
-	groupName                   string
 	grantedTokensObserver       prometheus.Observer
 	trickleDurationObserver     prometheus.Observer
 	serviceLimitThrottleCounter prometheus.Counter
 	groupThrottleCounter        prometheus.Counter
 	serviceLimitTrickleCounter  prometheus.Counter
 	groupTrickleCounter         prometheus.Counter
-	lastRecordUnix              atomic.Int64
 }
 
 type requestMetricsObservation struct {
@@ -1085,7 +704,6 @@ type requestMetricsObservation struct {
 func newRequestMetrics(keyspaceName, groupName string) *requestMetrics {
 	return &requestMetrics{
 		keyspaceName:                keyspaceName,
-		groupName:                   groupName,
 		grantedTokensObserver:       grantedTokensHistogram.WithLabelValues(groupName, keyspaceName),
 		trickleDurationObserver:     trickleDurationHistogram.WithLabelValues(groupName, keyspaceName),
 		serviceLimitThrottleCounter: requestCauseCounter.WithLabelValues(groupName, keyspaceName, throttleKindLabel, serviceLimitCauseLabel),
@@ -1095,40 +713,7 @@ func newRequestMetrics(keyspaceName, groupName string) *requestMetrics {
 	}
 }
 
-func (m *requestMetrics) matchLabels(keyspaceName, groupName string) bool {
-	return m != nil && m.keyspaceName == keyspaceName && m.groupName == groupName
-}
-
-func (m *requestMetrics) shouldReuseFor(keyspaceName, groupName string) bool {
-	if m.matchLabels(keyspaceName, groupName) {
-		return true
-	}
-	return m != nil && m.groupName == groupName && isFallbackKeyspaceName(keyspaceName) && !isFallbackKeyspaceName(m.keyspaceName)
-}
-
-func (m *requestMetrics) matchesRequest(keyspaceName, groupName string, allowFallbackReuse bool) bool {
-	if !allowFallbackReuse {
-		return m.matchLabels(keyspaceName, groupName)
-	}
-	return m.shouldReuseFor(keyspaceName, groupName)
-}
-
-func (m *requestMetrics) deleteLabelValues() {
-	if m == nil {
-		return
-	}
-	deleteRequestMetricLabelValues(m.keyspaceName, m.groupName)
-}
-
-func (m *requestMetrics) shouldTouchRecord(now time.Time) bool {
-	last := m.lastRecordUnix.Load()
-	return now.Sub(time.Unix(0, last)) >= metricsCleanupInterval
-}
-
 func (m *requestMetrics) observe(observation requestMetricsObservation) {
-	if m == nil {
-		return
-	}
 	m.grantedTokensObserver.Observe(observation.grantedTokens)
 	m.trickleDurationObserver.Observe(float64(observation.trickleTimeMs))
 	if observation.serviceLimited {
@@ -1171,8 +756,6 @@ func newGaugeMetrics(keyspaceName, groupName string) *gaugeMetrics {
 		ruPerSecResourceGroupConfigGauge:   resourceGroupConfigGauge.WithLabelValues(groupName, ruPerSecLabel, keyspaceName),
 		ruCapacityResourceGroupConfigGauge: resourceGroupConfigGauge.WithLabelValues(groupName, ruCapacityLabel, keyspaceName),
 		sampledRequestUnitPerSecGauge:      sampledRequestUnitPerSec.WithLabelValues(groupName, keyspaceName),
-		overrideFillRateGauge:              overrideSettings.WithLabelValues(groupName, keyspaceName, fillRateLabel),
-		overrideBurstLimitGauge:            overrideSettings.WithLabelValues(groupName, keyspaceName, burstLimitLabel),
 	}
 }
 
@@ -1188,18 +771,7 @@ func (m *gaugeMetrics) createSlotSeries() {
 	m.slotExpiredCounter = slotEventsCounter.WithLabelValues(m.groupName, m.keyspaceName, slotExpiredEventLabel)
 }
 
-func (m *gaugeMetrics) matchLabels(keyspaceName, groupName string) bool {
-	return m != nil && m.keyspaceName == keyspaceName && m.groupName == groupName
-}
-
-func (m *gaugeMetrics) deleteLabelValues() {
-	if m == nil {
-		return
-	}
-	deleteGaugeMetricLabelValues(m.keyspaceName, m.groupName)
-}
-
-func (m *gaugeMetrics) setGroup(group *ResourceGroup, keyspaceName string) {
+func (m *gaugeMetrics) setGroup(group *ResourceGroup) {
 	// skip basic metrics for the default group.
 	if group.Name != DefaultResourceGroupName {
 		ru := math.Max(group.getRUToken(), 0)
@@ -1209,19 +781,8 @@ func (m *gaugeMetrics) setGroup(group *ResourceGroup, keyspaceName string) {
 		m.ruCapacityResourceGroupConfigGauge.Set(float64(group.getBurstLimit(true)))
 	}
 
-	// Set the override fill rate and burst limit and delete the metrics if the override is not set.
-	overrideFillRate := group.getOverrideFillRate()
-	if overrideFillRate == -1 {
-		overrideSettings.DeleteLabelValues(group.Name, keyspaceName, fillRateLabel)
-	} else {
-		m.overrideFillRateGauge.Set(overrideFillRate)
-	}
-	overrideBurstLimit := group.getOverrideBurstLimit()
-	if overrideBurstLimit == -1 {
-		overrideSettings.DeleteLabelValues(group.Name, keyspaceName, burstLimitLabel)
-	} else {
-		m.overrideBurstLimitGauge.Set(float64(overrideBurstLimit))
-	}
+	m.setOverride(&m.overrideFillRateGauge, fillRateLabel, group.getOverrideFillRate())
+	m.setOverride(&m.overrideBurstLimitGauge, burstLimitLabel, float64(group.getOverrideBurstLimit()))
 
 	slotMetrics := group.GetSlotMetrics()
 	if !slotMetrics.Used && m.activeSlotCountGauge == nil {
@@ -1241,47 +802,35 @@ func (m *gaugeMetrics) setGroup(group *ResourceGroup, keyspaceName string) {
 	}
 }
 
+// Deleting a child detaches the cached handle. Bind a fresh one on reactivation.
+func (m *gaugeMetrics) setOverride(gauge *prometheus.Gauge, label string, value float64) {
+	if value < 0 {
+		if *gauge != nil {
+			overrideSettings.DeleteLabelValues(m.groupName, m.keyspaceName, label)
+			*gauge = nil
+		}
+		return
+	}
+	if *gauge == nil {
+		*gauge = overrideSettings.WithLabelValues(m.groupName, m.keyspaceName, label)
+	}
+	(*gauge).Set(value)
+}
+
 func (m *gaugeMetrics) setSampledRUPerSec(ruPerSec float64) {
 	m.sampledRequestUnitPerSecGauge.Set(ruPerSec)
 }
 
 func (m *metrics) setOrRemoveServiceLimitMetrics(keyspaceID uint32, keyspaceName string, limit float64) {
-	m.seriesMu.Lock()
-	defer m.seriesMu.Unlock()
-	oldName, tracked := m.serviceLimitMetricsMap[keyspaceID]
-	if tracked && (limit <= 0 || oldName != keyspaceName) {
-		delete(m.serviceLimitMetricsMap, keyspaceID)
-		if m.releaseSeriesLocked(seriesKey{kind: serviceLimitSeries, keyspaceName: oldName}) {
-			serviceLimit.DeleteLabelValues(oldName)
-		}
-		tracked = false
-	}
 	if limit <= 0 {
+		if name, ok := m.serviceLimitMetricsMap[keyspaceID]; ok {
+			serviceLimit.DeleteLabelValues(name)
+			delete(m.serviceLimitMetricsMap, keyspaceID)
+		}
 		return
 	}
+	m.serviceLimitMetricsMap[keyspaceID] = keyspaceName
 	serviceLimit.WithLabelValues(keyspaceName).Set(limit)
-	if !tracked {
-		m.serviceLimitMetricsMap[keyspaceID] = keyspaceName
-		m.retainSeriesLocked(seriesKey{kind: serviceLimitSeries, keyspaceName: keyspaceName})
-	}
-}
-
-func deleteLabelValues(keyspaceName, groupName, ruLabelType string) {
-	deleteCounterMetricLabelValues(keyspaceName, groupName, ruLabelType)
-	deleteGaugeMetricLabelValues(keyspaceName, groupName)
-	deleteMaxPerSecTrackerLabelValues(keyspaceName, groupName)
-	deleteRequestMetricLabelValues(keyspaceName, groupName)
-}
-
-func deleteGroupLabelValues(keyspaceName, groupName string) {
-	deleteSharedCounterMetricLabelValues(keyspaceName, groupName)
-	deleteGaugeMetricLabelValues(keyspaceName, groupName)
-	deleteRequestMetricLabelValues(keyspaceName, groupName)
-}
-
-func deleteCounterMetricLabelValues(keyspaceName, groupName, ruLabelType string) {
-	deleteTypeCounterMetricLabelValues(keyspaceName, groupName, ruLabelType)
-	deleteSharedCounterMetricLabelValues(keyspaceName, groupName)
 }
 
 func deleteTypeCounterMetricLabelValues(keyspaceName, groupName, ruLabelType string) {
@@ -1358,24 +907,6 @@ func newMaxPerSecCostTracker(keyspaceName, groupName string, flushPeriod int) *m
 		rruMaxMetrics: readRequestUnitMaxPerSecCost.WithLabelValues(groupName, keyspaceName),
 		wruMaxMetrics: writeRequestUnitMaxPerSecCost.WithLabelValues(groupName, keyspaceName),
 	}
-}
-
-func (t *maxPerSecCostTracker) matchLabels(keyspaceName, groupName string) bool {
-	return t != nil && t.keyspaceName == keyspaceName && t.groupName == groupName
-}
-
-func (t *maxPerSecCostTracker) deleteLabelValues() {
-	if t == nil {
-		return
-	}
-	deleteMaxPerSecTrackerLabelValues(t.keyspaceName, t.groupName)
-}
-
-func (t *maxPerSecCostTracker) setLabels(keyspaceName, groupName string) {
-	t.keyspaceName = keyspaceName
-	t.groupName = groupName
-	t.rruMaxMetrics = readRequestUnitMaxPerSecCost.WithLabelValues(groupName, keyspaceName)
-	t.wruMaxMetrics = writeRequestUnitMaxPerSecCost.WithLabelValues(groupName, keyspaceName)
 }
 
 func (t *maxPerSecCostTracker) collect(consume *rmpb.Consumption) {

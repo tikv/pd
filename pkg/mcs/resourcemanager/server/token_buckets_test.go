@@ -108,7 +108,7 @@ func TestGroupTokenBucketZeroFillRateGuard(t *testing.T) {
 	targetPeriodMs := uint64((5 * time.Second) / time.Millisecond)
 	for _, elapsed := range []time.Duration{0, 5 * time.Second} {
 		for _, clientID := range []uint64{1, 2} {
-			tb, trickle := gtb.request(now.Add(elapsed), 1000, targetPeriodMs, clientID)
+			tb, trickle, _ := gtb.request(now.Add(elapsed), 1000, targetPeriodMs, clientID)
 			re.NotNil(tb)
 			re.Equal(0.0, tb.Tokens)
 			re.Equal(int64(targetPeriodMs), trickle)
@@ -136,14 +136,14 @@ func TestGroupTokenBucketZeroFillRateGuard(t *testing.T) {
 		const newClientID uint64 = 2
 
 		// 1) Create the first slot.
-		_, _ = gtb.request(now, 1, targetPeriodMs, highDemandClientID)
+		_, _, _ = gtb.request(now, 1, targetPeriodMs, highDemandClientID)
 		// 2) Mock the first slot as a high-demand initialized RU tracker.
 		rt := gtb.grt.getOrCreateRUTracker(highDemandClientID)
 		rt.initialized = true
 		rt.lastSampleTime = now
 		rt.lastEMA = 100 // > basicFillRate (100 / 2)
 		// 3) Request for a new slot whose RU tracker isn't initialized yet.
-		tb, trickle := gtb.request(now, 1, targetPeriodMs, newClientID)
+		tb, trickle, _ := gtb.request(now, 1, targetPeriodMs, newClientID)
 		re.NotNil(tb)
 		re.Equal(1.0, tb.Tokens)
 		re.Equal(int64(targetPeriodMs), trickle)
@@ -167,29 +167,29 @@ func TestGroupTokenBucketRequest(t *testing.T) {
 	gtb := NewGroupTokenBucket(testResourceGroupName, tbSetting)
 	time1 := time.Now()
 	clientUniqueID := uint64(0)
-	tb, trickle := gtb.request(time1, 190000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
+	tb, trickle, _ := gtb.request(time1, 190000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
 	re.LessOrEqual(math.Abs(tb.Tokens-190000), 1e-7)
 	re.Zero(trickle)
 	// need to lend token
-	tb, trickle = gtb.request(time1, 11000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
+	tb, trickle, _ = gtb.request(time1, 11000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
 	re.LessOrEqual(math.Abs(tb.Tokens-11000), 1e-7)
 	re.Equal(int64(time.Second)*11000./4000./int64(time.Millisecond), trickle)
-	tb, trickle = gtb.request(time1, 35000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
+	tb, trickle, _ = gtb.request(time1, 35000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
 	re.LessOrEqual(math.Abs(tb.Tokens-35000), 1e-7)
 	re.Equal(int64(time.Second)*10/int64(time.Millisecond), trickle)
-	tb, trickle = gtb.request(time1, 60000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
+	tb, trickle, _ = gtb.request(time1, 60000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
 	re.LessOrEqual(math.Abs(tb.Tokens-22000), 1e-7)
 	re.Equal(int64(time.Second)*10/int64(time.Millisecond), trickle)
 	// Get reserved 10000 tokens = fillrate(2000) * 10 * defaultReserveRatio(0.5)
 	// Max loan tokens is 60000.
-	tb, trickle = gtb.request(time1, 3000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
+	tb, trickle, _ = gtb.request(time1, 3000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
 	re.LessOrEqual(math.Abs(tb.Tokens-3000), 1e-7)
 	re.Equal(int64(time.Second)*10/int64(time.Millisecond), trickle)
-	tb, trickle = gtb.request(time1, 12000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
+	tb, trickle, _ = gtb.request(time1, 12000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
 	re.LessOrEqual(math.Abs(tb.Tokens-10000), 1e-7)
 	re.Equal(int64(time.Second)*10/int64(time.Millisecond), trickle)
 	time2 := time1.Add(20 * time.Second)
-	tb, trickle = gtb.request(time2, 20000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
+	tb, trickle, _ = gtb.request(time2, 20000, uint64(time.Second)*10/uint64(time.Millisecond), clientUniqueID)
 	re.LessOrEqual(math.Abs(tb.Tokens-20000), 1e-7)
 	re.Equal(int64(time.Second)*10/int64(time.Millisecond), trickle)
 }
@@ -333,7 +333,7 @@ func TestGroupTokenBucketRequestLoop(t *testing.T) {
 
 	currentTime := initialTime
 	for i, tc := range testCases {
-		tb, trickle := gtb.request(currentTime, tc.requestTokens, uint64(targetPeriod)/uint64(time.Millisecond), clientUniqueID)
+		tb, trickle, _ := gtb.request(currentTime, tc.requestTokens, uint64(targetPeriod)/uint64(time.Millisecond), clientUniqueID)
 		re.Equalf(tc.globalBucketTokensAfterAssign, gtb.GetTokenBucket().Tokens, "Test case %d failed: expected bucket tokens %f, got %f", i, tc.globalBucketTokensAfterAssign, gtb.GetTokenBucket().Tokens)
 		re.LessOrEqualf(math.Abs(tb.Tokens-tc.assignedTokens), 1e-7, "Test case %d failed: expected tokens %f, got %f", i, tc.assignedTokens, tb.Tokens)
 		re.Equalf(tc.expectedTrickleMs, trickle, "Test case %d failed: expected trickle %d, got %d", i, tc.expectedTrickleMs, trickle)
@@ -368,43 +368,39 @@ func TestGroupTokenBucketSlotEventCounters(t *testing.T) {
 	re.Equal(uint64(1), gtb.slotsExpired)
 }
 
-func TestGroupTokenBucketTokenLoanMetricIsMaintainedIncrementally(t *testing.T) {
+func TestSlotLoanSnapshot(t *testing.T) {
 	re := require.New(t)
-	gtb := NewGroupTokenBucket(testResourceGroupName, &rmpb.TokenBucket{
-		Tokens: 0,
-		Settings: &rmpb.TokenLimitSettings{
-			FillRate:   10,
-			BurstLimit: 100,
-		},
-	})
 	now := time.Now()
-	targetPeriodMs := uint64(time.Second / time.Millisecond)
-	gtb.init(now)
-	gtb.Tokens = 0
-
-	assertCachedLoan := func() {
-		re.InDelta(scanTokenLoan(gtb), gtb.getTokenLoan(), 1e-7)
+	group := &ResourceGroup{RUSettings: NewRequestUnitSettings("loan", &rmpb.TokenBucket{
+		Settings: &rmpb.TokenLimitSettings{FillRate: 10, BurstLimit: 100},
+	})}
+	ru := group.RUSettings.RU
+	ru.init(now)
+	ru.Tokens = 0
+	// A positive balance cannot repay another client's loan. Removing a
+	// large debt must not lose a small debt to floating-point cancellation.
+	for id, capacity := range []float64{-1e16, -1, 25} {
+		ru.tokenSlots[uint64(id)] = &tokenSlot{lastReqTime: now, curTokenCapacity: capacity}
 	}
-	assertCachedLoan()
+	ru.request(now, 0, 1000, 0)
+	re.Equal(1.0, group.GetSlotMetrics().TokenLoan)
+	re.Equal(2, group.GetSlotMetrics().SlotCount)
+	ru.tokenSlots[1].lastReqTime = now.Add(-slotExpireTimeout - time.Second)
+	ru.request(now, 0, 1000, 99)
+	re.Equal(1, group.GetSlotMetrics().SlotCount)
+	re.Zero(group.GetSlotMetrics().TokenLoan)
+	re.Equal(uint64(1), ru.slotsDeleted)
+	re.Equal(uint64(1), ru.slotsExpired)
 
-	_, _ = gtb.request(now, 100, targetPeriodMs, 1)
-	re.Positive(gtb.getTokenLoan())
-	assertCachedLoan()
-
-	_, _ = gtb.request(now, 100, targetPeriodMs, 2)
-	assertCachedLoan()
-
-	_, _ = gtb.request(now, 0, targetPeriodMs, 1)
-	assertCachedLoan()
-
-	gtb.tokenSlots[2].lastReqTime = time.Now().Add(-(slotExpireTimeout + time.Second))
-	_, _ = gtb.request(now, 100, targetPeriodMs, 3)
-	assertCachedLoan()
-
-	gtb.overrideFillRate = 0
-	gtb.overrideBurstLimit = 0
-	_, _ = gtb.request(now, 100, targetPeriodMs, 3)
-	assertCachedLoan()
+	ru.request(now, 100, 1000, 2)
+	re.Positive(group.GetSlotMetrics().TokenLoan)
+	ru.resetLoan()
+	re.Zero(group.GetSlotMetrics().TokenLoan)
+	ru.request(now, 100, 1000, 2)
+	re.Positive(group.GetSlotMetrics().TokenLoan)
+	group.overrideFillRateAndBurstLimit(0, 0)
+	ru.request(now, 100, 1000, 2)
+	re.Zero(group.GetSlotMetrics().TokenLoan)
 }
 
 func TestGroupTokenBucketCloneDoesNotShareTokenSlots(t *testing.T) {
@@ -418,25 +414,13 @@ func TestGroupTokenBucketCloneDoesNotShareTokenSlots(t *testing.T) {
 	})
 	slot := newTokenSlot(1, time.Now())
 	gtb.tokenSlots[1] = slot
-	gtb.setSlotTokenCapacity(slot, -10)
+	slot.curTokenCapacity = -10
 
 	cloned := gtb.clone()
-	cloned.setSlotTokenCapacity(cloned.tokenSlots[1], -20)
+	cloned.tokenSlots[1].curTokenCapacity = -20
 
 	re.InDelta(-10.0, gtb.tokenSlots[1].curTokenCapacity, 1e-7)
-	re.InDelta(10.0, gtb.getTokenLoan(), 1e-7)
 	re.InDelta(-20.0, cloned.tokenSlots[1].curTokenCapacity, 1e-7)
-	re.InDelta(20.0, cloned.getTokenLoan(), 1e-7)
-}
-
-func scanTokenLoan(gtb *GroupTokenBucket) float64 {
-	var tokenLoan float64
-	for _, slot := range gtb.tokenSlots {
-		if slot.curTokenCapacity < 0 {
-			tokenLoan += -slot.curTokenCapacity
-		}
-	}
-	return tokenLoan
 }
 
 func TestBalanceSlotTokensFillRateAllocation(t *testing.T) {
@@ -547,7 +531,7 @@ func TestFractionalDemandAfterSlotRecreation(t *testing.T) {
 				at := now.Add(time.Duration(second) * time.Second)
 				// Match AcquireTokenBuckets: sample the request before allocating.
 				gtb.grt.sample(id, at, tokens)
-				result, _ := gtb.request(at, tokens, 5000, id)
+				result, _, _ := gtb.request(at, tokens, 5000, id)
 				return result
 			}
 			request(0, 1, 400)
@@ -575,9 +559,8 @@ func TestFractionalSlotBorrowing(t *testing.T) {
 	for _, capacity := range []float64{0, -10} {
 		t.Run(fmt.Sprintf("capacity-%g", capacity), func(t *testing.T) {
 			re := require.New(t)
-			gtb := &GroupTokenBucket{}
 			slot := &tokenSlot{fillRate: 0.2, curTokenCapacity: capacity}
-			result, trickle := gtb.assignSlotTokens(slot, 1, 5000)
+			result, trickle := slot.assignSlotTokens(1, 5000)
 			re.Greater(result.Tokens, 0.0)
 			re.LessOrEqual(result.Tokens, 1.0)
 			re.Equal(int64(5000), trickle)
@@ -601,7 +584,7 @@ func TestFractionalAllocationWithinSmallGroupBudget(t *testing.T) {
 	for _, slot := range gtb.tokenSlots {
 		re.InDelta(1.0/3, slot.fillRate, 1e-12)
 		sum += slot.fillRate
-		result, _ := gtb.assignSlotTokens(slot, 0.1, 5000)
+		result, _ := slot.assignSlotTokens(0.1, 5000)
 		re.InDelta(0.1, result.Tokens, 1e-12)
 	}
 	re.InDelta(1.0, sum, 1e-12)
@@ -685,7 +668,7 @@ func TestGroupTokenBucketRequestUnlimitedFillRateLoan(t *testing.T) {
 	})
 	gtb.overrideBurstLimit = 100000
 	now := time.Now()
-	_, trickle := gtb.request(now, 100, 5000, 1)
+	_, trickle, _ := gtb.request(now, 100, 5000, 1)
 	re.Zero(trickle)
 	// A zero-token request deletes the slot and the bucket refills to the burst limit.
 	gtb.request(now.Add(time.Second), 0, 5000, 99)
@@ -693,22 +676,22 @@ func TestGroupTokenBucketRequestUnlimitedFillRateLoan(t *testing.T) {
 	// A new slot joining a full bucket has no tokens of its own yet, so its
 	// grant is a loan. The unlimited fill rate repays it on the next refill,
 	// so the grant must not be trickled over the whole target period.
-	grant, trickle := gtb.request(now.Add(2*time.Second), 364.3, 5000, 2)
+	grant, trickle, _ := gtb.request(now.Add(2*time.Second), 364.3, 5000, 2)
 	re.InDelta(364.3, grant.Tokens, 1e-9)
 	re.Zero(trickle)
 	// The same holds for a slot that is already in debt.
-	grant, trickle = gtb.request(now.Add(2*time.Second), 100, 5000, 2)
+	grant, trickle, _ = gtb.request(now.Add(2*time.Second), 100, 5000, 2)
 	re.InDelta(100, grant.Tokens, 1e-9)
 	re.Zero(trickle)
 	re.Less(gtb.tokenSlots[2].curTokenCapacity, 0.0)
 	// The next refill repays the debt, so no runaway loan builds up.
-	grant, trickle = gtb.request(now.Add(3*time.Second), 100, 5000, 2)
+	grant, trickle, _ = gtb.request(now.Add(3*time.Second), 100, 5000, 2)
 	re.InDelta(100, grant.Tokens, 1e-9)
 	re.Zero(trickle)
 	re.Greater(gtb.tokenSlots[2].curTokenCapacity, 0.0)
 	// A limited fill rate keeps smoothing such a loan over the target period.
 	gtb.overrideFillRate = 50000
-	grant, trickle = gtb.request(now.Add(3*time.Second), 100, 5000, 3)
+	grant, trickle, _ = gtb.request(now.Add(3*time.Second), 100, 5000, 3)
 	re.InDelta(100, grant.Tokens, 1e-9)
 	re.Equal(int64(5000), trickle)
 }

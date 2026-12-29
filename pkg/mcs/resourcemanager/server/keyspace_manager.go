@@ -69,6 +69,19 @@ type consumptionItem struct {
 	*rmpb.Consumption
 	isBackground bool
 	isTiFlash    bool
+	// A zero grant and zero trickle are valid. Keep the common single RU
+	// observation inline and allocate a slice only for additional items.
+	hasRequest   bool
+	firstRequest requestMetricsObservation
+	moreRequests []requestMetricsObservation
+}
+
+func (item *consumptionItem) addRequest(obs requestMetricsObservation) {
+	if !item.hasRequest {
+		item.firstRequest, item.hasRequest = obs, true
+		return
+	}
+	item.moreRequests = append(item.moreRequests, obs)
 }
 
 type keyspaceResourceGroupManager struct {
