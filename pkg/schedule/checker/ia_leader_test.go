@@ -23,6 +23,7 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
@@ -69,7 +70,7 @@ func newIAReturnTest(t *testing.T) (*mockcluster.Cluster, *Controller, *pdpb.Reg
 
 // Observe a stable election without aging the mock stores' heartbeats.
 func observeIA(c *Controller, r *core.RegionInfo) {
-	c.iaLeader.tryReturn(c, r, time.Now().Add(-iaLeaderQuietPeriod))
+	c.tryReturnIALeader(r, time.Now().Add(-iaLeaderQuietPeriod))
 }
 
 func checkIA(c *Controller, r *core.RegionInfo) {
@@ -79,6 +80,20 @@ func checkIA(c *Controller, r *core.RegionInfo) {
 
 func iaEventCount(name string) float64 {
 	return promtestutil.ToFloat64(checkerCounter.WithLabelValues(iaLeaderCheckerName, name))
+}
+
+func TestIAReturnBuildsCandidateWithoutSubmitting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc, c, hb, stream := newIAReturnTest(t)
+		r := tc.GetRegion(hb.Region.Id)
+		election, ok := newIAElection(r)
+		require.True(t, ok)
+		op := election.buildOperator(c, r)
+		require.NotNil(t, op)
+		require.Equal(t, operator.CREATED, op.Status())
+		require.Empty(t, c.opController.GetOperators())
+		require.Zero(t, stream.MsgLength())
+	})
 }
 
 func TestIAReturnSendsOnceAndTimesOut(t *testing.T) {
@@ -141,17 +156,30 @@ func TestIAReturnDoesNotRetryAfterNewElection(t *testing.T) {
 	})
 }
 
-func TestIAReturnYieldsToRepair(t *testing.T) {
+func TestIAReturnYieldsToRepairOnlyAfterStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tc, c, hb, _ := newIAReturnTest(t)
 		tc.AddLeaderStore(4, 1)
 		r := tc.GetRegion(hb.Region.Id)
 		oc := c.opController
+		// Revisit the Region after publication but before the IA slot is counted.
+		const fp = "github.com/tikv/pd/pkg/schedule/operator/afterPublishOperator"
+		require.NoError(t, failpoint.EnableCall(fp, func() {
+			if oc.GetOperator(r.GetID()).SchedulerKind() == operator.OpIA {
+				tc.SetStoreOffline(3)
+				c.tryAddOperators(r)
+			}
+		}))
+		t.Cleanup(func() { require.NoError(t, failpoint.Disable(fp)) })
 		observeIA(c, r)
 		checkIA(c, r)
 		op := oc.GetOperator(r.GetID())
 		require.NotNil(t, op)
-		tc.SetStoreOffline(3)
+		require.Equal(t, operator.OpIA, op.SchedulerKind())
+		require.Equal(t, operator.STARTED, op.Status())
+		require.Equal(t, uint64(1), oc.OperatorCount(operator.OpIA))
+
+		// The next patrol can replace the running return and release its slot.
 		checkIA(c, r)
 		repair := oc.GetOperator(r.GetID())
 		require.NotNil(t, repair)
@@ -185,7 +213,7 @@ func TestIAReturnRespectsPlacement(t *testing.T) {
 		c.cluster = blocked
 		observeIA(c, r)
 		placementBefore := iaEventCount("placement")
-		c.iaLeader.tryReturn(c, r, time.Now())
+		c.tryReturnIALeader(r, time.Now())
 		synctest.Wait()
 		require.Equal(t, 2, blocked.checks)
 		rules := tc.GetRuleManager()
@@ -198,6 +226,9 @@ func TestIAReturnRespectsPlacement(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, placementBefore+1, iaEventCount("placement"))
 		c.cluster = tc
+		// A revision change retries immediately. A rejected fit cools down.
+		checkIA(c, r)
+		require.Equal(t, placementBefore+2, iaEventCount("placement"))
 		checkIA(c, r)
 		require.Equal(t, placementBefore+2, iaEventCount("placement"))
 		require.Zero(t, stream.MsgLength())
@@ -211,6 +242,13 @@ func TestIAReturnRespectsPlacement(t *testing.T) {
 		require.Equal(t, uint64(1), repair[0].Step(0).(operator.TransferLeader).ToStore)
 
 		tc.AddLabelsStore(2, 10, map[string]string{"role": "primary"})
+		time.Sleep(time.Minute - time.Nanosecond)
+		for _, peer := range r.GetPeers() {
+			tc.SetStoreUp(peer.GetStoreId())
+		}
+		checkIA(c, r)
+		require.Zero(t, stream.MsgLength())
+		time.Sleep(time.Nanosecond)
 		checkIA(c, r)
 		require.Equal(t, 1, stream.MsgLength())
 	})
@@ -268,6 +306,8 @@ func TestIAReturnWaitsForHealthyReplicas(t *testing.T) {
 				tc.PutRegion(short)
 				observeIA(c, short)
 				checkIA(c, short)
+				// Adding the missing peer starts a new observation even during backoff.
+				r = r.Clone(core.WithIncConfVer())
 				pending := r.Clone(core.WithPendingPeers([]*metapb.Peer{r.GetStorePeer(2)}))
 				tc.PutRegion(pending)
 				before := iaEventCount("region-state")
@@ -298,7 +338,7 @@ func TestIAStableLeaderChecksCurrentEligibility(t *testing.T) {
 		r = core.RegionFromHeartbeat(hb, 0)
 		tc.PutRegion(r)
 		now := time.Now()
-		check := func(after time.Duration) { c.iaLeader.tryReturn(c, r, now.Add(after)); synctest.Wait() }
+		check := func(after time.Duration) { c.tryReturnIALeader(r, now.Add(after)); synctest.Wait() }
 		check(0)
 		check(time.Minute - time.Nanosecond)
 		require.Zero(t, stream.MsgLength())
@@ -315,14 +355,6 @@ func TestIAStableLeaderChecksCurrentEligibility(t *testing.T) {
 		require.NoError(t, tc.PauseLeaderTransfer(1, constant.In))
 		check(time.Minute)
 		require.Equal(t, 1, stream.MsgLength())
-		time.Sleep(iaLeaderTimeout)
-		c.opController.PushOperators(nil)
-		require.Empty(t, c.opController.GetOperators())
-		check(time.Minute)
-		check(2*time.Minute - time.Nanosecond)
-		require.Equal(t, 1, stream.MsgLength())
-		check(2 * time.Minute)
-		require.Equal(t, 2, stream.MsgLength())
 	})
 }
 
@@ -373,6 +405,10 @@ func TestIAHotCacheWaitIsBounded(t *testing.T) {
 				synctest.Wait()
 				require.Equal(t, before+1, iaEventCount(test.event))
 				require.Zero(t, stream.MsgLength())
+				if test.mode == "timeout" {
+					checkIA(c, r)
+					require.Equal(t, 1, stream.MsgLength())
+				}
 			})
 		})
 	}
@@ -540,7 +576,7 @@ func TestIAReturnEligibility(t *testing.T) {
 				release := blockIAHotCache(t, tc)
 				before := iaEventCount("policy")
 				checkIA(c, r)
-				require.Empty(t, c.iaLeader.checking)
+				require.Empty(t, c.iaChecking)
 				require.Zero(t, stream.MsgLength())
 				require.Empty(t, c.opController.GetOperators())
 				if test.store == 0 && test.reason != "leader-limit" {
@@ -564,6 +600,40 @@ func (b *iaBlockedPlacement) GetRuleManager() *placement.RuleManager {
 	close(b.started)
 	<-b.release
 	return b.Cluster.GetRuleManager()
+}
+
+func TestIAReturnCooldownStartsAfterSlowPlacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc, c, hb, stream := newIAReturnTest(t)
+		r := tc.GetRegion(hb.Region.Id)
+		b := &iaBlockedPlacement{tc, make(chan struct{}), make(chan struct{})}
+		c.cluster = b
+		observeIA(c, r)
+		checkIA(c, r)
+		<-b.started
+		// Patrol returned while the placement check was still running.
+		require.Empty(t, c.opController.GetOperators())
+		time.Sleep(5 * time.Second)
+		close(b.release)
+		synctest.Wait()
+		require.Equal(t, 1, stream.MsgLength())
+
+		// The fit outlived the hot lookup deadline. The return still gets
+		// a full minute from its start, including the two-second timeout.
+		c.cluster = tc
+		time.Sleep(iaLeaderTimeout)
+		c.opController.PushOperators(nil)
+		require.Empty(t, c.opController.GetOperators())
+		time.Sleep(time.Minute - iaLeaderTimeout - time.Nanosecond)
+		for _, peer := range r.GetPeers() {
+			tc.SetStoreUp(peer.GetStoreId())
+		}
+		checkIA(c, r)
+		require.Equal(t, 1, stream.MsgLength())
+		time.Sleep(time.Nanosecond)
+		checkIA(c, r)
+		require.Equal(t, 2, stream.MsgLength())
+	})
 }
 
 func TestIAPatrolWaitsForPlacementOnShutdown(t *testing.T) {
@@ -609,11 +679,11 @@ func TestIAReturnReservesSlotsUntilOperatorAdmission(t *testing.T) {
 			}
 			tc.PutRegion(r)
 			observeIA(c, r)
-			c.iaLeader.tryReturn(c, r, time.Now())
+			c.tryReturnIALeader(r, time.Now())
 			last = r
 		}
 		synctest.Wait()
-		require.Len(t, c.iaLeader.checking, iaLeaderLimit)
+		require.Len(t, c.iaChecking, iaLeaderLimit)
 		release()
 		synctest.Wait()
 		oc := c.opController

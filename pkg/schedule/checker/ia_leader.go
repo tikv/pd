@@ -16,7 +16,6 @@ package checker
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/tikv/pd/pkg/cache"
@@ -25,14 +24,12 @@ import (
 	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
-	"github.com/tikv/pd/pkg/utils/logutil"
 )
 
 const (
 	iaLeaderQuietPeriod = time.Minute
 	iaObservationTTL    = time.Hour
 	iaHotQueryTimeout   = 50 * time.Millisecond
-	iaLeaderLimit       = 128
 	iaLeaderTimeout     = 2 * time.Second
 	iaLeaderReturn      = "return-ia-leader"
 )
@@ -50,16 +47,12 @@ type iaObservation struct {
 
 type iaLeaderChecker struct {
 	isRangeScheduling func(*core.RegionInfo) bool
-	jobs              sync.WaitGroup
-	mu                sync.Mutex
 	observations      *cache.TTLUint64
-	checking          map[uint64]struct{}
 }
 
 func newIALeaderChecker(ctx context.Context) *iaLeaderChecker {
 	return &iaLeaderChecker{
 		observations: cache.NewIDTTL(ctx, time.Minute, iaObservationTTL),
-		checking:     make(map[uint64]struct{}),
 	}
 }
 
@@ -68,69 +61,50 @@ func (c *Controller) SetRangeSchedulingCheck(check func(*core.RegionInfo) bool) 
 	c.iaLeader.isRangeScheduling = check
 }
 
-// Track leadership stability independently of temporary heat and eviction.
-// Never wait for hot statistics on a patrol worker. If the cache is busy,
-// later patrols can pick up any skipped Regions without a new quiet period.
-func (s *iaLeaderChecker) tryReturn(c *Controller, r *core.RegionInfo, now time.Time) {
-	id, epoch := r.GetID(), r.GetRegionEpoch()
+func newIAElection(r *core.RegionInfo) (iaElection, bool) {
 	home, from := r.PreferredIALeaderStore(), r.GetLeader().GetStoreId()
-	if home == 0 || from == 0 || home == from || c.conf.GetLeaderScheduleLimit() == 0 {
-		return
+	if home == 0 || from == 0 || home == from {
+		return iaElection{}, false
 	}
-	election := iaElection{r.GetTerm(), from, home, epoch.GetVersion(), epoch.GetConfVer()}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, busy := s.checking[id]; busy {
-		return
-	}
-	// A slow patrol must still see the previous observation on its next visit.
-	ttl := max(iaObservationTTL, 2*c.GetPatrolRegionsDuration())
-	prev, _ := s.observations.Get(id)
-	obs, _ := prev.(iaObservation)
-	if obs.election != election {
-		s.observations.PutWithTTL(id, iaObservation{election: election, since: now}, ttl)
-		return
-	}
-	if now.Sub(obs.since) < iaLeaderQuietPeriod {
-		return
-	}
-	// Reserve a slot until AddOperator publishes the running operator or rejects it.
-	if uint64(len(s.checking))+c.opController.OperatorCount(operator.OpIA) >= iaLeaderLimit {
-		operator.IncOperatorLimitCounter(iaLeaderCheckerName, operator.OpIA)
-		return
-	}
-	s.checking[id] = struct{}{}
-	s.jobs.Go(func() {
-		defer logutil.LogPanic()
-		defer func() {
-			s.mu.Lock()
-			delete(s.checking, id)
-			s.mu.Unlock()
-		}()
-		if election.addOperator(c, r) {
-			s.observations.PutWithTTL(id, iaObservation{election: election, since: now}, ttl)
-		}
-	})
+	epoch := r.GetRegionEpoch()
+	return iaElection{r.GetTerm(), from, home, epoch.GetVersion(), epoch.GetConfVer()}, true
 }
 
-func (e iaElection) addOperator(c *Controller, r *core.RegionInfo) bool {
-	if !filter.IsRegionHealthy(r) || core.IsInJointState(r.GetPeers()...) {
-		iaLeaderRegionStateCounter.Inc()
+func (e iaElection) record(c *Controller, id uint64, now time.Time) {
+	// A slow patrol must still see the previous observation on its next visit.
+	ttl := max(iaObservationTTL, 2*c.GetPatrolRegionsDuration())
+	c.iaLeader.observations.PutWithTTL(id, iaObservation{election: e, since: now}, ttl)
+}
+
+// Track leadership stability independently of temporary heat and eviction.
+func (e iaElection) stable(c *Controller, id uint64, now time.Time) bool {
+	prev, _ := c.iaLeader.observations.Get(id)
+	obs, _ := prev.(iaObservation)
+	if obs.election != e {
+		e.record(c, id, now)
 		return false
 	}
-	if !e.canTransfer(c.ctx, c, r) {
-		return false
+	return now.Sub(obs.since) >= iaLeaderQuietPeriod
+}
+
+func (e iaElection) buildOperator(c *Controller, r *core.RegionInfo) *operator.Operator {
+	if !filter.IsRegionHealthy(r) || core.IsInJointState(r.GetPeers()...) {
+		iaLeaderRegionStateCounter.Inc()
+		return nil
+	}
+	if !e.canTransfer(c, r) {
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, iaHotQueryTimeout)
 	defer cancel()
 	hot, available := c.cluster.RegionHotStatus(ctx, r)
 	if !available || ctx.Err() != nil {
 		iaLeaderHotUnavailableCounter.Inc()
-		return false
+		return nil
 	}
 	if hot {
 		iaLeaderHotCounter.Inc()
-		return false
+		return nil
 	}
 	// A rule commit does not replace RegionInfo. Fence the fit across the
 	// last policy and store checks, including toggling placement rules.
@@ -140,43 +114,42 @@ func (e iaElection) addOperator(c *Controller, r *core.RegionInfo) bool {
 		manager = c.cluster.GetRuleManager()
 		if manager == nil {
 			iaLeaderPlacementCounter.Inc()
-			return false
+			return nil
 		}
 		revision = manager.GetRevision()
 	}
 	if !e.placementAllowed(c, r, manager) {
 		iaLeaderPlacementCounter.Inc()
-		return false
+		// Only a rejected fit under stable rules restarts the quiet period.
+		if manager != nil && manager.GetRevision() == revision && c.conf.IsPlacementRulesEnabled() {
+			e.record(c, r.GetID(), time.Now())
+		}
+		return nil
 	}
 	// The full fit above has already checked both leader and follower rules.
 	op, err := operator.NewBuilder(iaLeaderReturn, c.cluster, r, operator.SkipPlacementRulesCheck).
 		SetLeader(e.home).Build(operator.OpIA)
-	if !e.canTransfer(ctx, c, r) {
-		return false
+	if !e.canTransfer(c, r) {
+		return nil
 	}
 	if c.conf.IsPlacementRulesEnabled() != (manager != nil) ||
 		(manager != nil && manager.GetRevision() != revision) {
 		iaLeaderPlacementCounter.Inc()
-		return false
+		return nil
 	}
 	if err != nil {
 		iaLeaderRejectedCounter.Inc()
-		return false
+		return nil
 	}
 	op.SetPriorityLevel(constant.Low)
 	op.SetStoreHealthCheck(true)
 	op.LimitTimeout(iaLeaderTimeout)
-	if !c.opController.AddOperator(op) {
-		iaLeaderRejectedCounter.Inc()
-		return false
-	}
-	iaLeaderAddedCounter.Inc()
-	return true
+	return op
 }
 
 // Skip the hot lookup and placement fit for blocked Regions. Check again
 // before admission because policy, stores and operators can change while we wait.
-func (e iaElection) canTransfer(ctx context.Context, c *Controller, r *core.RegionInfo) bool {
+func (e iaElection) canTransfer(c *Controller, r *core.RegionInfo) bool {
 	if !c.conf.IsIAStickyLeaderEnabled() || c.conf.GetLeaderScheduleLimit() == 0 || c.cluster.IsSchedulingHalted() ||
 		c.cluster.GetRegionLabeler().ScheduleDisabled(r) || !filter.NewAffinityFilter(c.cluster).Select(r).IsOK() ||
 		(c.iaLeader.isRangeScheduling != nil && c.iaLeader.isRangeScheduling(r)) {
@@ -187,7 +160,7 @@ func (e iaElection) canTransfer(ctx context.Context, c *Controller, r *core.Regi
 		iaLeaderStoreStateCounter.Inc()
 		return false
 	}
-	if c.cluster.GetRegion(r.GetID()) != r || ctx.Err() != nil || c.opController.GetOperator(r.GetID()) != nil {
+	if c.cluster.GetRegion(r.GetID()) != r || c.ctx.Err() != nil || c.opController.GetOperator(r.GetID()) != nil {
 		iaLeaderStaleCounter.Inc()
 		return false
 	}
