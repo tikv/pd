@@ -137,6 +137,61 @@ func TestGCWriteLeadershipLostAfterCommit(t *testing.T) {
 	require.False(t, m.nodeIsLeader())
 }
 
+func TestGCWriteRechecksGenerationAfterLock(t *testing.T) {
+	const id = constant.NullKeyspaceID
+	ctx := t.Context()
+	re := require.New(t)
+	storage, provider, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
+	defer clean()
+	defer cancel()
+	_, err := m.AdvanceTxnSafePoint(ctx, id, 100, time.Now())
+	re.NoError(err)
+	revision, err := storage.Load(keypath.GCStateRevisionPath())
+	re.NoError(err)
+	term := m.activeGeneration.Load().term
+
+	const hook = "github.com/tikv/pd/pkg/gc/beforeGCStateLock"
+	queued, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	re.NoError(failpoint.EnableCall(hook, sync.OnceFunc(func() {
+		close(queued)
+		<-resume
+	})))
+	defer func() { re.NoError(failpoint.Disable(hook)) }()
+	defer unblock()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := m.AdvanceGCSafePoint(ctx, id, 80)
+		done <- err
+	}()
+	gcWarmupWait(t, queued)
+
+	// Keep the etcd lease valid so only the post-lock generation check can
+	// stop the old request from writing into the replacement generation.
+	stop := m.OnNodeBecomesLeader(term)
+	defer stop()
+	w, err := m.WatchGCStates(ctx, true)
+	re.NoError(err)
+	defer w.Close()
+	unblock()
+	requireGCStateReadResult(t, "queued GC safe point write", done, errs.ErrNotLeader)
+	after, err := storage.Load(keypath.GCStateRevisionPath())
+	re.NoError(err)
+	re.Equal(revision, after)
+	g, err := provider.LoadGCSafePoint(ctx, id)
+	re.NoError(err)
+	re.Zero(g)
+	_, cached := m.gcStateCache.load(id)
+	re.False(cached)
+	re.Empty(w.liveCh)
+
+	_, g, err = m.AdvanceGCSafePoint(ctx, id, 90)
+	re.NoError(err)
+	re.EqualValues(90, g)
+	re.Len(w.liveCh, 1)
+	re.Equal(g, mustUpsert(t, <-w.liveCh).GCSafePoint)
+}
+
 func TestGCWriteCanceledWhileQueued(t *testing.T) {
 	const id = constant.NullKeyspaceID
 	var revisions atomic.Int32

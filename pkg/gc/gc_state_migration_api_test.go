@@ -369,8 +369,9 @@ func TestGCMigrationWatchAndWarmupKeepUnifiedScopeErrors(t *testing.T) {
 	_, err = watcher.RecvBatch(1)
 	re.ErrorContains(err, "invalid syntax")
 
+	term := m.activeGeneration.Load().term
 	stopWatch()
-	t.Cleanup(startSingleWorkerWarmup(m))
+	t.Cleanup(m.OnNodeBecomesLeader(term))
 	// One worker visits the unified scope first. Once tenant 1 is cached the
 	// first read of the malformed unified record has already failed.
 	re.Eventually(func() bool {
@@ -455,8 +456,9 @@ func TestGCMigrationWatchAndWarmupSkipKeyspacesWithInvalidGroupConfig(t *testing
 	requireMigratedGCWatchUpdates(t, m, migrated, pending)
 
 	// A new generation clears the cache. Only the migrated tenant can reload locally.
+	term := m.activeGeneration.Load().term
 	stopWatch()
-	t.Cleanup(startSingleWorkerWarmup(m))
+	t.Cleanup(m.OnNodeBecomesLeader(term))
 	gcWarmupWait(t, m.activeGeneration.Load().warmup.done)
 	_, ok := m.gcStateCache.load(pending)
 	re.False(ok)

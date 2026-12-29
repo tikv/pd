@@ -102,6 +102,26 @@ func TestGCStateWarmupGloballyGatesJoinedChecks(t *testing.T) {
 	require.Equal(t, []uint32{101}, w.candidates)
 }
 
+func TestGCStateWarmupDoesNotRetryRetiredLoads(t *testing.T) {
+	w := newGCWarmupSchedulerTest(t)
+	now := time.Now()
+	for _, id := range []uint32{100, 101} {
+		w.add(id)
+		_, ok := w.next()
+		require.True(t, ok)
+	}
+	flight := &gcStateLoadFlight{done: make(chan struct{})}
+	w.generation.flights[101] = flight
+	w.recordBatchResult(gcStateLoadResult{joined: map[uint32]*gcStateLoadFlight{101: flight}}, now)
+
+	w.generation.retire()
+	w.recordBatchResult(gcStateLoadResult{failed: map[uint32]error{100: w.generation.ctx.Err()}}, now)
+	w.refresh(now.Add(gcStateWarmupPollInterval))
+	require.Empty(t, w.joined)
+	require.Empty(t, w.retries)
+	require.Equal(t, 2, w.remaining, "retired loads must not count as successful")
+}
+
 func TestGCStateWarmupSleepsUntilRetryDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newGCWarmupSchedulerTest(t)

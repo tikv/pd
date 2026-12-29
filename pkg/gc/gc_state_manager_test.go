@@ -126,10 +126,15 @@ func (opt *newGCStateManagerForTestOptions) generateKeyspacesByCount(count int) 
 	}
 }
 
-func campaignGCLeader(t testing.TB, client *clientv3.Client) (election.LeadershipTerm, func()) {
+func campaignGCLeader(t testing.TB, client *clientv3.Client) (term election.LeadershipTerm, resign func()) {
 	t.Helper()
 	// The allocator also checks this member value.
 	leader := election.NewLeadership(client, keypath.ElectionPath(nil), "gc", "member1")
+	defer func() {
+		if resign == nil {
+			leader.Reset()
+		}
+	}()
 	require.NoError(t, leader.Campaign(600, "member1"))
 	term, ok := leader.CaptureTerm()
 	require.True(t, ok)
@@ -150,16 +155,19 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 		numNodes = 1
 	}
 	_, client, closeEtcd := etcdutil.NewTestEtcdCluster(t, numNodes, &etcdClusterOpt)
-	term, resign := campaignGCLeader(t, client)
 	ctx, cancel := context.WithCancel(context.Background())
+	var resign func()
 	defer func() {
 		// The caller only takes ownership after setup succeeds.
 		if clean == nil {
 			cancel()
-			resign()
+			if resign != nil {
+				resign()
+			}
 			closeEtcd()
 		}
 	}()
+	term, resign := campaignGCLeader(t, client)
 	kvBase := kv.NewEtcdKVBase(client)
 
 	s := endpoint.NewStorageEndpoint(kvBase, nil)

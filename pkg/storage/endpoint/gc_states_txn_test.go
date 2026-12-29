@@ -210,8 +210,8 @@ func TestSafePointTransactionLeadership(t *testing.T) {
 	store := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
 	provider := store.GetGCStateProvider()
 	leader := election.NewLeadership(client, "leader", "gc", "pd1")
-	re.NoError(leader.Campaign(60, "pd1"))
 	defer leader.Reset()
+	re.NoError(leader.Campaign(60, "pd1"))
 	term, ok := leader.CaptureTerm()
 	re.True(ok)
 	next, err := client.Grant(ctx, 60)
@@ -282,43 +282,22 @@ func TestSafePointTransactionLeadership(t *testing.T) {
 			})
 		}
 	}
-}
 
-func TestSafePointTransactionInvalidResponse(t *testing.T) {
-	var corrupt func(*etcdserverpb.TxnResponse)
-	client := newTestEtcdClientWithInterceptor(t, func(ctx context.Context, method string, req, reply any,
-		cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		err := invoke(ctx, method, req, reply, cc, opts...)
-		if resp, ok := reply.(*etcdserverpb.TxnResponse); err == nil && ok && !resp.Succeeded && corrupt != nil {
-			corrupt(resp)
-		}
-		return err
-	})
-	provider := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()
-	leader := election.NewLeadership(client, "leader", "gc", "pd1")
-	require.NoError(t, leader.Campaign(60, "pd1"))
-	defer leader.Reset()
-	term, ok := leader.CaptureTerm()
-	require.True(t, ok)
+	// Distinguish malformed Else results from a valid read of a missing key.
+	leaderKV := kv.KeyValuePair{Key: term.LeaderKey(), Value: term.LeaderValue(), LeaseID: term.LeaseID()}
 	for _, tc := range []struct {
-		name    string
-		corrupt func(*etcdserverpb.TxnResponse)
+		name      string
+		responses []kv.RawTxnResponseItem
+		wantErr   error
 	}{
-		{"missing", func(resp *etcdserverpb.TxnResponse) { resp.Responses = nil }},
-		{"wrong-key", func(resp *etcdserverpb.TxnResponse) {
-			resp.Responses[0].GetResponseRange().Kvs[0].Key = []byte("other")
-		}},
-		{"multiple", func(resp *etcdserverpb.TxnResponse) {
-			r := resp.Responses[0].GetResponseRange()
-			r.Kvs = append(r.Kvs, r.Kvs[0])
-		}},
+		{"missing-response", nil, errs.ErrEtcdTxnInternal},
+		{"extra-response", []kv.RawTxnResponseItem{{}, {}}, errs.ErrEtcdTxnInternal},
+		{"empty-range", []kv.RawTxnResponseItem{{}}, errs.ErrNotLeader},
+		{"wrong-key", []kv.RawTxnResponseItem{{KeyValuePairs: []kv.KeyValuePair{{Key: "other"}}}}, errs.ErrEtcdTxnInternal},
+		{"multiple-keys", []kv.RawTxnResponseItem{{KeyValuePairs: []kv.KeyValuePair{leaderKV, leaderKV}}}, errs.ErrEtcdTxnInternal},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			corrupt = tc.corrupt
-			err := provider.RunInSafePointTransaction(t.Context(), term, func(wb *GCStateWriteBatch) error {
-				return wb.ExpectTxnSafePointRevision(1, 1)
-			})
-			require.ErrorIs(t, err, errs.ErrEtcdTxnInternal)
+		t.Run("else/"+tc.name, func(t *testing.T) {
+			require.ErrorIs(t, safePointConflict(term, tc.responses), tc.wantErr)
 		})
 	}
 }
