@@ -86,6 +86,29 @@ func (req *Request) wait() (*Region, error) {
 	}
 }
 
+func (c *Cli) checkEnqueueCtx(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := c.ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	return nil
+}
+
+func (c *Cli) enqueueAndWait(ctx context.Context, req *Request) (*Region, error) {
+	select {
+	case c.requestCh <- req:
+		return req.wait()
+	case <-ctx.Done():
+		c.reqPool.Put(req)
+		return nil, errors.WithStack(ctx.Err())
+	case <-c.ctx.Done():
+		c.reqPool.Put(req)
+		return nil, errors.WithStack(c.ctx.Err())
+	}
+}
+
 // GetRegion implements the Client interface.
 func (c *Cli) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*Region, error) {
 	var op opt.GetRegionOp
@@ -98,15 +121,16 @@ func (c *Cli) GetRegionWithOp(ctx context.Context, key []byte, op opt.GetRegionO
 	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
 	}
+	if err := c.checkEnqueueCtx(ctx); err != nil {
+		return nil, err
+	}
 	req := c.newRequest(ctx, op)
 	// handle nil key as empty key
 	if key == nil {
 		key = []byte{}
 	}
 	req.key = key
-
-	c.requestCh <- req
-	return req.wait()
+	return c.enqueueAndWait(ctx, req)
 }
 
 // GetPrevRegion implements the Client interface.
@@ -121,15 +145,16 @@ func (c *Cli) GetPrevRegionWithOp(ctx context.Context, key []byte, op opt.GetReg
 	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
 	}
+	if err := c.checkEnqueueCtx(ctx); err != nil {
+		return nil, err
+	}
 	req := c.newRequest(ctx, op)
 	// handle nil key as empty key
 	if key == nil {
 		key = []byte{}
 	}
 	req.prevKey = key
-
-	c.requestCh <- req
-	return req.wait()
+	return c.enqueueAndWait(ctx, req)
 }
 
 // GetRegionByID implements the Client interface.
@@ -144,9 +169,10 @@ func (c *Cli) GetRegionByIDWithOp(ctx context.Context, regionID uint64, op opt.G
 	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
 	}
+	if err := c.checkEnqueueCtx(ctx); err != nil {
+		return nil, err
+	}
 	req := c.newRequest(ctx, op)
 	req.id = regionID
-
-	c.requestCh <- req
-	return req.wait()
+	return c.enqueueAndWait(ctx, req)
 }
