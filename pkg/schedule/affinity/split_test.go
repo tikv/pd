@@ -15,6 +15,7 @@
 package affinity
 
 import (
+	"math"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -28,6 +29,8 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
+	"github.com/tikv/pd/pkg/utils/configutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	serverconfig "github.com/tikv/pd/server/config"
 )
 
@@ -61,10 +64,47 @@ func TestAllowSplit(t *testing.T) {
 			if tc.prepare != nil {
 				tc.prepare()
 			}
-			candidate := region.Clone(core.SetApproximateSize(tc.size), core.SetApproximateKeys(tc.size*config.RegionSizeToKeysRatio))
+			candidate := region.Clone(core.SetApproximateSize(tc.size), core.SetApproximateKeys(tc.size*config.AffinityRegionSizeToKeysRatio()))
 			for _, reason := range []pdpb.SplitReason{pdpb.SplitReason_SIZE, pdpb.SplitReason_LOAD, pdpb.SplitReason_ADMIN} {
 				require.Equal(t, tc.automatic || reason == pdpb.SplitReason_ADMIN, manager.AllowSplit(candidate, reason), "%s: %s", tc.name, reason)
 			}
+		}
+	})
+	t.Run("derived split threshold", func(t *testing.T) {
+		manager, conf, region, _ := newSplitRecoveryTestManager(t)
+		var defaults config.ScheduleConfig
+		require.NoError(t, defaults.Adjust(configutil.NewConfigMetadata(nil), false))
+		defaultMerge := defaults.GetMaxAffinityMergeRegionSize()
+		belowDefault, defaultSplit := int64(1000), int64(1064)
+		if kerneltype.IsNextGen() {
+			belowDefault, defaultSplit = 3000, 4136
+		}
+		keyRatio := config.AffinityRegionSizeToKeysRatio()
+		largeMergeKeys := 6440 * keyRatio
+		for _, tc := range []struct {
+			name       string
+			mergeSize  uint64
+			size, keys int64
+			automatic  bool
+		}{
+			{"below default limit", defaultMerge, belowDefault, belowDefault * keyRatio, false},
+			{"size at default limit", defaultMerge, defaultSplit, defaultSplit*keyRatio - 1, true},
+			{"below large limits", 1600, 6439, largeMergeKeys - 1, false},
+			{"size at large limit", 1600, 6440, largeMergeKeys - 1, true},
+			{"keys at large limit", 1600, 6439, largeMergeKeys, true},
+			{"keys above large limit", 1600, 6439, largeMergeKeys + 1, true},
+			{"merge disabled", 0, 60, 1000, true},
+			{"below saturated limits", math.MaxUint64, math.MaxInt64 - 1, math.MaxInt64 - 1, false},
+			{"size at saturated limit", math.MaxUint64, math.MaxInt64, math.MaxInt64 - 1, true},
+			{"keys at saturated limit", math.MaxUint64, math.MaxInt64 - 1, math.MaxInt64, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				conf.SetMaxAffinityMergeRegionSize(tc.mergeSize)
+				candidate := region.Clone(core.SetApproximateSize(tc.size), core.SetApproximateKeys(tc.keys))
+				for _, reason := range []pdpb.SplitReason{pdpb.SplitReason_SIZE, pdpb.SplitReason_LOAD, pdpb.SplitReason_ADMIN} {
+					require.Equal(t, tc.automatic || reason == pdpb.SplitReason_ADMIN, manager.AllowSplit(candidate, reason), "%s", reason)
+				}
+			})
 		}
 	})
 	t.Run("disabled split bypasses the mutex", testCheckSplitWhenAffinityDisabled)
@@ -196,7 +236,7 @@ func TestEnableSplitAfterAffinityChanges(t *testing.T) {
 			return r.Clone(core.SetApproximateSize(80))
 		}},
 		{"keys reach limit", func(_ *testing.T, _ *Manager, _ *serverconfig.PersistOptions, r *core.RegionInfo) *core.RegionInfo {
-			return r.Clone(core.SetApproximateKeys(80 * config.RegionSizeToKeysRatio))
+			return r.Clone(core.SetApproximateKeys(80 * config.AffinityRegionSizeToKeysRatio()))
 		}},
 	}
 	for _, tc := range cases {

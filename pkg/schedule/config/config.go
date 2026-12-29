@@ -85,14 +85,17 @@ const (
 	// It means we skip the preparing stage after the 48 hours no matter if the store has finished preparing stage.
 	defaultMaxStorePreparingTime = 48 * time.Hour
 
-	// defaultMaxAffinityMergeRegionSize is the default maximum size of affinity region when regions can be merged.
-	// It means 256 MB, according https://docs.pingcap.com/tidb/stable/tune-region-performance/#use-region-split-size-to-adjust-region-
-	// The maximum size of region maybe be larger than 256 MB, such as 512 MB or 1 GB.
-	// Because we will merge affinity region as far as possible, so defaultMaxAffinityMergeRegionSize is larger than defaultMaxMergeRegionSize.
-	defaultMaxAffinityMergeRegionSize = 256
+	// Affinity merges aim for larger Regions than ordinary merges.
+	defaultMaxAffinityMergeRegionSize        = 256
+	defaultNextGenMaxAffinityMergeRegionSize = 1024
+
+	// For automatic splits, allow growth beyond the affinity merge limit.
+	affinityRegionSizeBufferMB   = 10
+	affinityRegionSizeMultiplier = 4
 
 	// RegionSizeToKeysRatio is the ratio between region size and region keys.
-	RegionSizeToKeysRatio = 10000
+	RegionSizeToKeysRatio                = 10000
+	nextGenAffinityRegionSizeToKeysRatio = 100000
 )
 
 var (
@@ -340,10 +343,8 @@ type ScheduleConfig struct {
 	// PatrolRegionWorkerCount is the number of workers to patrol region.
 	PatrolRegionWorkerCount int `toml:"patrol-region-worker-count" json:"patrol-region-worker-count"`
 
-	// If the size of region is smaller than MaxAffinityMergeRegionSize,
-	// and it is affinity, it will try to merge with adjacent regions.
-	// To avoid introducing a new configuration parameter, we derive the maximum number of keys
-	// from the maximum size using the global size-to-keys ratio.
+	// MaxAffinityMergeRegionSize limits the size in MiB of a merged affinity Region.
+	// Zero disables affinity merges and affinity-based split suppression.
 	MaxAffinityMergeRegionSize uint64 `toml:"max-affinity-merge-region-size" json:"max-affinity-merge-region-size"`
 }
 
@@ -375,7 +376,11 @@ func (c *ScheduleConfig) Adjust(meta *configutil.ConfigMetaData, reloading bool)
 		configutil.AdjustUint64(&c.MaxMergeRegionSize, defaultMaxMergeRegionSize)
 	}
 	if !meta.IsDefined("max-affinity-merge-region-size") {
-		configutil.AdjustUint64(&c.MaxAffinityMergeRegionSize, defaultMaxAffinityMergeRegionSize)
+		mergeSize := uint64(defaultMaxAffinityMergeRegionSize)
+		if kerneltype.IsNextGen() {
+			mergeSize = defaultNextGenMaxAffinityMergeRegionSize
+		}
+		configutil.AdjustUint64(&c.MaxAffinityMergeRegionSize, mergeSize)
 	}
 	configutil.AdjustDuration(&c.SplitMergeInterval, DefaultSplitMergeInterval)
 	configutil.AdjustDuration(&c.SwitchWitnessInterval, defaultSwitchWitnessInterval)
@@ -570,6 +575,37 @@ func (c *ScheduleConfig) GetMaxMergeRegionKeys() uint64 {
 // A zero value means the affinity merge is disabled.
 func (c *ScheduleConfig) GetMaxAffinityMergeRegionSize() uint64 {
 	return c.MaxAffinityMergeRegionSize
+}
+
+// AffinityRegionSplitSize derives the affinity split threshold in MiB from the merge size.
+// The threshold is (merge size + 10) * 4 and saturates at MaxUint64.
+// A zero merge size disables split suppression.
+func AffinityRegionSplitSize(mergeSize uint64) uint64 {
+	if mergeSize == 0 {
+		return 0
+	}
+	if mergeSize > math.MaxUint64/affinityRegionSizeMultiplier-affinityRegionSizeBufferMB {
+		return math.MaxUint64
+	}
+	return (mergeSize + affinityRegionSizeBufferMB) * affinityRegionSizeMultiplier
+}
+
+// AffinityRegionLimits converts a size in MiB to size and key limits, saturating at MaxInt64.
+func AffinityRegionLimits(sizeMB uint64) (maxSize, maxKeys int64) {
+	maxSize = int64(min(sizeMB, math.MaxInt64))
+	ratio := AffinityRegionSizeToKeysRatio()
+	if maxSize > math.MaxInt64/ratio {
+		return maxSize, math.MaxInt64
+	}
+	return maxSize, maxSize * ratio
+}
+
+// AffinityRegionSizeToKeysRatio returns the number of keys per MiB for affinity Regions.
+func AffinityRegionSizeToKeysRatio() int64 {
+	if kerneltype.IsNextGen() {
+		return nextGenAffinityRegionSizeToKeysRatio
+	}
+	return RegionSizeToKeysRatio
 }
 
 func parseDeprecatedFlag(meta *configutil.ConfigMetaData, name string, old, new bool) (bool, error) {

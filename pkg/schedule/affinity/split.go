@@ -24,14 +24,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 )
 
-// For affinity regions, we use calculation: (maxSize + buffer) * multiplier
-// Derived from default values:
-//   - Default MaxMergeRegionSize = 54MB
-//   - Default region-split-size = 256MB
 const (
-	affinityRegionSizeBufferMB   = 10
-	affinityRegionSizeMultiplier = 4
-
 	// Match the storage-side SplitValidator TTL. Evicted or expired entries fall
 	// back to that TTL, as do entries lost on a PD leader or scheduling primary change.
 	splitDeniedRegionTTL   = 600 * time.Second
@@ -66,15 +59,13 @@ func (m *Manager) isSplitAllowed(region *core.RegionInfo, reason pdpb.SplitReaso
 		return true
 	}
 
-	configSize := int64(m.conf.GetMaxAffinityMergeRegionSize())
-	if configSize == 0 {
+	maxSize, maxKeys := config.AffinityRegionLimits(config.AffinityRegionSplitSize(m.conf.GetMaxAffinityMergeRegionSize()))
+	if maxSize == 0 {
 		return true
 	}
 
 	group, _ := m.GetRegionAffinityGroupState(region)
 	if group != nil && group.LeaderStoreID != 0 && len(group.VoterStoreIDs) != 0 {
-		maxSize := (configSize + affinityRegionSizeBufferMB) * affinityRegionSizeMultiplier
-		maxKeys := maxSize * config.RegionSizeToKeysRatio
 		// Retain split suppression while the group has a target, even if it expires.
 		// Size and key-count limits still allow oversized Regions to split.
 		if region.GetApproximateSize() < maxSize && region.GetApproximateKeys() < maxKeys {

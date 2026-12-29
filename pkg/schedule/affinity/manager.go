@@ -448,6 +448,10 @@ func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64, schedulingA
 
 // InvalidCache invalidates the cache of the corresponding Region in the manager by its Region ID.
 func (m *Manager) InvalidCache(regionID uint64) {
+	if m.groupCount.Load() == 0 {
+		return
+	}
+
 	m.RLock()
 	_, cached := m.regions[regionID]
 	groupsEmpty := len(m.groups) == 0
@@ -551,9 +555,7 @@ func (m *Manager) CheckAndGetAffinityGroupState(groupID string) (*GroupState, er
 
 // GetAffinityGroupCount returns the number of affinity groups.
 func (m *Manager) GetAffinityGroupCount() int {
-	m.RLock()
-	defer m.RUnlock()
-	return len(m.groups)
+	return int(m.groupCount.Load())
 }
 
 // These methods are called by the watcher in microservice.

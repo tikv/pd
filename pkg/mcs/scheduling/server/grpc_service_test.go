@@ -349,7 +349,7 @@ func newAffinitySplitTestRegion() *core.RegionInfo {
 		RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
 	}, peers[0],
 		core.SetApproximateSize(5),
-		core.SetApproximateKeys(int64(5*sc.RegionSizeToKeysRatio)),
+		core.SetApproximateKeys(5*sc.AffinityRegionSizeToKeysRatio()),
 	)
 }
 
