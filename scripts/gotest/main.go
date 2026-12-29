@@ -65,7 +65,14 @@ func run(root string, args []string, stdout, stderr io.Writer, signals chan os.S
 	defer lock.Close() // Closing the descriptor releases the flock.
 	if signals != nil {
 		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
-		defer signal.Stop(signals)
+		defer func() {
+			signal.Stop(signals)
+			select {
+			case sig := <-signals:
+				err = errors.Join(err, interrupted(sig))
+			default:
+			}
+		}()
 	}
 	if err := checkResidue(root); err != nil {
 		return err
