@@ -964,7 +964,7 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 				saveKV, saveCache = true, true
 				return
 			}
-			// Once flow has changed, update both the cache and follower sync stream.
+			// Once flow has changed, will update the cache.
 			// Because keys and bytes are strongly related, only bytes are judged.
 			if region.GetRoundBytesWritten() != origin.GetRoundBytesWritten() ||
 				region.GetRoundBytesRead() != origin.GetRoundBytesRead() ||
@@ -1003,13 +1003,6 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 			if region.IsFlashbackChanged(origin) {
 				saveCache = true
 				return
-			}
-			// Split scatter retries use the cached region read CPU to project leader moves.
-			// SyncRegions does not serialize region CPU fields.
-			// Only cpu_stats drives this refresh. A legacy cpu_usage-only heartbeat must not
-			// republish the whole region, or it can overwrite a newer concurrent flow update.
-			if region.GetReadCPUUsage() != origin.GetReadCPUUsage() {
-				saveCache = true
 			}
 		}
 		return

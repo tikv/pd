@@ -41,8 +41,10 @@ import (
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/syncer"
+	"github.com/tikv/pd/pkg/tso"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
+	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/server/cluster"
 	"github.com/tikv/pd/server/config"
 )
@@ -63,6 +65,7 @@ func TestSchedulingForwardSameAddressReplacementAndIsolation(t *testing.T) {
 	pdMember.PromoteSelf()
 	// RegionHeartbeat requires Start, which fences metadata writes through etcd.
 	cfg := config.NewConfig()
+	cfg.TSOUpdatePhysicalInterval = typeutil.NewDuration(50 * time.Millisecond)
 	store := storage.NewStorageWithEtcdBackend(client)
 	re.NoError(store.SaveMeta(&metapb.Cluster{Id: clusterID}))
 	proxy := &GrpcServer{Server: &Server{
@@ -74,7 +77,9 @@ func TestSchedulingForwardSameAddressReplacementAndIsolation(t *testing.T) {
 		serviceMiddlewarePersistOptions: config.NewServiceMiddlewarePersistOptions(&config.ServiceMiddlewareConfig{}),
 	}}
 	t.Cleanup(proxy.keyspaceGroupManager.Close)
-	proxy.cluster = cluster.NewRaftCluster(ctx, pdMember, core.NewBasicCluster(), store, syncer.NewRegionSyncer(proxy.Server), client, nil, nil)
+	proxy.tsoAllocator = tso.NewAllocator(ctx, 0, pdMember, store, proxy.Server)
+	t.Cleanup(proxy.tsoAllocator.Close)
+	proxy.cluster = cluster.NewRaftCluster(ctx, pdMember, core.NewBasicCluster(), store, syncer.NewRegionSyncer(proxy.Server), client, nil, proxy.tsoAllocator)
 	proxy.hbStreams = hbstream.NewHeartbeatStreams(ctx, "", proxy.cluster)
 	t.Cleanup(proxy.hbStreams.Close)
 	re.NoError(proxy.cluster.Start(proxy.Server, true))
@@ -207,7 +212,6 @@ type testPDHeartbeatServer struct {
 	pdpb.PD_RegionHeartbeatServer
 	ctx       context.Context
 	requests  chan *pdpb.RegionHeartbeatRequest
-	responses []*pdpb.RegionHeartbeatResponse
 	recvCalls atomic.Int32
 }
 
@@ -220,9 +224,6 @@ func (s *testPDHeartbeatServer) Recv() (*pdpb.RegionHeartbeatRequest, error) {
 	return nil, io.EOF
 }
 
-func (s *testPDHeartbeatServer) Send(response *pdpb.RegionHeartbeatResponse) error {
-	if s.requests == nil {
-		s.responses = append(s.responses, response)
-	}
+func (s *testPDHeartbeatServer) Send(*pdpb.RegionHeartbeatResponse) error {
 	return nil
 }

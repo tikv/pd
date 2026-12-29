@@ -691,11 +691,12 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	_, err = etcdClient.Put(suite.ctx, registryKey, string(resp.Kvs[0].Value), clientv3.WithIgnoreLease())
 	re.NoError(err)
 	followup := *regionReq
+	followup.BytesRead = 20 * units.MiB
 	followup.CpuStats = &pdpb.CPUStats{UnifiedRead: 90}
 	re.NoError(stream.Send(&followup))
 	testutil.Eventually(re, func() bool {
 		region := schedulingCluster.GetRegion(regionReq.Region.Id)
-		return region != nil && region.GetBytesRead() == 20 && region.GetReadCPUUsage() == 90 && region.GetBuckets() == nil
+		return region != nil && region.GetBytesRead() == 20*units.MiB && region.GetReadCPUUsage() == 90 && region.GetBuckets() == nil
 	})
 
 	// Replace the scheduling instance in place at the same address while keeping

@@ -597,7 +597,7 @@ func TestCheckColdPeerCPULifecycle(t *testing.T) {
 	}
 	re.Nil(cache.getHotPeerStat(regionID, storeID))
 	re.NotContains(cache.storesOfRegion[regionID], storeID)
-	re.NotContains(cache.regionsOfStore[storeID], storeID)
+	re.NotContains(cache.regionsOfStore[storeID], regionID)
 
 	// Reappearance after eviction starts with fresh CPU statistics and hotness.
 	reappeared := reportCPU(2 * cpuThreshold)
