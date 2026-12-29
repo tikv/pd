@@ -161,12 +161,15 @@ func (suite *evictSlowTrendTestSuite) TestEvictSlowTrend() {
 		)
 		suite.tc.PutStore(newStoreInfo)
 	}
+	suite.tc.SetLeaderScheduleLimit(0)
 	ops, _ = suite.es.Schedule(suite.tc, false)
+	re.NotEmpty(ops)
 	operatorutil.CheckMultiTargetTransferLeader(re, ops[0], operator.OpLeader, 1, []uint64{2, 3})
 	re.Equal(types.EvictSlowTrendScheduler.String(), ops[0].Desc())
 	re.Zero(es2.conf.candidate())
 	re.Equal(uint64(1), es2.conf.evictedStore())
 	// Cannot balance leaders to store 1
+	suite.tc.SetLeaderScheduleLimit(1)
 	ops, _ = suite.bs.Schedule(suite.tc, false)
 	re.Empty(ops)
 
@@ -313,6 +316,32 @@ func (suite *evictSlowTrendTestSuite) TestEvictSlowTrendPrepare() {
 	re.NoError(err)
 }
 
+func (suite *evictSlowTrendTestSuite) TestRecoveryRetriesAfterPersistFailure() {
+	re, tc := suite.Require(), suite.tc
+	es := suite.es.(*evictSlowTrendScheduler)
+	tc.SetLeaderScheduleLimit(0)
+	es.conf.RecoverySec = 0
+	check := func(id uint64) {
+		re.Equal(id, es.conf.evictedStore())
+		re.Equal(id != 0, tc.GetStore(1).IsEvictedAsSlowTrend())
+	}
+	failEvictionPersist(suite.T(), "1*return(true)")
+	re.Error(es.prepareEvictLeader(tc, 1))
+	check(0)
+	re.NoError(es.prepareEvictLeader(tc, 1))
+	failEvictionPersist(suite.T(), "1*return(true)")
+	for _, id := range []uint64{1, 0} {
+		ops, _ := es.Schedule(tc, false)
+		re.Empty(ops)
+		check(id)
+	}
+	re.NoError(es.prepareEvictLeader(tc, 1))
+	failEvictionPersist(suite.T(), "return(true)")
+	es.CleanConfig(tc)
+	es.CleanConfig(tc)
+	check(0)
+}
+
 type evictionConfigSaveHook struct {
 	endpoint.ConfigStorage
 	afterSave func()
@@ -384,7 +413,7 @@ func (suite *evictSlowTrendTestSuite) TestEvictedStoreMetricsCleanup() {
 			gauge.WithLabelValues(store.GetAddress(), "5").Set(1)
 			switch state {
 			case "recovered":
-				es.cleanupEvictLeader(suite.tc)
+				es.cleanupEvictLeader(suite.tc, false)
 				expected := fmt.Sprintf(recoveredSlowTrendMetric, store.GetAddress(), storeID)
 				re.NoError(promtestutil.CollectAndCompare(gauge, strings.NewReader(expected)))
 			case "tombstone":
@@ -480,7 +509,7 @@ func (suite *evictSlowTrendTestSuite) TestEvictionCleanupDoesNotRepublishAfterBu
 				deleteRecord:     state == "deleted",
 			}
 
-			es.cleanupEvictLeader(racingCluster)
+			es.cleanupEvictLeader(racingCluster, false)
 
 			re.True(racingCluster.buried)
 			re.Zero(promtestutil.CollectAndCount(gauge))
@@ -505,7 +534,7 @@ func (suite *evictSlowTrendTestSuite) TestEvictionCleanupAfterStoreAddressChange
 	store = suite.tc.GetStore(storeID)
 	suite.tc.PutStore(store.Clone(core.SetStoreAddress("new-address", "", "")))
 
-	es.cleanupEvictLeader(suite.tc)
+	es.cleanupEvictLeader(suite.tc, false)
 
 	expected := fmt.Sprintf(recoveredSlowTrendMetric, "new-address", storeID)
 	re.NoError(promtestutil.CollectAndCompare(gauge, strings.NewReader(expected)))
