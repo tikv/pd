@@ -174,7 +174,7 @@ func TestAskBatchSplitRecordsSplitScatterInSchedulingService(t *testing.T) {
 	re := require.New(t)
 
 	svc, cluster, _ := newTestSchedulingServiceForSplit(t, true)
-	cluster.SwitchPDLeader(&splitScatterPDClient{next: 1000})
+	cluster.SwitchPDLeader(&splitScatterPDClient{next: 1000}, "http://pd-leader")
 
 	region := newAffinitySplitTestRegion()
 	cluster.PutRegion(region)
@@ -237,7 +237,7 @@ func newTestSchedulingServiceForSplit(
 			Id:      i,
 			Address: fmt.Sprintf("mock://tikv-%d", i),
 			State:   metapb.StoreState_Up,
-		}))
+		}, core.SetLastHeartbeatTS(time.Now())))
 	}
 
 	storage := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)

@@ -257,7 +257,7 @@ func (txn *etcdTxn) Load(key string) (string, error) {
 }
 
 // LoadWithRevision returns the value and its mod revision and compares that revision
-// at commit time.
+// at commit time, keeping large values out of the transaction request.
 func (txn *etcdTxn) LoadWithRevision(key string) (string, int64, error) {
 	return txn.loadValue(key, true)
 }
@@ -270,7 +270,7 @@ func (txn *etcdTxn) loadValue(key string, compareRevision bool) (string, int64, 
 	var condition clientv3.Cmp
 	var value string
 	var revision int64
-	switch len(resp.Kvs) {
+	switch respLen := len(resp.Kvs); respLen {
 	case 0:
 		// If target key does not contain a value, pin the CreateRevision of the key to 0.
 		condition = clientv3.Compare(clientv3.CreateRevision(key), "=", 0)
@@ -280,6 +280,7 @@ func (txn *etcdTxn) loadValue(key string, compareRevision bool) (string, int64, 
 		if compareRevision {
 			condition = clientv3.Compare(clientv3.ModRevision(key), "=", revision)
 		} else {
+			// If target key has value, must make sure it stays the same at the time of commit.
 			condition = clientv3.Compare(clientv3.Value(key), "=", value)
 		}
 	default:
