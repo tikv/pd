@@ -15,12 +15,20 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
+
+	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
 func TestRUVersionPolicyJSONSerialization(t *testing.T) {
@@ -118,6 +126,100 @@ func TestManagerSetKeyspaceRUVersion(t *testing.T) {
 	policy = m2.GetRUVersionPolicy()
 	re.NotNil(policy)
 	re.Equal(int32(2), policy.Overrides[1])
+}
+
+// TestReelectedManagerDropsDeletedRUVersionOverride transfers the leadership A -> B -> A and
+// checks that A doesn't restore the override deleted by B.
+func TestReelectedManagerDropsDeletedRUVersionOverride(t *testing.T) {
+	withMetadataLoopWatcherFactory(t, func(
+		context.Context, *sync.WaitGroup, *clientv3.Client, string, string,
+		func([]*clientv3.Event) error, func(*mvccpb.KeyValue) error, func(*mvccpb.KeyValue) error,
+		func([]*clientv3.Event) error, bool,
+	) metadataLoopWatcher {
+		return &fakeMetadataLoopWatcher{}
+	})
+	for name, newManager := range map[string]func() *Manager{
+		"embedded":   prepareManager,
+		"standalone": prepareMetadataWatcherManager,
+	} {
+		t.Run(name, func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			a, b := newManager(), newManager()
+			b.storage = a.storage
+			t.Cleanup(a.close)
+			t.Cleanup(b.close)
+
+			re.NoError(a.Init(ctx))
+			re.NoError(a.SetKeyspaceRUVersion(42, RUVersionV2))
+			re.NoError(a.SetKeyspaceRUVersion(43, RUVersionV2))
+
+			re.NoError(b.Init(ctx))
+			re.Equal(map[uint32]RUVersion{42: RUVersionV2, 43: RUVersionV2}, b.GetRUVersionPolicy().Overrides)
+			re.NoError(b.SetKeyspaceRUVersion(42, RUVersionV1))
+			re.NoError(b.SetKeyspaceRUVersion(43, RUVersionV1))
+
+			re.NoError(a.Init(ctx))
+			re.Empty(a.GetRUVersionPolicy().Overrides)
+			consumption := &rmpb.Consumption{RRU: 3, TikvRUV2: 17}
+			re.InDelta(3.0, calculateActiveRU(consumption, a.GetControllerConfig(), 42), 1e-9)
+			raw, err := a.storage.LoadControllerConfig()
+			re.NoError(err)
+			re.NotContains(raw, "overrides")
+		})
+	}
+}
+
+// TestInitControllerConfigFromStartupConfig checks that every initialization starts from the startup config
+// instead of the config of the previous term.
+func TestInitControllerConfigFromStartupConfig(t *testing.T) {
+	startup := func() *ControllerConfig {
+		return &ControllerConfig{
+			PushMetricsAddress: "startup",
+			RequestUnit:        RequestUnitConfig{ReadBaseCost: 0.25, WriteBaseCost: 1},
+			RUVersionPolicy:    &RUVersionPolicy{Default: RUVersionV2},
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		raw    string
+		expect func(*ControllerConfig)
+	}{
+		{name: "missing config", raw: "", expect: func(*ControllerConfig) {}},
+		{name: "missing fields", raw: `{"request-unit":{"read-base-cost":9}}`, expect: func(cfg *ControllerConfig) {
+			cfg.RequestUnit.ReadBaseCost = 9
+		}},
+		{name: "invalid field", raw: `{"push-metrics-address":1,"request-unit":{"read-base-cost":9}}`, expect: func(cfg *ControllerConfig) {
+			cfg.RequestUnit.ReadBaseCost = 9
+		}},
+		{name: "stored policy", raw: `{"ru-version-policy":{"default":1,"overrides":{"42":2}}}`, expect: func(cfg *ControllerConfig) {
+			cfg.RUVersionPolicy = &RUVersionPolicy{Default: RUVersionV1, Overrides: map[uint32]RUVersion{42: RUVersionV2}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			serverConfig := startup()
+			m := newManagerBase(serverConfig, ResourceGroupWriteRoleLegacyAll)
+			m.storage = storage.NewStorageWithMemoryBackend()
+			// Leave a config of the previous term in the memory.
+			re.NoError(m.initControllerConfig(t.Context()))
+			re.NoError(m.UpdateControllerConfigItem("request-unit.write-base-cost", 5.0))
+			re.NoError(m.SetKeyspaceRUVersion(7, RUVersionV1))
+
+			re.NoError(m.storage.(kv.Base).Save(keypath.ControllerConfigPath(), tc.raw))
+			re.NoError(m.initControllerConfig(t.Context()))
+
+			expected := startup()
+			tc.expect(expected)
+			re.Equal(expected, m.GetControllerConfig())
+			re.Equal(startup(), serverConfig)
+			raw, err := m.storage.LoadControllerConfig()
+			re.NoError(err)
+			expectedRaw, err := json.Marshal(expected)
+			re.NoError(err)
+			re.JSONEq(string(expectedRaw), raw)
+		})
+	}
 }
 
 func TestManagerSetKeyspaceRUVersionWriteDisabled(t *testing.T) {

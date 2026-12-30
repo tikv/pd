@@ -99,8 +99,10 @@ type Manager struct {
 	writeRole             ResourceGroupWriteRole
 	enableMetadataWatcher bool
 	controllerConfig      *ControllerConfig
-	krgms                 map[uint32]*keyspaceResourceGroupManager
-	storage               interface {
+	// startupConfig is the config the server started with. It provides the values absent from the storage.
+	startupConfig *ControllerConfig
+	krgms         map[uint32]*keyspaceResourceGroupManager
+	storage       interface {
 		// Used to store the resource group settings and states.
 		endpoint.ResourceGroupStorage
 		// Used to get the keyspace meta info.
@@ -146,6 +148,7 @@ func newManagerBase(controllerConfig *ControllerConfig, writeRole ResourceGroupW
 	return &Manager{
 		writeRole:             writeRole,
 		controllerConfig:      controllerConfig,
+		startupConfig:         cloneControllerConfig(controllerConfig),
 		krgms:                 make(map[uint32]*keyspaceResourceGroupManager),
 		consumptionDispatcher: make(chan *consumptionItem, defaultConsumptionChanSize),
 		keyspaceNameLookup:    make(map[uint32]string),
@@ -393,16 +396,22 @@ func (m *Manager) initControllerConfig(ctx context.Context) error {
 		log.Error("resource controller config load failed", zap.Error(err), zap.String("v", v))
 		return err
 	}
-	if err = json.Unmarshal([]byte(v), &m.controllerConfig); err != nil {
+	// The manager is reused across leadership terms. Don't decode into the config of the previous term,
+	// since the fields and map entries that are absent from the storage would survive.
+	controllerConfig := cloneControllerConfig(m.startupConfig)
+	if err = json.Unmarshal([]byte(v), &controllerConfig); err != nil {
 		log.Warn("un-marshall controller config failed, fallback to default", zap.Error(err), zap.String("v", v))
 	}
 
 	// re-save the config to make sure the config has been persisted.
 	if m.writeRole.AllowsMetadataWrite() {
-		if err := m.storage.SaveControllerConfig(m.controllerConfig); err != nil {
+		if err := m.storage.SaveControllerConfig(controllerConfig); err != nil {
 			return err
 		}
 	}
+	m.Lock()
+	m.controllerConfig = controllerConfig
+	m.Unlock()
 	return nil
 }
 
