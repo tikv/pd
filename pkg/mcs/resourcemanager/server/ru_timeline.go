@@ -90,16 +90,6 @@ func newRUTimeline() *ruTimeline {
 	return &ruTimeline{groups: make(map[trackerKey]*ruTimelineGroup)}
 }
 
-func (t *ruTimeline) dropKeyspace(keyspaceID uint32) {
-	for key, g := range t.groups {
-		if key.keyspaceID == keyspaceID {
-			ruPeakPerSec.DeleteLabelValues(key.groupName, g.keyspaceName)
-			t.sourceCount -= len(g.sources)
-			delete(t.groups, key)
-		}
-	}
-}
-
 // reset ends the term. A published group is still retained, because a group
 // is dropped only after its window emptied and withdrew its series.
 func (t *ruTimeline) reset() {

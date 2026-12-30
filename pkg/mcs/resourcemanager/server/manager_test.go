@@ -551,8 +551,8 @@ func TestConsumptionWorkerSkipsDefaultInit(t *testing.T) {
 		re := require.New(t)
 		svc, store := newCSETestService(t)
 		m := svc.manager
-		prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(100), "a")
-		prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(101), "b")
+		m.updateKeyspaceNameLookup(100, "a")
+		m.updateKeyspaceNameLookup(101, "b")
 		re.NoError(m.applyServiceLimitFromRaw(100, "0"))
 		other := newTestResourceGroup("g", 5, 300, 600)
 		re.NoError(m.applyResourceGroupSettingFromRaw(101, other.Name, mustMarshalResourceGroup(t, other), 1, 0))
@@ -573,7 +573,7 @@ func TestConsumptionWorkerSkipsDefaultInit(t *testing.T) {
 			return ctx.Err()
 		}
 		m.wg.Add(1)
-		go m.backgroundMetricsFlush(ctx, false)
+		go m.backgroundMetricsFlush(ctx)
 		defer m.wg.Wait()
 		defer cancel()
 		synctest.Wait()
@@ -594,7 +594,7 @@ func TestBackgroundMetricsFlushResetsRUTimeline(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		m.wg.Add(1)
-		go m.backgroundMetricsFlush(ctx, false)
+		go m.backgroundMetricsFlush(ctx)
 		synctest.Wait()
 
 		timeline := m.metrics.ruTimeline
@@ -618,13 +618,13 @@ func TestBackgroundMetricsFlushResetsRUTimeline(t *testing.T) {
 func TestBackgroundMetricsFlushLeavesQueueAfterCancel(t *testing.T) {
 	re := require.New(t)
 	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
-	for client := uint64(1); client <= 100; client++ {
-		re.NoError(m.dispatchConsumption(client, DefaultResourceGroupName, &rmpb.TokenBucketRequest{}))
+	for range 100 {
+		re.NoError(m.dispatchConsumption(1, DefaultResourceGroupName, &rmpb.TokenBucketRequest{}))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	m.wg.Add(1)
-	m.backgroundMetricsFlush(ctx, false)
+	m.backgroundMetricsFlush(ctx)
 	re.Len(m.consumptionDispatcher, 100)
 }
 
@@ -659,16 +659,9 @@ func TestInitDoesNotWaitForPreviousTerm(t *testing.T) {
 	m.close()
 }
 
-func (m *Manager) dispatchConsumption(client uint64, group string, req *rmpb.TokenBucketRequest) error {
-	item, err := newConsumptionItem(client, group, req)
-	if err == nil {
-		m.consumptionDispatcher <- item
-	}
-	return err
-}
-
-func TestConsumptionItemUsesResolvedGroup(t *testing.T) {
+func TestDispatchConsumptionIncludesOnlyConsumption(t *testing.T) {
 	re := require.New(t)
+	m := newManagerBase(&ControllerConfig{}, ResourceGroupWriteRoleLegacyAll)
 	req := &rmpb.TokenBucketRequest{
 		ResourceGroupName: "test_group",
 		ConsumptionSinceLastRequest: &rmpb.Consumption{
@@ -679,10 +672,10 @@ func TestConsumptionItemUsesResolvedGroup(t *testing.T) {
 		KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: 42}},
 	}
 
-	item, err := newConsumptionItem(7, DefaultResourceGroupName, req)
+	err := m.dispatchConsumption(7, DefaultResourceGroupName, req)
 	re.NoError(err)
-	re.False(item.hasRequest)
-	re.Nil(item.moreRequests)
+
+	item := <-m.consumptionDispatcher
 	re.Equal(uint64(7), item.clientUniqueID)
 	re.Equal(uint32(42), item.keyspaceID)
 	re.Equal(DefaultResourceGroupName, item.resourceGroupName)
@@ -989,8 +982,7 @@ func TestDefaultStateAfterSettingsWatch(t *testing.T) {
 			re.Equal(77.0, got.RUSettings.RU.Tokens)
 			re.Equal(17.0, got.RUStats.RRU)
 			live := m.getKeyspaceResourceGroupManager(100).getServingGroup(keyspaceIDValue(100), "100")
-			result, _ := live.RequestRU(now, 7, 1000, 1, nil, nil)
-			re.Equal(7.0, result.GetGrantedTokens().GetTokens())
+			re.Equal(7.0, live.RequestRU(now, 7, 1000, 1, nil, nil).GetGrantedTokens().GetTokens())
 			live.UpdateRUConsumption(&rmpb.Consumption{RRU: 5})
 			// Neither a later settings revision nor a state replay can undo the grant.
 			settings.Priority = 9
@@ -1132,7 +1124,7 @@ func TestCleanUpMetrics(t *testing.T) {
 	}
 	gauge := m.metrics.getGaugeMetrics(keyspaceID, "test_keyspace", sharedGroup).availableRUCounter
 	gauge.Set(3)
-	m.cleanUpMetrics()
+	m.cleanUpMetrics(ctx)
 
 	re.Len(m.metrics.consumptionRecordMap, 2)
 	re.Contains(m.metrics.consumptionRecordMap, consumptionRecordKey{
@@ -1151,151 +1143,76 @@ func TestCleanUpMetrics(t *testing.T) {
 	re.Contains(m.metrics.consumptionRecordMap, activeRecord)
 	re.NotContains(m.metrics.consumptionRecordMap, consumptionRecordKey{keyspaceID, sharedGroup, defaultTypeLabel})
 	m.metrics.consumptionRecordMap[activeRecord] = time.Now().Add(-metricsCleanupTimeout * 2)
-	m.cleanUpMetrics()
+	m.cleanUpMetrics(ctx)
 	re.Len(m.metrics.consumptionRecordMap, 1)
 	re.NotContains(m.metrics.counterMetricsMap, metricsKey{keyspaceID, sharedGroup, backgroundTypeLabel})
 	re.NotContains(m.metrics.gaugeMetricsMap, metricsKey{keyspaceID, sharedGroup, ""})
 	re.False(crossAZTrafficCost.DeleteLabelValues(sharedGroup, "read", keyspaceName), "expired shared series must be removed before its cached labels are discarded")
-}
 
-func TestFlushResourceGroupMetricsDrainsLiveSlotEvents(t *testing.T) {
-	re := require.New(t)
 	const (
-		keyspaceID   = uint32(10867)
-		keyspaceName = "slot_metrics_keyspace"
-		groupName    = "slot_metrics_group"
+		reusedGroup = "cleanup-reused-labels"
+		counterName = "cleanup-old-counter"
+		nextName    = "cleanup-next-counter"
+		gaugeName   = "cleanup-old-gauge"
+		trackerName = "cleanup-old-tracker"
 	)
-
-	m := prepareManager()
-	enableTokenAllocationMetricsForTest(re, m)
-	prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(keyspaceID), keyspaceName)
-	t.Cleanup(m.metrics.resetAll)
-
-	krgm := newKeyspaceResourceGroupManager(keyspaceID, m.storage)
-	rg := &ResourceGroup{
-		Name: groupName,
-		Mode: rmpb.GroupMode_RUMode,
-		RUSettings: NewRequestUnitSettings(groupName, &rmpb.TokenBucket{
-			Settings: &rmpb.TokenLimitSettings{
-				FillRate:   100,
-				BurstLimit: 200,
-			},
-		}),
+	for _, name := range []string{counterName, nextName, gaugeName, trackerName} {
+		t.Cleanup(func() {
+			for _, ruType := range []string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel} {
+				deleteLabelValues(name, reusedGroup, ruType)
+			}
+		})
 	}
-	slot := newTokenSlot(1, time.Now())
-	rg.RUSettings.RU.tokenSlots[1] = slot
-	slot.curTokenCapacity = -12.5
-	rg.RUSettings.RU.slotsCreated = 2
-	rg.RUSettings.RU.slotsDeleted = 1
-	rg.RUSettings.RU.slotsExpired = 3
-	krgm.groups[groupName] = rg
-
-	gm := m.metrics.getGaugeMetrics(keyspaceID, keyspaceName, groupName)
-	m.flushResourceGroupMetrics(context.Background(), krgm)
-
-	re.Equal(1.0, promtestutil.ToFloat64(gm.activeSlotCountGauge))
-	re.Equal(12.5, promtestutil.ToFloat64(gm.tokenLoanGauge))
-	re.Equal(2.0, promtestutil.ToFloat64(gm.slotCreatedCounter))
-	re.Equal(1.0, promtestutil.ToFloat64(gm.slotDeletedCounter))
-	re.Equal(3.0, promtestutil.ToFloat64(gm.slotExpiredCounter))
-
-	created, deleted, expired := rg.DrainSlotEvents()
-	re.Zero(created)
-	re.Zero(deleted)
-	re.Zero(expired)
-
-	m.flushResourceGroupMetrics(context.Background(), krgm)
-
-	re.Equal(2.0, promtestutil.ToFloat64(gm.slotCreatedCounter))
-	re.Equal(1.0, promtestutil.ToFloat64(gm.slotDeletedCounter))
-	re.Equal(3.0, promtestutil.ToFloat64(gm.slotExpiredCounter))
-}
-
-func TestUnresolvedKeyspaceSkipsConsumptionAndRequests(t *testing.T) {
-	re := require.New(t)
-	const (
-		keyspaceID   = uint32(10880)
-		resolvedName = "resolved_metering_keyspace"
-		groupName    = "unresolved_metering_group"
-	)
-	m := prepareManager()
-	enableTokenAllocationMetricsForTest(re, m)
-	t.Cleanup(m.metrics.resetAll)
-
-	ctx := t.Context()
-	store := &countingStorage{Storage: storage.NewStorageWithMemoryBackend()}
-	m.storage = store
-	addLifecycleTestGroup(re, m, keyspaceID, groupName)
-	rg, err := m.GetMutableResourceGroup(keyspaceID, groupName)
-	re.NoError(err)
-	item := &consumptionItem{keyspaceID: keyspaceID, resourceGroupName: groupName, Consumption: &rmpb.Consumption{RRU: 15, WRU: 5}}
-	item.addRequest(requestMetricsObservation{grantedTokens: 2})
-	// Both missing metadata and a failed read must leave the ID uncached.
-	for _, readErr := range []error{nil, context.DeadlineExceeded} {
-		store.readErr = readErr
-		m.handleConsumption(ctx, item)
-		m.flushResourceGroupMetrics(ctx, m.getKeyspaceResourceGroupManager(keyspaceID))
-		re.Empty(m.metricsKeyspaceNameByID)
-		re.Empty(m.ruCollector.Aggregate())
-		re.Empty(m.metrics.counterMetricsMap)
-		re.Empty(m.metrics.gaugeMetricsMap)
-		re.Empty(m.metrics.requestMetricsMap)
-		re.Empty(m.metrics.consumptionRecordMap)
-		re.Zero(rg.RUConsumption.RRU)
-		re.Zero(rg.RUConsumption.WRU)
+	m.metrics.getGaugeMetrics(keyspaceID, gaugeName, reusedGroup).availableRUCounter.Set(3)
+	m.metrics.getMaxPerSecTracker(keyspaceID, trackerName, reusedGroup).rruMaxMetrics.Set(4)
+	for _, ruType := range []string{defaultTypeLabel, backgroundTypeLabel, tiflashTypeLabel} {
+		name, updated := counterName, time.Now()
+		switch ruType {
+		case defaultTypeLabel:
+			updated = updated.Add(-metricsCleanupTimeout * 2)
+		case tiflashTypeLabel:
+			name = nextName
+		}
+		m.metrics.recordConsumption(&consumptionItem{
+			keyspaceID: keyspaceID, keyspaceName: name, resourceGroupName: reusedGroup,
+			isBackground: ruType == backgroundTypeLabel,
+			isTiFlash:    ruType == tiflashTypeLabel,
+			Consumption:  &rmpb.Consumption{RRU: 1, ReadCrossAzTrafficBytes: 2},
+		}, &ControllerConfig{}, updated)
 	}
-	store.readErr = nil
-	prepareKeyspaceName(ctx, re, m, keyspaceIDValue(keyspaceID), resolvedName)
-	item.Consumption = &rmpb.Consumption{RRU: 12, WRU: 8}
-	m.handleConsumption(ctx, item)
-	re.Equal(12.0, rg.RUConsumption.RRU)
-	re.Equal(8.0, rg.RUConsumption.WRU)
-	re.Equal(uint64(1), grantSampleCount(re, resolvedName, groupName))
-	records := m.ruCollector.Aggregate()
-	re.Len(records, 1)
-	re.Equal(resolvedName, records[0][metering.DataClusterIDField])
-	re.Equal(metering.NewRUValue(20.0), records[0][meteringDataOLTPRUField])
-}
+	hasSeries := func(name string) bool {
+		families, err := prometheus.DefaultGatherer.Gather()
+		re.NoError(err)
+		for _, family := range families {
+			for _, metric := range family.GetMetric() {
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == keyspaceNameLabel && label.GetValue() == name {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	m.cleanUpMetrics(ctx)
+	re.False(readRequestUnitCost.DeleteLabelValues(reusedGroup, reusedGroup, defaultTypeLabel, counterName))
+	re.Equal(4.0, promtestutil.ToFloat64(crossAZTrafficCost.WithLabelValues(reusedGroup, "read", counterName)))
+	re.True(hasSeries(nextName))
+	re.True(hasSeries(gaugeName))
+	re.True(hasSeries(trackerName))
 
-func TestCleanUpStaleGroupKeepsKeyspaceMetering(t *testing.T) {
-	re := require.New(t)
-	const (
-		keyspaceID   = uint32(10881)
-		keyspaceName = "metering_cleanup_keyspace"
-		activeGroup  = "active_metering_group"
-		staleGroup   = "stale_grant_only_group"
-	)
-	m := prepareManager()
-	enableTokenAllocationMetricsForTest(re, m)
-	t.Cleanup(m.metrics.resetAll)
+	m.metrics.consumptionRecordMap[consumptionRecordKey{keyspaceID, reusedGroup, backgroundTypeLabel}] = time.Now().Add(-metricsCleanupTimeout * 2)
+	m.cleanUpMetrics(ctx)
+	re.False(hasSeries(counterName), "discarding the last cache for a label must also remove its shared series")
+	re.True(hasSeries(nextName))
+	re.True(hasSeries(gaugeName))
+	re.True(hasSeries(trackerName))
 
-	ctx := t.Context()
-	prepareKeyspaceName(ctx, re, m, &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}, keyspaceName)
-
-	m.handleConsumption(ctx, &consumptionItem{
-		keyspaceID:        keyspaceID,
-		resourceGroupName: activeGroup,
-		Consumption: &rmpb.Consumption{
-			RRU: 30,
-			WRU: 10,
-		},
-	})
-
-	item := &consumptionItem{keyspaceID: keyspaceID, resourceGroupName: staleGroup}
-	item.addRequest(requestMetricsObservation{grantedTokens: 5})
-	m.handleConsumption(ctx, item)
-	staleKey := trackerKey{keyspaceID, staleGroup}
-	re.NotContains(m.metrics.consumptionRecordMap, consumptionRecordKey{keyspaceID, staleGroup, defaultTypeLabel})
-	re.Contains(m.metrics.requestMetricsMap, staleKey)
-	m.metrics.requestMetricsMap[staleKey].lastObserved = time.Now().Add(-2 * metricsCleanupTimeout)
-	m.cleanUpMetrics()
-	re.NotContains(m.metrics.requestMetricsMap, staleKey)
-	re.Contains(m.metrics.consumptionRecordMap, consumptionRecordKey{keyspaceID, activeGroup, defaultTypeLabel})
-
-	records := m.ruCollector.Aggregate()
-	re.Len(records, 1)
-	re.Equal(keyspaceName, records[0][metering.DataClusterIDField])
-	re.Equal(metering.NewRUValue(40.0), records[0][meteringDataOLTPRUField])
+	m.metrics.consumptionRecordMap[consumptionRecordKey{keyspaceID, reusedGroup, tiflashTypeLabel}] = time.Now().Add(-metricsCleanupTimeout * 2)
+	m.cleanUpMetrics(ctx)
+	for _, name := range []string{counterName, nextName, gaugeName, trackerName} {
+		re.False(hasSeries(name), "stale series under %s must be removed before its cached labels are discarded", name)
+	}
 }
 
 func TestKeyspaceServiceLimit(t *testing.T) {
@@ -1353,11 +1270,6 @@ func TestKeyspaceServiceLimit(t *testing.T) {
 	re.NotNil(krgm)
 	re.Equal(uint32(2), krgm.keyspaceID)
 	re.Equal(DefaultResourceGroupName, krgm.getMutableResourceGroup(DefaultResourceGroupName).Name)
-}
-
-func (m *Manager) getKeyspaceNameByID(ctx context.Context, id uint32) (string, error) {
-	name, _, err := m.getKeyspaceNameByIDWithFresh(ctx, id)
-	return name, err
 }
 
 func TestKeyspaceNameLookup(t *testing.T) {
@@ -1623,52 +1535,39 @@ func TestManagerMeteringRequiresWriter(t *testing.T) {
 func TestManagerInitResetsPreviousMetrics(t *testing.T) {
 	re := require.New(t)
 	m := prepareManager()
+	t.Cleanup(m.close)
 
 	const (
 		keyspaceName = "reinit-metrics-keyspace"
 		groupName    = "reinit-metrics-group"
 		keyspaceID   = uint32(511)
 	)
-	t.Cleanup(func() {
-		deleteDefaultLabelValuesForTest(keyspaceName, groupName)
-		serviceLimit.DeleteLabelValues(keyspaceName)
-	})
-	t.Cleanup(m.close)
-	hasReadRU := func() bool {
-		return hasMetric("resource_manager_resource_unit_read_request_unit_sum", map[string]string{
-			resourceGroupNameLabel: groupName, newResourceGroupNameLabel: groupName,
-			typeLabel: defaultTypeLabel, keyspaceNameLabel: keyspaceName,
-		})
-	}
-	hasServiceLimit := func() bool {
-		return hasMetric("resource_manager_resource_unit_service_limit", map[string]string{keyspaceNameLabel: keyspaceName})
-	}
-	re.False(hasReadRU())
-	re.False(hasServiceLimit())
 	m.metrics.recordConsumption(&consumptionItem{
 		keyspaceID:        keyspaceID,
 		keyspaceName:      keyspaceName,
 		resourceGroupName: groupName,
 		Consumption:       &rmpb.Consumption{RRU: 1},
 	}, &ControllerConfig{}, time.Now())
-	m.metrics.setOrRemoveServiceLimitMetrics(keyspaceID, keyspaceName, 100)
-	re.True(hasReadRU())
-	re.True(hasServiceLimit())
+	m.metrics.setServiceLimitMetric(keyspaceName, 100)
 
 	ctx := t.Context()
 	re.NoError(m.Init(ctx))
 	testutil.Eventually(re, func() bool {
-		return !hasReadRU() && !hasServiceLimit()
+		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)) == 0 &&
+			promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)) == 0
 	})
 	m.close()
 
 	re.Empty(m.metrics.consumptionRecordMap)
 	re.Empty(m.metrics.counterMetricsMap)
 	re.Empty(m.metrics.maxPerSecTrackerMap)
-	re.Empty(m.metrics.requestMetricsMap)
-	re.Empty(m.metrics.serviceLimitMetricsMap)
-	re.False(hasReadRU())
-	re.False(hasServiceLimit())
+	re.NotContains(m.metrics.serviceLimitNameSet, keyspaceName)
+	re.Zero(promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)))
+	re.Zero(promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)))
+	t.Cleanup(func() {
+		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
+		serviceLimit.DeleteLabelValues(keyspaceName)
+	})
 }
 
 func TestManagerInitRejectsCanceledContext(t *testing.T) {
@@ -1692,7 +1591,6 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 	re := require.New(t)
 	m := prepareManager()
 	t.Cleanup(m.close)
-	re.NoError(m.UpdateControllerConfigItem("enable-token-allocation-metrics", "true"))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1704,9 +1602,10 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 	)
 	keyspaceIDValue := &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}
 	prepareKeyspaceName(ctx, re, m, keyspaceIDValue, keyspaceName)
+	m.updateKeyspaceNameLookup(keyspaceID, keyspaceName)
 	t.Cleanup(func() {
-		deleteDefaultLabelValuesForTest(keyspaceName, groupName)
-		deleteDefaultLabelValuesForTest(keyspaceName, DefaultResourceGroupName)
+		deleteLabelValues(keyspaceName, groupName, defaultTypeLabel)
+		deleteLabelValues(keyspaceName, DefaultResourceGroupName, defaultTypeLabel)
 		serviceLimit.DeleteLabelValues(keyspaceName)
 	})
 
@@ -1720,26 +1619,18 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 		},
 	}))
 	re.NoError(m.SetKeyspaceServiceLimit(keyspaceID, 100))
-	rg, err := m.GetMutableResourceGroup(keyspaceID, groupName)
-	re.NoError(err)
-	re.NotNil(rg)
-	now := time.Now()
-	result, obs := rg.RequestRU(now, 1000, 1000, 1, nil, nil)
-	re.NotNil(result)
-	item := &consumptionItem{clientUniqueID: 1, keyspaceID: keyspaceID, resourceGroupName: groupName, Consumption: &rmpb.Consumption{RRU: 1}}
-	item.addRequest(obs)
-	m.consumptionDispatcher <- item
+	re.NoError(m.dispatchConsumption(1, groupName, &rmpb.TokenBucketRequest{
+		KeyspaceId:                  keyspaceIDValue,
+		ResourceGroupName:           groupName,
+		ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 1},
+	}))
 
 	// Wait for both consumption and the periodic gauges in the live term.
 	// Prometheus children are safe to inspect while the worker updates them.
 	testutil.Eventually(re, func() bool {
-		return hasMetric("resource_manager_server_granted_tokens", map[string]string{
-			newResourceGroupNameLabel: groupName, keyspaceNameLabel: keyspaceName,
-		}) && promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)) == 1 &&
+		return promtestutil.ToFloat64(readRequestUnitCost.WithLabelValues(groupName, groupName, defaultTypeLabel, keyspaceName)) == 1 &&
 			promtestutil.ToFloat64(serviceLimit.WithLabelValues(keyspaceName)) == 100 &&
-			promtestutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(groupName, ruPerSecLabel, keyspaceName)) > 0 &&
-			promtestutil.ToFloat64(activeSlotCountGauge.WithLabelValues(groupName, keyspaceName)) == 1 &&
-			promtestutil.ToFloat64(slotEventsCounter.WithLabelValues(groupName, keyspaceName, slotCreatedEventLabel)) == 1
+			promtestutil.ToFloat64(resourceGroupConfigGauge.WithLabelValues(groupName, ruPerSecLabel, keyspaceName)) > 0
 	})
 
 	cancel()
@@ -1749,14 +1640,11 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 	re.Empty(m.metrics.counterMetricsMap)
 	re.Empty(m.metrics.gaugeMetricsMap)
 	re.Empty(m.metrics.maxPerSecTrackerMap)
-	re.Empty(m.metrics.requestMetricsMap)
-	re.Empty(m.metrics.serviceLimitMetricsMap)
+	re.Empty(m.metrics.serviceLimitNameSet)
 
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(readRequestUnitCost, writeRequestUnitCost, availableRUCounter,
-		resourceGroupConfigGauge, serviceLimit, readRequestUnitMaxPerSecCost, writeRequestUnitMaxPerSecCost,
-		grantedTokensHistogram, activeSlotCountGauge, slotEventsCounter, tokenLoanGauge,
-		trickleDurationHistogram, requestCauseCounter)
+		resourceGroupConfigGauge, serviceLimit, readRequestUnitMaxPerSecCost, writeRequestUnitMaxPerSecCost)
 	families, err := registry.Gather()
 	re.NoError(err)
 	for _, family := range families {
@@ -1767,87 +1655,5 @@ func TestMetricsResetOnStepDown(t *testing.T) {
 				}
 			}
 		}
-	}
-}
-
-type blockingSaveStatesStorage struct {
-	storage.Storage
-	enteredOnce sync.Once
-	entered     chan struct{}
-	release     chan struct{}
-}
-
-func (s *blockingSaveStatesStorage) SaveResourceGroupStates(keyspaceID uint32, group string, obj any) error {
-	s.enteredOnce.Do(func() { close(s.entered) })
-	<-s.release
-	return s.Storage.SaveResourceGroupStates(keyspaceID, group, obj)
-}
-
-func TestFlushResourceGroupMetricsDoesNotBlockOnPersist(t *testing.T) {
-	re := require.New(t)
-	const (
-		keyspaceID   = uint32(10901)
-		keyspaceName = "b1-flush-persist-ks"
-	)
-	blockingStorage := &blockingSaveStatesStorage{
-		Storage: storage.NewStorageWithMemoryBackend(),
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	m := prepareManager()
-	m.storage = blockingStorage
-	prepareKeyspaceName(t.Context(), re, m, keyspaceIDValue(keyspaceID), keyspaceName)
-	t.Cleanup(func() {
-		m.metrics.resetAll()
-		deleteDefaultLabelValuesForTest(keyspaceName, DefaultResourceGroupName)
-	})
-
-	krgm := m.getOrCreateKeyspaceResourceGroupManager(keyspaceID, true)
-	persistDone := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseSave := func() { releaseOnce.Do(func() { close(blockingStorage.release) }) }
-	defer func() {
-		releaseSave()
-		<-persistDone
-	}()
-
-	go func() {
-		defer close(persistDone)
-		krgm.persistResourceGroupRunningState()
-	}()
-
-	select {
-	case <-blockingStorage.entered:
-	case <-time.After(5 * time.Second):
-		re.FailNow("timed out waiting for persistResourceGroupRunningState to enter SaveResourceGroupStates")
-	}
-
-	flushDone := make(chan struct{})
-	go func() {
-		defer close(flushDone)
-		m.flushResourceGroupMetrics(t.Context(), krgm)
-	}()
-
-	select {
-	case <-flushDone:
-	case <-time.After(5 * time.Second):
-		re.FailNow("flushResourceGroupMetrics blocked while SaveResourceGroupStates was paused")
-	}
-
-	re.NotEmpty(m.metrics.gaugeMetricsMap)
-	// Verify the persist call is still blocked and readers are not starved.
-	select {
-	case <-persistDone:
-		re.FailNow("persistResourceGroupRunningState returned before SaveResourceGroupStates was released")
-	default:
-	}
-	re.True(krgm.TryRLock())
-	krgm.RUnlock()
-
-	releaseSave()
-	select {
-	case <-persistDone:
-	case <-time.After(5 * time.Second):
-		re.FailNow("timed out waiting for persistResourceGroupRunningState to finish")
 	}
 }

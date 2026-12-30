@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -269,14 +268,17 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 				log.Warn("resource group not found", requestFields...)
 				continue
 			}
-			// Reject invalid flags before sampling demand or debiting tokens.
-			item, err := newConsumptionItem(clientUniqueID, rg.Name, req)
+			// Only enabled RU requests need to delay dispatch until the grants are known.
+			var item *consumptionItem
+			if s.manager.metrics.allocationEnabled.Load() && !reportOnly && rg.Mode == rmpb.GroupMode_RUMode {
+				item, err = newConsumptionItem(clientUniqueID, rg.Name, req)
+			} else {
+				err = s.manager.dispatchConsumption(clientUniqueID, rg.Name, req)
+			}
 			if err != nil {
 				return err
 			}
-			item.bindTargetGroup(rg)
 			if reportOnly {
-				s.manager.consumptionDispatcher <- item
 				continue
 			}
 			now := time.Now()
@@ -296,23 +298,22 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 					)...)
 					grt := krgm.getOrCreateGroupRUTracker(rg.Name)
 					grt.sample(clientUniqueID, now, requiredToken)
-					allocationMetricsEnabled := s.manager.allocationMetricsEnabled.Load()
-					trackCause := allocationMetricsEnabled || log.L().Core().Enabled(zapcore.DebugLevel)
-					tokens, obs := rg.requestRUWithAttribution(now, requiredToken, targetPeriodMs, clientUniqueID, grt, krgm.getServiceLimiter(), trackCause)
+					tokens, obs := rg.requestRUWithObservation(now, requiredToken, targetPeriodMs, clientUniqueID, grt, krgm.getServiceLimiter(), item != nil)
 					if tokens != nil {
-						if allocationMetricsEnabled && requiredToken > 0 {
+						if item != nil && requiredToken > 0 {
 							item.addRequest(obs)
 						}
 						resp.GrantedRUTokens = append(resp.GrantedRUTokens, tokens)
 					}
 				}
+				if item != nil {
+					s.manager.consumptionDispatcher <- item
+				}
 			case rmpb.GroupMode_RawMode:
 				log.Warn("not supports the resource type",
 					append(requestFields, zap.String("mode", rmpb.GroupMode_name[int32(rmpb.GroupMode_RawMode)]))...)
-				s.manager.consumptionDispatcher <- item
 				continue
 			}
-			s.manager.consumptionDispatcher <- item
 			log.Debug("finish token request from", requestFields...)
 			resps.Responses = append(resps.Responses, resp)
 		}

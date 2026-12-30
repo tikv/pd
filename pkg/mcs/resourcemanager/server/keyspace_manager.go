@@ -64,49 +64,26 @@ const (
 type consumptionItem struct {
 	clientUniqueID    uint64
 	keyspaceID        uint32
+	isBackground      bool
+	isTiFlash         bool
 	keyspaceName      string
 	resourceGroupName string
-	// targetGroup and targetCreateRevision capture the physical group generation
-	// resolved by the RPC so delayed consumption does not credit a recreated group.
-	targetGroup          *ResourceGroup
-	targetCreateRevision int64
 	*rmpb.Consumption
-	isBackground bool
-	isTiFlash    bool
-	// A zero grant and zero trickle are valid. Keep the common single RU
-	// observation inline and allocate a slice only for additional items.
-	hasRequest   bool
-	firstRequest requestMetricsObservation
-	moreRequests []requestMetricsObservation
+	requests *requestObservations
 }
 
-func (item *consumptionItem) bindTargetGroup(rg *ResourceGroup) {
-	if rg == nil {
-		return
-	}
-	item.targetGroup = rg
-	item.targetCreateRevision = rg.getSettingsCreateRevision()
-}
-
-func (item *consumptionItem) matchesGroupGeneration(live *ResourceGroup) bool {
-	if item.targetGroup == nil {
-		return true
-	}
-	if live == item.targetGroup {
-		return true
-	}
-	if item.targetCreateRevision == 0 {
-		return false
-	}
-	return live.getSettingsCreateRevision() == item.targetCreateRevision
+// Keep the common single observation inline in the optional payload.
+type requestObservations struct {
+	first requestMetricsObservation
+	more  []requestMetricsObservation
 }
 
 func (item *consumptionItem) addRequest(obs requestMetricsObservation) {
-	if !item.hasRequest {
-		item.firstRequest, item.hasRequest = obs, true
+	if item.requests == nil {
+		item.requests = &requestObservations{first: obs}
 		return
 	}
-	item.moreRequests = append(item.moreRequests, obs)
+	item.requests.more = append(item.requests.more, obs)
 }
 
 type keyspaceResourceGroupManager struct {
@@ -833,16 +810,6 @@ func newGroupRUTracker() *groupRUTracker {
 	return &groupRUTracker{
 		ruTrackers: make(map[uint64]*ruTracker),
 	}
-}
-
-func (grt *groupRUTracker) getRUTracker(clientUniqueID uint64) *ruTracker {
-	if grt == nil {
-		return nil
-	}
-	grt.RLock()
-	rt := grt.ruTrackers[clientUniqueID]
-	grt.RUnlock()
-	return rt
 }
 
 func (grt *groupRUTracker) getOrCreateRUTracker(clientUniqueID uint64) *ruTracker {
