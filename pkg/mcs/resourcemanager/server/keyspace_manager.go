@@ -477,8 +477,6 @@ func (krgm *keyspaceResourceGroupManager) patchAndSaveSettings(
 	}
 	krgm.RLock()
 	current, revision := krgm.groups[patch.Name], krgm.settingsRevisions[patch.Name]
-	// Publication clears the placeholder's limits, so it needs the full settings.
-	placeholder := patch.Name == DefaultResourceGroupName && !krgm.defaultSettingsLoaded
 	krgm.RUnlock()
 	// Only the unscoped reserved default may exist solely in the cache.
 	allowMissing := krgm.keyspaceID == constant.NullKeyspaceID && patch.Name == DefaultResourceGroupName
@@ -495,7 +493,11 @@ func (krgm *keyspaceResourceGroupManager) patchAndSaveSettings(
 	// can match that snapshot, never a retry after a conflict.
 	sameRevision := revision == stored.revision || (revision == 0 && attempt == 0)
 	partial := sameRevision && patch.GetRUSettings().GetRU().GetSettings() == nil
+	// A watch event must not replace the placeholder between these reads.
+	krgm.RLock()
 	live.RLock()
+	// Publication clears the placeholder's limits, so it needs the full settings.
+	placeholder := patch.Name == DefaultResourceGroupName && !krgm.defaultSettingsLoaded
 	bucket, limits := live.RUSettings.RU, snapshot.RUSettings.RU.Settings
 	// Only a local partial edit can inherit the rate initialized on first use.
 	// A newer stored revision wins even if it writes the same zero.
@@ -506,6 +508,7 @@ func (krgm *keyspaceResourceGroupManager) patchAndSaveSettings(
 	snapshot.RUSettings.RU.Tokens = bucket.Tokens
 	snapshot.RUConsumption = mergeConsumption(snapshot.RUConsumption, live.RUConsumption)
 	live.RUnlock()
+	krgm.RUnlock()
 	if err := snapshot.PatchSettings(patch); err != nil {
 		return groupSettings{}, err
 	}
