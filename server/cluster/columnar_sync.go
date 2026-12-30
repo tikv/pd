@@ -113,39 +113,26 @@ func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceName
 	return collector
 }
 
-// HandleColumnarSyncReport records one store heartbeat's cumulative totals.
-// A nil report is a heartbeat with nothing to send. A zero start time, or a
-// report whose stats are all nil, is counted and ignored. An empty stats list
-// with a non-zero start time records a zero baseline, so the first conversion
-// is billed in full. The caller still returns a successful heartbeat. No
-// collector on this process also leaves the watermark unchanged.
+// HandleColumnarSyncReport records one store heartbeat on this cluster's collector.
+// The store is rechecked under storeStateLock so a concurrent bury cannot clear
+// the watermark and then let this report become a new baseline.
 //
 // startTime is StoreStats.start_time, the CSE process boot time in seconds.
 // Billing is at-most-once only inside one PD leader term. After failover, a
 // delayed heartbeat from the previous term can arrive first and become the
 // new baseline. The next newer total then bills the gap again. Strict
 // at-most-once across failover is not provided.
-func HandleColumnarSyncReport(collector *columnarSyncCollector, storeID uint64, startTime uint32, report *pdpb.ColumnarSyncReport) {
-	if report == nil {
-		return
-	}
-	if startTime == 0 {
-		columnarSyncRejectedInvalid.Inc()
-		return
-	}
-	if len(report.GetStats()) > 0 && !hasColumnarSyncStat(report.GetStats()) {
-		columnarSyncRejectedInvalid.Inc()
-		return
-	}
-	if collector == nil {
-		return
-	}
-	collector.accept(storeID, startTime, report.GetStats())
-}
-
-// HandleColumnarSyncReport records one store heartbeat on this cluster's collector.
 func (c *RaftCluster) HandleColumnarSyncReport(storeID uint64, startTime uint32, report *pdpb.ColumnarSyncReport) {
-	HandleColumnarSyncReport(c.columnarSyncCollector, storeID, startTime, report)
+	if report == nil || c.columnarSyncCollector == nil {
+		return
+	}
+	c.storeStateLock.Lock(uint32(storeID))
+	defer c.storeStateLock.Unlock(uint32(storeID))
+	store := c.GetStore(storeID)
+	if store == nil || store.IsRemoved() {
+		return
+	}
+	c.columnarSyncCollector.accept(storeID, startTime, report)
 }
 
 func hasColumnarSyncStat(stats []*pdpb.ColumnarSyncStat) bool {
@@ -158,7 +145,23 @@ func hasColumnarSyncStat(stats []*pdpb.ColumnarSyncStat) bool {
 }
 
 // accept records one store heartbeat's cumulative totals for this PD leader term.
-func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats []*pdpb.ColumnarSyncStat) {
+func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, report *pdpb.ColumnarSyncReport) {
+	if report == nil {
+		return
+	}
+	// A zero start time is counted and ignored.
+	if startTime == 0 {
+		columnarSyncRejectedInvalid.Inc()
+		return
+	}
+	stats := report.GetStats()
+	// A report whose stats are all nil is counted and ignored.
+	if len(stats) > 0 && !hasColumnarSyncStat(stats) {
+		columnarSyncRejectedInvalid.Inc()
+		return
+	}
+	// An empty stats list with a non-zero start time records a zero baseline,
+	// so the first conversion is billed in full.
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	store, tracked := c.stores[storeID]

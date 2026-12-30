@@ -24,14 +24,17 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/metering_sdk/common"
 
+	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/metering"
 	"github.com/tikv/pd/pkg/mock/mockid"
+	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
@@ -48,18 +51,18 @@ func TestColumnarSyncFirstReportIsBaselineAndLaterReportsAddDelta(t *testing.T) 
 		names: map[uint32]string{7: "ks_seven", 9: "ks_nine"},
 	})
 
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1000), columnarStat(9, 500)))
-	HandleColumnarSyncReport(collector, 2, 10, columnarReport(columnarStat(7, 20)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1000), columnarStat(9, 500)))
+	collector.accept(2, 10, columnarReport(columnarStat(7, 20)))
 	re.Empty(collector.Aggregate())
 	re.Equal(uint64(1000), mustWatermark(t, collector, 1, 7))
 	re.Equal(uint64(20), mustWatermark(t, collector, 2, 7))
 
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1100), columnarStat(9, 500)))
-	HandleColumnarSyncReport(collector, 2, 10, columnarReport(columnarStat(7, 70)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1100), columnarStat(9, 500)))
+	collector.accept(2, 10, columnarReport(columnarStat(7, 70)))
 	// A replay of the previous cumulative total adds nothing.
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1100), columnarStat(9, 500)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1100), columnarStat(9, 500)))
 	// A lower value is ignored, and a keyspace missing from this beat stays put.
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1000)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1000)))
 
 	records := collector.Aggregate()
 	re.Equal(uint64(150), recordBytes(t, records, "ks_seven"))
@@ -72,8 +75,8 @@ func TestColumnarSyncFirstReportIsBaselineAndLaterReportsAddDelta(t *testing.T) 
 func TestColumnarSyncNewKeyspaceAfterBaselineIsFullyCounted(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7, 9))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1000)))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1000), columnarStat(9, 40)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1000)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1000), columnarStat(9, 40)))
 	re.Equal(uint64(40), recordBytes(t, collector.Aggregate(), "ks_9"))
 	re.Equal(uint64(40), mustWatermark(t, collector, 1, 9))
 }
@@ -81,16 +84,16 @@ func TestColumnarSyncNewKeyspaceAfterBaselineIsFullyCounted(t *testing.T) {
 func TestColumnarSyncRestartAddsTheNewCounterAndDropsTheOldWatermark(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1000)))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1100)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1000)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1100)))
 	re.Equal(uint64(100), recordBytes(t, collector.Aggregate(), "ks_7"))
 
-	HandleColumnarSyncReport(collector, 1, 20, columnarReport(columnarStat(7, 50)))
+	collector.accept(1, 20, columnarReport(columnarStat(7, 50)))
 	re.Equal(uint64(50), recordBytes(t, collector.Aggregate(), "ks_7"))
 	re.Equal(uint64(50), mustWatermark(t, collector, 1, 7))
 	re.Equal(uint32(20), mustTracked(t, collector, 1))
 	// Another store is left alone.
-	HandleColumnarSyncReport(collector, 2, 10, columnarReport(columnarStat(7, 5)))
+	collector.accept(2, 10, columnarReport(columnarStat(7, 5)))
 	re.Equal(uint64(5), mustWatermark(t, collector, 2, 7))
 }
 
@@ -99,11 +102,11 @@ func TestColumnarSyncOlderStartTimeDoesNotRebill(t *testing.T) {
 	collector := newColumnarSyncCollector(enabledNamer(7))
 	before := testutil.ToFloat64(columnarSyncOlderGenerationTotal)
 
-	HandleColumnarSyncReport(collector, 1, 100, columnarReport(columnarStat(7, 1000)))
-	HandleColumnarSyncReport(collector, 1, 200, columnarReport(columnarStat(7, 10)))
+	collector.accept(1, 100, columnarReport(columnarStat(7, 1000)))
+	collector.accept(1, 200, columnarReport(columnarStat(7, 10)))
 	// The first generation arrives again after the restart.
-	HandleColumnarSyncReport(collector, 1, 100, columnarReport(columnarStat(7, 1000)))
-	HandleColumnarSyncReport(collector, 1, 200, columnarReport(columnarStat(7, 20)))
+	collector.accept(1, 100, columnarReport(columnarStat(7, 1000)))
+	collector.accept(1, 200, columnarReport(columnarStat(7, 20)))
 
 	re.Equal(before+1, testutil.ToFloat64(columnarSyncOlderGenerationTotal))
 
@@ -116,7 +119,7 @@ func TestColumnarSyncEmptyTermTreatsRestartAsBaseline(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7))
 	// No previous generation in this term, so the whole total is only a watermark.
-	HandleColumnarSyncReport(collector, 1, 99, columnarReport(columnarStat(7, 800)))
+	collector.accept(1, 99, columnarReport(columnarStat(7, 800)))
 	re.Empty(collector.Aggregate())
 	re.Equal(uint64(800), mustWatermark(t, collector, 1, 7))
 }
@@ -126,18 +129,15 @@ func TestColumnarSyncInvalidReportDoesNotChangeWatermark(t *testing.T) {
 	collector := newColumnarSyncCollector(enabledNamer(7))
 	before := testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("invalid"))
 
-	HandleColumnarSyncReport(collector, 1, 10, nil)
-	HandleColumnarSyncReport(collector, 1, 0, columnarReport(columnarStat(7, 10)))
-	HandleColumnarSyncReport(collector, 1, 0, &pdpb.ColumnarSyncReport{})
-	HandleColumnarSyncReport(collector, 1, 10, &pdpb.ColumnarSyncReport{Stats: []*pdpb.ColumnarSyncStat{nil}})
+	collector.accept(1, 10, nil)
+	collector.accept(1, 0, columnarReport(columnarStat(7, 10)))
+	collector.accept(1, 0, &pdpb.ColumnarSyncReport{})
+	collector.accept(1, 10, &pdpb.ColumnarSyncReport{Stats: []*pdpb.ColumnarSyncStat{nil}})
 
 	re.Equal(before+3, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("invalid")))
 	_, ok := collector.watermarkBytes(1, 7)
 	re.False(ok)
 	re.Empty(collector.Aggregate())
-	HandleColumnarSyncReport(nil, 1, 10, columnarReport(columnarStat(7, 10)))
-	_, ok = collector.watermarkBytes(1, 7)
-	re.False(ok)
 }
 
 func TestColumnarSyncEmptyStatsEstablishesZeroBaseline(t *testing.T) {
@@ -145,7 +145,7 @@ func TestColumnarSyncEmptyStatsEstablishesZeroBaseline(t *testing.T) {
 	collector := newColumnarSyncCollector(enabledNamer(7))
 	before := testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("invalid"))
 
-	HandleColumnarSyncReport(collector, 1, 10, &pdpb.ColumnarSyncReport{})
+	collector.accept(1, 10, &pdpb.ColumnarSyncReport{})
 	re.Equal(before, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("invalid")))
 	re.Equal(uint32(10), mustTracked(t, collector, 1))
 	_, ok := collector.watermarkBytes(1, 7)
@@ -153,12 +153,12 @@ func TestColumnarSyncEmptyStatsEstablishesZeroBaseline(t *testing.T) {
 	re.Empty(collector.Aggregate())
 
 	// The first conversion after a zero baseline is billed in full.
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 80)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 80)))
 	re.Equal(uint64(80), recordBytes(t, collector.Aggregate(), "ks_7"))
 	re.Equal(uint64(80), mustWatermark(t, collector, 1, 7))
 
 	// A later empty report does not rewind the watermark.
-	HandleColumnarSyncReport(collector, 1, 10, &pdpb.ColumnarSyncReport{})
+	collector.accept(1, 10, &pdpb.ColumnarSyncReport{})
 	re.Empty(collector.Aggregate())
 	re.Equal(uint64(80), mustWatermark(t, collector, 1, 7))
 }
@@ -167,8 +167,8 @@ func TestColumnarSyncDuplicateKeyspaceKeepsTheLargerValue(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7))
 
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 10)))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(
+	collector.accept(1, 10, columnarReport(columnarStat(7, 10)))
+	collector.accept(1, 10, columnarReport(
 		columnarStat(7, 40),
 		columnarStat(7, 15),
 		columnarStat(7, 80),
@@ -195,7 +195,7 @@ func TestColumnarSyncDropsDisabledMissingAndNullKeyspace(t *testing.T) {
 	missingBefore := testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found"))
 	inactiveBefore := testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_inactive"))
 
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(
+	collector.accept(1, 10, columnarReport(
 		columnarStat(constant.NullKeyspaceID, 1),
 		columnarStat(4, 1),
 		columnarStat(8, 1),
@@ -203,7 +203,7 @@ func TestColumnarSyncDropsDisabledMissingAndNullKeyspace(t *testing.T) {
 		columnarStat(12, 1),
 		columnarStat(15, 1),
 	))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(
+	collector.accept(1, 10, columnarReport(
 		columnarStat(constant.NullKeyspaceID, 6),
 		columnarStat(4, 8),
 		columnarStat(8, 31),
@@ -221,7 +221,7 @@ func TestColumnarSyncDropsDisabledMissingAndNullKeyspace(t *testing.T) {
 	// not include the bytes that were dropped.
 	namer.states[4] = keyspacepb.KeyspaceState_ENABLED
 	namer.names[4] = "ks_back"
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(4, 10)))
+	collector.accept(1, 10, columnarReport(columnarStat(4, 10)))
 	re.Equal(uint64(2), recordBytes(t, collector.Aggregate(), "ks_back"))
 	re.Equal(uint64(10), mustWatermark(t, collector, 1, 4))
 }
@@ -243,11 +243,11 @@ func TestColumnarSyncClassifiesDefaultKeyspaceWithRealManager(t *testing.T) {
 	collector := newColumnarSyncCollector(manager)
 	missingBefore := testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found"))
 
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(
+	collector.accept(1, 10, columnarReport(
 		columnarStat(constant.DefaultKeyspaceID, 10),
 		columnarStat(constant.NullKeyspaceID, 7),
 	))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(
+	collector.accept(1, 10, columnarReport(
 		columnarStat(constant.DefaultKeyspaceID, 40),
 		columnarStat(constant.NullKeyspaceID, 9),
 	))
@@ -266,8 +266,8 @@ func TestColumnarSyncClassifiesDefaultKeyspaceWithRealManager(t *testing.T) {
 func TestColumnarSyncLargeDeltaIsRecorded(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 10)))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 10+columnarSyncLargeDelta)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 10)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 10+columnarSyncLargeDelta)))
 	re.Equal(columnarSyncLargeDelta, recordBytes(t, collector.Aggregate(), "ks_7"))
 	re.Equal(10+columnarSyncLargeDelta, mustWatermark(t, collector, 1, 7))
 }
@@ -283,8 +283,8 @@ func TestColumnarSyncNameFailurePutsBytesBack(t *testing.T) {
 		nameErrs: map[uint32]error{7: errors.New("storage unavailable")},
 	}
 	collector := newColumnarSyncCollector(namer)
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1000), columnarStat(9, 50)))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1100), columnarStat(9, 80)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1000), columnarStat(9, 50)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1100), columnarStat(9, 80)))
 
 	records := collector.Aggregate()
 	re.Equal(uint64(30), recordBytes(t, records, "ks_nine"))
@@ -306,7 +306,7 @@ func TestColumnarSyncNameFailurePutsBytesBack(t *testing.T) {
 		done <- collector.Aggregate()
 	}()
 	<-entered
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1130)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1130)))
 	close(release)
 
 	re.Empty(<-done)
@@ -327,8 +327,8 @@ func TestColumnarSyncStorageErrorPutsBytesBack(t *testing.T) {
 		stateErrs: map[uint32]error{7: errors.New("etcd timeout")},
 	}
 	collector := newColumnarSyncCollector(namer)
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 20)))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 100)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 20)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 100)))
 	re.Empty(collector.Aggregate())
 	re.Equal(uint64(80), collector.pendingBytes(7))
 
@@ -342,8 +342,8 @@ func TestColumnarSyncNewTermKeepsPendingAndBaselinesAgain(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7))
 	writer := registerCollector(collector)
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 100)))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 140)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 100)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 140)))
 	re.Equal(uint64(40), collector.pendingBytes(7))
 
 	// Leadership returns to this member. The unflushed 40 bytes stay, and the
@@ -354,11 +354,11 @@ func TestColumnarSyncNewTermKeepsPendingAndBaselinesAgain(t *testing.T) {
 	_, ok := collector.watermarkBytes(1, 7)
 	re.False(ok)
 
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 999)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 999)))
 	re.Equal(uint64(40), collector.pendingBytes(7))
 	re.Equal(uint64(999), mustWatermark(t, collector, 1, 7))
 
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1010)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1010)))
 	re.Equal(uint64(51), collector.pendingBytes(7))
 	re.Equal(uint64(51), recordBytes(t, collector.Aggregate(), "ks_7"))
 }
@@ -370,8 +370,8 @@ func TestColumnarSyncPutBackSurvivesANewPDLeaderTerm(t *testing.T) {
 		nameErrs: map[uint32]error{7: errors.New("storage unavailable")},
 	}
 	collector := newColumnarSyncCollector(namer)
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1000)))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1100)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1000)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1100)))
 	re.Equal(uint64(100), collector.pendingBytes(7))
 
 	entered := make(chan struct{})
@@ -395,9 +395,9 @@ func TestColumnarSyncPutBackSurvivesANewPDLeaderTerm(t *testing.T) {
 func TestColumnarSyncForgetStoreDropsWatermarkAndKeepsPending(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1000)))
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 1100)))
-	HandleColumnarSyncReport(collector, 2, 10, columnarReport(columnarStat(7, 50)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1000)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 1100)))
+	collector.accept(2, 10, columnarReport(columnarStat(7, 50)))
 	re.Equal(uint64(100), collector.pendingBytes(7))
 
 	collector.forgetStore(1)
@@ -407,10 +407,39 @@ func TestColumnarSyncForgetStoreDropsWatermarkAndKeepsPending(t *testing.T) {
 	re.Equal(uint64(100), collector.pendingBytes(7))
 
 	// The same ID is a new store. This report only sets a baseline.
-	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 5000)))
+	collector.accept(1, 10, columnarReport(columnarStat(7, 5000)))
 	re.Equal(uint64(100), recordBytes(t, collector.Aggregate(), "ks_7"))
 	re.Equal(uint64(5000), mustWatermark(t, collector, 1, 7))
 	re.Equal(uint64(50), mustWatermark(t, collector, 2, 7))
+}
+
+func TestColumnarSyncRemovedStoreDoesNotRebaseline(t *testing.T) {
+	re := require.New(t)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	store := newTestStores(1, "2.0.0")[0]
+	re.NoError(cluster.setStore(store))
+
+	collector := newColumnarSyncCollector(enabledNamer(7))
+	cluster.columnarSyncCollector = collector
+	cluster.HandleColumnarSyncReport(1, 10, &pdpb.ColumnarSyncReport{})
+	cluster.HandleColumnarSyncReport(1, 10, columnarReport(columnarStat(7, 80)))
+	re.Equal(uint64(80), collector.pendingBytes(7))
+	re.Equal(uint64(80), mustWatermark(t, collector, 1, 7))
+
+	re.NoError(cluster.setStore(store.Clone(core.SetStoreState(metapb.StoreState_Offline, false))))
+	re.NoError(cluster.BuryStore(1, false))
+	_, ok := collector.watermarkBytes(1, 7)
+	re.False(ok)
+
+	// These reports passed an earlier tombstone check, then bury cleared the
+	// watermark. They must not become a new baseline or bill the gap again.
+	cluster.HandleColumnarSyncReport(1, 10, columnarReport(columnarStat(7, 100)))
+	cluster.HandleColumnarSyncReport(1, 10, columnarReport(columnarStat(7, 200)))
+	re.Equal(uint64(80), collector.pendingBytes(7))
+	_, ok = collector.watermarkBytes(1, 7)
+	re.False(ok)
 }
 
 func TestColumnarSyncReusesCollectorAcrossCampaigns(t *testing.T) {
@@ -418,8 +447,8 @@ func TestColumnarSyncReusesCollectorAcrossCampaigns(t *testing.T) {
 	writer := &metering.Writer{}
 	ensureColumnarSyncCollector(writer, enabledNamer(7))
 	first := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
-	HandleColumnarSyncReport(first, 1, 10, columnarReport(columnarStat(7, 40)))
-	HandleColumnarSyncReport(first, 1, 10, columnarReport(columnarStat(7, 55)))
+	first.accept(1, 10, columnarReport(columnarStat(7, 40)))
+	first.accept(1, 10, columnarReport(columnarStat(7, 55)))
 
 	ensureColumnarSyncCollector(writer, enabledNamer(7))
 	second := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
@@ -429,9 +458,9 @@ func TestColumnarSyncReusesCollectorAcrossCampaigns(t *testing.T) {
 	re.False(ok)
 
 	// The next report only baselines. The kept 15 bytes stay pending.
-	HandleColumnarSyncReport(first, 1, 10, columnarReport(columnarStat(7, 15)))
+	first.accept(1, 10, columnarReport(columnarStat(7, 15)))
 	re.Equal(uint64(15), second.pendingBytes(7))
-	HandleColumnarSyncReport(first, 1, 10, columnarReport(columnarStat(7, 30)))
+	first.accept(1, 10, columnarReport(columnarStat(7, 30)))
 	re.Equal(uint64(30), second.pendingBytes(7))
 
 	// Replacing the category is the loss the registration path avoids.
