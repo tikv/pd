@@ -399,7 +399,11 @@ func (suite *adminTestSuite) checkRecoverAllocID(cluster *tests.TestCluster) {
 }
 
 func (suite *adminTestSuite) TestCleanPath() {
-	suite.env.RunTestInNonMicroserviceEnv(suite.checkCleanPath)
+	// Path cleaning and GET /config only need a serving PD leader.
+	env := tests.NewSchedulingTestEnvironment(suite.T())
+	env.SkipBootstrap = true
+	defer env.Cleanup()
+	env.RunTestInNonMicroserviceEnv(suite.checkCleanPath)
 }
 
 func (suite *adminTestSuite) checkCleanPath(cluster *tests.TestCluster) {
