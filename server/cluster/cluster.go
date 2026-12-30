@@ -2051,6 +2051,9 @@ func (c *RaftCluster) BuryStoreLocked(storeID uint64, forceBury bool) error {
 		if !c.IsServiceIndependent(constant.SchedulingServiceName) {
 			c.removeStoreStatistics(storeID)
 		}
+		// The store is tombstoned. Drop its columnar watermark now rather
+		// than waiting for tombstone GC. Pending deltas already taken stay.
+		forgetColumnarSyncStore(c.meteringWriter, storeID)
 		if fn := c.onStoreBuried.Load(); fn != nil {
 			(*fn)(storeIDStr)
 		}
@@ -2507,7 +2510,7 @@ func (c *RaftCluster) deleteStore(store *core.StoreInfo) error {
 	schedulers.DeleteStoreMetrics(storeIDStr)
 	scatter.DeleteStoreMetrics(storeIDStr)
 	storeTriggerNetworkSlowEvict.DeleteLabelValues(storeIDStr)
-	// The store record is gone. Drop its columnar watermark and generation.
+	// The store record is gone. Drop its columnar watermark if bury did not.
 	// Pending deltas already taken from earlier heartbeats stay.
 	forgetColumnarSyncStore(c.meteringWriter, store.GetID())
 	if fn := c.onStoreBuried.Load(); fn != nil {

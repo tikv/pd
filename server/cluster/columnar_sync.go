@@ -57,11 +57,10 @@ func keyspaceNamerFrom(manager *keyspace.Manager) keyspaceNamer {
 	return manager
 }
 
-// columnarSyncWatermarkKey is one store's cumulative total for one keyspace.
-// A store keeps a single generation, so the start time is not part of the key.
-type columnarSyncWatermarkKey struct {
-	storeID    uint64
-	keyspaceID uint32
+// storeColumnarState is one store's generation and per-keyspace watermark.
+type storeColumnarState struct {
+	startTime uint32
+	watermark map[uint32]uint64
 }
 
 // columnarSyncCollector turns per-store cumulative totals into per-minute deltas.
@@ -69,19 +68,17 @@ type columnarSyncWatermarkKey struct {
 // the watermark and generation, and keeps pending so this member's writer can
 // still flush deltas accepted before leadership changed.
 type columnarSyncCollector struct {
-	// mu guards pending, watermark, and tracked.
+	// mu guards pending and stores.
 	mu sync.Mutex
 	// keyspaces resolves names outside mu. Nil means there is no keyspace manager.
 	keyspaces keyspaceNamer
 	// pending holds deltas not yet written, summed by keyspace across stores.
 	pending map[uint32]uint64
-	// watermark is the cumulative total already seen for one store and keyspace.
-	watermark map[columnarSyncWatermarkKey]uint64
-	// tracked is the StoreStats.start_time of the generation this PD leader
-	// term bills for a store. start_time is second-granular and fixed for one
-	// CSE process. A missing store has not been seen. Only a larger start_time
-	// is treated as a new process.
-	tracked map[uint64]uint32
+	// stores holds the generation and watermark billed for each store in this
+	// PD leader term. start_time is second-granular and fixed for one CSE
+	// process. A missing store has not been seen. Only a larger start_time is
+	// treated as a new process.
+	stores map[uint64]*storeColumnarState
 	// warnNoName logs the missing keyspace manager once.
 	warnNoName sync.Once
 }
@@ -90,8 +87,7 @@ func newColumnarSyncCollector(keyspaces keyspaceNamer) *columnarSyncCollector {
 	return &columnarSyncCollector{
 		keyspaces: keyspaces,
 		pending:   make(map[uint32]uint64),
-		watermark: make(map[columnarSyncWatermarkKey]uint64),
-		tracked:   make(map[uint64]uint32),
+		stores:    make(map[uint64]*storeColumnarState),
 	}
 }
 
@@ -188,19 +184,23 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 	if duplicated > 0 {
 		columnarSyncDuplicateKeyspaceTotal.Add(float64(duplicated))
 	}
-	prevStart, tracked := c.tracked[storeID]
+	store, tracked := c.stores[storeID]
 	if !tracked {
 		// This PD leader term has not seen the store. Keep the totals as a
 		// baseline and do not bill them. After failover this first report may
 		// be a delayed heartbeat from before the leadership change. Baselining
 		// on that older total lets the next newer report bill the gap again.
-		for keyspaceID, bytes := range stats {
-			c.watermark[columnarSyncWatermarkKey{storeID, keyspaceID}] = bytes
+		store = &storeColumnarState{
+			startTime: startTime,
+			watermark: make(map[uint32]uint64, len(stats)),
 		}
-		c.tracked[storeID] = startTime
+		for keyspaceID, bytes := range stats {
+			store.watermark[keyspaceID] = bytes
+		}
+		c.stores[storeID] = store
 		return
 	}
-	if startTime < prevStart {
+	if startTime < store.startTime {
 		// A delayed report from an older process, or a CSE clock step backward.
 		// start_time stays fixed for the life of the process, so a rollback
 		// does not recover when wall time catches up. Reports from this store
@@ -208,41 +208,43 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 		log.Warn("ignore columnar sync report from an older store generation",
 			zap.Uint64("store-id", storeID),
 			zap.Uint32("start-time", startTime),
-			zap.Uint32("tracked-start-time", prevStart))
+			zap.Uint32("tracked-start-time", store.startTime))
 		columnarSyncOlderGenerationTotal.WithLabelValues(strconv.FormatUint(storeID, 10)).Inc()
 		return
 	}
-	if startTime > prevStart {
+	if startTime > store.startTime {
 		// The CSE process restarted with a later start_time. Drop the old
 		// generation and bill each new total.
-		c.deleteStoreLocked(storeID)
-		for keyspaceID, bytes := range stats {
-			c.addDeltaLocked(storeID, startTime, keyspaceID, bytes)
+		store = &storeColumnarState{
+			startTime: startTime,
+			watermark: make(map[uint32]uint64, len(stats)),
 		}
-		c.tracked[storeID] = startTime
+		c.stores[storeID] = store
+		for keyspaceID, bytes := range stats {
+			c.addDeltaLocked(store, storeID, startTime, keyspaceID, bytes)
+		}
 		return
 	}
 	// start_time is unchanged. A restart in the same second looks like the
 	// same process: the new counter is billed only after it passes the old
 	// watermark, so the bytes below that watermark are missed.
 	for keyspaceID, bytes := range stats {
-		key := columnarSyncWatermarkKey{storeID, keyspaceID}
-		prev, ok := c.watermark[key]
+		prev, ok := store.watermark[keyspaceID]
 		if !ok {
 			// The keyspace was absent from the baseline because its total was
 			// zero then. The whole total is unbilled.
-			c.addDeltaLocked(storeID, startTime, keyspaceID, bytes)
+			c.addDeltaLocked(store, storeID, startTime, keyspaceID, bytes)
 			continue
 		}
 		if bytes <= prev {
 			// A replay or an older heartbeat. The watermark already covers it.
 			continue
 		}
-		c.addDeltaLocked(storeID, startTime, keyspaceID, bytes-prev)
+		c.addDeltaLocked(store, storeID, startTime, keyspaceID, bytes-prev)
 	}
 }
 
-func (c *columnarSyncCollector) addDeltaLocked(storeID uint64, startTime, keyspaceID uint32, delta uint64) {
+func (c *columnarSyncCollector) addDeltaLocked(store *storeColumnarState, storeID uint64, startTime, keyspaceID uint32, delta uint64) {
 	if delta >= columnarSyncLargeDelta {
 		log.Warn("columnar sync delta reach at least 1TB",
 			zap.Uint64("store-id", storeID),
@@ -253,15 +255,7 @@ func (c *columnarSyncCollector) addDeltaLocked(storeID uint64, startTime, keyspa
 	if delta > 0 {
 		c.pending[keyspaceID] += delta
 	}
-	c.watermark[columnarSyncWatermarkKey{storeID, keyspaceID}] += delta
-}
-
-func (c *columnarSyncCollector) deleteStoreLocked(storeID uint64) {
-	for key := range c.watermark {
-		if key.storeID == storeID {
-			delete(c.watermark, key)
-		}
-	}
+	store.watermark[keyspaceID] += delta
 }
 
 // forgetColumnarSyncStore drops one store's watermark when its record is
@@ -281,8 +275,7 @@ func forgetColumnarSyncStore(writer *metering.Writer, storeID uint64) {
 func (c *columnarSyncCollector) forgetStore(storeID uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.deleteStoreLocked(storeID)
-	delete(c.tracked, storeID)
+	delete(c.stores, storeID)
 }
 
 // beginTerm starts a new PD leader term. The watermark and generation are
@@ -291,8 +284,7 @@ func (c *columnarSyncCollector) forgetStore(storeID uint64) {
 func (c *columnarSyncCollector) beginTerm() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.watermark = make(map[columnarSyncWatermarkKey]uint64)
-	c.tracked = make(map[uint64]uint32)
+	c.stores = make(map[uint64]*storeColumnarState)
 }
 
 // Aggregate implements metering.Collector. It takes the pending map, resolves
@@ -401,6 +393,10 @@ func (c *columnarSyncCollector) pendingBytes(keyspaceID uint32) uint64 {
 func (c *columnarSyncCollector) watermarkBytes(storeID uint64, keyspaceID uint32) (uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	bytes, ok := c.watermark[columnarSyncWatermarkKey{storeID, keyspaceID}]
+	store, ok := c.stores[storeID]
+	if !ok {
+		return 0, false
+	}
+	bytes, ok := store.watermark[keyspaceID]
 	return bytes, ok
 }

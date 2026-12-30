@@ -558,9 +558,9 @@ func mustTracked(t *testing.T, collector *columnarSyncCollector, storeID uint64)
 	t.Helper()
 	collector.mu.Lock()
 	defer collector.mu.Unlock()
-	start, ok := collector.tracked[storeID]
+	store, ok := collector.stores[storeID]
 	require.True(t, ok)
-	return start
+	return store.startTime
 }
 
 func recordBytesOrZero(records []map[string]any, name string) uint64 {
