@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/router"
@@ -39,6 +41,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/versioninfo"
+	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 )
 
@@ -399,4 +402,110 @@ func (suite *serverTestSuite) TestSyncAfterFirstPDMemberStops() {
 	// Only the PD leader serves region sync, so the change reaches the router
 	// only after its scan gets past the stopped member to the new leader.
 	checkRegionSync()
+}
+
+func (suite *serverTestSuite) TestSyncReportBuckets() {
+	re := suite.Require()
+	re.NotEmpty(suite.cluster.WaitLeader())
+	leader := suite.cluster.GetLeaderServer()
+	re.NotNil(leader)
+	rc := leader.GetRaftCluster()
+	re.NotNil(rc)
+
+	persistOpts := rc.GetOpts().(*config.PersistOptions)
+	prevEnabled := persistOpts.IsEnableRegionBucket()
+	prevSched := rc.GetScheduleConfig().Clone()
+	defer func() {
+		persistOpts.SetRegionBucketEnabled(prevEnabled)
+		rc.SetScheduleConfig(prevSched)
+	}()
+
+	// Seed a self-contained region without buckets so this test does not depend on
+	// earlier suite tests or leader restarts.
+	const regionID = uint64(21)
+	epochVer := uint64(2)
+	if existing := rc.GetRegion(regionID); existing != nil {
+		epochVer = existing.GetRegionEpoch().GetVersion() + 1
+	}
+	peers := []*metapb.Peer{
+		{Id: 22, StoreId: 1},
+		{Id: 23, StoreId: 2},
+		{Id: 24, StoreId: 3},
+	}
+	region := core.NewRegionInfo(&metapb.Region{
+		Id:          regionID,
+		StartKey:    []byte{5},
+		EndKey:      []byte{6},
+		RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: epochVer},
+		Peers:       peers,
+	}, peers[0], core.SetSource(core.Heartbeat))
+	persistOpts.SetRegionBucketEnabled(false)
+	re.NoError(suite.cluster.HandleRegionHeartbeat(region))
+	persistOpts.SetRegionBucketEnabled(true)
+
+	// Force QueryRegion to fail on PD servers so requests must be served by pd-router.
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/queryRegionMetError", "return(true)"))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/queryRegionMetError"))
+	}()
+
+	cli, err := pd.NewClientWithContext(suite.ctx, caller.TestComponent,
+		[]string{leader.GetAddr()}, pd.SecurityOption{},
+		opt.WithEnableRouterClient(true))
+	re.NoError(err)
+	defer cli.Close()
+
+	queryOpts := []opt.GetRegionOption{opt.WithAllowRouterServiceHandle(), opt.WithBuckets()}
+	testutil.Eventually(re, func() bool {
+		r, err := cli.GetRegion(suite.ctx, region.GetStartKey(), queryOpts...)
+		return err == nil && r != nil &&
+			r.Meta.GetId() == regionID &&
+			r.Meta.GetRegionEpoch().GetVersion() == epochVer &&
+			r.Buckets == nil
+	})
+
+	grpcPDClient, conn := testutil.MustNewGRPCClient(suite.ctx, re, leader.GetAddr())
+	defer func() { _ = conn.Close() }()
+	reportStream, err := grpcPDClient.ReportBuckets(suite.ctx)
+	re.NoError(err)
+	defer func() { _ = reportStream.CloseSend() }()
+
+	header := &pdpb.RequestHeader{ClusterId: leader.GetClusterID()}
+	bucketsV1 := &metapb.Buckets{
+		RegionId: regionID,
+		Version:  10,
+		Keys:     [][]byte{{5}, {5, 1}, {6}},
+	}
+	re.NoError(reportStream.Send(&pdpb.ReportBucketsRequest{
+		Header:  header,
+		Buckets: bucketsV1,
+	}))
+	testutil.Eventually(re, func() bool {
+		r, err := cli.GetRegion(suite.ctx, region.GetStartKey(), queryOpts...)
+		return err == nil && r != nil && r.Buckets != nil &&
+			r.Buckets.GetVersion() == bucketsV1.GetVersion() &&
+			reflect.DeepEqual(bucketsV1.GetKeys(), r.Buckets.GetKeys())
+	})
+
+	// Subsequent ReportBuckets version updates also sync to pd-router without any region
+	// heartbeat, including under the production-default concurrent sync runner.
+	concurrentSched := rc.GetScheduleConfig().Clone()
+	concurrentSched.EnableHeartbeatConcurrentRunner = true
+	rc.SetScheduleConfig(concurrentSched)
+
+	bucketsV2 := &metapb.Buckets{
+		RegionId: regionID,
+		Version:  20,
+		Keys:     [][]byte{{5}, {5, 1}, {5, 2}, {6}},
+	}
+	re.NoError(reportStream.Send(&pdpb.ReportBucketsRequest{
+		Header:  header,
+		Buckets: bucketsV2,
+	}))
+	testutil.Eventually(re, func() bool {
+		r, err := cli.GetRegion(suite.ctx, region.GetStartKey(), queryOpts...)
+		return err == nil && r != nil && r.Buckets != nil &&
+			r.Buckets.GetVersion() == bucketsV2.GetVersion() &&
+			reflect.DeepEqual(bucketsV2.GetKeys(), r.Buckets.GetKeys())
+	})
 }

@@ -1497,13 +1497,55 @@ func (c *RaftCluster) processRegionBuckets(buckets *metapb.Buckets) (bool, error
 	// the A will pass the check and set the version to 3, the B will fail because the region.bucket has changed.
 	// the retry should keep the old version and the new version will be set to the region.bucket, like two requests (A:2,B:3).
 	for range 3 {
-		if success := region.CompareAndSetReportBuckets(buckets); success {
-			core.UpdateSuccessCounter.Inc()
-			return true, nil
+		done, updated := region.CompareAndSetReportBuckets(buckets)
+		if !done {
+			continue
 		}
+		if updated {
+			core.UpdateSuccessCounter.Inc()
+			if c.GetStoreConfig().IsEnableRegionBucket() &&
+				buckets.GetVersion() > 0 && !region.HasBucketMeta() {
+				c.enqueueSyncRegion(c.getSyncRegionRunner(), region.GetID())
+			}
+		}
+		return true, nil
 	}
 	core.UpdateFailedCounter.Inc()
 	return false, nil
+}
+
+func (c *RaftCluster) getSyncRegionRunner() ratelimit.Runner {
+	if c.GetScheduleConfig().EnableHeartbeatConcurrentRunner && c.syncRegionRunner != nil {
+		return c.syncRegionRunner
+	}
+	return syncRunner
+}
+
+func (c *RaftCluster) enqueueSyncRegion(runner ratelimit.Runner, regionID uint64) {
+	if c.changedRegions == nil || runner == nil {
+		return
+	}
+	clusterCtx := c.ctx
+	runner.RunTask(
+		regionID,
+		ratelimit.SyncRegionToFollower,
+		func(ctx context.Context) {
+			latest := c.GetRegion(regionID)
+			if latest == nil {
+				return
+			}
+			// Avoid publishing reportBuckets through pending sync tasks while region buckets are disabled.
+			if !c.GetStoreConfig().IsEnableRegionBucket() && !latest.HasBucketMeta() && latest.GetBuckets() != nil {
+				latest = latest.Clone(core.WithoutReportBuckets())
+			}
+			select {
+			case c.changedRegions <- latest:
+			case <-ctx.Done():
+			case <-clusterCtx.Done():
+			}
+		},
+		ratelimit.WithRetained(true),
+	)
 }
 
 var regionGuide = core.GenerateRegionGuideFunc(true)
@@ -1644,14 +1686,7 @@ func (c *RaftCluster) processRegionHeartbeat(ctx *core.MetaProcessContext, regio
 	}
 
 	if saveKV || needSync {
-		ctx.SyncRegionRunner.RunTask(
-			regionID,
-			ratelimit.SyncRegionToFollower,
-			func(context.Context) {
-				c.changedRegions <- region
-			},
-			ratelimit.WithRetained(true),
-		)
+		c.enqueueSyncRegion(ctx.SyncRegionRunner, regionID)
 	}
 	return nil
 }
