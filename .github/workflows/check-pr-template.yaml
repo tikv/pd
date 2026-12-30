@@ -82,7 +82,7 @@ jobs:
               )
 
               def valid_issue_line(line):
-                  match = re.fullmatch(r"Issue Number:[ \t]*(.*\S)[ \t]*", line, re.IGNORECASE)
+                  match = re.fullmatch(r"Issue Number:[ \t]*(.*?\S)[ \t]*(?:<!--(?:(?!-->)[^\n])*-->[ \t]*)?", line, re.IGNORECASE)
                   if match is None:
                       return False
                   entries = [issue_item.fullmatch(part.strip()) for part in match[1].split(",")]
@@ -108,7 +108,7 @@ jobs:
                                     prose, re.MULTILINE | re.DOTALL)
               tests = None
               if checklist:
-                  tests = re.search(r"^Tests(?:[ \t]*|[ \t]+<!--[^\n]*-->[ \t]*)$\n(.*?)(?=^[ \t]*[^\s-]|\Z)",
+                  tests = re.search(r"^Tests(?:[ \t]*|[ \t]+<!--(?:(?!-->)[^\n])*-->[ \t]*)$\n(.*?)(?=^[ \t]*[^\s-]|\Z)",
                                     checklist[1], re.MULTILINE | re.DOTALL)
               test_bullet = (r"^[ \t]*-[ \t]+(?:\[[xX]\][ \t]+)?"
                              r"(?:(?:Unit|Integration|Manual) tests?|No code|No need to test)\b.*")
