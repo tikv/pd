@@ -549,7 +549,8 @@ func resetStoreState(re *require.Assertions, rc *cluster.RaftCluster, storeID ui
 	case metapb.StoreState_Up:
 		newStore = newStore.Clone(core.SetStoreState(metapb.StoreState_Up))
 	case metapb.StoreState_Tombstone:
-		newStore = newStore.Clone(core.SetStoreState(metapb.StoreState_Tombstone))
+		// A zero heartbeat makes the tombstone immediately eligible for background GC.
+		newStore = newStore.Clone(core.SetStoreState(metapb.StoreState_Tombstone), core.SetLastHeartbeatTS(time.Now()))
 	default:
 	}
 

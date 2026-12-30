@@ -65,6 +65,7 @@ func (suite *serviceGCSafepointTestSuite) checkServiceGCSafepoint(cluster *tests
 	leader := cluster.GetLeaderServer()
 	sspURL := leader.GetAddr() + "/pd/api/v1/gc/safepoint"
 
+	ctx := suite.T().Context()
 	gcStateManager := leader.GetServer().GetGCStateManager()
 	now := time.Now().Truncate(time.Second)
 	list := &api.ListServiceGCSafepoint{
@@ -99,12 +100,12 @@ func (suite *serviceGCSafepointTestSuite) checkServiceGCSafepoint(cluster *tests
 	}
 	// Skip writing the "gc_worker" one.
 	for _, ssp := range list.ServiceGCSafepoints[:3] {
-		_, _, err := gcStateManager.CompatibleUpdateServiceGCSafePoint(constant.NullKeyspaceID, ssp.ServiceID, ssp.SafePoint, 10, now)
+		_, _, err := gcStateManager.CompatibleUpdateServiceGCSafePoint(ctx, constant.NullKeyspaceID, ssp.ServiceID, ssp.SafePoint, 10, now)
 		re.NoError(err)
 	}
-	_, err := gcStateManager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 1, now)
+	_, err := gcStateManager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, 1, now)
 	re.NoError(err)
-	_, _, err = gcStateManager.AdvanceGCSafePoint(constant.NullKeyspaceID, 1)
+	_, _, err = gcStateManager.AdvanceGCSafePoint(ctx, constant.NullKeyspaceID, 1)
 	re.NoError(err)
 
 	res, err := tests.TestDialClient.Get(sspURL)
@@ -115,13 +116,13 @@ func (suite *serviceGCSafepointTestSuite) checkServiceGCSafepoint(cluster *tests
 	re.NoError(err)
 	re.Equal(list, listResp)
 
-	// The following delete bypasses GCStateManager and writes storage directly.
+	// The HTTP force delete bypasses the normal barrier constraints.
 	// Subsequent reads through both the manager and the public HTTP endpoint
 	// should still reflect the deletion.
 	err = testutil.CheckDelete(tests.TestDialClient, sspURL+"/a", testutil.StatusOK(re))
 	re.NoError(err)
 
-	state, err := gcStateManager.GetGCState(suite.T().Context(), constant.NullKeyspaceID, false)
+	state, err := gcStateManager.GetGCState(ctx, constant.NullKeyspaceID, false)
 	re.NoError(err)
 	left := state.GCBarriers
 	leftSsps := make([]*endpoint.ServiceSafePoint, 0, len(left))

@@ -631,6 +631,151 @@ func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithUnhealthyRegion() {
 	re.Nil(op)
 }
 
+func (suite *ruleCheckerTestSuite) TestLeaderRuleRepair() {
+	rule := func(role placement.PeerRoleType, count int, stores string) *placement.Rule {
+		return &placement.Rule{GroupID: placement.DefaultGroupID, Role: role, Count: count,
+			LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: strings.Fields(stores)}}}
+	}
+	leader := func(stores string) *placement.Rule { return rule(placement.Leader, 1, stores) }
+	follower := func(stores string) *placement.Rule { return rule(placement.Follower, 1, stores) }
+	voter := func(stores string) *placement.Rule { return rule(placement.Voter, 1, stores) }
+	tiFlash := &placement.Rule{GroupID: placement.DefaultGroupID, Role: placement.Learner, Count: 1,
+		LabelConstraints: []placement.LabelConstraint{{Key: core.EngineKey, Op: placement.In, Values: []string{core.EngineTiFlash}}}}
+	standard := []*placement.Rule{leader("1 2"), rule(placement.Follower, 2, "2 3 4")}
+	isolated := func(role placement.PeerRoleType, leaders, stores string) []*placement.Rule {
+		r := rule(role, 2, stores)
+		r.LocationLabels, r.IsolationLevel = []string{"zone", "rack"}, "rack"
+		return []*placement.Rule{leader(leaders), r, tiFlash}
+	}
+	for _, tc := range []struct {
+		name                  string
+		rules                 []*placement.Rule
+		peers                 []uint64
+		evict, target, orphan uint64
+		peerState             string
+	}{
+		{"issue 11641 evict-leader", []*placement.Rule{standard[0], rule(placement.Follower, 2, "1 2 4")}, []uint64{3, 1, 2, 4}, 1, 2, 3, ""},
+		{"prefer fewer unavailable peers", []*placement.Rule{leader("1 2 3"), rule(placement.Follower, 2, "2 4 5"), voter("1 3")}, []uint64{5, 1, 2, 3, 4}, 1, 3, 5, "offline leader"},
+		{"accept only candidate with offline follower", []*placement.Rule{leader("1 2"), rule(placement.Follower, 2, "2 4 5"), voter("1 3")}, []uint64{5, 1, 2, 3, 4}, 1, 2, 0, "offline leader"},
+		{"reject leader label", standard, []uint64{3, 1, 2, 4}, 0, 2, 1, "reject-leader"},
+		{"pending fitted peer", standard, []uint64{3, 1, 2, 4}, 0, 2, 1, "pending"},
+		{"down fitted peer", standard, []uint64{3, 1, 2, 4}, 0, 2, 1, "down"},
+		{"witness fitted peer", standard, []uint64{3, 1, 2, 4}, 0, 2, 1, "witness"},
+		{"demoting voter", standard, []uint64{3, 1, 2, 4}, 0, 2, 0, "demoting"},
+		{"incoming voter", standard, []uint64{3, 1, 2, 4}, 0, 1, 0, "incoming"},
+		{"claimed by earlier voter rule", []*placement.Rule{voter("1"), leader("1 2"), voter("3")}, []uint64{3, 1, 2}, 2, 0, 0, ""},
+		{"breaks earlier follower rule", []*placement.Rule{follower("1 3"), leader("1 2"), voter("4")}, []uint64{4, 1, 2, 3}, 2, 0, 0, "learner on 3"},
+		{"decreases later rule peer count", []*placement.Rule{leader("1 2"), voter("2"), voter("3")}, []uint64{3, 1, 2}, 1, 0, 0, ""},
+		{"direct transfer with missing learner", []*placement.Rule{leader("1"), follower("2 3"), voter("2 4"), tiFlash}, []uint64{2, 1, 3, 4}, 0, 1, 0, ""},
+		{"follower repair", []*placement.Rule{follower("1"), follower("2 4"), voter("2 3")}, []uint64{1, 2, 3, 4}, 3, 2, 3, ""},
+		{"two-hop reassignment", []*placement.Rule{leader("1 2"), follower("2 4"), follower("1 3")}, []uint64{4, 1, 2, 3}, 1, 2, 3, ""},
+		{"rack-isolated followers", isolated(placement.Follower, "1 4", "1 2 3 4"), []uint64{3, 1, 2, 4}, 1, 4, 0, ""},
+		{"rack-isolated voters with evicted leader target", isolated(placement.Voter, "1 4", "1 3 4"), []uint64{3, 1, 4}, 1, 4, 0, ""},
+		{"rack-isolated voters with pending target", isolated(placement.Voter, "1 4", "1 3 4"), []uint64{3, 1, 4}, 0, 4, 0, "pending"},
+		{"same-zone equal fit", isolated(placement.Voter, "1 5", "1 2 3 5"), []uint64{3, 1, 2, 5}, 1, 5, 0, ""},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			ctx, cancel := context.WithCancel(suite.ctx)
+			defer cancel()
+			cfg := mockconfig.NewTestOptions()
+			cluster := mockcluster.NewCluster(ctx, cfg)
+			cluster.SetEnablePlacementRules(true)
+			cluster.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.SwitchWitness))
+			cluster.SetEnableWitness(true)
+			rc := NewRuleChecker(ctx, cluster, cluster.RuleManager, cache.NewIDTTL(ctx, time.Minute, 3*time.Minute))
+			cluster.SetLeaderScheduleLimit(0)
+			cluster.AddLabelsStore(1, 1, map[string]string{"store": "1", "zone": "z1", "rack": "r1"})
+			cluster.AddLabelsStore(2, 1, map[string]string{"store": "2", "zone": "z1", "rack": "r2"})
+			cluster.AddLabelsStore(3, 1, map[string]string{"store": "3", "zone": "z1", "rack": "r1"})
+			cluster.AddLabelsStore(4, 1, map[string]string{"store": "4", "zone": "z2", "rack": "r1"})
+			cluster.AddLabelsStore(5, 1, map[string]string{"store": "5", "zone": "z1", "rack": "r1"})
+			cluster.AddLabelsStore(6, 1, map[string]string{core.EngineKey: core.EngineTiFlash})
+			cluster.SetStoreDown(6)
+			if tc.evict != 0 {
+				cluster.SetStoreEvictLeader(tc.evict, true)
+			}
+			rules := make([]*placement.Rule, 0, len(tc.rules))
+			for i, rule := range tc.rules {
+				r := *rule
+				r.ID, r.Index, r.Override = strconv.Itoa(i), 100+i, i == 0
+				rules = append(rules, &r)
+			}
+			re.NoError(cluster.SetRules(rules))
+
+			peers := make([]*metapb.Peer, 0, len(tc.peers))
+			for _, storeID := range tc.peers {
+				peers = append(peers, &metapb.Peer{Id: storeID, StoreId: storeID})
+			}
+			fitted := peers[1]
+			var opts []core.RegionCreateOption
+			switch tc.peerState {
+			case "offline leader":
+				cluster.SetStoreOffline(peers[0].GetStoreId())
+			case "reject-leader":
+				cfg.SetLabelProperty("reject-leader", "store", "1")
+			case "pending":
+				opts = append(opts, core.WithPendingPeers([]*metapb.Peer{fitted}))
+			case "down":
+				opts = append(opts, core.WithDownPeers([]*pdpb.PeerStats{{Peer: fitted, DownSeconds: 1}}))
+			case "witness":
+				fitted.IsWitness = true
+			case "demoting":
+				fitted.Role = metapb.PeerRole_DemotingVoter
+			case "incoming":
+				fitted.Role = metapb.PeerRole_IncomingVoter
+			case "learner on 3":
+				peers[3].Role = metapb.PeerRole_Learner
+			}
+			region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[0], opts...)
+			if tc.rules[0] == standard[0] {
+				fit := cluster.FitRegionWithoutCache(cluster, region).RuleFits[0]
+				re.Equal(fitted, fit.Peers[0])
+				re.Equal(tc.target == fitted.GetStoreId(), rc.allowLeader(region, fitted, fit.Rule))
+			}
+			op := rc.Check(region)
+			if tc.target == 0 {
+				re.Nil(op)
+				return
+			}
+			desc := "fix-leader-role"
+			if tc.rules[0].Role == placement.Follower {
+				desc = "fix-follower-role"
+			}
+			re.NotNil(op)
+			re.Equal(desc, op.Desc())
+			re.Equal(1, op.Len())
+			step := op.Step(0).(operator.TransferLeader)
+			re.Equal(tc.peers[0], step.FromStore)
+			re.Equal(tc.target, step.ToStore)
+			if tc.orphan != 0 {
+				op = rc.Check(region.Clone(core.WithLeader(region.GetStorePeer(tc.target))))
+				re.NotNil(op)
+				re.Equal("remove-orphan-peer", op.Desc())
+				re.Equal(tc.orphan, op.Step(0).(operator.RemovePeer).FromStore)
+			}
+		})
+	}
+	suite.Run("direct transfer with fewer peers fitted to a later rule", func() {
+		re := suite.Require()
+		for i, zone := range []string{"z1", "z2", "z1", "z1", "z1"} {
+			storeID := i + 1
+			suite.cluster.AddLabelsStore(uint64(storeID), 1, map[string]string{"store": strconv.Itoa(storeID), "zone": zone})
+		}
+		followers := rule(placement.Follower, 2, "2 3 4")
+		followers.LocationLabels = []string{"zone"}
+		rules := []*placement.Rule{leader("1"), followers, voter("2 5")}
+		for i, r := range rules {
+			r.ID, r.Index, r.Override = strconv.Itoa(i), 100+i, i == 0
+		}
+		re.NoError(suite.ruleManager.SetRules(rules))
+		region := suite.cluster.AddLeaderRegion(1, 2, 1, 3, 4)
+		op := suite.rc.Check(region)
+		operatorutil.CheckTransferLeader(re, op, 0, 2, 1)
+		re.Equal("fix-leader-role", op.Desc())
+	})
+}
+
 func (suite *ruleCheckerTestSuite) TestFixRuleWitness() {
 	re := suite.Require()
 	suite.cluster.AddLabelsStore(1, 1, map[string]string{"A": "leader"})

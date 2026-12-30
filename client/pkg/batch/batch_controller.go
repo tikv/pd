@@ -109,19 +109,17 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// If the batch size reaches the maxBatchSize limit but the token haven't arrived yet, don't receive more
-		// requests, and return when token is ready.
+		// If the batch fills before the token arrives, stop collecting requests and wait for the token.
 		if bc.collectedRequestCount >= bc.maxBatchSize && !tokenAcquired {
-			if tokenCh == nil {
-				return nil
+			if tokenCh != nil {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-tokenCh:
+					tokenAcquired = true
+				}
 			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-tokenCh:
-				tokenAcquired = true
-				return ctx.Err()
-			}
+			break
 		}
 
 		if tokenCh != nil && !tokenAcquired {

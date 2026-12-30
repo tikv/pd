@@ -67,10 +67,11 @@ func TestServiceRegistryEntry(t *testing.T) {
 	entry1 := &ServiceRegistryEntry{ServiceAddr: "127.0.0.1:1"}
 	s1, err := entry1.Serialize()
 	re.NoError(err)
+	re.NotContains(s1, "max-recv-msg-size")
 	sr1 := NewServiceRegister(context.Background(), client, "test_service", "127.0.0.1:1", s1, testLeaseInSeconds)
 	err = sr1.Register()
 	re.NoError(err)
-	entry2 := &ServiceRegistryEntry{ServiceAddr: "127.0.0.1:2"}
+	entry2 := &ServiceRegistryEntry{ServiceAddr: "127.0.0.1:2", MaxRecvMsgSize: 8 << 20}
 	s2, err := entry2.Serialize()
 	re.NoError(err)
 	sr2 := NewServiceRegister(context.Background(), client, "test_service", "127.0.0.1:2", s2, testLeaseInSeconds)
@@ -84,10 +85,12 @@ func TestServiceRegistryEntry(t *testing.T) {
 	err = returnedEntry1.Deserialize([]byte(endpoints[0]))
 	re.NoError(err)
 	re.Equal("127.0.0.1:1", returnedEntry1.ServiceAddr)
+	re.Zero(returnedEntry1.MaxRecvMsgSize)
 	returnedEntry2 := &ServiceRegistryEntry{}
 	err = returnedEntry2.Deserialize([]byte(endpoints[1]))
 	re.NoError(err)
 	re.Equal("127.0.0.1:2", returnedEntry2.ServiceAddr)
+	re.Equal(8<<20, returnedEntry2.MaxRecvMsgSize)
 
 	sr1.cancel()
 	sr2.cancel()

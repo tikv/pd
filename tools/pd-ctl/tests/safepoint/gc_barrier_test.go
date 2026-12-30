@@ -156,7 +156,7 @@ func TestGCBarrier(t *testing.T) {
 	now := time.Now().Add(90 * time.Minute)
 	advance := func(id uint32, target, expected uint64) {
 		t.Helper()
-		result, err := manager.AdvanceTxnSafePoint(id, target, now)
+		result, err := manager.AdvanceTxnSafePoint(ctx, id, target, now)
 		re.NoError(err)
 		re.Equal(expected, result.NewTxnSafePoint)
 	}

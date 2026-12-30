@@ -128,13 +128,28 @@ func (suite *serviceLimitTestSuite) TestKeyspaceServiceLimit() {
 	re.Equal(int64(server.UnlimitedBurstLimit), token.GetSettings().GetBurstLimit())
 	// Set the service limit to a smaller value.
 	serviceLimit := requestRU / 2
-	suite.setAndGetServiceLimit(re, serviceLimit)
-	// Acquire token buckets after setting the service limit.
-	time.Sleep(time.Second)
-	token = suite.acquireTokenBuckets(ctx, re, tokenBucketRequest)
-	// Due to the service limit has a 5-second burst limit, the returned tokens might be slightly exceed the service limit..
-	re.InDelta(serviceLimit, token.GetTokens(), serviceLimit*0.1)
-	re.Equal(int64(serviceLimit), token.GetSettings().GetBurstLimit())
+	var maxTokens float64
+	for attempt := range 2 {
+		if attempt > 0 {
+			// Reapplying the same limit is a no-op. Reset it to start empty again.
+			suite.setAndGetServiceLimit(re, 0)
+		}
+		// Refill starts during the update and ends when the server handles the request.
+		beforeSet := time.Now()
+		suite.setAndGetServiceLimit(re, serviceLimit)
+		afterSet := time.Now()
+		time.Sleep(time.Second)
+		minTokens := min(requestRU, serviceLimit*time.Since(afterSet).Seconds())
+		token = suite.acquireTokenBuckets(ctx, re, tokenBucketRequest)
+		maxTokens = min(requestRU, serviceLimit*time.Since(beforeSet).Seconds())
+		re.GreaterOrEqual(token.GetTokens(), minTokens)
+		re.LessOrEqual(token.GetTokens(), maxTokens)
+		re.Equal(int64(serviceLimit), token.GetSettings().GetBurstLimit())
+		if maxTokens < requestRU {
+			break
+		}
+	}
+	re.Less(maxTokens, requestRU, "need a sample where the limiter must throttle the request")
 	// Set the service limit to a larger value.
 	serviceLimit = requestRU * 2
 	suite.setAndGetServiceLimit(re, serviceLimit)

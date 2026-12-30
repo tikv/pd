@@ -123,7 +123,7 @@ func (h *serviceGCSafepointHandler) DeleteGCSafePoint(w http.ResponseWriter, r *
 	// Force deletion bypasses the existing constraint checks.
 	// It's risky to do this, but when this HTTP API is used, it usually means that we are already taking risks.
 	serviceID := mux.Vars(r)["service_id"]
-	err := h.svr.GetGCStateManager().ForceDeleteServiceGCSafePoint(serviceID)
+	err := h.svr.GetGCStateManager().ForceDeleteServiceGCSafePoint(r.Context(), serviceID)
 	if err != nil {
 		h.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return

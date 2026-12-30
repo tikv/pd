@@ -87,7 +87,7 @@ func TestGCStateWatcherCancellationDoesNotCancelWarmup(t *testing.T) {
 		}
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
-	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
 		if err := wb.SetTxnSafePoint(constant.NullKeyspaceID, 90); err != nil {
 			return err
 		}

@@ -75,7 +75,7 @@ func TestGCStateLoadConcurrent(t *testing.T) {
 	defer clean()
 	defer cancel()
 	defer unblock()
-	require.NoError(t, provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	require.NoError(t, provider.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
 		if err := wb.SetTxnSafePoint(2, 90); err != nil {
 			return err
 		}
@@ -282,7 +282,7 @@ func TestGCStateLoadJoinedWaiterRetriesAfterInvalidation(t *testing.T) {
 	var releaseLoadOnce sync.Once
 	unblockLoad := func() { releaseLoadOnce.Do(func() { close(releaseLoad) }) }
 	defer unblockLoad()
-	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
 		if err := wb.SetTxnSafePoint(2, 90); err != nil {
 			return err
 		}
@@ -356,11 +356,11 @@ func TestGCStateLoadJoinedWaiterRetriesAfterInvalidation(t *testing.T) {
 
 	// Publish newer values, then invalidate the cache through a rejected writer
 	// before the joined reader can recheck it. Successful writes alone refresh it.
-	_, err := m.AdvanceTxnSafePoint(2, 100, time.Now())
+	_, err := m.AdvanceTxnSafePoint(t.Context(), 2, 100, time.Now())
 	require.NoError(t, err)
-	_, _, err = m.AdvanceGCSafePoint(2, 80)
+	_, _, err = m.AdvanceGCSafePoint(t.Context(), 2, 80)
 	require.NoError(t, err)
-	_, _, err = m.AdvanceGCSafePoint(2, 79)
+	_, _, err = m.AdvanceGCSafePoint(t.Context(), 2, 79)
 	require.ErrorIs(t, err, errs.ErrDecreasingGCSafePoint)
 	_, ok = m.gcStateCache.load(2)
 	require.False(t, ok)
@@ -397,11 +397,11 @@ func gcStateLoadCompletionGate(t *testing.T, ctx context.Context) (<-chan struct
 
 func gcStateInvalidateAfterWrite(t *testing.T, m *GCStateManager, gcSafePoint uint64) {
 	t.Helper()
-	_, err := m.AdvanceTxnSafePoint(2, gcSafePoint+20, time.Now())
+	_, err := m.AdvanceTxnSafePoint(t.Context(), 2, gcSafePoint+20, time.Now())
 	require.NoError(t, err)
-	_, _, err = m.AdvanceGCSafePoint(2, gcSafePoint)
+	_, _, err = m.AdvanceGCSafePoint(t.Context(), 2, gcSafePoint)
 	require.NoError(t, err)
-	_, _, err = m.AdvanceGCSafePoint(2, gcSafePoint-1)
+	_, _, err = m.AdvanceGCSafePoint(t.Context(), 2, gcSafePoint-1)
 	require.ErrorIs(t, err, errs.ErrDecreasingGCSafePoint)
 	_, cached := m.gcStateCache.load(2)
 	require.False(t, cached)
@@ -860,7 +860,7 @@ func TestGCReadRetriesTransientUnavailable(t *testing.T) {
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
 	barrier := endpoint.NewGlobalGCBarrier("backup", 100, nil)
-	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
 		if err := wb.SetGCSafePoint(constant.NullKeyspaceID, 50); err != nil {
 			return err
 		}
@@ -925,7 +925,7 @@ func TestGetGCStateCancelsDedicatedSnapshotAndReleasesReadLock(t *testing.T) {
 	}
 	write := make(chan error, 1)
 	go func() {
-		_, err := m.SetGCBarrier(id, "after-cancel", gcTestTS(100), time.Hour, time.Now())
+		_, err := m.SetGCBarrier(t.Context(), id, "after-cancel", gcTestTS(100), time.Hour, time.Now())
 		write <- err
 	}()
 	cancel()
@@ -1032,7 +1032,7 @@ func TestGCStateLoadOverlappingBatchesCompleteOwnedScopesIndependently(t *testin
 		}
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
-	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
 		if err := wb.SetTxnSafePoint(3, 90); err != nil {
 			return err
 		}
@@ -1115,7 +1115,7 @@ func TestGCStateLoadPublicationPrecedesSafePointWriter(t *testing.T) {
 			_, provider, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
 			defer clean()
 			defer cancel()
-			require.NoError(t, provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+			require.NoError(t, provider.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
 				if err := wb.SetTxnSafePoint(2, 90); err != nil {
 					return err
 				}
@@ -1145,9 +1145,9 @@ func TestGCStateLoadPublicationPrecedesSafePointWriter(t *testing.T) {
 			go func() {
 				var err error
 				if tc.want.TxnSafePoint == 120 {
-					_, err = m.AdvanceTxnSafePoint(2, 120, time.Now())
+					_, err = m.AdvanceTxnSafePoint(t.Context(), 2, 120, time.Now())
 				} else {
-					_, _, err = m.AdvanceGCSafePoint(2, 80)
+					_, _, err = m.AdvanceGCSafePoint(t.Context(), 2, 80)
 				}
 				written <- err
 			}()

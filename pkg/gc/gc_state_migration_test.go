@@ -252,9 +252,9 @@ func TestGCMigrationConcurrentTakeover(t *testing.T) {
 	// A competing first use can commit and advance T while this one holds a stale snapshot.
 	wait("competing migration for keyspace 1", start(ctx, 1))
 	wait("migration for keyspace 2", start(ctx, 2))
-	_, err := manager.AdvanceTxnSafePoint(1, 350, time.Now())
+	_, err := manager.AdvanceTxnSafePoint(t.Context(), 1, 350, time.Now())
 	require.NoError(t, err)
-	_, _, err = manager.AdvanceGCSafePoint(1, 240)
+	_, _, err = manager.AdvanceGCSafePoint(t.Context(), 1, 240)
 	require.NoError(t, err)
 	_, advancedRevision := readLocalTxnSafePoint(t, manager, 1)
 	release()
@@ -774,7 +774,7 @@ func TestGCMigrationMixedLoadBatch(t *testing.T) {
 	healthy.beforeRead = func() error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		return m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+		return m.gcMetaStorage.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
 			return wb.SetGCSafePoint(8, 109)
 		})
 	}

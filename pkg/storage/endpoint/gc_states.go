@@ -276,51 +276,13 @@ type GCStateWriteBatch struct {
 	conditions []kv.RawTxnCondition
 }
 
-// LoadGCSafePoint loads current GC safe point of the given keyspaceID from storage.
-func (p GCStateProvider) LoadGCSafePoint(keyspaceID uint32) (uint64, error) {
-	if keyspaceID == constant.NullKeyspaceID {
-		return p.loadGCSafePointForUnifiedGC()
-	}
-	return p.loadGCSafePointForKeyspaceLevelGC(keyspaceID)
-}
-
-// LoadGCSafePointWithContext reads only the GC safe point for the legacy read APIs.
-func (p GCStateProvider) LoadGCSafePointWithContext(ctx context.Context, keyspaceID uint32) (uint64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	reader, ok := p.storage.Base.(kv.ReadWithContextCapable)
-	if !ok {
-		return p.LoadGCSafePoint(keyspaceID)
-	}
-	value, err := reader.LoadWithContext(ctx, keypath.GCSafePointPath(keyspaceID))
+// LoadGCSafePoint loads the current GC safe point of the given keyspace.
+func (p GCStateProvider) LoadGCSafePoint(ctx context.Context, keyspaceID uint32) (uint64, error) {
+	value, err := p.storage.loadWithContext(ctx, keypath.GCSafePointPath(keyspaceID))
 	if err != nil {
 		return 0, err
 	}
-	if keyspaceID == constant.NullKeyspaceID {
-		return decodeUnifiedGCSafePoint(value)
-	}
-	return decodeKeyspaceGCSafePoint(value)
-}
-
-// loadGCSafePointForUnifiedGC loads the GC safe point of the unified GC.
-func (p GCStateProvider) loadGCSafePointForUnifiedGC() (uint64, error) {
-	value, err := p.storage.Load(keypath.GCSafePointPath(constant.NullKeyspaceID))
-	if err != nil {
-		return 0, err
-	}
-	return decodeUnifiedGCSafePoint(value)
-}
-
-func decodeUnifiedGCSafePoint(value string) (uint64, error) {
-	if value == "" {
-		return 0, nil
-	}
-	gcSafePoint, err := strconv.ParseUint(value, 16, 64)
-	if err != nil {
-		return 0, errs.ErrStrconvParseUint.Wrap(err).GenWithStackByArgs()
-	}
-	return gcSafePoint, nil
+	return decodeGCSafePoint(keyspaceID, value)
 }
 
 // keyspaceGCSafePoint is the data structure in which we should persist GC safe points for keyspace-level GC.
@@ -332,22 +294,17 @@ type keyspaceGCSafePoint struct {
 	SafePoint  uint64 `json:"safe_point"`
 }
 
-// loadGCSafePointForKeyspaceLevelGC loads the GC safe point of keyspace-level GC of a specific keyspace from storage.
-func (p GCStateProvider) loadGCSafePointForKeyspaceLevelGC(keyspaceID uint32) (uint64, error) {
-	key := keypath.GCSafePointPath(keyspaceID)
-	value, err := p.storage.Load(key)
-	if err != nil {
-		return 0, err
-	}
-	return decodeKeyspaceGCSafePoint(value)
-}
-
-func decodeKeyspaceGCSafePoint(value string) (uint64, error) {
-	// GC safe point has not been set for the given keyspace
+func decodeGCSafePoint(keyspaceID uint32, value string) (uint64, error) {
 	if value == "" {
 		return 0, nil
 	}
-
+	if keyspaceID == constant.NullKeyspaceID {
+		gcSafePoint, err := strconv.ParseUint(value, 16, 64)
+		if err != nil {
+			return 0, errs.ErrStrconvParseUint.Wrap(err).GenWithStackByArgs()
+		}
+		return gcSafePoint, nil
+	}
 	gcSafePoint := &keyspaceGCSafePoint{}
 	if err := json.Unmarshal([]byte(value), gcSafePoint); err != nil {
 		return 0, errs.ErrJSONUnmarshal.Wrap(err).GenWithStackByCause()
@@ -356,9 +313,8 @@ func decodeKeyspaceGCSafePoint(value string) (uint64, error) {
 }
 
 // LoadTxnSafePoint loads the current transaction safe point of the given keyspaceID from storage.
-func (p GCStateProvider) LoadTxnSafePoint(keyspaceID uint32) (uint64, error) {
-	key := keypath.TxnSafePointPath(keyspaceID)
-	value, err := p.storage.Load(key)
+func (p GCStateProvider) LoadTxnSafePoint(ctx context.Context, keyspaceID uint32) (uint64, error) {
+	value, err := p.storage.loadWithContext(ctx, keypath.TxnSafePointPath(keyspaceID))
 	if err != nil {
 		return 0, err
 	}
@@ -384,10 +340,9 @@ func decodeTxnSafePoint(value string) (uint64, error) {
 }
 
 // LoadGCBarrier loads the GCBarrier of the given barrierID from storage.
-func (p GCStateProvider) LoadGCBarrier(keyspaceID uint32, barrierID string) (*GCBarrier, error) {
-	key := keypath.GCBarrierPath(keyspaceID, barrierID)
+func (p GCStateProvider) LoadGCBarrier(ctx context.Context, keyspaceID uint32, barrierID string) (*GCBarrier, error) {
 	// GCBarrier is stored in ServiceSafePoint format for compatibility.
-	serviceSafePoint, err := loadJSON[*ServiceSafePoint](p.storage, key)
+	serviceSafePoint, err := loadJSON[*ServiceSafePoint](ctx, p.storage, keypath.GCBarrierPath(keyspaceID, barrierID))
 	if err != nil {
 		return nil, err
 	}
@@ -396,68 +351,30 @@ func (p GCStateProvider) LoadGCBarrier(keyspaceID uint32, barrierID string) (*GC
 
 // LoadAllGCBarriers loads all GC barriers of the given keyspace.
 // Note that reserved barrier IDs (e.g., "gc_worker") are not filtered out here.
-func (p GCStateProvider) LoadAllGCBarriers(keyspaceID uint32) ([]*GCBarrier, error) {
-	prefix := keypath.GCBarrierPrefix(keyspaceID)
-	// TODO: Limit the count for each call.
-	_, serviceSafePoints, err := loadJSONByPrefix[*ServiceSafePoint](p.storage, prefix, 0)
-	if err != nil {
+func (p GCStateProvider) LoadAllGCBarriers(ctx context.Context, keyspaceID uint32) ([]*GCBarrier, error) {
+	_, serviceSafePoints, err := p.CompatibleLoadAllServiceGCSafePoints(ctx, keyspaceID)
+	if err != nil || len(serviceSafePoints) == 0 {
 		return nil, err
-	}
-	if len(serviceSafePoints) == 0 {
-		return nil, nil
 	}
 	barriers := make([]*GCBarrier, 0, len(serviceSafePoints))
 	for _, serviceSafePoint := range serviceSafePoints {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		barriers = append(barriers, gcBarrierFromServiceSafePoint(serviceSafePoint))
 	}
 	return barriers, nil
 }
 
-// LoadGlobalGCBarrier loads the GCBarrier of the given barrierID from storage.
-func (p GCStateProvider) LoadGlobalGCBarrier(barrierID string) (*GlobalGCBarrier, error) {
-	key := keypath.GlobalGCBarrierPath(barrierID)
-	barrier, err := loadJSON[*GlobalGCBarrier](p.storage, key)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	return barrier, nil
+// LoadGlobalGCBarrier loads the global GC barrier with the given ID.
+func (p GCStateProvider) LoadGlobalGCBarrier(ctx context.Context, barrierID string) (*GlobalGCBarrier, error) {
+	return loadJSON[*GlobalGCBarrier](ctx, p.storage, keypath.GlobalGCBarrierPath(barrierID))
 }
 
-// LoadAllGlobalGCBarriers loads all global GC barriers.
-func (p GCStateProvider) LoadAllGlobalGCBarriers() ([]*GlobalGCBarrier, error) {
-	prefix := keypath.GlobalGCBarrierPrefix()
-	return p.loadAllGlobalGCBarriersImpl(prefix)
-}
-
-// LoadAllGlobalGCBarriersWithContext reads all global GC barriers in one prefix range.
-func (p GCStateProvider) LoadAllGlobalGCBarriersWithContext(ctx context.Context) ([]*GlobalGCBarrier, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	prefix := keypath.GlobalGCBarrierPrefix()
-	end := clientv3.GetPrefixRangeEnd(prefix)
-	var values []string
-	var err error
-	if reader, ok := p.storage.Base.(kv.ReadWithContextCapable); ok {
-		_, values, err = reader.LoadRangeWithContext(ctx, prefix, end, 0)
-	} else {
-		_, values, err = p.storage.LoadRange(prefix, end, 0)
-	}
-	if err != nil || len(values) == 0 {
-		return nil, err
-	}
-	barriers := make([]*GlobalGCBarrier, 0, len(values))
-	for _, value := range values {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		barrier, err := decodeGCBarrierValue[*GlobalGCBarrier](value)
-		if err != nil {
-			return nil, err
-		}
-		barriers = append(barriers, barrier)
-	}
-	return barriers, nil
+// LoadAllGlobalGCBarriers loads all global GC barriers in one prefix range.
+func (p GCStateProvider) LoadAllGlobalGCBarriers(ctx context.Context) ([]*GlobalGCBarrier, error) {
+	_, barriers, err := loadJSONByPrefix[*GlobalGCBarrier](ctx, p.storage, keypath.GlobalGCBarrierPrefix(), 0)
+	return barriers, err
 }
 
 // MigrateNativeBRBarrier moves Starter's legacy backup protection before the new leader serves GC requests.
@@ -471,6 +388,9 @@ func (p GCStateProvider) MigrateNativeBRBarrier(ctx context.Context, client *cli
 	// The first native GC write creates the GC revision key. Later writes to the
 	// legacy path belong to the scoped barrier API, which uses the same encoding.
 	resp, err := etcdutil.EtcdKVGetWithContext(ctx, client, keypath.GCStateRevisionPath())
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if err != nil {
 		return err
 	}
@@ -484,7 +404,7 @@ func (p GCStateProvider) MigrateNativeBRBarrier(ctx context.Context, client *cli
 	if legacy.ServiceID != id || legacy.KeyspaceID != constant.NullKeyspaceID {
 		return errors.Errorf("invalid legacy native_br service safe point at %s", source)
 	}
-	return p.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+	return p.RunInGCStateTransaction(ctx, func(wb *GCStateWriteBatch) error {
 		// Legacy writes do not update the GC revision.
 		wb.conditions = append(wb.conditions, kv.RawTxnCondition{
 			Key: source, CmpType: kv.RawTxnCmpModRevisionEqual, ModRevision: revision,
@@ -496,7 +416,7 @@ func (p GCStateProvider) MigrateNativeBRBarrier(ctx context.Context, client *cli
 		if legacy.ExpiredAt <= 0 || barrier.IsExpired(time.Now()) {
 			return nil
 		}
-		existing, err := p.LoadGlobalGCBarrier(id)
+		existing, err := p.LoadGlobalGCBarrier(ctx, id)
 		if err != nil || existing != nil {
 			return err
 		}
@@ -504,22 +424,11 @@ func (p GCStateProvider) MigrateNativeBRBarrier(ctx context.Context, client *cli
 	})
 }
 
-func (p GCStateProvider) loadAllGlobalGCBarriersImpl(prefix string) ([]*GlobalGCBarrier, error) {
-	// TODO: Limit the count for each call.
-	_, barriers, err := loadJSONByPrefix[*GlobalGCBarrier](p.storage, prefix, 0)
-	if err != nil {
-		return nil, err
-	}
-	return barriers, err
-}
-
 // CompatibleLoadTiDBMinStartTS loads the minStartTS reported to etcd directly by TiDB.
-func (p GCStateProvider) CompatibleLoadTiDBMinStartTS(keyspaceID uint32) (string, uint64, error) {
+func (p GCStateProvider) CompatibleLoadTiDBMinStartTS(ctx context.Context, keyspaceID uint32) (string, uint64, error) {
 	prefix := keypath.CompatibleTiDBMinStartTSPrefix(keyspaceID)
-	prefixEnd := clientv3.GetPrefixRangeEnd(prefix)
-
 	// TODO: Limit the count for each call.
-	keys, values, err := p.storage.LoadRange(prefix, prefixEnd, 0)
+	keys, values, err := p.storage.loadPrefixWithContext(ctx, prefix, 0)
 	if err != nil {
 		return "", 0, err
 	}
@@ -532,6 +441,9 @@ func (p GCStateProvider) CompatibleLoadTiDBMinStartTS(keyspaceID uint32) (string
 	var minMinStartTS uint64
 
 	for i, valueStr := range values {
+		if err := ctx.Err(); err != nil {
+			return "", 0, err
+		}
 		minStartTS, err := strconv.ParseUint(valueStr, 10, 64)
 		if err != nil {
 			return "", 0, errs.ErrStrconvParseUint.Wrap(err).GenWithStackByArgs()
@@ -551,37 +463,13 @@ func (p GCStateProvider) CompatibleLoadTiDBMinStartTS(keyspaceID uint32) (string
 	return minKey, minMinStartTS, nil
 }
 
-// RunInGCStateTransaction runs a transaction for updating GC states or read a batch of GC states.
-// The atomicity is guaranteed by a "revision" key. Any non-empty write caused by the transaction will increase the
-// revision.
-// In the transaction, reads can be performed on the GCStateProvider as usual, while writes should only be performed
-// through the GCStateWriteBatch.
-func (p GCStateProvider) RunInGCStateTransaction(f func(wb *GCStateWriteBatch) error) error {
-	return runInGCStateTransaction(p.storage.Load, p.storage.createRawTxn, f)
-}
-
-// RunInGCStateTransactionWithContext binds the revision read and commit to ctx.
-// Callers must also pass ctx to any storage reads performed by f.
-func (p GCStateProvider) RunInGCStateTransactionWithContext(ctx context.Context, f func(wb *GCStateWriteBatch) error) error {
-	loadRevision := func(key string) (string, error) {
-		value, _, err := p.storage.loadValueWithRevision(ctx, key)
-		return value, err
-	}
-	createTxn := func() (kv.RawTxn, error) { return p.storage.createRawTxnWithContext(ctx) }
-	err := runInGCStateTransaction(loadRevision, createTxn, f)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
-	}
-	return err
-}
-
-func runInGCStateTransaction(
-	loadRevision func(string) (string, error),
-	createTxn func() (kv.RawTxn, error),
-	f func(*GCStateWriteBatch) error,
-) error {
+// RunInGCStateTransaction validates the GC revision and increments it atomically
+// with any writes staged by f. Pass ctx to all reads in f. Until Commit, caller
+// cancellation aborts the batch. Once Commit starts, preserve its result even
+// if ctx expires. ErrEtcdTxnInternal means the writes may have taken effect.
+func (p GCStateProvider) RunInGCStateTransaction(ctx context.Context, f func(wb *GCStateWriteBatch) error) error {
 	revisionKey := keypath.GCStateRevisionPath()
-	currentRevision, err := loadRevision(revisionKey)
+	currentRevision, err := p.storage.loadWithContext(ctx, revisionKey)
 	if err != nil {
 		return errors.AddStack(err)
 	}
@@ -594,16 +482,13 @@ func runInGCStateTransaction(
 		condition.CmpType = kv.RawTxnCmpEqual
 		condition.Value = currentRevision
 		currentRevisionValue, err = strconv.ParseUint(currentRevision, 10, 64)
+		if err != nil {
+			return errors.AddStack(err)
+		}
 	}
-
-	if err != nil {
-		return errors.AddStack(err)
-	}
-	nextRevision := strconv.FormatUint(currentRevisionValue+1, 10)
 
 	wb := GCStateWriteBatch{}
-	err = f(&wb)
-	if err != nil {
+	if err := f(&wb); err != nil {
 		return errors.AddStack(err)
 	}
 
@@ -615,7 +500,7 @@ func runInGCStateTransaction(
 		ops = append(ops, kv.RawTxnOp{
 			Key:    revisionKey,
 			OpType: kv.RawTxnOpPut,
-			Value:  nextRevision,
+			Value:  strconv.FormatUint(currentRevisionValue+1, 10),
 		})
 	} else {
 		// etcd treats a Compare-only transaction as serializable and may check
@@ -629,13 +514,15 @@ func runInGCStateTransaction(
 		})
 	}
 
-	txn, err := createTxn()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	txn, err := p.storage.createRawTxnWithContext(ctx)
 	if err != nil {
 		return errors.AddStack(err)
 	}
-	conditions := wb.conditions
-	conditions = append(conditions, condition)
-	result, err := txn.If(conditions...).Then(ops...).Commit()
+	wb.conditions = append(wb.conditions, condition)
+	result, err := txn.If(wb.conditions...).Then(ops...).Commit()
 	if err != nil {
 		return errs.ErrEtcdTxnInternal.Wrap(err).GenWithStackByArgs()
 	}
@@ -644,15 +531,16 @@ func runInGCStateTransaction(
 	}
 
 	if len(ops) != len(result.Responses) {
-		return errors.Errorf("unexpected number of results: %d != %d", len(ops), len(result.Responses))
+		err := errors.Errorf("unexpected number of results: %d != %d", len(ops), len(result.Responses))
+		return errs.ErrEtcdTxnInternal.Wrap(err).GenWithStackByArgs()
 	}
 	return nil
 }
 
 // CompatibleLoadAllServiceGCSafePoints returns all services GC safe points with their etcd key.
-func (p GCStateProvider) CompatibleLoadAllServiceGCSafePoints(keyspaceID uint32) ([]string, []*ServiceSafePoint, error) {
+func (p GCStateProvider) CompatibleLoadAllServiceGCSafePoints(ctx context.Context, keyspaceID uint32) ([]string, []*ServiceSafePoint, error) {
 	prefix := keypath.GCBarrierPrefix(keyspaceID)
-	keys, ssps, err := loadJSONByPrefix[*ServiceSafePoint](p.storage, prefix, 0)
+	keys, ssps, err := loadJSONByPrefix[*ServiceSafePoint](ctx, p.storage, prefix, 0)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -2232,7 +2232,7 @@ func (s *clientStatefulTestSuite) testUpdateServiceGCSafePointImpl(keyspaceID ui
 	}
 
 	loadMinServiceGCSafePoint := func() *endpoint.ServiceSafePoint {
-		res, _, err := s.srv.GetGCStateManager().CompatibleUpdateServiceGCSafePoint(keyspaceID, "_", 0, 0, time.Now())
+		res, _, err := s.srv.GetGCStateManager().CompatibleUpdateServiceGCSafePoint(s.T().Context(), keyspaceID, "_", 0, 0, time.Now())
 		re.NoError(err)
 		return res
 	}
@@ -2598,7 +2598,7 @@ func (s *clientStatefulTestSuite) TestGCBarriers() {
 		s.waitForGCBarrierExpiring(re, b, b.TTL)
 		// Check the server's rounded expiration before attempting to advance the safe point.
 		testutil.Eventually(re, func() bool {
-			barrier, err := s.srv.GetStorage().GetGCStateProvider().LoadGCBarrier(keyspaceID, "b2")
+			barrier, err := s.srv.GetStorage().GetGCStateProvider().LoadGCBarrier(ctx, keyspaceID, "b2")
 			return err == nil && (barrier == nil || barrier.IsExpired(time.Now()))
 		})
 
@@ -2830,7 +2830,7 @@ func (s *clientStatefulTestSuite) TestGlobalGCBarriers() {
 
 	// Check the server's rounded expiration before attempting to advance the safe point.
 	testutil.Eventually(re, func() bool {
-		barrier, err := s.srv.GetStorage().GetGCStateProvider().LoadGlobalGCBarrier("b2")
+		barrier, err := s.srv.GetStorage().GetGCStateProvider().LoadGlobalGCBarrier(ctx, "b2")
 		return err == nil && (barrier == nil || barrier.IsExpired(time.Now()))
 	})
 

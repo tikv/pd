@@ -140,6 +140,9 @@ func decodeTSOWindow(key, value string) (uint64, error) {
 // bound (including retired groups and legacy per-DC allocators) and the unified
 // txn safe point, which can outlive the group that issued its timestamp.
 func (p GCStateProvider) LoadGlobalGCBarrierTSFloor(ctx context.Context) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	defaultKey := keypath.TimestampPath(constant.DefaultKeyspaceGroupID)
 	unifiedKey := keypath.TxnSafePointPath(constant.NullKeyspaceID)
 	localPrefix, groupPrefix := keypath.LegacyLocalTSOPrefix(), keypath.TSOMicroservicePrefix()
@@ -157,6 +160,9 @@ func (p GCStateProvider) LoadGlobalGCBarrierTSFloor(ctx context.Context) (uint64
 		return 0, err
 	}
 	result, err := txn.Then(ops...).Commit()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -173,6 +179,9 @@ func (p GCStateProvider) LoadGlobalGCBarrierTSFloor(ctx context.Context) (uint64
 	var largest uint64
 	for _, item := range result.Responses[1:] {
 		for _, pair := range item.KeyValuePairs {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			isWindow := pair.Key == defaultKey ||
 				keypath.IsLocalTSOWindowPath(strings.TrimPrefix(pair.Key, localPrefix)) ||
 				keypath.IsTSOGroupWindowPath(strings.TrimPrefix(pair.Key, groupPrefix))

@@ -16,12 +16,10 @@ package endpoint
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/pingcap/errors"
 
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
@@ -119,11 +117,7 @@ func decodeGCSafePointPair(keyspaceID uint32, ops []kv.RawTxnOp, responses []kv.
 	if result.Err != nil {
 		return result, nil
 	}
-	if keyspaceID == constant.NullKeyspaceID {
-		result.GCSafePoint, result.Err = decodeUnifiedGCSafePoint(values[1].Value)
-	} else {
-		result.GCSafePoint, result.Err = decodeKeyspaceGCSafePoint(values[1].Value)
-	}
+	result.GCSafePoint, result.Err = decodeGCSafePoint(keyspaceID, values[1].Value)
 	return result, nil
 }
 
@@ -198,7 +192,7 @@ func decodeLocalGCBarrierRange(ctx context.Context, response kv.RawTxnResponseIt
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		serviceSafePoint, err := decodeGCBarrierValue[*ServiceSafePoint](pair.Value)
+		serviceSafePoint, err := decodeJSON[*ServiceSafePoint](pair.Value)
 		if err != nil {
 			return nil, err
 		}
@@ -222,19 +216,11 @@ func decodeGlobalGCBarrierRange(ctx context.Context, response kv.RawTxnResponseI
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		barrier, err := decodeGCBarrierValue[*GlobalGCBarrier](pair.Value)
+		barrier, err := decodeJSON[*GlobalGCBarrier](pair.Value)
 		if err != nil {
 			return nil, err
 		}
 		barriers = append(barriers, barrier)
 	}
 	return barriers, nil
-}
-
-func decodeGCBarrierValue[T any](value string) (T, error) {
-	var barrier T
-	if err := json.Unmarshal([]byte(value), &barrier); err != nil {
-		return barrier, errs.ErrJSONUnmarshal.Wrap(err).GenWithStackByArgs()
-	}
-	return barrier, nil
 }

@@ -1237,12 +1237,12 @@ func (suite *httpClientTestSuite) TestGetGCSafePoint() {
 	gcStateManager := suite.cluster.GetLeaderServer().GetServer().GetGCStateManager()
 	// Skip writing "gc_worker".
 	for _, ssp := range list.ServiceGCSafepoints[:3] {
-		_, _, err := gcStateManager.CompatibleUpdateServiceGCSafePoint(constant.NullKeyspaceID, ssp.ServiceID, ssp.SafePoint, ssp.ExpiredAt-now.Unix(), now)
+		_, _, err := gcStateManager.CompatibleUpdateServiceGCSafePoint(ctx, constant.NullKeyspaceID, ssp.ServiceID, ssp.SafePoint, ssp.ExpiredAt-now.Unix(), now)
 		re.NoError(err)
 	}
-	_, err := gcStateManager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 1, now)
+	_, err := gcStateManager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, 1, now)
 	re.NoError(err)
-	_, _, err = gcStateManager.AdvanceGCSafePoint(constant.NullKeyspaceID, 1)
+	_, _, err = gcStateManager.AdvanceGCSafePoint(ctx, constant.NullKeyspaceID, 1)
 	re.NoError(err)
 
 	// get the safepoints and start testing
@@ -1306,9 +1306,9 @@ func (suite *httpClientTestSuite) TestGetGCSafePoint() {
 		const serviceID = "http-force-delete-observed"
 		now := time.Now()
 		ts := uint64(now.Add(-80*time.Hour).UnixMilli()) << 18
-		_, err := gcStateManager.SetGCBarrier(constant.NullKeyspaceID, serviceID, ts, time.Duration(math.MaxInt64), now)
+		_, err := gcStateManager.SetGCBarrier(ctx, constant.NullKeyspaceID, serviceID, ts, time.Duration(math.MaxInt64), now)
 		re.NoError(err)
-		_, err = gcStateManager.AdvanceTxnSafePoint(constant.NullKeyspaceID, ts, now)
+		_, err = gcStateManager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, ts, now)
 		re.NoError(err)
 		gather := func() []*dto.Metric {
 			families, err := prometheus.DefaultGatherer.Gather()

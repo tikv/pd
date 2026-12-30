@@ -266,7 +266,7 @@ func TestGCScanCancelsBarrierSnapshot(t *testing.T) {
 	}
 	write := make(chan error, 1)
 	go func() {
-		_, err := m.SetGCBarrier(id, "after-cancel", gcTestTS(100), time.Hour, time.Now())
+		_, err := m.SetGCBarrier(t.Context(), id, "after-cancel", gcTestTS(100), time.Hour, time.Now())
 		write <- err
 	}()
 	cancel()
