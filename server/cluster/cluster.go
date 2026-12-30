@@ -207,9 +207,12 @@ type RaftCluster struct {
 	// collector stays registered across leadership changes. Nil when metering
 	// is not configured.
 	meteringWriter *metering.Writer
-	hbstreams      *hbstream.HeartbeatStreams
-	tsoAllocator   *tso.Allocator
-	onTSOReady     func(*election.Lease)
+	// columnarSyncCollector is the registered collector. Heartbeats use this
+	// pointer so they do not copy the writer's collector map.
+	columnarSyncCollector *columnarSyncCollector
+	hbstreams             *hbstream.HeartbeatStreams
+	tsoAllocator          *tso.Allocator
+	onTSOReady            func(*election.Lease)
 
 	// heartbeatRunner is used to process the subtree update task asynchronously.
 	heartbeatRunner ratelimit.Runner
@@ -561,6 +564,15 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	checkSchedulingDuration := time.Since(checkSchedulingStart)
 	log.Info("check scheduling service completed", zap.Duration("cost", checkSchedulingDuration))
 	backgroundJobsStart := time.Now()
+	keyspaceManager := s.GetKeyspaceManager()
+	// Register before background jobs start. deleteStore and BuryStoreLocked
+	// read the collector while those jobs may already be running.
+	c.meteringWriter = s.GetMeteringWriter()
+	var keyspaces keyspaceNamer
+	if keyspaceManager != nil {
+		keyspaces = keyspaceManager
+	}
+	c.columnarSyncCollector = ensureColumnarSyncCollector(c.meteringWriter, keyspaces)
 	c.wg.Add(11)
 	go c.runServiceCheckJob()
 	go c.runMetricsCollectionJob()
@@ -572,20 +584,12 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	go c.runUpdateStoreStats()
 	go c.startGCTuner()
 	go c.startProgressGC()
-	keyspaceManager := s.GetKeyspaceManager()
 	go c.runStorageSizeCollector(s.GetMeteringWriter(), c.regionLabeler, keyspaceManager)
 	if c.isKeyspaceGroupEnabled && keyspaceManager != nil {
 		keyspaceManager.ResetKeyspaceAssignmentPatrol()
 		c.wg.Add(1)
 		go c.runKeyspaceAssignmentPatrol(keyspaceManager)
 	}
-	// Register at most once per process. A later campaign reuses the collector
-	// object, resets the watermark, and keeps pending. RegisterCollector
-	// overwrites by category, and a new collector would drop deltas that have
-	// not been flushed. Leadership loss does not unregister it. The member
-	// writer flushes remaining pending on the next minute boundary.
-	c.meteringWriter = s.GetMeteringWriter()
-	ensureColumnarSyncCollector(c.meteringWriter, keyspaceNamerFrom(keyspaceManager))
 
 	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesLeader()
 
@@ -2053,7 +2057,7 @@ func (c *RaftCluster) BuryStoreLocked(storeID uint64, forceBury bool) error {
 		}
 		// The store is tombstoned. Drop its columnar watermark now rather
 		// than waiting for tombstone GC. Pending deltas already taken stay.
-		forgetColumnarSyncStore(c.meteringWriter, storeID)
+		c.columnarSyncCollector.forgetStore(storeID)
 		if fn := c.onStoreBuried.Load(); fn != nil {
 			(*fn)(storeIDStr)
 		}
@@ -2512,7 +2516,7 @@ func (c *RaftCluster) deleteStore(store *core.StoreInfo) error {
 	storeTriggerNetworkSlowEvict.DeleteLabelValues(storeIDStr)
 	// The store record is gone. Drop its columnar watermark if bury did not.
 	// Pending deltas already taken from earlier heartbeats stay.
-	forgetColumnarSyncStore(c.meteringWriter, store.GetID())
+	c.columnarSyncCollector.forgetStore(store.GetID())
 	if fn := c.onStoreBuried.Load(); fn != nil {
 		(*fn)(storeIDStr)
 	}

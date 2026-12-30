@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/metering"
 )
@@ -50,13 +49,6 @@ type keyspaceNamer interface {
 	GetKeyspaceNameByID(keyspaceID uint32) (string, error)
 }
 
-func keyspaceNamerFrom(manager *keyspace.Manager) keyspaceNamer {
-	if manager == nil {
-		return nil
-	}
-	return manager
-}
-
 // storeColumnarState is one store's generation and per-keyspace watermark.
 type storeColumnarState struct {
 	startTime uint32
@@ -70,7 +62,7 @@ type storeColumnarState struct {
 type columnarSyncCollector struct {
 	// mu guards pending and stores.
 	mu sync.Mutex
-	// keyspaces resolves names outside mu. Nil means there is no keyspace manager.
+	// keyspaces resolves names outside mu.
 	keyspaces keyspaceNamer
 	// pending holds deltas not yet written, summed by keyspace across stores.
 	pending map[uint32]uint64
@@ -79,8 +71,6 @@ type columnarSyncCollector struct {
 	// process. A missing store has not been seen. Only a larger start_time is
 	// treated as a new process.
 	stores map[uint64]*storeColumnarState
-	// warnNoName logs the missing keyspace manager once.
-	warnNoName sync.Once
 }
 
 func newColumnarSyncCollector(keyspaces keyspaceNamer) *columnarSyncCollector {
@@ -104,18 +94,24 @@ func (*columnarSyncCollector) Collect(any) {}
 // the watermark, and leaves pending in place. RegisterCollector replaces the
 // collector for a category, so constructing a new one here would drop deltas
 // that have not been flushed.
-func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceNamer) {
+func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceNamer) *columnarSyncCollector {
 	if writer == nil {
 		log.Info("no metering writer provided, the columnar sync collector will not be registered")
-		return
+		return nil
+	}
+	if keyspaces == nil {
+		log.Info("no keyspace manager provided, the columnar sync collector will not be registered")
+		return nil
 	}
 	if collector, ok := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector); ok {
 		log.Info("reuse the registered columnar sync collector")
 		collector.beginTerm()
-		return
+		return collector
 	}
 	log.Info("register the columnar sync collector")
-	writer.RegisterCollector(newColumnarSyncCollector(keyspaces))
+	collector := newColumnarSyncCollector(keyspaces)
+	writer.RegisterCollector(collector)
+	return collector
 }
 
 // HandleColumnarSyncReport records one store heartbeat's cumulative totals.
@@ -123,14 +119,14 @@ func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceName
 // report whose stats are all nil, is counted and ignored. An empty stats list
 // with a non-zero start time records a zero baseline, so the first conversion
 // is billed in full. The caller still returns a successful heartbeat. No
-// writer, or no collector on this process, also leaves the watermark unchanged.
+// collector on this process also leaves the watermark unchanged.
 //
 // startTime is StoreStats.start_time, the CSE process boot time in seconds.
 // Billing is at-most-once only inside one PD leader term. After failover, a
 // delayed heartbeat from the previous term can arrive first and become the
 // new baseline. The next newer total then bills the gap again. Strict
 // at-most-once across failover is not provided.
-func HandleColumnarSyncReport(writer *metering.Writer, storeID uint64, startTime uint32, report *pdpb.ColumnarSyncReport) {
+func HandleColumnarSyncReport(collector *columnarSyncCollector, storeID uint64, startTime uint32, report *pdpb.ColumnarSyncReport) {
 	if report == nil {
 		return
 	}
@@ -143,14 +139,15 @@ func HandleColumnarSyncReport(writer *metering.Writer, storeID uint64, startTime
 		columnarSyncRejectedTotal.WithLabelValues("invalid").Inc()
 		return
 	}
-	if writer == nil {
-		return
-	}
-	collector, ok := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
-	if !ok || collector == nil {
+	if collector == nil {
 		return
 	}
 	collector.accept(storeID, startTime, merged, duplicated)
+}
+
+// HandleColumnarSyncReport records one store heartbeat on this cluster's collector.
+func (c *RaftCluster) HandleColumnarSyncReport(storeID uint64, startTime uint32, report *pdpb.ColumnarSyncReport) {
+	HandleColumnarSyncReport(c.columnarSyncCollector, storeID, startTime, report)
 }
 
 // mergeColumnarSyncStats keeps the larger value when one report repeats a keyspace.
@@ -258,21 +255,10 @@ func (c *columnarSyncCollector) addDeltaLocked(store *storeColumnarState, storeI
 	store.watermark[keyspaceID] += delta
 }
 
-// forgetColumnarSyncStore drops one store's watermark when its record is
-// deleted. Pending deltas already calculated stay. A later heartbeat for the
-// same ID starts a new baseline.
-func forgetColumnarSyncStore(writer *metering.Writer, storeID uint64) {
-	if writer == nil {
-		return
-	}
-	collector, ok := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
-	if !ok || collector == nil {
-		return
-	}
-	collector.forgetStore(storeID)
-}
-
 func (c *columnarSyncCollector) forgetStore(storeID uint64) {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.stores, storeID)
@@ -297,13 +283,6 @@ func (c *columnarSyncCollector) Aggregate() []map[string]any {
 	c.mu.Unlock()
 
 	if len(pending) == 0 {
-		return nil
-	}
-	if c.keyspaces == nil {
-		c.warnNoName.Do(func() {
-			log.Warn("columnar sync collector has no keyspace manager, bytes stay pending")
-		})
-		c.putBack(pending)
 		return nil
 	}
 

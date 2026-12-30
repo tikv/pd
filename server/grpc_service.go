@@ -968,8 +968,7 @@ func (s *GrpcServer) StoreHeartbeat(ctx context.Context, request *pdpb.StoreHear
 	// that heartbeat are still applied. Scheduling is forwarded stats only.
 	// start_time is the CSE boot second and is the generation key for this
 	// phase. A delayed heartbeat after PD failover can still be applied.
-	cluster.HandleColumnarSyncReport(
-		s.GetMeteringWriter(),
+	rc.HandleColumnarSyncReport(
 		storeID,
 		request.GetStats().GetStartTime(),
 		request.GetColumnarSync(),
