@@ -126,7 +126,7 @@ func TestColumnarSyncInvalidReportDoesNotChangeWatermark(t *testing.T) {
 
 	HandleColumnarSyncReport(writer, 1, 10, nil)
 	HandleColumnarSyncReport(writer, 1, 0, columnarReport(columnarStat(7, 10)))
-	HandleColumnarSyncReport(writer, 1, 10, &pdpb.ColumnarSyncReport{})
+	HandleColumnarSyncReport(writer, 1, 0, &pdpb.ColumnarSyncReport{})
 	HandleColumnarSyncReport(writer, 1, 10, &pdpb.ColumnarSyncReport{Stats: []*pdpb.ColumnarSyncStat{nil}})
 
 	re.Equal(before+3, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("invalid")))
@@ -137,6 +137,30 @@ func TestColumnarSyncInvalidReportDoesNotChangeWatermark(t *testing.T) {
 	HandleColumnarSyncReport(&metering.Writer{}, 1, 10, columnarReport(columnarStat(7, 10)))
 	_, ok = collector.watermarkBytes(1, 7)
 	re.False(ok)
+}
+
+func TestColumnarSyncEmptyStatsEstablishesZeroBaseline(t *testing.T) {
+	re := require.New(t)
+	collector := newColumnarSyncCollector(enabledNamer(7))
+	writer := registerCollector(collector)
+	before := testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("invalid"))
+
+	HandleColumnarSyncReport(writer, 1, 10, &pdpb.ColumnarSyncReport{})
+	re.Equal(before, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("invalid")))
+	re.Equal(uint32(10), mustTracked(t, collector, 1))
+	_, ok := collector.watermarkBytes(1, 7)
+	re.False(ok)
+	re.Empty(collector.Aggregate())
+
+	// The first conversion after a zero baseline is billed in full.
+	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 80)))
+	re.Equal(uint64(80), recordBytes(t, collector.Aggregate(), "ks_7"))
+	re.Equal(uint64(80), mustWatermark(t, collector, 1, 7))
+
+	// A later empty report does not rewind the watermark.
+	HandleColumnarSyncReport(writer, 1, 10, &pdpb.ColumnarSyncReport{})
+	re.Empty(collector.Aggregate())
+	re.Equal(uint64(80), mustWatermark(t, collector, 1, 7))
 }
 
 func TestColumnarSyncDuplicateKeyspaceKeepsTheLargerValue(t *testing.T) {

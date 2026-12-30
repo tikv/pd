@@ -155,16 +155,21 @@ func finishColumnarSyncTerm(writer *metering.Writer) {
 }
 
 // HandleColumnarSyncReport records one store heartbeat's cumulative totals.
-// A nil report is a heartbeat with nothing to send. An empty report or a zero
-// start time is counted and ignored. The caller still returns a successful
-// heartbeat. No writer, or no collector on this process, also leaves the
-// watermark unchanged.
+// A nil report is a heartbeat with nothing to send. A zero start time, or a
+// report whose stats are all nil, is counted and ignored. An empty stats list
+// with a non-zero start time records a zero baseline, so the first conversion
+// is billed in full. The caller still returns a successful heartbeat. No
+// writer, or no collector on this process, also leaves the watermark unchanged.
 func HandleColumnarSyncReport(writer *metering.Writer, storeID uint64, startTime uint32, report *pdpb.ColumnarSyncReport) {
 	if report == nil {
 		return
 	}
+	if startTime == 0 {
+		columnarSyncRejectedTotal.WithLabelValues("invalid").Inc()
+		return
+	}
 	merged, duplicated := mergeColumnarSyncStats(report.GetStats())
-	if startTime == 0 || len(report.GetStats()) == 0 || len(merged) == 0 {
+	if len(report.GetStats()) > 0 && len(merged) == 0 {
 		columnarSyncRejectedTotal.WithLabelValues("invalid").Inc()
 		return
 	}
