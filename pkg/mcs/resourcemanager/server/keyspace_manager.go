@@ -477,6 +477,8 @@ func (krgm *keyspaceResourceGroupManager) patchAndSaveSettings(
 	}
 	krgm.RLock()
 	current, revision := krgm.groups[patch.Name], krgm.settingsRevisions[patch.Name]
+	// Publication clears the placeholder's limits, so it needs the full settings.
+	placeholder := patch.Name == DefaultResourceGroupName && !krgm.defaultSettingsLoaded
 	krgm.RUnlock()
 	// Only the unscoped reserved default may exist solely in the cache.
 	allowMissing := krgm.keyspaceID == constant.NullKeyspaceID && patch.Name == DefaultResourceGroupName
@@ -500,7 +502,7 @@ func (krgm *keyspaceResourceGroupManager) patchAndSaveSettings(
 	if partial && bucket.Initialized && limits != nil && limits.FillRate == 0 && bucket.Settings.GetFillRate() == defaultRefillRate {
 		limits.FillRate = defaultRefillRate
 	}
-	keepLimits := partial && proto.Equal(bucket.Settings, limits)
+	keepLimits := partial && !placeholder && proto.Equal(bucket.Settings, limits)
 	snapshot.RUSettings.RU.Tokens = bucket.Tokens
 	snapshot.RUConsumption = mergeConsumption(snapshot.RUConsumption, live.RUConsumption)
 	live.RUnlock()

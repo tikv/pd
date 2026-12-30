@@ -394,6 +394,46 @@ func TestModifyInitializedFillRate(t *testing.T) {
 	}
 }
 
+func TestPartialModifyReservedDefault(t *testing.T) {
+	const name = DefaultResourceGroupName
+	for _, persisted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("persisted=%t", persisted), func(t *testing.T) {
+			re := require.New(t)
+			store := storage.NewStorageWithMemoryBackend()
+			krgm := newKeyspaceResourceGroupManager(constant.NullKeyspaceID, store)
+			krgm.ensureReservedDefaultGroupInCache()
+			if persisted {
+				// Another writer saved the default, but its watch event has not arrived.
+				re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, name,
+					newDefaultResourceGroup().IntoProtoResourceGroup(constant.NullKeyspaceID)))
+			}
+
+			patch := &rmpb.ResourceGroup{
+				Name:       name,
+				Mode:       rmpb.GroupMode_RUMode,
+				Priority:   12,
+				RUSettings: &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Tokens: 5}},
+			}
+			re.NoError(krgm.modifyResourceGroup(patch))
+			check := func() {
+				live := krgm.getMutableResourceGroup(name)
+				re.Equal(12.0, live.getPriority())
+				re.Equal(5.0, live.getRUToken())
+				re.NotNil(live.RUSettings.RU.Settings)
+				re.Equal(float64(UnlimitedRate), live.getFillRate())
+				re.Equal(int64(UnlimitedBurstLimit), live.getBurstLimit())
+			}
+			check()
+
+			// The watch event of the same revision is skipped, so it cannot repair the cache.
+			raw := mustLoadGroupKey(t, store, keypath.KeyspaceResourceGroupSettingPath(constant.NullKeyspaceID, name))
+			re.NoError(krgm.upsertResourceGroupFromRaw(name, raw, krgm.settingsRevisions[name], 0))
+			check()
+			re.Equal(10.0, grantTestRU(krgm.getMutableResourceGroup(name), 10))
+		})
+	}
+}
+
 func TestWatchZeroFillRate(t *testing.T) {
 	re := require.New(t)
 	store := storage.NewStorageWithMemoryBackend()
