@@ -1672,21 +1672,23 @@ func TestGetResourceGroup(t *testing.T) {
 		mockProvider.AssertNumberOfCalls(t, "Get", 2)
 	})
 
-	t.Run("without-degraded-settings-propagates-transient-error", func(t *testing.T) {
+	t.Run("metadata-rpc-failure-is-config-unavailable", func(t *testing.T) {
 		re := require.New(t)
-		mockProvider := newMockResourceGroupProvider()
+		mockProvider := &MockResourceGroupProvider{}
+		mockProvider.On("Get", mock.Anything, []byte(controllerConfigPath), mock.Anything).Return(&meta_storagepb.GetResponse{}, nil).Once()
 		controller := newController(t, mockProvider)
 
-		unavailableErr := wrapGetResourceGroupErr("test-group", status.Error(codes.Unavailable, "resource manager unavailable"))
-		mockProvider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, "test-group"), mock.Anything).
-			Return(resourceGroupMetaResponse(t, (*rmpb.ResourceGroup)(nil), 10), unavailableErr).
-			Once()
+		for _, code := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.PermissionDenied} {
+			rpcErr := status.Error(code, "metadata lookup failed")
+			mockProvider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, "test-group"), mock.Anything).
+				Return(resourceGroupMetaResponse(t, nil, 10), rpcErr).Once()
 
-		gc, err := controller.tryGetResourceGroupController(ctx, "test-group", false)
-		re.Error(err)
-		re.Same(unavailableErr, err)
-		re.Nil(gc)
-		mockProvider.AssertNumberOfCalls(t, "Get", 2)
+			_, _, _, _, err := controller.OnRequestWait(ctx, "test-group", nil)
+			re.ErrorIs(err, errs.ErrClientResourceGroupConfigUnavailable)
+			re.ErrorContains(err, rpcErr.Error())
+			re.Equal(codes.Unknown, status.Code(err))
+		}
+		mockProvider.AssertExpectations(t)
 	})
 }
 

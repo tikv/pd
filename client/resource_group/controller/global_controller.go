@@ -736,14 +736,22 @@ func unwrapGetResourceGroupError(err error) error {
 	return nil
 }
 
-func normalizeGetResourceGroupError(err error) error {
+func normalizeGetResourceGroupError(name string, err error) error {
+	var groupErr *errs.ErrClientGetResourceGroup
 	switch {
+	case err == nil:
+		return nil
 	case goerrors.Is(err, context.Canceled):
 		return context.Canceled
 	case goerrors.Is(err, context.DeadlineExceeded):
 		return context.DeadlineExceeded
-	default:
+	case goerrors.As(err, &groupErr):
 		return err
+	case isResourceGroupNotFoundError(err):
+		return NewResourceGroupNotExistErr(name)
+	default:
+		// Keep MetaStorage RPC statuses out of client-go's storage retry handling.
+		return errs.ErrClientResourceGroupConfigUnavailable.FastGenByArgs(name + ": " + err.Error())
 	}
 }
 
@@ -844,7 +852,7 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 				isUseDegradedResourceGroup = true
 				group = c.getDegradedResourceGroup(name)
 			} else {
-				return nil, normalizeGetResourceGroupError(err)
+				return nil, normalizeGetResourceGroupError(name, err)
 			}
 		}
 		if group == nil {
