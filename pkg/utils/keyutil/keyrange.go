@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
-	"net/url"
 	"sort"
 	"strings"
 
@@ -262,15 +261,7 @@ func DecodeHTTPKeyRanges(input map[string]any) ([]string, error) {
 	}
 	krs := make([]string, 0, 2*len(startKeys))
 	for i := range startKeys {
-		startKey, err := url.QueryUnescape(startKeys[i])
-		if err != nil {
-			return nil, err
-		}
-		endKey, err := url.QueryUnescape(endKeys[i])
-		if err != nil {
-			return nil, err
-		}
-		krs = append(krs, startKey, endKey)
+		krs = append(krs, startKeys[i], endKeys[i])
 	}
 	return krs, nil
 }
