@@ -319,7 +319,7 @@ func TestColumnarSyncNilKeyspaceManagerKeepsBytes(t *testing.T) {
 	re.Equal(uint64(12), collector.pendingBytes(7))
 }
 
-func TestColumnarSyncTermEndClearsWatermarkAndNextTermBaselines(t *testing.T) {
+func TestColumnarSyncNewTermKeepsPendingAndBaselinesAgain(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7))
 	writer := registerCollector(collector)
@@ -327,23 +327,24 @@ func TestColumnarSyncTermEndClearsWatermarkAndNextTermBaselines(t *testing.T) {
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 140)))
 	re.Equal(uint64(40), collector.pendingBytes(7))
 
-	// The 40 bytes still pending have not been flushed. Step-down discards them.
-	finishColumnarSyncTerm(writer)
-	re.Zero(collector.pendingBytes(7))
-	_, ok := collector.watermarkBytes(1, 7)
-	re.False(ok)
-	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 999)))
-	re.Zero(collector.pendingBytes(7))
-
+	// Leadership returns to this member. The unflushed 40 bytes stay, and the
+	// next report only baselines.
 	ensureColumnarSyncCollector(writer, enabledNamer(7))
 	re.Same(collector, writer.GetCollectors()[columnarSyncCollectorCategory])
+	re.Equal(uint64(40), collector.pendingBytes(7))
+	_, ok := collector.watermarkBytes(1, 7)
+	re.False(ok)
+
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 999)))
-	re.Empty(collector.Aggregate())
+	re.Equal(uint64(40), collector.pendingBytes(7))
+	re.Equal(uint64(999), mustWatermark(t, collector, 1, 7))
+
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1010)))
-	re.Equal(uint64(11), recordBytes(t, collector.Aggregate(), "ks_7"))
+	re.Equal(uint64(51), collector.pendingBytes(7))
+	re.Equal(uint64(51), recordBytes(t, collector.Aggregate(), "ks_7"))
 }
 
-func TestColumnarSyncPutBackDoesNotCrossPDLeaderTerm(t *testing.T) {
+func TestColumnarSyncPutBackSurvivesANewPDLeaderTerm(t *testing.T) {
 	re := require.New(t)
 	namer := &fakeKeyspaceNamer{
 		states:   map[uint32]keyspacepb.KeyspaceState{7: keyspacepb.KeyspaceState_ENABLED},
@@ -366,12 +367,11 @@ func TestColumnarSyncPutBackDoesNotCrossPDLeaderTerm(t *testing.T) {
 		done <- collector.Aggregate()
 	}()
 	<-entered
-	collector.clearTerm()
 	collector.beginTerm()
 	close(release)
 
 	re.Empty(<-done)
-	re.Zero(collector.pendingBytes(7))
+	re.Equal(uint64(100), collector.pendingBytes(7))
 }
 
 func TestColumnarSyncForgetStoreDropsWatermarkAndKeepsPending(t *testing.T) {
@@ -407,18 +407,22 @@ func TestColumnarSyncReusesCollectorAcrossCampaigns(t *testing.T) {
 	ensureColumnarSyncCollector(writer, enabledNamer(7))
 	second := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
 	re.Same(first, second)
-	re.Zero(second.pendingBytes(7))
+	re.Equal(uint64(15), second.pendingBytes(7))
 	_, ok := second.watermarkBytes(1, 7)
 	re.False(ok)
 
-	// Replacing the category is the loss the registration path avoids.
+	// The next report only baselines. The kept 15 bytes stay pending.
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 15)))
+	re.Equal(uint64(15), second.pendingBytes(7))
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 30)))
+	re.Equal(uint64(30), second.pendingBytes(7))
+
+	// Replacing the category is the loss the registration path avoids.
 	replacement := newColumnarSyncCollector(enabledNamer(7))
 	writer.RegisterCollector(replacement)
 	re.NotSame(first, writer.GetCollectors()[columnarSyncCollectorCategory])
 	re.Empty(replacement.Aggregate())
-	re.Equal(uint64(15), first.pendingBytes(7))
+	re.Equal(uint64(30), first.pendingBytes(7))
 }
 
 type fakeKeyspaceNamer struct {

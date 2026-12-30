@@ -203,8 +203,9 @@ type RaftCluster struct {
 	changedRegions           chan *core.RegionInfo
 	keyspaceGroupManager     *keyspace.GroupManager
 	independentServices      sync.Map
-	// meteringWriter publishes columnar-sync deltas when this process stops
-	// leading. Nil when metering is not configured.
+	// meteringWriter holds the process metering writer. The columnar-sync
+	// collector stays registered across leadership changes. Nil when metering
+	// is not configured.
 	meteringWriter *metering.Writer
 	hbstreams      *hbstream.HeartbeatStreams
 	tsoAllocator   *tso.Allocator
@@ -579,9 +580,10 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		go c.runKeyspaceAssignmentPatrol(keyspaceManager)
 	}
 	// Register at most once per process. A later campaign reuses the collector
-	// object but starts from an empty watermark: RegisterCollector overwrites
-	// by category, and a new collector would drop pending deltas. Leadership
-	// loss does not unregister it. It flushes and clears in Stop.
+	// object, resets the watermark, and keeps pending. RegisterCollector
+	// overwrites by category, and a new collector would drop deltas that have
+	// not been flushed. Leadership loss does not unregister it. The member
+	// writer flushes remaining pending on the next minute boundary.
 	c.meteringWriter = s.GetMeteringWriter()
 	ensureColumnarSyncCollector(c.meteringWriter, keyspaceNamerFrom(keyspaceManager))
 
@@ -1129,7 +1131,6 @@ func (c *RaftCluster) Stop() {
 		miscRunner         ratelimit.Runner
 		logRunner          ratelimit.Runner
 		syncRegionRunner   ratelimit.Runner
-		meteringWriter     *metering.Writer
 	)
 
 	c.Lock()
@@ -1154,7 +1155,6 @@ func (c *RaftCluster) Stop() {
 	if c.stopGCStateManager != nil {
 		c.stopGCStateManager()
 	}
-	meteringWriter = c.meteringWriter
 	c.Unlock()
 
 	if cancel != nil {
@@ -1177,10 +1177,6 @@ func (c *RaftCluster) Stop() {
 	}
 
 	c.wg.Wait()
-	// Heartbeats already fail once this member resigns. Drop this term's
-	// pending deltas and watermark. The unflushed tail is not published;
-	// that small loss is accepted. The next term starts from an empty baseline.
-	finishColumnarSyncTerm(meteringWriter)
 	log.Info("raft cluster is stopped")
 }
 

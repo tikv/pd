@@ -64,14 +64,12 @@ type columnarSyncWatermarkKey struct {
 }
 
 // columnarSyncCollector turns per-store cumulative totals into per-minute deltas.
-// Aggregate takes pending and leaves the watermark. Leadership loss drops any
-// pending deltas that have not been flushed and clears that PD leader term's state.
+// Aggregate takes pending and leaves the watermark. A new PD leader term resets
+// the watermark and generation, and keeps pending so this member's writer can
+// still flush deltas accepted before leadership changed.
 type columnarSyncCollector struct {
-	// mu guards accepting, pending, watermark, and tracked.
+	// mu guards pending, watermark, and tracked.
 	mu sync.Mutex
-	// accepting is false after this PD leader term stops, until the next PD leader term begins.
-	// Heartbeats and put-back both observe it.
-	accepting bool
 	// keyspaces resolves names outside mu. Nil means there is no keyspace manager.
 	keyspaces keyspaceNamer
 	// pending holds deltas not yet written, summed by keyspace across stores.
@@ -81,29 +79,17 @@ type columnarSyncCollector struct {
 	// tracked is the start time of the generation this PD leader term bills for a store.
 	// A missing store has not been seen. Only a larger start time is a new process.
 	tracked map[uint64]uint32
-	// term identifies this PD leader term's collected state. Aggregate copies it
-	// with pending. putBack restores bytes only when the term is unchanged.
-	term uint64
 	// warnNoName logs the missing keyspace manager once.
 	warnNoName sync.Once
 }
 
 func newColumnarSyncCollector(keyspaces keyspaceNamer) *columnarSyncCollector {
-	collector := &columnarSyncCollector{keyspaces: keyspaces}
-	collector.resetCollectedStat()
-	collector.accepting = true
-	return collector
-}
-
-// resetCollectedStat replaces pending, watermark, and tracked with empty maps
-// and advances term, so an in-flight Aggregate cannot put those bytes back.
-// The caller must already hold mu. newColumnarSyncCollector is the exception:
-// it calls this before the collector is shared.
-func (c *columnarSyncCollector) resetCollectedStat() {
-	c.term++
-	c.pending = make(map[uint32]uint64)
-	c.watermark = make(map[columnarSyncWatermarkKey]uint64)
-	c.tracked = make(map[uint64]uint32)
+	return &columnarSyncCollector{
+		keyspaces: keyspaces,
+		pending:   make(map[uint32]uint64),
+		watermark: make(map[columnarSyncWatermarkKey]uint64),
+		tracked:   make(map[uint64]uint32),
+	}
 }
 
 // Category implements metering.Collector.
@@ -115,10 +101,10 @@ func (*columnarSyncCollector) Category() string { return columnarSyncCollectorCa
 func (*columnarSyncCollector) Collect(any) {}
 
 // ensureColumnarSyncCollector registers the collector the first time this
-// process becomes leader. A later campaign keeps the registered value and
-// starts it from an empty watermark. RegisterCollector replaces the collector
-// for a category, so constructing a new one here would drop deltas that have
-// not been flushed.
+// process becomes leader. A later campaign keeps the registered value, resets
+// the watermark, and leaves pending in place. RegisterCollector replaces the
+// collector for a category, so constructing a new one here would drop deltas
+// that have not been flushed.
 func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceNamer) {
 	if writer == nil {
 		log.Info("no metering writer provided, the columnar sync collector will not be registered")
@@ -131,27 +117,6 @@ func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceName
 	}
 	log.Info("register the columnar sync collector")
 	writer.RegisterCollector(newColumnarSyncCollector(keyspaces))
-}
-
-// finishColumnarSyncTerm drops this PD leader term's pending deltas and watermark.
-// The collector object stays registered. A follower's minute loop then aggregates
-// an empty pending map.
-//
-// Deltas still sitting in pending are discarded. The metering writer flushes once
-// a minute, so a term that ends between flushes loses at most that interval. The
-// next PD leader term only records a baseline and cannot bill them. This small
-// loss is accepted. Publishing the tail on step-down would reuse the next minute's
-// object key, and a later flush of that same key is rejected.
-func finishColumnarSyncTerm(writer *metering.Writer) {
-	if writer == nil {
-		return
-	}
-	collector, ok := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
-	if !ok || collector == nil {
-		return
-	}
-	collector.stopAccepting()
-	collector.clearTerm()
 }
 
 // HandleColumnarSyncReport records one store heartbeat's cumulative totals.
@@ -211,9 +176,6 @@ func mergeColumnarSyncStats(stats []*pdpb.ColumnarSyncStat) (map[uint32]uint64, 
 func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats map[uint32]uint64, duplicated int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.accepting {
-		return
-	}
 	if duplicated > 0 {
 		columnarSyncDuplicateKeyspaceTotal.Add(float64(duplicated))
 	}
@@ -308,24 +270,14 @@ func (c *columnarSyncCollector) forgetStore(storeID uint64) {
 	delete(c.tracked, storeID)
 }
 
-func (c *columnarSyncCollector) stopAccepting() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.accepting = false
-}
-
-func (c *columnarSyncCollector) clearTerm() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.resetCollectedStat()
-	c.accepting = false
-}
-
+// beginTerm starts a new PD leader term. The watermark and generation are
+// cleared so the first report only baselines. Pending stays: those deltas
+// were already accepted, and this member's writer still flushes them.
 func (c *columnarSyncCollector) beginTerm() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.resetCollectedStat()
-	c.accepting = true
+	c.watermark = make(map[columnarSyncWatermarkKey]uint64)
+	c.tracked = make(map[uint64]uint32)
 }
 
 // Aggregate implements metering.Collector. It takes the pending map, resolves
@@ -335,7 +287,6 @@ func (c *columnarSyncCollector) Aggregate() []map[string]any {
 	c.mu.Lock()
 	pending := c.pending
 	c.pending = make(map[uint32]uint64)
-	term := c.term
 	c.mu.Unlock()
 
 	if len(pending) == 0 {
@@ -345,7 +296,7 @@ func (c *columnarSyncCollector) Aggregate() []map[string]any {
 		c.warnNoName.Do(func() {
 			log.Warn("columnar sync collector has no keyspace manager, bytes stay pending")
 		})
-		c.putBack(pending, term)
+		c.putBack(pending)
 		return nil
 	}
 
@@ -361,20 +312,16 @@ func (c *columnarSyncCollector) Aggregate() []map[string]any {
 			records = append(records, record)
 		}
 	}
-	c.putBack(putBack, term)
+	c.putBack(putBack)
 	return records
 }
 
-func (c *columnarSyncCollector) putBack(bytesByKeyspace map[uint32]uint64, term uint64) {
+func (c *columnarSyncCollector) putBack(bytesByKeyspace map[uint32]uint64) {
 	if len(bytesByKeyspace) == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// A new PD leader term has replaced the maps these bytes came from.
-	if c.term != term {
-		return
-	}
 	for keyspaceID, bytes := range bytesByKeyspace {
 		if bytes == 0 {
 			continue
