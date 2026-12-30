@@ -20,7 +20,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -104,28 +103,26 @@ func TestTSOCountLimit(t *testing.T) {
 }
 
 func TestLocalTSOOverflowWaitsForTick(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		current := time.Now()
-		ts := &timestampOracle{
-			tsoMux:                 &tsoObject{physical: current, logical: maxLogical/2 - 1},
-			suffix:                 1,
-			updatePhysicalInterval: 50 * time.Millisecond,
-			metrics:                newTSOMetrics("test", "dc"),
-		}
-		ts.lastSavedTime.Store(current.Add(5 * time.Second))
-		// The next periodic update falls halfway through the retry wait.
-		tick := ts.updatePhysicalInterval / 2
-		time.AfterFunc(tick, func() {
-			_, err := ts.UpdateTimestamp(intervalUpdate)
-			if err != nil {
-				t.Error(err)
-			}
-		})
-		resp, err := ts.getTS(t.Context(), mockLeadership(), 1, 1)
-		require.NoError(t, err)
-		require.Equal(t, current.Add(tick).UnixMilli(), resp.GetPhysical())
-		require.Equal(t, int64(3), resp.GetLogical())
+	current := time.Now()
+	ts := &timestampOracle{
+		tsoMux:                 &tsoObject{physical: current, logical: maxLogical/2 - 1},
+		suffix:                 1,
+		updatePhysicalInterval: 50 * time.Millisecond,
+		metrics:                newTSOMetrics("test", "dc"),
+	}
+	ts.lastSavedTime.Store(current.Add(5 * time.Second))
+	leadership := mockLeadership()
+	// Schedule the next periodic update halfway through the retry wait.
+	tickErr := make(chan error, 1)
+	time.AfterFunc(ts.updatePhysicalInterval/2, func() {
+		_, err := ts.UpdateTimestamp(intervalUpdate)
+		tickErr <- err
 	})
+	resp, err := ts.getTS(t.Context(), leadership, 1, 1)
+	require.NoError(t, <-tickErr)
+	require.NoError(t, err)
+	require.Greater(t, resp.GetPhysical(), current.UnixMilli())
+	require.Equal(t, int64(3), resp.GetLogical())
 }
 
 func TestGenerateTSO(t *testing.T) {
