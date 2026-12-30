@@ -149,12 +149,22 @@ func (f *affinityBalanceTest) seedRegions(table string, firstRegion uint64, regi
 
 func (f *affinityBalanceTest) seedPartitions(table string, firstPartition int, firstRegion uint64, regions int, voters []uint64, leaders ...uint64) []string {
 	f.tb.Helper()
+	return f.seedGroupSeries("_tidb_pt_"+table, "_p", firstPartition, firstRegion, regions, voters, leaders...)
+}
+
+func (f *affinityBalanceTest) seedTableGroups(group string, firstIndex int, firstRegion uint64, regions int, voters []uint64, leaders ...uint64) []string {
+	f.tb.Helper()
+	return f.seedGroupSeries("_tidb_tg_"+group, "_i", firstIndex, firstRegion, regions, voters, leaders...)
+}
+
+func (f *affinityBalanceTest) seedGroupSeries(tablePrefix, slotPrefix string, firstSlot int, firstRegion uint64, regions int, voters []uint64, leaders ...uint64) []string {
+	f.tb.Helper()
 	re := require.New(f.tb)
 	ids := make([]string, len(leaders))
 	changes := make([]affinity.GroupKeyRanges, len(leaders))
-	keyAt := func(g, r int) string { return balanceTestKey(fmt.Sprintf("%s-%04d-%05d", table, g, r)) }
+	keyAt := func(g, r int) string { return balanceTestKey(fmt.Sprintf("%s-%04d-%05d", tablePrefix, g, r)) }
 	for i := range leaders {
-		ids[i] = balanceTestGroupID(fmt.Sprintf("_tidb_pt_%s_p%d", table, firstPartition+i))
+		ids[i] = balanceTestGroupID(fmt.Sprintf("%s%s%d", tablePrefix, slotPrefix, firstSlot+i))
 		changes[i] = affinity.GroupKeyRanges{
 			GroupID:   ids[i],
 			KeyRanges: []keyutil.KeyRange{{StartKey: []byte(keyAt(i, 0)), EndKey: []byte(keyAt(i+1, 0))}},
