@@ -176,6 +176,19 @@ func TestColumnarSyncDuplicateKeyspaceKeepsTheLargerValue(t *testing.T) {
 
 	re.Equal(uint64(70), recordBytes(t, collector.Aggregate(), "ks_7"))
 	re.Equal(uint64(80), mustWatermark(t, collector, 1, 7))
+
+	// A restart bills the new generation in full, and still keeps the larger
+	// value when that report repeats the keyspace.
+	collector.accept(1, 20, columnarReport(
+		columnarStat(7, 40),
+		columnarStat(7, 15),
+		columnarStat(7, 80),
+	))
+	re.Equal(uint64(80), recordBytes(t, collector.Aggregate(), "ks_7"))
+	re.Equal(uint64(80), mustWatermark(t, collector, 1, 7))
+	collector.accept(1, 20, columnarReport(columnarStat(7, 100)))
+	re.Equal(uint64(20), recordBytes(t, collector.Aggregate(), "ks_7"))
+	re.Equal(uint64(100), mustWatermark(t, collector, 1, 7))
 }
 
 func TestColumnarSyncDropsDisabledMissingAndNullKeyspace(t *testing.T) {

@@ -207,17 +207,11 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, report 
 			watermark: make(map[uint32]uint64, len(stats)),
 		}
 		c.stores[storeID] = store
-		for _, stat := range stats {
-			if stat == nil {
-				continue
-			}
-			c.addDeltaLocked(store, storeID, startTime, stat.GetKeyspaceId(), stat.GetColumnWriteBytes())
-		}
-		return
 	}
-	// start_time is unchanged. A restart in the same second looks like the
-	// same process: the new counter is billed only after it passes the old
-	// watermark, so the bytes below that watermark are missed.
+	// start_time is unchanged, or the store was just reset for a restart.
+	// A restart in the same second looks like the same process: the new
+	// counter is billed only after it passes the old watermark, so the
+	// bytes below that watermark are missed.
 	for _, stat := range stats {
 		if stat == nil {
 			continue
@@ -227,7 +221,8 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, report 
 		prev, ok := store.watermark[keyspaceID]
 		if !ok {
 			// The keyspace was absent from the baseline because its total was
-			// zero then. The whole total is unbilled.
+			// zero then, or the store was just reset for a new generation.
+			// The whole total is unbilled.
 			c.addDeltaLocked(store, storeID, startTime, keyspaceID, bytes)
 			continue
 		}
