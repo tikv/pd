@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -66,29 +65,28 @@ func TestPTPSampling(t *testing.T) {
 	re.NotNil(f.window.Load())
 }
 
-func runPTPReadError(t *testing.T, s *ptpSampler) {
-	t.Helper()
-	before := promtestutil.ToFloat64(ptpErrors)
-	ctx, cancel := context.WithCancel(t.Context())
-	var wg sync.WaitGroup
-	wg.Go(func() { s.run(ctx, os.DevNull, time.Millisecond) })
-	defer wg.Wait()
-	defer cancel()
-	require.Eventually(t, func() bool { return promtestutil.ToFloat64(ptpErrors) > before }, time.Second, time.Millisecond)
-}
-
 func TestPTPReadErrorPreservesWindow(t *testing.T) {
 	const ms = time.Millisecond
 	f := newPTPFence(nil, 5*time.Second, 50*ms)
 	initial := f.window.Load()
 	s := &ptpSampler{ptpFence: f}
+	require.Equal(t, 10*time.Second, s.onReadError())
+	require.Same(t, initial, f.window.Load())
 	s.observe(0, 0, 0)
 	s.observe(time.Second, int64(1030*ms), time.Second)
-	runPTPReadError(t, s)
+	require.Equal(t, time.Second, s.onReadError())
 	require.Same(t, initial, f.window.Load())
 	// The 30 ms gain before the outage still counts toward the threshold.
 	s.observe(2*time.Second, int64(2050*ms), 2*time.Second)
 	require.Nil(t, f.window.Load())
+
+	// Check that the device loop also reopens a closed window on a read error.
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	wg.Go(func() { s.run(ctx, os.DevNull, ms) })
+	defer wg.Wait()
+	defer cancel()
+	require.Eventually(t, func() bool { return f.window.Load() != nil }, time.Second, ms)
 }
 
 // afterReadKV pauses a sealed round before its result is applied.

@@ -102,6 +102,12 @@ func (a *Allocator) newTimestampState() *timestampState {
 	return state
 }
 
+// The sampler must retain offsets for at least as long as any local grant
+// can remain valid. Use the same margin for both durations.
+func (f *ptpFence) localLeaseDuration(ttl time.Duration) time.Duration {
+	return ttl - 2*f.threshold
+}
+
 // deadline uses the request start, never the time its reply was applied.
 // Cap the TTL at the history length covered by the process-wide sampler.
 func (f *ptpFence) deadline(s *timestampState, window *ptpWindow) time.Time {
@@ -112,7 +118,8 @@ func (f *ptpFence) deadline(s *timestampState, window *ptpWindow) time.Time {
 	if !start.After(window.since) {
 		return time.Time{}
 	}
-	return start.Add(min(expire.Sub(start), f.maxLease) - 2*f.threshold)
+	ttl := min(expire.Sub(start), f.maxLease)
+	return start.Add(f.localLeaseDuration(ttl))
 }
 
 // Capture the lease deadline before reserving timestamps. A renewal that
@@ -246,7 +253,7 @@ func (s *ptpSampler) reopenWindow() {
 // A lease may begin anywhere in the gap before the next usable sample.
 // Retain the earlier offset until even the last such lease has expired.
 func (s *ptpSampler) minOffset(end time.Duration) int64 {
-	oldest := end - (s.maxLease - 2*s.threshold)
+	oldest := end - s.localLeaseDuration(s.maxLease)
 	for len(s.minima) > 0 && s.minima[0].end < oldest {
 		s.minima = s.minima[1:]
 	}
@@ -298,6 +305,17 @@ func (s *ptpSampler) observe(before time.Duration, phc int64, after time.Duratio
 	s.lastPHC, s.lastOffset, s.hasSample = phc, offset, true
 }
 
+// A read error permits a fresh grant while retaining the last usable sample.
+// Retry sooner after a device that was working becomes unavailable.
+func (s *ptpSampler) onReadError() time.Duration {
+	s.reopenWindow()
+	ptpErrors.Inc()
+	if s.hasSample {
+		return time.Second
+	}
+	return 10 * time.Second
+}
+
 func (s *ptpSampler) run(ctx context.Context, path string, interval time.Duration) {
 	origin := time.Now()
 	var device *os.File
@@ -333,19 +351,12 @@ func (s *ptpSampler) run(ctx context.Context, path string, interval time.Duratio
 		}
 		after := time.Since(origin)
 		if err != nil {
-			// Allow recovery while the device is unavailable. A revoked grant
-			// still requires a fresh lease renewal and election confirmation.
-			s.reopenWindow()
+			backoff := s.onReadError()
 			closeDevice()
-			ptpErrors.Inc()
 			if !failed {
 				log.Error("failed to read PTP clock", zap.String("path", path), zap.Error(err))
 			}
 			failed = true
-			backoff := 10 * time.Second
-			if s.hasSample {
-				backoff = time.Second
-			}
 			timer.Reset(backoff)
 			continue
 		}

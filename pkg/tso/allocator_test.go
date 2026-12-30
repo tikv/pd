@@ -263,7 +263,7 @@ func TestPTPFenceAndRecovery(t *testing.T) {
 	// A device error after a fence allows fresh grants without reviving the
 	// old one, even if the first request reinitializes the same term.
 	sampler := &ptpSampler{ptpFence: f}
-	runPTPReadError(t, sampler)
+	sampler.onReadError()
 	w := f.window.Load()
 	re.NotNil(w)
 	re.False(w.since.IsZero())
@@ -281,7 +281,7 @@ func TestPTPFenceAndRecovery(t *testing.T) {
 	_, err = a.GenerateTSO(ctx, 1)
 	re.NoError(err)
 	re.Same(w, s.grant.Load())
-	runPTPReadError(t, sampler)
+	sampler.onReadError()
 	re.Same(w, f.window.Load())
 	_, err = a.GenerateTSO(ctx, 1)
 	re.NoError(err)
