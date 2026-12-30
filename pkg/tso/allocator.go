@@ -139,17 +139,6 @@ func (a *Allocator) start(fence *ptpFence) *Allocator {
 	return a
 }
 
-// The sampler belongs to the issuing process and survives leader changes.
-func startPTPFence(
-	ctx context.Context, wg *sync.WaitGroup, client *clientv3.Client, leaseSeconds int64, opts config.TSOPTPConfig,
-) *ptpFence {
-	registerPTPMetrics()
-	f := newPTPFence(client, time.Duration(leaseSeconds)*time.Second, opts.FenceThreshold.Duration)
-	sampler := ptpSampler{ptpFence: f}
-	wg.Go(func() { sampler.run(ctx, opts.DevicePath, opts.SampleInterval.Duration) })
-	return f
-}
-
 // allocatorUpdater is used to run the TSO Allocator updating daemon.
 func (a *Allocator) allocatorUpdater() {
 	defer logutil.LogPanic()
@@ -208,11 +197,6 @@ func (a *Allocator) Initialize() error {
 	return a.timestampOracle.syncTimestamp(state)
 }
 
-func (a *Allocator) ownsTimestampState(s *timestampState) bool {
-	return a.timestampOracle.state.Load() == s && a.member.GetLeadership().GetLease() == s.lease &&
-		a.ctx.Err() == nil
-}
-
 // IsInitialize reports whether the allocator has an initialized clock.
 // The state is nil before the first sync and after resetTimestamp.
 func (a *Allocator) IsInitialize() bool {
@@ -268,39 +252,22 @@ func (a *Allocator) GenerateTSO(ctx context.Context, count uint32) (pdpb.Timesta
 	if !a.isServing() || a.ctx.Err() != nil {
 		return pdpb.Timestamp{}, a.notLeaderErr()
 	}
-	var state *timestampState
-	var grant *ptpWindow
-	var deadline time.Time
-	if a.fence != nil {
-		state = a.timestampOracle.state.Load()
-		if state == nil {
-			return pdpb.Timestamp{}, a.notLeaderErr()
-		}
-		grant = state.grant.Load()
-		deadline = a.fence.deadline(state, grant)
+	if a.fence == nil {
+		return a.reserveTSO(ctx, count)
 	}
+	return a.generateTSOWithPTP(ctx, count)
+}
+
+// reserveTSO allocates the range and maps shutdown errors for both paths.
+// A guarded caller must still validate the range before returning it.
+func (a *Allocator) reserveTSO(ctx context.Context, count uint32) (pdpb.Timestamp, error) {
 	failpoint.InjectCall("afterGenerateTSOServingCheck")
 	ts, err := a.timestampOracle.getTS(ctx, count)
 	// The allocator may also start to close while generating the TSO.
 	if err != nil && a.ctx.Err() != nil {
 		return pdpb.Timestamp{}, a.notLeaderErr()
 	}
-	if err != nil || state == nil {
-		return ts, err
-	}
-	if err := ctx.Err(); err != nil {
-		return pdpb.Timestamp{}, err
-	}
-	if !a.ownsTimestampState(state) {
-		return pdpb.Timestamp{}, a.notLeaderErr()
-	}
-	// A later keepalive or a reopened window cannot authorize this range.
-	if a.fence.window.Load() != grant || time.Until(deadline) <= 0 {
-		if err := a.confirm(ctx, state); err != nil {
-			return pdpb.Timestamp{}, err
-		}
-	}
-	return ts, nil
+	return ts, err
 }
 
 // notLeaderErr returns the leader-change error, which makes the clients look for the new primary.

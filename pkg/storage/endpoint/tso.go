@@ -29,6 +29,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
@@ -75,19 +76,60 @@ func (se *StorageEndpoint) LoadTimestamp(groupID uint32) (time.Time, error) {
 func (se *StorageEndpoint) SaveTimestamp(
 	ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, term election.LeadershipTerm,
 ) error {
-	logFilds := []zap.Field{
+	logFields := []zap.Field{
 		zap.Uint32("group-id", groupID),
 		zap.Time("ts", ts),
 		zap.String("leader-key", leadership.GetLeaderKey()),
 		zap.String("expected-leader-value", leadership.GetLeaderValue()),
 	}
-	log.Debug("saving timestamp to the storage", logFilds...)
-	// The PD leadership or TSO primary will always be granted first before the TSO timestamp window is saved.
-	// So we here check whether the leader value is filled to see if the requirement is met.
+	log.Debug("saving timestamp to the storage", logFields...)
+	// Reset clears the local leader value before revoking the lease in etcd.
+	// Both paths must reject new saves during that gap.
 	if len(leadership.GetLeaderValue()) == 0 {
 		return errors.Errorf("%s due to leadership has not been granted yet", errs.NotLeaderErr)
 	}
-	save := func(txn kv.Txn) error {
+	save := saveTimestampWindow(groupID, ts, logFields)
+	if term.LeaseID() != 0 {
+		return se.saveTimestampWithTerm(ctx, leadership, term, save)
+	}
+	return se.RunInTxn(ctx, func(txn kv.Txn) error {
+		// Without PTP, keep the existing leader-value check.
+		leaderValue, err := txn.Load(leadership.GetLeaderKey())
+		if err != nil {
+			return err
+		}
+		if expected := leadership.GetLeaderValue(); leaderValue != expected {
+			log.Error("leader value does not match", append(logFields, zap.String("current-leader-value", leaderValue))...)
+			return errors.Errorf("%s due to leader value does not match, current: %s, expected: %s", errs.NotLeaderErr, leaderValue, expected)
+		}
+		return save(txn)
+	})
+}
+
+// saveTimestampWithTerm checks the term in the commit that advances the
+// window. A new campaign by the same member has the same value but a new lease.
+func (se *StorageEndpoint) saveTimestampWithTerm(
+	ctx context.Context, leadership *election.Leadership, term election.LeadershipTerm, save func(kv.Txn) error,
+) error {
+	err := se.RunInTxnWithConditions(ctx, term.Comparisons(), save)
+	if !errs.ErrEtcdTxnConflict.Equal(err) {
+		return err
+	}
+	// A concurrent window update can also cause a conflict. Tell clients to
+	// find a new primary only if the election key no longer matches this term.
+	resp, readErr := etcdutil.EtcdKVGetWithContext(ctx, leadership.GetClient(), term.LeaderKey())
+	if readErr != nil {
+		return err
+	}
+	if len(resp.Kvs) == 0 || resp.Kvs[0].Lease != int64(term.LeaseID()) ||
+		string(resp.Kvs[0].Value) != term.LeaderValue() {
+		return errors.Errorf("timestamp allocator %s", errs.NotLeaderErr)
+	}
+	return err
+}
+
+func saveTimestampWindow(groupID uint32, ts time.Time, fields []zap.Field) func(kv.Txn) error {
+	return func(txn kv.Txn) error {
 		value, err := txn.Load(keypath.TimestampPath(groupID))
 		if err != nil {
 			return err
@@ -97,7 +139,7 @@ func (se *StorageEndpoint) SaveTimestamp(
 		if value != "" {
 			previousTS, err = typeutil.ParseTimestamp([]byte(value))
 			if err != nil {
-				log.Error("parse timestamp failed", append(logFilds, zap.String("value", value), zap.Error(err))...)
+				log.Error("parse timestamp failed", append(fields, zap.String("value", value), zap.Error(err))...)
 				return err
 			}
 		}
@@ -107,21 +149,6 @@ func (se *StorageEndpoint) SaveTimestamp(
 		data := typeutil.Uint64ToBytes(uint64(ts.UnixNano()))
 		return txn.Save(keypath.TimestampPath(groupID), string(data))
 	}
-	if term.LeaseID() != 0 {
-		return se.RunInTxnWithConditions(ctx, term.Comparisons(), save)
-	}
-	return se.RunInTxn(ctx, func(txn kv.Txn) error {
-		// Without PTP, keep the existing leader-value check.
-		leaderValue, err := txn.Load(leadership.GetLeaderKey())
-		if err != nil {
-			return err
-		}
-		if expected := leadership.GetLeaderValue(); leaderValue != expected {
-			log.Error("leader value does not match", append(logFilds, zap.String("current-leader-value", leaderValue))...)
-			return errors.Errorf("%s due to leader value does not match, current: %s, expected: %s", errs.NotLeaderErr, leaderValue, expected)
-		}
-		return save(txn)
-	})
 }
 
 // DeleteTimestamp deletes the timestamp from the storage.

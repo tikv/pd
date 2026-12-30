@@ -18,17 +18,20 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
+	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/syncutil"
+	"github.com/tikv/pd/server/config"
 )
 
 // A nil window forces quorum confirmation. Reopening publishes a different
@@ -63,13 +66,20 @@ func newPTPFence(client clientv3.KV, lease, threshold time.Duration) *ptpFence {
 	return f
 }
 
-// Each initialization has its own identity. The grant belongs to a sampling
-// window and can survive reinitialization only within the same election.
+// Each initialization publishes a fresh identity. With PTP disabled only
+// the identity is used. Within a term, a new initialization may inherit the
+// grant, but not pending confirmations or in-flight physical ticks.
 type timestampState struct {
 	term          election.LeadershipTerm
 	lease         *election.Lease
 	grant         atomic.Pointer[ptpWindow]
 	confirmations *syncutil.OrderedSingleFlight[bool]
+}
+
+// sameTerm permits reuse of a persisted window or a local grant. A timestamp
+// range or physical tick requires the exact initialization instead.
+func (s *timestampState) sameTerm(other *timestampState) bool {
+	return other != nil && s.term == other.term
 }
 
 func (a *Allocator) newTimestampState() *timestampState {
@@ -86,7 +96,7 @@ func (a *Allocator) newTimestampState() *timestampState {
 	state := &timestampState{term: term, lease: lease, confirmations: syncutil.NewOrderedSingleFlight[bool]()}
 	if w := a.fence.window.Load(); w != nil && w.since.IsZero() {
 		state.grant.Store(w)
-	} else if prev := a.timestampOracle.state.Load(); prev != nil && prev.term == term {
+	} else if prev := a.timestampOracle.state.Load(); state.sameTerm(prev) {
 		state.grant.Store(prev.grant.Load())
 	}
 	return state
@@ -103,6 +113,40 @@ func (f *ptpFence) deadline(s *timestampState, window *ptpWindow) time.Time {
 		return time.Time{}
 	}
 	return start.Add(min(expire.Sub(start), f.maxLease) - 2*f.threshold)
+}
+
+// Capture the lease deadline before reserving timestamps. A renewal that
+// finishes during allocation cannot extend this request's local authority.
+func (a *Allocator) generateTSOWithPTP(ctx context.Context, count uint32) (pdpb.Timestamp, error) {
+	state := a.timestampOracle.state.Load()
+	if state == nil {
+		return pdpb.Timestamp{}, a.notLeaderErr()
+	}
+	grant := state.grant.Load()
+	deadline := a.fence.deadline(state, grant)
+	ts, err := a.reserveTSO(ctx, count)
+	if err != nil {
+		return ts, err
+	}
+	if err := ctx.Err(); err != nil {
+		return pdpb.Timestamp{}, err
+	}
+	if !a.ownsTimestampState(state) {
+		return pdpb.Timestamp{}, a.notLeaderErr()
+	}
+	// A later keepalive or a reopened window cannot authorize this range.
+	if a.fence.window.Load() == grant && time.Until(deadline) > 0 {
+		return ts, nil
+	}
+	if err := a.confirm(ctx, state); err != nil {
+		return pdpb.Timestamp{}, err
+	}
+	return ts, nil
+}
+
+func (a *Allocator) ownsTimestampState(s *timestampState) bool {
+	return a.timestampOracle.state.Load() == s && a.member.GetLeadership().GetLease() == s.lease &&
+		a.ctx.Err() == nil
 }
 
 // confirm runs after reserving a range. OrderedSingleFlight seals a round
@@ -168,6 +212,17 @@ func (f *ptpFence) confirmTerm(ctx context.Context, s *timestampState) (bool, er
 		ptpRecovered.Inc()
 	}
 	return true, nil
+}
+
+// The sampler belongs to the issuing process and survives leader changes.
+func startPTPFence(
+	ctx context.Context, wg *sync.WaitGroup, client *clientv3.Client, leaseSeconds int64, opts config.TSOPTPConfig,
+) *ptpFence {
+	registerPTPMetrics()
+	f := newPTPFence(client, time.Duration(leaseSeconds)*time.Second, opts.FenceThreshold.Duration)
+	sampler := ptpSampler{ptpFence: f}
+	wg.Go(func() { sampler.run(ctx, opts.DevicePath, opts.SampleInterval.Duration) })
+	return f
 }
 
 type ptpOffset struct {

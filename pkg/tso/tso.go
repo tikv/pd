@@ -178,20 +178,12 @@ func (t *timestampOracle) syncTimestamp(state *timestampState) error {
 	if err != nil {
 		return err
 	}
-	// We could skip the synchronization if the following conditions are met:
-	//   1. The timestamp in memory has been initialized.
-	//   2. The last saved timestamp in etcd is not zero.
-	//   3. The last saved timestamp in memory is not zero.
-	//   4. The last saved timestamp in etcd is equal to the last saved timestamp in memory.
-	//   5. With PTP enabled, the clock still belongs to the same election term.
-	//
-	// The first check ensures the clock is initialized. The remaining checks
-	// ensure the saved window can be reused. Even when the first request of
-	// a group reuses the clock, publish a fresh identity so in-flight updates
-	// from the previous initialization cannot change it.
+	// The first request of a group can reuse an initialized clock only if
+	// its term and persisted bound still match. Publish a fresh identity
+	// even on reuse so earlier updates cannot advance this initialization.
 	t.tsoMux.Lock()
 	lastSavedTime, prev := t.tsoMux.saved, t.state.Load()
-	if prev != nil && prev.term == state.term && !last.IsZero() && !lastSavedTime.IsZero() &&
+	if state.sameTerm(prev) && !last.IsZero() && !lastSavedTime.IsZero() &&
 		typeutil.SubRealTimeByWallClock(last, lastSavedTime) == 0 {
 		t.state.Store(state)
 		t.tsoMux.Unlock()
@@ -425,18 +417,15 @@ func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
 	}
 	t.tsoMux.Lock()
 	defer t.tsoMux.Unlock()
-	// Never advance a different initialization with an old physical tick.
-	if current := t.state.Load(); current != state {
-		// A same-term reinitialization can reuse the old window before its
-		// extension commits. Remember that durable bound, without advancing
-		// the new clock or publishing the previous allocation identity.
-		if current != nil && current.term == state.term && !save.IsZero() {
-			t.recordSavedTime(save)
-		}
-		return false, nil
-	}
-	if !save.IsZero() {
+	// A successful extension belongs to the term, even if the first request
+	// reinitialized the clock during the save. The tick belongs only to the
+	// initialization that calculated it.
+	current := t.state.Load()
+	if !save.IsZero() && state.sameTerm(current) {
 		t.recordSavedTime(save)
+	}
+	if current != state {
+		return false, nil
 	}
 	// If it's an IntervalUpdate, we don't need to check logical overflow, just update physical time directly.
 	// Otherwise, the caller met logical overflow, so it will allocate physical time to alloc more timestamp in concurrent.

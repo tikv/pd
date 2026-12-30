@@ -307,7 +307,8 @@ func TestPTPReelectionDuringFinalCheck(t *testing.T) {
 	valid, err := kgm.fence.confirmTerm(kgm.ctx, old)
 	re.NoError(err)
 	re.False(valid)
-	re.ErrorIs(a.timestampOracle.saveTimestamp(time.Now().Add(time.Minute), old), errs.ErrEtcdTxnConflict)
+	err = a.timestampOracle.saveTimestamp(time.Now().Add(time.Minute), old)
+	re.True(errs.IsLeaderChanged(err), "unexpected error: %v", err)
 	re.True(m.IsServing())
 }
 
