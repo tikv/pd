@@ -27,6 +27,7 @@ import (
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/metering"
 )
 
@@ -348,6 +349,13 @@ func (c *columnarSyncCollector) putBack(bytesByKeyspace map[uint32]uint64) {
 // A false retry with a nil record means the bytes are dropped on purpose.
 // The watermark is not moved here; Accept already advanced it.
 func (c *columnarSyncCollector) classifyKeyspace(keyspaceID uint32, bytes uint64) (map[string]any, bool) {
+	// NullKeyspaceID is the keyspace-agnostic sentinel. It is not a billable
+	// keyspace. Default keyspace 0 is billed from its real state: ENABLED in
+	// classic mode, and not found in NextGen when it was never created.
+	if keyspaceID == constant.NullKeyspaceID {
+		columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found").Inc()
+		return nil, false
+	}
 	state, err := c.keyspaces.GetKeyspaceStateByID(keyspaceID)
 	if err != nil {
 		if errors.ErrorEqual(err, errs.ErrKeyspaceNotFound) {
@@ -370,7 +378,6 @@ func (c *columnarSyncCollector) classifyKeyspace(keyspaceID uint32, bytes uint64
 			columnarSyncBytesField:       metering.NewBytesValue(bytes),
 		}, false
 	case keyspacepb.KeyspaceState_DISABLED:
-		// Keyspace 0 is reported as disabled by GetKeyspaceStateByID.
 		columnarSyncRejectedTotal.WithLabelValues("keyspace_disabled").Inc()
 		return nil, false
 	default:

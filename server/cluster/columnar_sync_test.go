@@ -22,12 +22,20 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/metering_sdk/common"
 
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/metering"
+	"github.com/tikv/pd/pkg/mock/mockid"
+	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
+	"github.com/tikv/pd/server/config"
 )
 
 func TestColumnarSyncFirstReportIsBaselineAndLaterReportsAddDelta(t *testing.T) {
@@ -181,11 +189,10 @@ func TestColumnarSyncDuplicateKeyspaceKeepsTheLargerValue(t *testing.T) {
 	re.Equal(uint64(80), mustWatermark(t, collector, 1, 7))
 }
 
-func TestColumnarSyncDropsDisabledMissingAndKeyspaceZero(t *testing.T) {
+func TestColumnarSyncDropsDisabledMissingAndNullKeyspace(t *testing.T) {
 	re := require.New(t)
 	namer := &fakeKeyspaceNamer{
 		states: map[uint32]keyspacepb.KeyspaceState{
-			0:  keyspacepb.KeyspaceState_DISABLED,
 			4:  keyspacepb.KeyspaceState_DISABLED,
 			8:  keyspacepb.KeyspaceState_ENABLED,
 			11: keyspacepb.KeyspaceState_TOMBSTONE,
@@ -201,7 +208,7 @@ func TestColumnarSyncDropsDisabledMissingAndKeyspaceZero(t *testing.T) {
 	inactiveBefore := testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_inactive"))
 
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(
-		columnarStat(0, 1),
+		columnarStat(constant.NullKeyspaceID, 1),
 		columnarStat(4, 1),
 		columnarStat(8, 1),
 		columnarStat(11, 1),
@@ -209,7 +216,7 @@ func TestColumnarSyncDropsDisabledMissingAndKeyspaceZero(t *testing.T) {
 		columnarStat(15, 1),
 	))
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(
-		columnarStat(0, 6),
+		columnarStat(constant.NullKeyspaceID, 6),
 		columnarStat(4, 8),
 		columnarStat(8, 31),
 		columnarStat(11, 10),
@@ -219,8 +226,8 @@ func TestColumnarSyncDropsDisabledMissingAndKeyspaceZero(t *testing.T) {
 	records := collector.Aggregate()
 	re.Equal(uint64(30), recordBytes(t, records, "ks_live"))
 	re.Len(records, 1)
-	re.Equal(disabledBefore+2, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_disabled")))
-	re.Equal(missingBefore+1, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found")))
+	re.Equal(disabledBefore+1, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_disabled")))
+	re.Equal(missingBefore+2, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found")))
 	re.Equal(inactiveBefore+2, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_inactive")))
 	// The watermark moved before classification, so a later enabled period does
 	// not include the bytes that were dropped.
@@ -229,6 +236,44 @@ func TestColumnarSyncDropsDisabledMissingAndKeyspaceZero(t *testing.T) {
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(4, 10)))
 	re.Equal(uint64(2), recordBytes(t, collector.Aggregate(), "ks_back"))
 	re.Equal(uint64(10), mustWatermark(t, collector, 1, 4))
+}
+
+func TestColumnarSyncClassifiesDefaultKeyspaceWithRealManager(t *testing.T) {
+	re := require.New(t)
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion", "return(true)"))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion"))
+	}()
+
+	ctx := t.Context()
+	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	kgm := keyspace.NewKeyspaceGroupManager(ctx, store, nil)
+	re.NoError(kgm.Bootstrap(ctx))
+	manager := keyspace.NewKeyspaceManager(ctx, store, nil, mockid.NewIDAllocator(), &config.KeyspaceConfig{}, kgm, nil)
+	re.NoError(manager.Bootstrap())
+
+	collector := newColumnarSyncCollector(manager)
+	writer := registerCollector(collector)
+	missingBefore := testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found"))
+
+	HandleColumnarSyncReport(writer, 1, 10, columnarReport(
+		columnarStat(constant.DefaultKeyspaceID, 10),
+		columnarStat(constant.NullKeyspaceID, 7),
+	))
+	HandleColumnarSyncReport(writer, 1, 10, columnarReport(
+		columnarStat(constant.DefaultKeyspaceID, 40),
+		columnarStat(constant.NullKeyspaceID, 9),
+	))
+	records := collector.Aggregate()
+	if kerneltype.IsNextGen() {
+		// NextGen bootstraps SYSTEM, not keyspace 0. A missing 0 is not found.
+		re.Empty(records)
+		re.Equal(missingBefore+2, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found")))
+		return
+	}
+	re.Equal(missingBefore+1, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found")))
+	re.Equal(uint64(30), recordBytes(t, records, constant.DefaultKeyspaceName))
+	re.Len(records, 1)
 }
 
 func TestColumnarSyncLargeDeltaIsRecorded(t *testing.T) {
