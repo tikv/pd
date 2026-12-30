@@ -104,7 +104,9 @@ var (
 
 	// columnarSyncOlderGenerationTotal counts reports ignored because the store
 	// start_time is older than the generation this PD leader term already tracks.
-	// store is the store id. The previous and current start_time stay in the log.
+	// That includes a delayed old process and a CSE clock step backward. The
+	// backward case lasts until this PD leader term ends. store is the store
+	// id. The previous and current start_time stay in the log.
 	columnarSyncOlderGenerationTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "pd",

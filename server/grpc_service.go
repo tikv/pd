@@ -966,6 +966,8 @@ func (s *GrpcServer) StoreHeartbeat(ctx context.Context, request *pdpb.StoreHear
 	// After the tombstone and unknown-store rejects, before stats handling.
 	// StoreReport skips HandleStoreHeartbeat below, but columnar totals on
 	// that heartbeat are still applied. Scheduling is forwarded stats only.
+	// start_time is the CSE boot second and is the generation key for this
+	// phase. A delayed heartbeat after PD failover can still be applied.
 	cluster.HandleColumnarSyncReport(
 		s.GetMeteringWriter(),
 		storeID,

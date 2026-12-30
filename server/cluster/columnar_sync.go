@@ -76,8 +76,10 @@ type columnarSyncCollector struct {
 	pending map[uint32]uint64
 	// watermark is the cumulative total already seen for one store and keyspace.
 	watermark map[columnarSyncWatermarkKey]uint64
-	// tracked is the start time of the generation this PD leader term bills for a store.
-	// A missing store has not been seen. Only a larger start time is a new process.
+	// tracked is the StoreStats.start_time of the generation this PD leader
+	// term bills for a store. start_time is second-granular and fixed for one
+	// CSE process. A missing store has not been seen. Only a larger start_time
+	// is treated as a new process.
 	tracked map[uint64]uint32
 	// warnNoName logs the missing keyspace manager once.
 	warnNoName sync.Once
@@ -125,6 +127,12 @@ func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceName
 // with a non-zero start time records a zero baseline, so the first conversion
 // is billed in full. The caller still returns a successful heartbeat. No
 // writer, or no collector on this process, also leaves the watermark unchanged.
+//
+// startTime is StoreStats.start_time, the CSE process boot time in seconds.
+// Billing is at-most-once only inside one PD leader term. After failover, a
+// delayed heartbeat from the previous term can arrive first and become the
+// new baseline. The next newer total then bills the gap again. Strict
+// at-most-once across failover is not provided.
 func HandleColumnarSyncReport(writer *metering.Writer, storeID uint64, startTime uint32, report *pdpb.ColumnarSyncReport) {
 	if report == nil {
 		return
@@ -182,7 +190,9 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 	prevStart, tracked := c.tracked[storeID]
 	if !tracked {
 		// This PD leader term has not seen the store. Keep the totals as a
-		// baseline and do not bill them.
+		// baseline and do not bill them. After failover this first report may
+		// be a delayed heartbeat from before the leadership change. Baselining
+		// on that older total lets the next newer report bill the gap again.
 		for keyspaceID, bytes := range stats {
 			c.watermark[columnarSyncWatermarkKey{storeID, keyspaceID}] = bytes
 		}
@@ -190,10 +200,10 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 		return
 	}
 	if startTime < prevStart {
-		// A delayed report from an older process. Ignore it so its totals are
-		// not billed again. A TiKV wall-clock step backward is temporarily
-		// accepted as the same case: those reports are dropped until start_time
-		// exceeds the newest value seen this PD leader term.
+		// A delayed report from an older process, or a CSE clock step backward.
+		// start_time stays fixed for the life of the process, so a rollback
+		// does not recover when wall time catches up. Reports from this store
+		// are dropped until this PD leader term ends.
 		log.Warn("ignore columnar sync report from an older store generation",
 			zap.Uint64("store-id", storeID),
 			zap.Uint32("start-time", startTime),
@@ -202,7 +212,8 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 		return
 	}
 	if startTime > prevStart {
-		// The TiKV process restarted. Drop the old generation and bill each new total.
+		// The CSE process restarted with a later start_time. Drop the old
+		// generation and bill each new total.
 		c.deleteStoreLocked(storeID)
 		for keyspaceID, bytes := range stats {
 			c.addDeltaLocked(storeID, startTime, keyspaceID, bytes)
@@ -210,6 +221,9 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 		c.tracked[storeID] = startTime
 		return
 	}
+	// start_time is unchanged. A restart in the same second looks like the
+	// same process: the new counter is billed only after it passes the old
+	// watermark, so the bytes below that watermark are missed.
 	for keyspaceID, bytes := range stats {
 		key := columnarSyncWatermarkKey{storeID, keyspaceID}
 		prev, ok := c.watermark[key]
