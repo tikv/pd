@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -39,6 +40,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
@@ -750,7 +752,6 @@ func (r *RegionScatterer) scatterRegionWithType(region *core.RegionInfo, group s
 
 	targetPeers := make(map[uint64]*metapb.Peer, len(region.GetPeers())) // StoreID -> Peer
 	selectedStores := make(map[uint64]struct{}, len(region.GetPeers()))  // selected StoreID set
-	leaderCandidateStores := make([]uint64, 0, len(region.GetPeers()))   // StoreID allowed to become Leader
 	if internalScatter {
 		leader := region.GetLeader()
 		if leader == nil {
@@ -769,7 +770,6 @@ func (r *RegionScatterer) scatterRegionWithType(region *core.RegionInfo, group s
 	scatterWithSameEngine := func(
 		peers map[uint64]*metapb.Peer,
 		context scatterSelectionContext,
-		collectLeaderCandidates bool,
 	) { // peers: StoreID -> Peer
 		filterLen := len(context.filterFuncs) + 2
 		filters := make([]filter.Filter, filterLen)
@@ -780,9 +780,6 @@ func (r *RegionScatterer) scatterRegionWithType(region *core.RegionInfo, group s
 		for _, peer := range peers {
 			failpoint.InjectCall("scatterPeerOrder", &peer)
 			if _, ok := selectedStores[peer.GetStoreId()]; ok {
-				if collectLeaderCandidates && allowLeader(oldFit, peer) {
-					leaderCandidateStores = append(leaderCandidateStores, peer.GetStoreId())
-				}
 				// It is both sourcePeer and targetPeer itself, no need to select.
 				continue
 			}
@@ -811,9 +808,6 @@ func (r *RegionScatterer) scatterRegionWithType(region *core.RegionInfo, group s
 						moveScatterPeer(plannedRegion, peer.GetId(), newPeer.GetStoreId())
 						plannedFit = nil
 					}
-					if collectLeaderCandidates && allowLeader(oldFit, peer) {
-						leaderCandidateStores = append(leaderCandidateStores, newPeer.GetStoreId())
-					}
 					break
 				}
 				// Reserving another peer keeps that peer in place, including its
@@ -823,12 +817,24 @@ func (r *RegionScatterer) scatterRegionWithType(region *core.RegionInfo, group s
 		}
 	}
 
-	scatterWithSameEngine(ordinaryPeers, ordinaryContext, true)
+	scatterWithSameEngine(ordinaryPeers, ordinaryContext)
 	for engine, peers := range specialPeers {
-		// Special-engine stores are only peer targets for now. Keep them out of
-		// leader candidates so leader selection still only considers ordinary stores.
-		scatterWithSameEngine(peers, getSpecialEngineContext(engine), false)
+		scatterWithSameEngine(peers, getSpecialEngineContext(engine))
 	}
+
+	// Moving one peer can change which rule another peer matches, so leader
+	// candidates must be checked against the final layout, not the original one.
+	if plannedFit == nil {
+		if r.cluster.GetSharedConfig().IsPlacementRulesEnabled() {
+			plannedFit = r.cluster.GetRuleManager().FitRegionWithoutCache(r.cluster, plannedRegion)
+		} else {
+			plannedFit = oldFit
+		}
+	}
+	// Special-engine stores are only peer targets for now. Keep them out of
+	// leader candidates so leader selection still only considers ordinary stores.
+	leaderCandidateStores := r.collectLeaderCandidateStores(ordinaryPeers, plannedRegion, oldFit, plannedFit)
+
 	var readCPUByStore map[uint64]float64
 	readPoolThreadCount := uint64(0)
 	leaderBlockedByReadPoolPressure := false
@@ -913,6 +919,72 @@ func (r *RegionScatterer) scatterRegionWithType(region *core.RegionInfo, group s
 		op.SetPriorityLevel(operatorPriorityLevel)
 	}
 	return op, nil
+}
+
+// collectLeaderCandidateStores returns the planned stores of the given peers that
+// are allowed to become the leader. oldFit and plannedFit are the fits of the
+// original and planned layouts, both with the current leader.
+func (r *RegionScatterer) collectLeaderCandidateStores(
+	peers map[uint64]*metapb.Peer,
+	plannedRegion *core.RegionInfo,
+	oldFit, plannedFit *placement.RegionFit,
+) []uint64 {
+	candidateStores := make([]uint64, 0, len(peers))
+	// Leader and follower rules match peers by who leads the region, so a peer
+	// matching a voter rule now may break them once it becomes the leader. Check
+	// the layout with each peer as the leader. Other rules don't need the refits.
+	fitDependsOnLeader := r.cluster.GetSharedConfig().IsPlacementRulesEnabled() &&
+		slices.ContainsFunc(plannedFit.RuleFits, func(ruleFit *placement.RuleFit) bool {
+			return ruleFit.Rule.Role == placement.Leader || ruleFit.Rule.Role == placement.Follower
+		})
+	for _, peer := range peers {
+		plannedPeer := plannedRegion.GetPeer(peer.GetId())
+		if !canBeLeader(plannedPeer) {
+			continue
+		}
+		fit := plannedFit
+		if fitDependsOnLeader {
+			if plannedPeer.GetId() != plannedRegion.GetLeader().GetId() {
+				fit = r.cluster.GetRuleManager().FitRegionWithoutCache(r.cluster, plannedRegion.Clone(core.WithLeader(plannedPeer)))
+			}
+			// IsSatisfied ignores isolation levels. A new leader must not break one
+			// that the original layout meets, or that the peer moves have fixed for
+			// the current leader.
+			if !fit.IsSatisfied() || !keepsRuleIsolation(oldFit, fit) ||
+				(plannedFit != oldFit && plannedFit.IsSatisfied() && !keepsRuleIsolation(plannedFit, fit)) {
+				continue
+			}
+		}
+		if allowLeader(fit, plannedPeer) {
+			candidateStores = append(candidateStores, plannedPeer.GetStoreId())
+		}
+	}
+	return candidateStores
+}
+
+// keepsRuleIsolation checks that newFit meets every explicit isolation level,
+// except where oldFit already violates the same rule.
+func keepsRuleIsolation(oldFit, newFit *placement.RegionFit) bool {
+	if oldFit == newFit {
+		return true
+	}
+	isIsolated := func(ruleFit *placement.RuleFit) bool {
+		return statistics.IsRegionLabelIsolationSatisfied(ruleFit.Stores, ruleFit.Rule.LocationLabels, ruleFit.Rule.IsolationLevel)
+	}
+	for _, newRuleFit := range newFit.RuleFits {
+		if isIsolated(newRuleFit) {
+			continue
+		}
+		// Rules can be reordered, updated or recreated between the fits. Compare the
+		// pointers, because a rule recreated within the same second has the same ID,
+		// version and timestamp as the old one.
+		if !slices.ContainsFunc(oldFit.RuleFits, func(oldRuleFit *placement.RuleFit) bool {
+			return oldRuleFit.Rule == newRuleFit.Rule && !isIsolated(oldRuleFit)
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *RegionScatterer) filterAllowedLeaderCandidateStores(
@@ -1020,12 +1092,13 @@ func (r *RegionScatterer) isAllowedLeaderSource(storeID uint64) bool {
 		Len() > 0
 }
 
+// canBeLeader checks the peer itself, regardless of the rule it matches.
+func canBeLeader(peer *metapb.Peer) bool {
+	return !core.IsLearnerOrDemotingVoter(peer) && !core.IsWitness(peer)
+}
+
 func allowLeader(fit *placement.RegionFit, peer *metapb.Peer) bool {
-	switch peer.GetRole() {
-	case metapb.PeerRole_Learner, metapb.PeerRole_DemotingVoter:
-		return false
-	}
-	if peer.IsWitness {
+	if !canBeLeader(peer) {
 		return false
 	}
 	peerFit := fit.GetRuleFit(peer.GetId())
