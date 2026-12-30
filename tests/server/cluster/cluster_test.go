@@ -1317,6 +1317,11 @@ func TestReplicationModeStatus(t *testing.T) {
 
 func TestStoreHeartbeatNodeState(t *testing.T) {
 	re := require.New(t)
+	// The store has no regions, so the node state check could bury it before the heartbeats.
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/doNotBuryStore", "return(true)"))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/doNotBuryStore"))
+	}()
 	tc, err := tests.NewTestCluster(t.Context(), 1)
 	defer tc.Destroy()
 	re.NoError(err)
