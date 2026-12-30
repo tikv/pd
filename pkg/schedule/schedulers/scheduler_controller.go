@@ -668,6 +668,11 @@ func (s *ScheduleController) cleanOnExit() {
 // Schedule tries to create some operators.
 func (s *ScheduleController) Schedule(diagnosable bool) []*operator.Operator {
 	_, isEvictLeaderScheduler := s.Scheduler.(*evictLeaderScheduler)
+	isAutoEvictScheduler := false
+	switch s.GetType() {
+	case types.EvictSlowStoreScheduler, types.EvictStoppingStoreScheduler, types.EvictSlowTrendScheduler:
+		isAutoEvictScheduler = true
+	}
 retry:
 	for i := range maxScheduleRetries {
 		// no need to retry if schedule should stop to speed exit
@@ -683,16 +688,19 @@ retry:
 		if diagnosable {
 			s.diagnosticRecorder.SetResultFromPlans(ops, plans)
 		}
-		if len(ops) == 0 {
-			continue
+		if len(ops) > 0 {
+			// If we have schedule, reset interval to the minimal interval.
+			s.nextInterval = s.GetMinInterval()
 		}
-
-		// If we have schedule, reset interval to the minimal interval.
-		s.nextInterval = s.GetMinInterval()
 		for i := 0; i < len(ops); i++ {
 			region := s.cluster.GetRegion(ops[i].RegionID())
 			if region == nil {
-				continue retry
+				if !isAutoEvictScheduler {
+					continue retry
+				}
+				ops = slices.Delete(ops, i, i+1)
+				i--
+				continue
 			}
 			labelMgr := s.cluster.GetRegionLabeler()
 			if labelMgr == nil {
@@ -708,6 +716,10 @@ retry:
 			}
 		}
 		if len(ops) == 0 {
+			if isAutoEvictScheduler {
+				// These schedulers already processed their store state in this tick.
+				break retry
+			}
 			continue
 		}
 		return ops

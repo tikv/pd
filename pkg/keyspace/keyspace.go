@@ -863,14 +863,33 @@ func (manager *Manager) LoadKeyspace(name string) (*keyspacepb.KeyspaceMeta, err
 	return meta, err
 }
 
-// LoadKeyspaceByID returns the keyspace specified by id.
-// It returns error if loading or unmarshalling met error or if keyspace does not exist.
-func (manager *Manager) LoadKeyspaceByID(spaceID uint32) (*keyspacepb.KeyspaceMeta, error) {
+// LoadKeyspaceByID loads the keyspace specified by id using the caller's context.
+// It returns metadata only after the storage transaction succeeds.
+func (manager *Manager) LoadKeyspaceByID(ctx context.Context, spaceID uint32) (*keyspacepb.KeyspaceMeta, error) {
+	ctx, cancel := manager.newLoadContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	meta, err := manager.loadKeyspaceMetaByID(ctx, spaceID)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	if manager.mgm != nil && meta != nil {
+		manager.mgm.AttachEndpoints(meta.GetConfig())
+	}
+	return meta, nil
+}
+
+func (manager *Manager) loadKeyspaceMetaByID(ctx context.Context, spaceID uint32) (*keyspacepb.KeyspaceMeta, error) {
 	var (
 		meta *keyspacepb.KeyspaceMeta
 		err  error
 	)
-	err = manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
+	err = manager.store.RunInTxn(ctx, func(txn kv.Txn) error {
 		meta, err = manager.store.LoadKeyspaceMeta(txn, spaceID)
 		if err != nil {
 			return err
@@ -880,22 +899,13 @@ func (manager *Manager) LoadKeyspaceByID(spaceID uint32) (*keyspacepb.KeyspaceMe
 		}
 		return nil
 	})
-	if manager.mgm != nil && meta != nil {
-		manager.mgm.AttachEndpoints(meta.GetConfig())
-	}
 	return meta, err
 }
 
 // LoadKeyspaceByIDWithRevision returns the keyspace and the modification revision of its persisted metadata.
 func (manager *Manager) LoadKeyspaceByIDWithRevision(ctx context.Context, spaceID uint32) (*keyspacepb.KeyspaceMeta, int64, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(manager.ctx, cancel)
-	defer func() { stop(); cancel() }()
-	// AfterFunc dispatches asynchronously for an already-canceled manager.
-	// Reflect that cancellation before passing the context to storage.
-	if manager.ctx.Err() != nil {
-		cancel()
-	}
+	ctx, cancel := manager.newLoadContext(ctx)
+	defer cancel()
 	meta, revision, err := manager.store.LoadKeyspaceMetaWithRevision(ctx, spaceID)
 	if err != nil {
 		return nil, 0, err
@@ -907,6 +917,17 @@ func (manager *Manager) LoadKeyspaceByIDWithRevision(ctx context.Context, spaceI
 		manager.mgm.AttachEndpoints(meta.GetConfig())
 	}
 	return meta, revision, nil
+}
+
+func (manager *Manager) newLoadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(manager.ctx, cancel)
+	// AfterFunc dispatches asynchronously for an already-canceled manager.
+	// Reflect that cancellation before passing the context to storage.
+	if manager.ctx.Err() != nil {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }
 }
 
 // Mutation represents a single operation to be applied on keyspace config.
@@ -1380,6 +1401,10 @@ func (manager *Manager) cacheKeyspaceState(meta *keyspacepb.KeyspaceMeta) {
 // LoadRangeKeyspace load up to limit keyspaces starting from keyspace with startID.
 // It will not load the NullKeyspace meta data.
 func (manager *Manager) LoadRangeKeyspace(startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error) {
+	return manager.loadRangeKeyspaceWithContext(manager.ctx, startID, limit)
+}
+
+func (manager *Manager) loadRangeKeyspaceWithContext(ctx context.Context, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error) {
 	// Load Start should fall within acceptable ID range.
 	if startID > constant.MaxValidKeyspaceID {
 		return nil, errors.Errorf("startID of the scan %d exceeds spaceID Max %d", startID, constant.MaxValidKeyspaceID)
@@ -1388,7 +1413,7 @@ func (manager *Manager) LoadRangeKeyspace(startID uint32, limit int) ([]*keyspac
 		keyspaces []*keyspacepb.KeyspaceMeta
 		err       error
 	)
-	err = manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
+	err = manager.store.RunInTxn(ctx, func(txn kv.Txn) error {
 		keyspaces, err = manager.store.LoadRangeKeyspace(txn, startID, limit)
 		return err
 	})
@@ -1488,7 +1513,7 @@ func (manager *Manager) GetKeyspaceNameByID(id uint32) (string, error) {
 	}
 	var loadedName string
 	// If the keyspace name is not in the cache, try to get it from the storage.
-	meta, err := manager.LoadKeyspaceByID(id)
+	meta, err := manager.LoadKeyspaceByID(manager.ctx, id)
 	if err != nil {
 		return "", err
 	}
@@ -1517,17 +1542,8 @@ func (manager *Manager) GetKeyspaceStateByID(id uint32) (keyspacepb.KeyspaceStat
 	if state, ok := manager.keyspaceStateLookup.Load(id); ok {
 		return state.(keyspacepb.KeyspaceState), nil
 	}
-	var meta *keyspacepb.KeyspaceMeta
-	err := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) (err error) {
-		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
-		if err != nil {
-			return err
-		}
-		if meta == nil {
-			return errs.ErrKeyspaceNotFound
-		}
-		return nil
-	})
+	meta, err := manager.loadKeyspaceMetaByID(manager.ctx, id)
+	// Use the state we read even if the read transaction's final validation failed.
 	if meta == nil {
 		return keyspacepb.KeyspaceState_DISABLED, err
 	}
@@ -1870,21 +1886,23 @@ func newKeyspaceIterator(manager *Manager) *Iterator {
 	}
 }
 
-// Next advances the iterator to the next item. On a new iterator, Next returns the first item.
-// Returns the next keyspace (if any), and a bool value that indicates whether the next item exists (if false, it means
-// the iteration is ended).
-// Once the iteration is ended, all subsequent calls to Next will result in a false indicates there's no more items.
-// Once an error occurs during the iteration, all subsequent calls to Next will get the same error.
-func (it *Iterator) Next() (*keyspacepb.KeyspaceMeta, bool, error) {
+// Next returns the next keyspace and whether one was available. Once exhausted,
+// the iterator keeps returning false. Errors, including cancellation, are final.
+func (it *Iterator) Next(ctx context.Context) (*keyspacepb.KeyspaceMeta, bool, error) {
 	if it.err != nil {
 		return nil, false, it.err
 	}
 	if it.isDrained {
 		return nil, false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		it.err = err
+		return nil, false, err
+	}
 
 	if it.currentBatch == nil || it.currentIndex >= len(it.currentBatch) {
-		if err := it.loadBatch(); err != nil {
+		if err := it.loadBatch(ctx); err != nil {
+			it.err = err
 			return nil, false, err
 		}
 		if it.isDrained {
@@ -1897,29 +1915,31 @@ func (it *Iterator) Next() (*keyspacepb.KeyspaceMeta, bool, error) {
 	return result, true, nil
 }
 
-func (it *Iterator) loadBatch() error {
+func (it *Iterator) loadBatch(ctx context.Context) error {
 	nextID := uint32(0)
 	if it.currentBatch != nil {
 		nextID = it.currentBatch[len(it.currentBatch)-1].GetId() + 1
 	}
 
-	var err error
-	it.currentIndex = 0
 	batchSize := IteratorLoadingBatchSize
 	failpoint.Inject("keyspaceIteratorLoadingBatchSize", func(val failpoint.Value) {
 		batchSize = val.(int)
 	})
 	failpoint.InjectCall("keyspaceIteratorOnLoadRange")
-	it.currentBatch, err = it.manager.LoadRangeKeyspace(nextID, batchSize)
-	if err != nil {
-		err = errors.AddStack(err)
-		it.err = err
+	ctx, cancel := it.manager.newLoadContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	if len(it.currentBatch) == 0 {
-		it.isDrained = true
+	batch, err := it.manager.loadRangeKeyspaceWithContext(ctx, nextID, batchSize)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-
+	if err != nil {
+		return errors.AddStack(err)
+	}
+	it.currentIndex = 0
+	it.currentBatch = batch
+	it.isDrained = len(batch) == 0
 	return nil
 }

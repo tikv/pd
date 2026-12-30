@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/gin-gonic/gin"
 	grpcprometheus "github.com/grpc-ecosystem/go-grpc-prometheus"
 	"github.com/prometheus/client_golang/prometheus"
@@ -52,6 +53,10 @@ import (
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/versioninfo"
 )
+
+// DefaultGRPCMaxRecvMsgSize matches the gRPC receive limit of PD's embedded etcd
+// with the default MaxRequestBytes plus 512 KiB of gRPC overhead.
+const DefaultGRPCMaxRecvMsgSize = 150*units.MiB + 512*units.KiB
 
 // PromHandler is a handler to get prometheus metrics.
 func PromHandler() gin.HandlerFunc {
@@ -168,6 +173,7 @@ func StartGRPCAndHTTPServers(s server, serverReadyChan chan<- struct{}, l net.Li
 	}
 
 	grpcServer := grpc.NewServer(
+		grpc.MaxRecvMsgSize(DefaultGRPCMaxRecvMsgSize),
 		// Allow clients send consecutive pings in every 5 seconds.
 		// The default value of MinTime is 5 minutes,
 		// which is too long compared with 10 seconds of TiKV's pd client keepalive time.
@@ -290,6 +296,7 @@ func Register(s server, serviceName string) (*discovery.ServiceRegistryEntry, *d
 		DeployPath:     deployPath,
 		StartTimestamp: s.StartTimestamp(),
 		Name:           s.Name(),
+		MaxRecvMsgSize: DefaultGRPCMaxRecvMsgSize,
 	}
 	serializedEntry, err := serviceID.Serialize()
 	if err != nil {

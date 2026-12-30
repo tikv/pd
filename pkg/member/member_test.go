@@ -22,9 +22,17 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/client/pkg/v3/types"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 
+	"github.com/pingcap/kvproto/pkg/tsopb"
+
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
+	"github.com/tikv/pd/pkg/utils/testutil"
 )
 
 func TestWaitForEtcdLeader(t *testing.T) {
@@ -96,4 +104,113 @@ func (s *testRaftStatus) Leader() types.ID {
 	default:
 	}
 	return types.ID(leader)
+}
+
+func TestCheckLeaderAndPrimaryWithCompactedModRevision(t *testing.T) {
+	// goleak.VerifyNone runs after clean() tears down embedded etcd and clients.
+	defer goleak.VerifyNone(t, testutil.LeakOptions...)
+	servers, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+
+	verifyWatchAfterCompaction := func(
+		t *testing.T,
+		electionPath string,
+		leadership *election.Leadership,
+		checkFn func() (keyRev, watchRev int64, watch func(context.Context)),
+		isCached func() bool,
+	) {
+		re := require.New(t)
+		ctx := t.Context()
+		keepCtx, keepCancel := context.WithCancel(ctx)
+		defer keepCancel()
+		leadership.Keep(keepCtx)
+		defer leadership.Reset()
+
+		getBefore, err := client.Get(ctx, electionPath)
+		re.NoError(err)
+		re.Len(getBefore.Kvs, 1)
+		keyModRev := getBefore.Kvs[0].ModRevision
+
+		putResp, err := client.Put(ctx, electionPath+"/compact-advance", "v")
+		re.NoError(err)
+		_, err = client.Compact(ctx, putResp.Header.Revision, clientv3.WithCompactPhysical())
+		re.NoError(err)
+
+		gotModRev, gotWatchRev, watchFn := checkFn()
+		getAfter, err := client.Get(ctx, electionPath)
+		re.NoError(err)
+		re.Equal(keyModRev, gotModRev)
+		re.Equal(getAfter.Header.Revision+1, gotWatchRev)
+
+		watchCtx, watchCancel := context.WithCancel(ctx)
+		defer watchCancel()
+		watchDone := make(chan struct{})
+		go func() {
+			watchFn(watchCtx)
+			close(watchDone)
+		}()
+
+		re.Eventually(isCached, 5*time.Second, 10*time.Millisecond)
+		re.Never(func() bool {
+			select {
+			case <-watchDone:
+				return true
+			default:
+				return false
+			}
+		}, 150*time.Millisecond, 20*time.Millisecond)
+
+		re.NoError(leadership.DeleteLeaderKeyByRevision(gotModRev))
+		select {
+		case <-watchDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("watch did not exit after leader key deletion")
+		}
+		re.False(isCached())
+	}
+
+	t.Run("member_check_leader", func(t *testing.T) {
+		re := require.New(t)
+		m1 := NewMember(servers[0], client, 1)
+		m1.InitMemberInfo("pd1", "pd1", "pd1")
+		m2 := NewMember(servers[0], client, 2)
+		m2.InitMemberInfo("pd2", "pd2", "pd2")
+		re.NoError(m1.Campaign(t.Context(), 5))
+
+		verifyWatchAfterCompaction(
+			t,
+			m1.GetElectionPath(),
+			m1.GetLeadership(),
+			func() (int64, int64, func(context.Context)) {
+				leader, checkAgain := m2.CheckLeader()
+				re.False(checkAgain)
+				re.NotNil(leader)
+				return leader.GetRevision(), leader.watchRevision, leader.Watch
+			},
+			func() bool { return m2.IsLeaderElected() },
+		)
+	})
+
+	t.Run("participant_check_primary", func(t *testing.T) {
+		re := require.New(t)
+		msParam := keypath.MsParam{ServiceName: constant.TSOServiceName}
+		p1 := NewParticipant(client, msParam)
+		p1.InitInfo(&tsopb.Participant{Name: "tso1", Id: 1}, "primary election")
+		p2 := NewParticipant(client, msParam)
+		p2.InitInfo(&tsopb.Participant{Name: "tso2", Id: 2}, "primary election")
+		re.NoError(p1.Campaign(t.Context(), 5))
+
+		verifyWatchAfterCompaction(
+			t,
+			p1.GetElectionPath(),
+			p1.GetLeadership(),
+			func() (int64, int64, func(context.Context)) {
+				primary, checkAgain := p2.CheckPrimary()
+				re.False(checkAgain)
+				re.NotNil(primary)
+				return primary.GetRevision(), primary.watchRevision, primary.Watch
+			},
+			func() bool { return p2.IsPrimaryElected() },
+		)
+	})
 }

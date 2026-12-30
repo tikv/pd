@@ -46,18 +46,8 @@ func GetMemoryInactiveFileUsage() (usage uint64, err error) {
 
 // root is always "/" in the production. It will be changed for testing.
 func getCgroupMemInactiveFileUsage(root string) (usage uint64, err error) {
-	path, err := detectControlPath(filepath.Join(root, procPathCGroup), "memory")
-	if err != nil {
-		return 0, err
-	}
-
-	if path == "" {
-		log.Warn("no cgroup memory controller detected")
-		return 0, nil
-	}
-
-	mount, ver, err := getCgroupDetails(filepath.Join(root, procPathMountInfo), path, "memory")
-	if err != nil {
+	path, mount, ver, err := getMemoryCgroupDetails(root)
+	if err != nil || path == "" {
 		return 0, err
 	}
 
@@ -82,18 +72,8 @@ func getCgroupMemInactiveFileUsage(root string) (usage uint64, err error) {
 
 // getCgroupMemUsage reads the memory cgroup's current memory usage (in bytes).
 func getCgroupMemUsage(root string) (usage uint64, err error) {
-	path, err := detectControlPath(filepath.Join(root, procPathCGroup), "memory")
-	if err != nil {
-		return 0, err
-	}
-
-	if path == "" {
-		log.Warn("no cgroup memory controller detected")
-		return 0, nil
-	}
-
-	mount, ver, err := getCgroupDetails(filepath.Join(root, procPathMountInfo), path, "memory")
-	if err != nil {
+	path, mount, ver, err := getMemoryCgroupDetails(root)
+	if err != nil || path == "" {
 		return 0, err
 	}
 
@@ -120,18 +100,8 @@ func getCgroupMemUsage(root string) (usage uint64, err error) {
 
 // root is always "/" in the production. It will be changed for testing.
 func getCgroupMemLimit(root string) (limit uint64, err error) {
-	path, err := detectControlPath(filepath.Join(root, procPathCGroup), "memory")
-	if err != nil {
-		return 0, err
-	}
-
-	if path == "" {
-		log.Warn("no cgroup memory controller detected")
-		return 0, nil
-	}
-
-	mount, ver, err := getCgroupDetails(filepath.Join(root, procPathMountInfo), path, "memory")
-	if err != nil {
+	path, mount, ver, err := getMemoryCgroupDetails(root)
+	if err != nil || path == "" {
 		return 0, err
 	}
 
@@ -154,6 +124,19 @@ func getCgroupMemLimit(root string) (limit uint64, err error) {
 	}
 
 	return limit, err
+}
+
+func getMemoryCgroupDetails(root string) (path string, mount []string, version []int, err error) {
+	path, err = detectControlPath(filepath.Join(root, procPathCGroup), "memory")
+	if err != nil {
+		return
+	}
+	if path == "" {
+		log.Warn("no cgroup memory controller detected")
+		return
+	}
+	mount, version, err = getCgroupDetails(filepath.Join(root, procPathMountInfo), path, "memory")
+	return
 }
 
 func detectMemLimitInV1(cRoot string) (limit uint64, err error) {

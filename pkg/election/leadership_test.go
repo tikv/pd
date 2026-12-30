@@ -25,9 +25,11 @@ import (
 
 	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
 
@@ -505,4 +507,220 @@ func TestCampaignTimes(t *testing.T) {
 		leadership.AddCampaignTimes()
 		re.Equal(1, leadership.GetCampaignTimesNum())
 	})
+}
+
+func TestWatchExitsAfterCompaction(t *testing.T) {
+	re := require.New(t)
+	fname := testutil.InitTempFileLogger(t, "info")
+	servers, client1, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+
+	client2, err := etcdutil.CreateEtcdClient(nil, servers[0].Config().ListenClientUrls, etcdutil.TestEtcdClientPurpose, true)
+	re.NoError(err)
+	defer client2.Close()
+
+	leaderKey := "/test_watch_exits_after_compaction"
+	ls1 := NewLeadership(client1, leaderKey, "leader1", "pd1")
+	ls2 := NewLeadership(client2, leaderKey, "leader2", "pd2")
+
+	// Subcase 1: when the watched leader is still alive, compaction retries watching instead of exiting.
+	re.NoError(ls1.Campaign(defaultLeaseTimeout, "pd1"))
+	keepCtx1, keepCancel1 := context.WithCancel(context.Background())
+	defer keepCancel1()
+	ls1.Keep(keepCtx1)
+	defer ls1.Reset()
+
+	resp1, err := client2.Get(context.Background(), leaderKey)
+	re.NoError(err)
+	re.Len(resp1.Kvs, 1)
+	modRev1 := resp1.Kvs[0].ModRevision
+
+	putResp, err := client1.Put(context.Background(), leaderKey+"/other", "v")
+	re.NoError(err)
+	_, err = client1.Compact(context.Background(), putResp.Header.Revision, clientv3.WithCompactPhysical())
+	re.NoError(err)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	done1 := make(chan struct{})
+	go func() {
+		ls2.Watch(ctx1, modRev1)
+		close(done1)
+	}()
+
+	testutil.Eventually(re, func() bool {
+		b, err := os.ReadFile(fname)
+		re.NoError(err)
+		return strings.Contains(string(b), "required revision has been compacted, retry watching current leader")
+	})
+	select {
+	case <-done1:
+		re.Fail("Watch should not exit on compaction while current leader is still alive")
+	default:
+	}
+
+	re.NoError(ls1.DeleteLeaderKeyByRevision(modRev1))
+	select {
+	case <-done1:
+	case <-time.After(5 * time.Second):
+		cancel1()
+		<-done1
+		re.Fail("Watch did not exit after current leader was deleted")
+	}
+	keepCancel1()
+	ls1.Reset()
+
+	// Subcase 2: when the leader changed before compaction, Watch exits immediately.
+	re.NoError(ls1.Campaign(defaultLeaseTimeout, "pd1-again"))
+	resp2, err := client2.Get(context.Background(), leaderKey)
+	re.NoError(err)
+	re.Len(resp2.Kvs, 1)
+	modRev2 := resp2.Kvs[0].ModRevision
+	re.NoError(ls1.DeleteLeaderKeyByRevision(modRev2))
+
+	ls3 := NewLeadership(client1, leaderKey, "leader3", "pd3")
+	re.NoError(ls3.Campaign(defaultLeaseTimeout, "pd3"))
+	keepCtx3, keepCancel3 := context.WithCancel(context.Background())
+	defer keepCancel3()
+	ls3.Keep(keepCtx3)
+	defer ls3.Reset()
+
+	resp3, err := client2.Get(context.Background(), leaderKey)
+	re.NoError(err)
+	_, err = client1.Compact(context.Background(), resp3.Header.Revision, clientv3.WithCompactPhysical())
+	re.NoError(err)
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan struct{})
+	go func() {
+		ls2.Watch(ctx2, modRev2)
+		close(done2)
+	}()
+
+	select {
+	case <-done2:
+	case <-time.After(5 * time.Second):
+		cancel2()
+		<-done2
+		re.Fail("Watch did not exit after CompactRevision when leader changed")
+	}
+}
+
+type cancelWatchStream struct {
+	grpc.ClientStream
+	readyCh  chan<- chan struct{}
+	cancelCh chan struct{}
+	watchID  int64
+	created  bool
+}
+
+func (s *cancelWatchStream) RecvMsg(msg any) error {
+	if s.created {
+		select {
+		case <-s.cancelCh:
+			*msg.(*etcdserverpb.WatchResponse) = etcdserverpb.WatchResponse{
+				WatchId:  s.watchID,
+				Canceled: true,
+			}
+			s.cancelCh = nil
+			return nil
+		case <-s.Context().Done():
+			return s.Context().Err()
+		}
+	}
+	if err := s.ClientStream.RecvMsg(msg); err != nil {
+		return err
+	}
+	resp := msg.(*etcdserverpb.WatchResponse)
+	if resp.Created {
+		s.watchID = resp.WatchId
+		s.created = true
+		s.cancelCh = make(chan struct{})
+		s.readyCh <- s.cancelCh
+	}
+	return nil
+}
+
+func TestWatchExitsWhenChannelClosed(t *testing.T) {
+	re := require.New(t)
+	fname := testutil.InitTempFileLogger(t, "info")
+	streamReady := make(chan chan struct{}, 4)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, &etcdutil.TestEtcdClusterOptions{
+		ClientCfgModifier: func(cfg *clientv3.Config) {
+			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainStreamInterceptor(
+				func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, stream grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+					cs, err := stream(ctx, desc, cc, method, opts...)
+					if err != nil || method != "/etcdserverpb.Watch/Watch" {
+						return cs, err
+					}
+					return &cancelWatchStream{
+						ClientStream: cs,
+						readyCh:      streamReady,
+					}, nil
+				},
+			))
+		},
+	})
+	defer clean()
+
+	leaderKey := "/test_watch_exits_when_channel_closed"
+	ls1 := NewLeadership(client, leaderKey, "leader1", "pd1")
+	ls2 := NewLeadership(client, leaderKey, "leader2", "pd2")
+
+	re.NoError(ls1.Campaign(defaultLeaseTimeout, "pd1"))
+	keepCtx, keepCancel := context.WithCancel(context.Background())
+	defer keepCancel()
+	ls1.Keep(keepCtx)
+	defer ls1.Reset()
+
+	resp1, err := client.Get(context.Background(), leaderKey)
+	re.NoError(err)
+	re.Len(resp1.Kvs, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		ls2.Watch(ctx, resp1.Header.Revision+1)
+		close(done)
+	}()
+
+	var cancelStream1 chan struct{}
+	select {
+	case cancelStream1 = <-streamReady:
+	case <-time.After(5 * time.Second):
+		re.Fail("Watch did not establish initial watch stream")
+	}
+
+	// Cancel the first watch stream while pd1 is still alive: Watch must retry rather than exit.
+	close(cancelStream1)
+	var cancelStream2 chan struct{}
+	select {
+	case cancelStream2 = <-streamReady:
+	case <-time.After(5 * time.Second):
+		re.Fail("Watch did not recreate watch stream after channel closed while leader was alive")
+	}
+	select {
+	case <-done:
+		re.Fail("Watch should not exit when channel closes while current leader is still alive")
+	default:
+	}
+
+	// Delete pd1 while the second stream holds back server events, then close the channel.
+	re.NoError(ls1.DeleteLeaderKeyByRevision(resp1.Kvs[0].ModRevision))
+	close(cancelStream2)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-done
+		re.Fail("Watch did not exit after watchChan closed with leader deleted")
+	}
+
+	b, err := os.ReadFile(fname)
+	re.NoError(err)
+	re.Contains(string(b), "watch channel is closed, retry watching current leader")
+	re.Contains(string(b), "watch channel is closed, exit leader watch loop")
 }

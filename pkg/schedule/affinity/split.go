@@ -24,14 +24,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 )
 
-// For affinity regions, we use calculation: (maxSize + buffer) * multiplier
-// Derived from default values:
-//   - Default MaxMergeRegionSize = 54MB
-//   - Default region-split-size = 256MB
 const (
-	affinityRegionSizeBufferMB   = 10
-	affinityRegionSizeMultiplier = 4
-
 	// Match the storage-side SplitValidator TTL. Evicted or expired entries fall
 	// back to that TTL, as do entries lost on a PD leader or scheduling primary change.
 	splitDeniedRegionTTL   = 600 * time.Second
@@ -66,15 +59,13 @@ func (m *Manager) isSplitAllowed(region *core.RegionInfo, reason pdpb.SplitReaso
 		return true
 	}
 
-	configSize := int64(m.conf.GetMaxAffinityMergeRegionSize())
-	if configSize == 0 {
+	maxSize, maxKeys := config.AffinityRegionLimits(config.AffinityRegionSplitSize(m.conf.GetMaxAffinityMergeRegionSize()))
+	if maxSize == 0 {
 		return true
 	}
 
 	group, _ := m.GetRegionAffinityGroupState(region)
 	if group != nil && group.LeaderStoreID != 0 && len(group.VoterStoreIDs) != 0 {
-		maxSize := (configSize + affinityRegionSizeBufferMB) * affinityRegionSizeMultiplier
-		maxKeys := maxSize * config.RegionSizeToKeysRatio
 		// Retain split suppression while the group has a target, even if it expires.
 		// Size and key-count limits still allow oversized Regions to split.
 		if region.GetApproximateSize() < maxSize && region.GetApproximateKeys() < maxKeys {
@@ -96,6 +87,7 @@ func (m *Manager) CheckSplit(region *core.RegionInfo, reason pdpb.SplitReason, s
 		m.splitMutex.Lock()
 		defer m.splitMutex.Unlock()
 		streams.SendMsg(region, &hbstream.Operation{ChangeSplit: &pdpb.ChangeSplit{AutoSplitEnabled: false}})
+		m.hasSplitDenials.Store(true)
 		m.splitDeniedRegions.Put(region.GetID(), &splitDenial{expiresAt: time.Now().Add(splitDeniedRegionTTL)})
 	}
 	return false
@@ -106,7 +98,7 @@ func (m *Manager) CheckSplit(region *core.RegionInfo, reason pdpb.SplitReason, s
 // Heartbeats leave the TiKV validator's TTL alone so it can run a normal split
 // check at expiry even if the disabled checker's estimates stay below PD's limits.
 func (m *Manager) MaybeEnableSplit(region *core.RegionInfo, streams *hbstream.HeartbeatStreams) {
-	if region == nil || region.GetLeader() == nil {
+	if !m.hasSplitDenials.Load() || region == nil || region.GetLeader() == nil {
 		return
 	}
 	regionID := region.GetID()
@@ -130,4 +122,7 @@ func (m *Manager) MaybeEnableSplit(region *core.RegionInfo, streams *hbstream.He
 		streams.SendMsg(region, &hbstream.Operation{ChangeSplit: &pdpb.ChangeSplit{AutoSplitEnabled: true}})
 	}
 	m.splitDeniedRegions.Remove(regionID)
+	if m.splitDeniedRegions.Len() == 0 {
+		m.hasSplitDenials.Store(false)
+	}
 }

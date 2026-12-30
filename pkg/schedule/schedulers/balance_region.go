@@ -176,7 +176,8 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 		scoreRejectedAttempts := 0
 		var balanceableDeltas map[int64]bool
 		var rejectedRegions []uint64
-		regionFilters := append(baseRegionFilters, filter.NewRegionWitnessFilter(solver.sourceStoreID()))
+		regionFilters := baseRegionFilters
+		regionFilters = append(regionFilters, filter.NewRegionWitnessFilter(solver.sourceStoreID()))
 		for i, selectRegions := range regionSelectors {
 			// Retain one fallback at quota one, including for region-specific
 			// failures, without checking the whole batch before trying another role.

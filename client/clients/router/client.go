@@ -188,8 +188,6 @@ type Cli struct {
 	option *opt.Option
 
 	svcDiscovery sd.ServiceDiscovery
-	// leaderURL is the URL of the router leader.
-	leaderURL atomic.Value
 	// conCtxMgr is used to store the context of the router stream connection(s).
 	conCtxMgr *cctx.Manager[pdpb.PD_QueryRegionClient]
 	// updateConnectionCh is used to trigger the connection update actively.
@@ -214,15 +212,52 @@ type Cli struct {
 	unsupportedPDURLs atomic.Pointer[map[string]time.Time]
 }
 
-// NewClient returns a new router client.
+// NewClient returns a new router client that subscribes to leader-switch and
+// member-change callbacks on svcDiscovery / msDiscovery. Registered callbacks
+// stay attached for the lifetime of the discovery instances; callers that
+// repeatedly recreate router clients should use NewClientWithoutCallbacks and
+// forward discovery updates via ScheduleUpdateConnection.
 func NewClient(
 	ctx context.Context,
 	svcDiscovery sd.ServiceDiscovery,
 	msDiscovery sd.ServiceDiscovery,
 	option *opt.Option,
 ) *Cli {
+	c := newRouterClient(ctx, svcDiscovery, msDiscovery, option)
+	c.svcDiscovery.AddLeaderSwitchedCallback(func(string) error {
+		c.ScheduleUpdateConnection()
+		return nil
+	})
+	c.svcDiscovery.AddMembersChangedCallback(c.ScheduleUpdateConnection)
+	if c.msDiscovery != nil {
+		c.msDiscovery.AddMembersChangedCallback(c.ScheduleUpdateConnection)
+	}
+	c.start()
+	return c
+}
+
+// NewClientWithoutCallbacks returns a new router client without registering
+// callbacks on svcDiscovery / msDiscovery. Callers own forwarding discovery
+// updates via ScheduleUpdateConnection.
+func NewClientWithoutCallbacks(
+	ctx context.Context,
+	svcDiscovery sd.ServiceDiscovery,
+	msDiscovery sd.ServiceDiscovery,
+	option *opt.Option,
+) *Cli {
+	c := newRouterClient(ctx, svcDiscovery, msDiscovery, option)
+	c.start()
+	return c
+}
+
+func newRouterClient(
+	ctx context.Context,
+	svcDiscovery sd.ServiceDiscovery,
+	msDiscovery sd.ServiceDiscovery,
+	option *opt.Option,
+) *Cli {
 	ctx, cancel := context.WithCancel(ctx)
-	c := &Cli{
+	return &Cli{
 		ctx:                ctx,
 		cancel:             cancel,
 		svcDiscovery:       svcDiscovery,
@@ -250,18 +285,12 @@ func NewClient(
 			metrics.QueryRegionBestBatchSize,
 		),
 	}
-	c.leaderURL.Store(svcDiscovery.GetServingURL())
-	c.svcDiscovery.ExecAndAddLeaderSwitchedCallback(c.updateLeaderURL)
-	c.svcDiscovery.AddMembersChangedCallback(c.scheduleUpdateConnection)
-	if c.msDiscovery != nil {
-		c.msDiscovery.AddMembersChangedCallback(c.scheduleUpdateConnection)
-	}
+}
 
+func (c *Cli) start() {
 	c.wg.Add(2)
 	go c.connectionDaemon()
 	go c.dispatcher()
-
-	return c
 }
 
 func (c *Cli) newRequest(ctx context.Context, op opt.GetRegionOp) *Request {
@@ -367,24 +396,10 @@ func (c *Cli) Close() {
 }
 
 func (c *Cli) getLeaderURL() string {
-	url := c.leaderURL.Load()
-	if url == nil {
+	if c.svcDiscovery == nil {
 		return ""
 	}
-	return url.(string)
-}
-
-func (c *Cli) updateLeaderURL(url string) error {
-	oldURL := c.getLeaderURL()
-	if oldURL == url {
-		return nil
-	}
-	c.leaderURL.Store(url)
-	c.scheduleUpdateConnection()
-
-	log.Info("[router] switch the router leader serving url",
-		zap.String("old-url", oldURL), zap.String("new-url", url))
-	return nil
+	return c.svcDiscovery.GetServingURL()
 }
 
 // getLeaderClientConn returns the leader gRPC client connection.
@@ -541,8 +556,8 @@ func (c *Cli) clearUnsupported(url string) bool {
 	return hadURL
 }
 
-// scheduleUpdateConnection is used to schedule an update to the connection(s).
-func (c *Cli) scheduleUpdateConnection() {
+// ScheduleUpdateConnection is used to schedule an update to the connection(s).
+func (c *Cli) ScheduleUpdateConnection() {
 	select {
 	case c.updateConnectionCh <- struct{}{}:
 	default:
@@ -579,6 +594,34 @@ func (c *Cli) connectionDaemon() {
 	}
 }
 
+func openQueryRegionStream[S any](
+	ctx context.Context,
+	timeout time.Duration,
+	open func(context.Context, ...grpc.CallOption) (S, error),
+) (context.Context, context.CancelFunc, S, error) {
+	var zero S
+	cctx, cancel := context.WithCancel(ctx)
+	var dialTimer *time.Timer
+	if timeout > 0 {
+		dialTimer = time.AfterFunc(timeout, cancel)
+	}
+	stream, err := open(cctx)
+	if dialTimer != nil && !dialTimer.Stop() {
+		// The timeout fired or is firing concurrently; cancel synchronously
+		// and discard the stream so a canceled stream is never stored.
+		cancel()
+		if err == nil {
+			err = context.DeadlineExceeded
+		}
+		return nil, nil, zero, err
+	}
+	if err != nil {
+		cancel()
+		return nil, nil, zero, err
+	}
+	return cctx, cancel, stream, nil
+}
+
 func (c *Cli) updateMsConnection(ctx context.Context) {
 	if c.msDiscovery == nil {
 		return
@@ -594,11 +637,9 @@ func (c *Cli) updateMsConnection(ctx context.Context) {
 			log.Debug("[router] the router service remains unchanged", zap.String("url", url))
 			continue
 		}
-		cctx, cancel := context.WithCancel(ctx)
-		stream, err := routerpb.NewRouterClient(conn).QueryRegion(cctx)
+		cctx, cancel, stream, err := openQueryRegionStream(ctx, c.option.Timeout, routerpb.NewRouterClient(conn).QueryRegion)
 		if err != nil {
 			log.Warn("[router] failed to create the router service stream connection", errs.ZapError(err))
-			cancel()
 			continue
 		}
 		// Store the stream connection context if it is successfully created.
@@ -644,13 +685,11 @@ func (c *Cli) updateConnection(ctx context.Context) {
 	} else if c.conCtxMgr.Exist(url) {
 		log.Debug("[router] the router leader remains unchanged", zap.String("url", url))
 	} else {
-		cctx, cancel := context.WithCancel(ctx)
-		stream, err := pdpb.NewPDClient(cc).QueryRegion(cctx)
+		cctx, cancel, stream, err := openQueryRegionStream(ctx, c.option.Timeout, pdpb.NewPDClient(cc).QueryRegion)
 		if err != nil {
 			log.Error("[router] failed to create the leader router stream connection", errs.ZapError(err))
-		}
-		// Store the stream connection context if it is successfully created.
-		if stream != nil {
+		} else if stream != nil {
+			// Store the stream connection context if it is successfully created.
 			if !c.conCtxMgr.Store(cctx, cancel, url, stream) {
 				log.Info("[router] already exists leader router stream connection", zap.String("url", url))
 				cancel()
@@ -683,11 +722,9 @@ func (c *Cli) updateConnection(ctx context.Context) {
 				log.Debug("[router] the router node remains unchanged", zap.String("url", url))
 				continue
 			}
-			cctx, cancel := context.WithCancel(ctx)
-			stream, err := pdpb.NewPDClient(conn).QueryRegion(cctx)
+			cctx, cancel, stream, err := openQueryRegionStream(ctx, c.option.Timeout, pdpb.NewPDClient(conn).QueryRegion)
 			if err != nil {
 				log.Error("[router] failed to create the router stream connection", errs.ZapError(err))
-				cancel()
 				continue
 			}
 			// Store the stream connection context if it is successfully created.
@@ -734,6 +771,21 @@ func (c *Cli) updateConnection(ctx context.Context) {
 	// TODO: support the forwarding mechanism for the router client.
 }
 
+// keepActiveRegionRequest filters out requests whose caller context already
+// expired. clientCtx is the parent of dispatcher's ctx and is handled there.
+func keepActiveRegionRequest(req *Request) bool {
+	if reqErr := req.requestCtx.Err(); reqErr != nil {
+		finishRegionRequest(req, nil, reqErr)
+		return false
+	}
+	return true
+}
+
+func (c *Cli) filterCanceledRequests() bool {
+	c.batchController.FilterCollectedRequests(keepActiveRegionRequest)
+	return c.batchController.GetCollectedRequestCount() > 0
+}
+
 func (c *Cli) dispatcher() {
 	defer c.wg.Done()
 
@@ -759,6 +811,7 @@ func (c *Cli) dispatcher() {
 			timeoutTimer.Stop()
 		}
 		cancelErr := ctx.Err()
+		c.cancelCollectedRequests(cancelErr)
 		for len(leaderRetryCh) > 0 {
 			finishRegionRequest(<-leaderRetryCh, nil, cancelErr)
 		}
@@ -788,6 +841,12 @@ batchLoop:
 				log.Error("[router] failed to fetch the pending router requests", errs.ZapError(err))
 			}
 			return
+		}
+
+		// Drop requests whose caller context already expired while queued
+		// (or drained from leaderRetryCh) so they are never dispatched.
+		if !c.filterCanceledRequests() {
+			continue batchLoop
 		}
 
 		// Step 2: Choose a stream connection to send the router request.
@@ -823,6 +882,11 @@ batchLoop:
 					processQueryFunc, streamURL, retry = c.sendToPD(ctx, false)
 				}
 			}
+			// Drop requests that expired during connection selection before
+			// retrying or dispatching the batch over the stream.
+			if !c.filterCanceledRequests() {
+				continue batchLoop
+			}
 			if retry {
 				continue connectionCtxChoosingLoop
 			}
@@ -830,7 +894,6 @@ batchLoop:
 		}
 
 		// Step 3: Dispatch the router requests to the stream connection.
-		// TODO: timeout handling if the stream takes too long to process the requests.
 		retryRequests, err := processQueryFunc()
 		if err != nil {
 			if !c.handleProcessRequestError(ctx, streamURL, isMsStream, err) {
@@ -906,6 +969,7 @@ func (c *Cli) sendToPD(ctx context.Context, forceLeader bool) (processFn, string
 		return c.processRequestsInner(
 			connectionCtx.Stream.Send,
 			connectionCtx.Stream.Recv,
+			connectionCtx.Cancel,
 			isFollower,
 			forceLeader,
 		)
@@ -937,7 +1001,7 @@ func (c *Cli) sendToMs(ctx context.Context) (processFn, string) {
 		c.updateMsConnection(ctx)
 		return nil, ""
 	}
-	streamCtx, streamURL, stream := connectionCtx.Ctx, connectionCtx.StreamURL, connectionCtx.Stream
+	streamCtx, streamCancel, streamURL, stream := connectionCtx.Ctx, connectionCtx.Cancel, connectionCtx.StreamURL, connectionCtx.Stream
 	select {
 	case <-streamCtx.Done():
 		log.Info("[router] router service stream connection is canceled", zap.String("stream-url", streamURL))
@@ -946,7 +1010,7 @@ func (c *Cli) sendToMs(ctx context.Context) (processFn, string) {
 	default:
 	}
 	return func() ([]*Request, error) {
-		return c.processRequestsInner(stream.Send, stream.Recv, false, false)
+		return c.processRequestsInner(stream.Send, stream.Recv, streamCancel, false, false)
 	}, streamURL
 }
 
@@ -983,6 +1047,7 @@ func buildQueryRegionRequest(clusterID uint64, requests []*Request) *pdpb.QueryR
 func (c *Cli) processRequestsInner(
 	send sendFn,
 	recv recvFn,
+	cancelStream context.CancelFunc,
 	isFollower bool,
 	isLeaderRetryBatch bool,
 ) ([]*Request, error) {
@@ -1009,6 +1074,30 @@ func (c *Cli) processRequestsInner(
 
 	queryReq := buildQueryRegionRequest(c.svcDiscovery.GetClusterID(), requests)
 	start := time.Now()
+	var processTimer *time.Timer
+	if cancelStream != nil && c.option.Timeout > 0 {
+		processTimer = time.AfterFunc(c.option.Timeout, cancelStream)
+	}
+	stopProcessTimer := func() bool {
+		if processTimer == nil {
+			return false
+		}
+		if !processTimer.Stop() {
+			// Ensure stream cancellation is visible before the next batch can select this stream.
+			cancelStream()
+			return true
+		}
+		return false
+	}
+	classifyTimeoutErr := func(err error, timedOut bool) error {
+		if err == nil || !timedOut || (c.ctx != nil && c.ctx.Err() != nil) {
+			return err
+		}
+		if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
+			return errs.ErrClientRouterConnectionTimeout
+		}
+		return err
+	}
 	if err := send(queryReq); err != nil {
 		// When the server aborts the stream (e.g. QueryRegion is unimplemented),
 		// Send returns io.EOF and the actual gRPC status must be read via Recv.
@@ -1017,6 +1106,7 @@ func (c *Cli) processRequestsInner(
 				err = recvErr
 			}
 		}
+		err = classifyTimeoutErr(err, stopProcessTimer())
 		if !errs.IsUnimplemented(err) {
 			metrics.RequestFailedDurationQueryRegion.Observe(time.Since(start).Seconds())
 		}
@@ -1026,6 +1116,7 @@ func (c *Cli) processRequestsInner(
 		time.Since(c.batchController.GetExtraBatchingStartTime()).Seconds(),
 	)
 	resp, err := recv()
+	err = classifyTimeoutErr(err, stopProcessTimer())
 	if err != nil {
 		if !errs.IsUnimplemented(err) {
 			metrics.RequestFailedDurationQueryRegion.Observe(time.Since(start).Seconds())

@@ -364,7 +364,7 @@ func TestHotWriteRegionScheduleWithRevertRegionsAndPlacementV2(t *testing.T) {
 				re.False(revertFit.Replace(5, tc.GetStore(2)))
 			}
 			mainRegion := tc.GetRegion(6)
-			sourcePeers := append(mainRegion.GetPeers()[:0:0], mainRegion.GetStorePeer(2))
+			sourcePeers := []*metapb.Peer{mainRegion.GetStorePeer(2)}
 			for _, item := range tc.ExpiredWriteItems(mainRegion.Clone(core.SetPeers(sourcePeers))) {
 				tc.Update(item, utils.Write)
 			}

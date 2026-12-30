@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -94,26 +95,7 @@ func TestInfluenceAmp(t *testing.T) {
 // empty: moving one region is a clear improvement (192 vs 96 after the move)
 // and must still be scheduled.
 func TestBalanceRegionOrdinaryMoveNotBlockedByCandidateSize(t *testing.T) {
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	re := require.New(t)
-
-	tc.SetTolerantSizeRatio(1)
-	tc.SetRegionScoreFormulaVersion("v1")
-
-	tc.AddRegionStore(1, 3, 288)
-	tc.AddRegionStore(2, 0, 0)
-	tc.AddLeaderRegion(1, 1)
-	region := tc.GetRegion(1).Clone(core.SetApproximateSize(96))
-	tc.PutRegion(region)
-
-	kind := constant.NewScheduleKind(constant.RegionKind, constant.BySize)
-	influence := oc.GetOpInfluence(tc.GetBasicCluster())
-	basePlan := plan.NewBalanceSchedulerPlan()
-	solver := newSolver(basePlan, kind, tc, influence)
-	solver.Source, solver.Target, solver.Region = tc.GetStore(1), tc.GetStore(2), tc.GetRegion(1)
-	solver.sourceScore, solver.targetScore = solver.sourceStoreScore(""), solver.targetStoreScore("")
-	re.True(solver.shouldBalance(""))
+	checkBalanceRegionCandidate(t, 1, 3, 288, 96, true)
 }
 
 // TestBalanceRegionLargeCandidateDoesNotOvershoot guards against overshoot
@@ -125,26 +107,7 @@ func TestBalanceRegionOrdinaryMoveNotBlockedByCandidateSize(t *testing.T) {
 // source=50, target=100 after the move, which must not be scheduled even
 // though comparing raw pre-move sizes alone would allow it.
 func TestBalanceRegionLargeCandidateDoesNotOvershoot(t *testing.T) {
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	re := require.New(t)
-
-	tc.SetTolerantSizeRatio(0.1)
-	tc.SetRegionScoreFormulaVersion("v1")
-
-	tc.AddRegionStore(1, 1, 150)
-	tc.AddRegionStore(2, 0, 0)
-	tc.AddLeaderRegion(1, 1)
-	region := tc.GetRegion(1).Clone(core.SetApproximateSize(100))
-	tc.PutRegion(region)
-
-	kind := constant.NewScheduleKind(constant.RegionKind, constant.BySize)
-	influence := oc.GetOpInfluence(tc.GetBasicCluster())
-	basePlan := plan.NewBalanceSchedulerPlan()
-	solver := newSolver(basePlan, kind, tc, influence)
-	solver.Source, solver.Target, solver.Region = tc.GetStore(1), tc.GetStore(2), tc.GetRegion(1)
-	solver.sourceScore, solver.targetScore = solver.sourceStoreScore(""), solver.targetStoreScore("")
-	re.False(solver.shouldBalance(""))
+	checkBalanceRegionCandidate(t, 0.1, 1, 150, 100, false)
 }
 
 // TestSingleRegionOnLargeEmptyDiskDoesNotMigrate verifies that when a store's
@@ -1920,29 +1883,37 @@ func TestBalanceRegionThrottledTargetRetryQuota(t *testing.T) {
 }
 
 func TestConcurrencyUpdateConfig(t *testing.T) {
+	as := assert.New(t)
 	re := require.New(t)
 	cancel, _, tc, oc := prepareSchedulersTest()
 	defer cancel()
 	hb, err := CreateScheduler(types.ScatterRangeScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.ScatterRangeScheduler, []string{"s_00", "s_50", "t"}))
 	sche := hb.(*scatterRangeScheduler)
 	re.NoError(err)
-	ch := make(chan struct{})
+	stopCh := make(chan struct{})
+	workerDone := make(chan struct{})
 	args := []string{"test", "s_00", "s_99"}
 	go func() {
+		defer close(workerDone)
 		for {
 			select {
-			case <-ch:
+			case <-stopCh:
 				return
 			default:
 			}
-			re.NoError(sche.config.buildWithArgs(args))
-			re.NoError(sche.config.persist())
+			if !as.NoError(sche.config.buildWithArgs(args)) {
+				return
+			}
+			if !as.NoError(sche.config.persist()) {
+				return
+			}
 		}
 	}()
 	for range 1000 {
 		sche.Schedule(tc, false)
 	}
-	ch <- struct{}{}
+	close(stopCh)
+	<-workerDone
 }
 
 func TestBalanceWhenRegionNotHeartbeat(t *testing.T) {
@@ -2013,4 +1984,28 @@ func scheduleAndApplyOperator(tc *mockcluster.Cluster, hb Scheduler, count int) 
 		}
 		operator.ApplyOperator(tc, ops[0])
 	}
+}
+
+func checkBalanceRegionCandidate(t *testing.T, tolerant float64, count int, size uint64, candidateSize int64, want bool) {
+	t.Helper()
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+	re := require.New(t)
+
+	tc.SetTolerantSizeRatio(tolerant)
+	tc.SetRegionScoreFormulaVersion("v1")
+
+	tc.AddRegionStore(1, count, size)
+	tc.AddRegionStore(2, 0, 0)
+	tc.AddLeaderRegion(1, 1)
+	region := tc.GetRegion(1).Clone(core.SetApproximateSize(candidateSize))
+	tc.PutRegion(region)
+
+	kind := constant.NewScheduleKind(constant.RegionKind, constant.BySize)
+	influence := oc.GetOpInfluence(tc.GetBasicCluster())
+	basePlan := plan.NewBalanceSchedulerPlan()
+	solver := newSolver(basePlan, kind, tc, influence)
+	solver.Source, solver.Target, solver.Region = tc.GetStore(1), tc.GetStore(2), tc.GetRegion(1)
+	solver.sourceScore, solver.targetScore = solver.sourceStoreScore(""), solver.targetStoreScore("")
+	re.Equal(want, solver.shouldBalance(""))
 }

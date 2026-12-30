@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/pingcap/failpoint"
 )
@@ -69,6 +70,18 @@ func TestGetCallerID(t *testing.T) {
 			re.Equal(tt.expectedHost, actual)
 		})
 	}
+}
+
+func TestReadForwardingMetadata(t *testing.T) {
+	ctx := t.Context()
+	require.Empty(t, GetForwardedHost(ctx, metadata.FromOutgoingContext))
+
+	empty := metadata.NewOutgoingContext(ctx, metadata.MD{ForwardMetadataKey: nil})
+	require.Empty(t, GetForwardedHost(empty, metadata.FromOutgoingContext))
+
+	const host = "http://127.0.0.1:2379"
+	require.Equal(t, host, GetForwardedHost(BuildForwardContext(ctx, host), metadata.FromOutgoingContext))
+	require.True(t, IsFollowerHandleEnabled(BuildFollowerHandleContext(ctx), metadata.FromOutgoingContext))
 }
 
 func TestGetOrCreateGRPCConnClosesInjectedFailure(t *testing.T) {

@@ -168,7 +168,7 @@ func (suite *keyspaceTestSuite) TestCreateKeyspace() {
 		re.Equal(uint32(i+1), loaded.GetId())
 		checkCreateRequest(re, request, loaded)
 
-		loaded, err = manager.LoadKeyspaceByID(created.GetId())
+		loaded, err = manager.LoadKeyspaceByID(suite.T().Context(), created.GetId())
 		re.NoError(err)
 		re.Equal(loaded.Name, request.Name)
 		checkCreateRequest(re, request, loaded)
@@ -281,11 +281,11 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceByID() {
 		re.Equal(strconv.Itoa(id), created.Name)
 		checkCreateByIDRequest(re, request, created)
 
-		loaded, err := manager.LoadKeyspaceByID(*request.ID)
+		loaded, err := manager.LoadKeyspaceByID(suite.T().Context(), *request.ID)
 		re.NoError(err)
 		checkCreateByIDRequest(re, request, loaded)
 
-		loaded, err = manager.LoadKeyspaceByID(created.GetId())
+		loaded, err = manager.LoadKeyspaceByID(suite.T().Context(), created.GetId())
 		re.NoError(err)
 		checkCreateByIDRequest(re, request, loaded)
 	}
@@ -935,7 +935,7 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceState() {
 			failed, err := manager.UpdateKeyspaceState(createRequest.Name, keyspacepb.KeyspaceState_DISABLED, newTime+1)
 			re.ErrorIs(err, errs.ErrKeyspaceNotFound)
 			re.Nil(failed)
-			loaded, err := manager.LoadKeyspaceByID(id)
+			loaded, err := manager.LoadKeyspaceByID(suite.T().Context(), id)
 			re.NoError(err)
 			updated.Name, updated.CreatedAt, updated.State = replacement, newTime, keyspacepb.KeyspaceState_ENABLED
 			re.Equal(updated, loaded)
@@ -952,6 +952,50 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceState() {
 		re.NoError(err)
 		re.Equal(bootstrapKeyspaceName, name)
 	}
+}
+
+func (suite *keyspaceTestSuite) TestKeyspaceStateLookupDuringCreationRollback() {
+	re, manager := suite.Require(), suite.manager
+	const id uint32 = 1
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+		Name:     "pending",
+		State:    keyspacepb.KeyspaceState_DISABLED,
+	}
+	re.NoError(manager.saveNewKeyspace(meta))
+
+	// Start rollback after the cold read commits but before it fills the caches.
+	store := &keyspaceStorageWithCommitHook{KeyspaceStorage: manager.store}
+	manager.store = store
+	rollbackDone := make(chan struct{})
+	var removed bool
+	var rollbackErr error
+	store.afterCommit = func() error {
+		go func() {
+			defer close(rollbackDone)
+			removed, _, rollbackErr = manager.rollbackKeyspaceCreationMetadata(meta)
+		}()
+		select {
+		case <-rollbackDone:
+			re.FailNow("rollback completed before the reader published the keyspace state")
+		case <-time.After(100 * time.Millisecond):
+		}
+		return nil
+	}
+
+	state, err := manager.GetKeyspaceStateByID(id)
+	re.NoError(err)
+	re.Equal(keyspacepb.KeyspaceState_DISABLED, state)
+	select {
+	case <-rollbackDone:
+	case <-time.After(5 * time.Second):
+		re.FailNow("timed out waiting for creation rollback")
+	}
+	re.NoError(rollbackErr)
+	re.True(removed)
+	re.False(manager.cache.KeyspaceExist(id))
+	_, err = manager.GetKeyspaceStateByID(id)
+	re.ErrorIs(err, errs.ErrKeyspaceNotFound)
 }
 
 func (suite *keyspaceTestSuite) TestUpdateKeyspaceStateAfterCommitTimeout() {
@@ -1253,7 +1297,7 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignment() {
 	re.NotNil(defaultKeyspaceGroup)
 	re.Contains(defaultKeyspaceGroup.Keyspaces, uint32(111))
 	re.NotContains(defaultKeyspaceGroup.Keyspaces, creatingID)
-	creating, err := manager.LoadKeyspaceByID(creatingID)
+	creating, err := manager.LoadKeyspaceByID(suite.T().Context(), creatingID)
 	re.NoError(err)
 	re.NotContains(creating.GetConfig(), TSOKeyspaceGroupIDKey)
 	_, err = manager.UpdateKeyspaceConfig(creating.GetName(), []*Mutation{{Op: OpPut, Key: "test", Value: "new"}})
@@ -1284,7 +1328,7 @@ func (suite *keyspaceTestSuite) TestPatrolRepairsLegacyOrphan() {
 	re.NoError(kgm.FinishSplitKeyspaceByID(target))
 	_, err := kgm.GetGroupByKeyspaceID(orphan)
 	re.ErrorIs(err, errs.ErrKeyspaceNotInAnyKeyspaceGroup)
-	meta, err := manager.LoadKeyspaceByID(splitMember)
+	meta, err := manager.LoadKeyspaceByID(suite.T().Context(), splitMember)
 	re.NoError(err)
 	re.Equal("1", meta.GetConfig()[TSOKeyspaceGroupIDKey])
 	groupID, err := kgm.GetGroupByKeyspaceID(splitMember)
@@ -1489,7 +1533,7 @@ func TestIterateKeyspaces(t *testing.T) {
 		it := manager.IterateKeyspaces()
 		i := 0
 		for ; ; i++ {
-			meta, ok, err := it.Next()
+			meta, ok, err := it.Next(ctx)
 			re.NoError(err)
 			if !ok {
 				break
@@ -1501,6 +1545,10 @@ func TestIterateKeyspaces(t *testing.T) {
 			}
 		}
 		re.Equal(len(keyspaceIDs), i)
+		cancel()
+		_, ok, err := it.Next(ctx)
+		re.NoError(err)
+		re.False(ok)
 		re.Equal(expectedLoadRangeCount, loadRangeCounter)
 	}
 
@@ -1529,6 +1577,53 @@ func TestIterateKeyspaces(t *testing.T) {
 
 	testWithNKeyspaces(1, 999, 1, 11)
 	testWithNKeyspaces(1, 1000, 10, 12)
+}
+
+type iteratorPageStorage struct {
+	endpoint.KeyspaceStorage
+	onLoad func(context.Context) error
+}
+
+func (s *iteratorPageStorage) RunInTxn(ctx context.Context, _ func(kv.Txn) error) error {
+	return s.onLoad(ctx)
+}
+
+func TestIterateKeyspacesCancellation(t *testing.T) {
+	for _, source := range []string{"caller", "manager"} {
+		t.Run(source, func(t *testing.T) {
+			ctx, cancelCaller := context.WithCancel(t.Context())
+			defer cancelCaller()
+			managerCtx, cancelManager := context.WithCancel(t.Context())
+			defer cancelManager()
+			loads := 0
+			store := &iteratorPageStorage{onLoad: func(pageCtx context.Context) error {
+				loads++
+				require.NoError(t, pageCtx.Err())
+				if source == "caller" {
+					cancelCaller()
+				} else {
+					cancelManager()
+				}
+				select {
+				case <-pageCtx.Done():
+					return pageCtx.Err()
+				case <-time.After(3 * time.Second):
+					t.Fatal("page transaction did not receive cancellation")
+					return nil
+				}
+			}}
+			manager := &Manager{ctx: managerCtx, store: store}
+			it := manager.IterateKeyspaces()
+			meta, ok, err := it.Next(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, ok)
+			require.Nil(t, meta)
+			_, ok, err = it.Next(t.Context())
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, ok)
+			require.Equal(t, 1, loads)
+		})
+	}
 }
 
 // Benchmark the keyspace assignment patrol.
@@ -1620,7 +1715,7 @@ func (suite *keyspaceTestSuite) TestGCBarrierRemovalInvalidationAfterCommit() {
 		calls++
 		m.metaLock.Lock(id)
 		defer m.metaLock.Unlock(id)
-		_, err := m.LoadKeyspaceByID(id)
+		_, err := m.LoadKeyspaceByID(suite.T().Context(), id)
 		re.Error(err)
 		// A group operation takes the group lock, detecting lock-order regression.
 		_, err = m.kgm.GetKeyspaceGroups(101, 1)
@@ -1808,6 +1903,77 @@ func TestLoadKeyspaceByIDWithRevision(t *testing.T) {
 	loaded, _, err = manager.LoadKeyspaceByIDWithRevision(ctx, 2)
 	re.ErrorIs(err, errs.ErrKeyspaceNotFound)
 	re.Nil(loaded)
+}
+
+type keyspaceMetaStorageWithCommitHook struct {
+	endpoint.KeyspaceStorage
+	meta   *keyspacepb.KeyspaceMeta
+	commit func() error
+}
+
+func (s *keyspaceMetaStorageWithCommitHook) RunInTxn(_ context.Context, read func(kv.Txn) error) error {
+	if err := read(nil); err != nil {
+		return err
+	}
+	return s.commit()
+}
+
+func (s *keyspaceMetaStorageWithCommitHook) LoadKeyspaceMeta(kv.Txn, uint32) (*keyspacepb.KeyspaceMeta, error) {
+	return s.meta, nil
+}
+
+func TestLoadKeyspaceByIDSkipsEndpointAttachmentAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	meta := &keyspacepb.KeyspaceMeta{Config: map[string]string{MetaServiceGroupIDKey: "group1"}}
+	manager := &Manager{
+		ctx: t.Context(),
+		store: &keyspaceMetaStorageWithCommitHook{
+			meta: meta,
+			commit: func() error {
+				cancel()
+				return nil
+			},
+		},
+		mgm: &MetaServiceGroupManager{metaServiceGroups: map[string]string{"group1": "http://127.0.0.1:2379"}},
+	}
+
+	loaded, err := manager.LoadKeyspaceByID(ctx, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, loaded)
+	require.NotContains(t, meta.Config, MetaServiceGroupAddressesKey)
+}
+
+func TestKeyspaceStateLookupUsesMetadataAfterTxnConflict(t *testing.T) {
+	const id = 1
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+		Name:     "enabled-keyspace",
+		State:    keyspacepb.KeyspaceState_ENABLED,
+		Config:   map[string]string{MetaServiceGroupIDKey: "group1"},
+	}
+	store := &keyspaceMetaStorageWithCommitHook{
+		meta:   meta,
+		commit: func() error { return errs.ErrEtcdTxnConflict.FastGenByArgs() },
+	}
+	mgm := &MetaServiceGroupManager{metaServiceGroups: map[string]string{"group1": "http://127.0.0.1:2379"}}
+	manager := NewKeyspaceManager(t.Context(), store, nil, nil, nil, nil, mgm)
+
+	loaded, err := manager.LoadKeyspaceByID(t.Context(), id)
+	require.ErrorIs(t, err, errs.ErrEtcdTxnConflict)
+	require.Nil(t, loaded)
+
+	state, err := manager.GetKeyspaceStateByID(id)
+	require.NoError(t, err)
+	require.Equal(t, keyspacepb.KeyspaceState_ENABLED, state)
+	cachedState, ok := manager.keyspaceStateLookup.Load(uint32(id))
+	require.True(t, ok)
+	require.Equal(t, keyspacepb.KeyspaceState_ENABLED, cachedState)
+	cached, ok := manager.cache.getKeyspaceByID(id)
+	require.True(t, ok)
+	require.Equal(t, meta.GetName(), cached.name)
+	require.Equal(t, keyspacepb.KeyspaceState_ENABLED, cached.state)
+	require.NotContains(t, meta.Config, MetaServiceGroupAddressesKey)
 }
 
 type revisionedKeyspaceStorage struct {
@@ -2055,7 +2221,7 @@ func (suite *keyspaceTestSuite) TestGCConfigCreationPolicy() {
 					}
 					re.NoError(err)
 					re.Equal(mode, meta.Config[GCManagementType])
-					loaded, err := suite.manager.LoadKeyspaceByID(meta.GetId())
+					loaded, err := suite.manager.LoadKeyspaceByID(suite.T().Context(), meta.GetId())
 					re.NoError(err)
 					re.Equal(meta.Config, loaded.Config)
 					if !byID {
@@ -2171,7 +2337,7 @@ func (suite *keyspaceTestSuite) TestGCConfigReadsAndStateChangesPreserveHistory(
 		byName, err := suite.manager.LoadKeyspace(meta.Name)
 		re.NoError(err)
 		re.Equal(meta.Config, byName.Config)
-		byID, err := suite.manager.LoadKeyspaceByID(meta.GetId())
+		byID, err := suite.manager.LoadKeyspaceByID(suite.T().Context(), meta.GetId())
 		re.NoError(err)
 		re.Equal(meta.Config, byID.Config)
 		_, err = suite.manager.UpdateKeyspaceState(meta.Name, keyspacepb.KeyspaceState_DISABLED, 1)
@@ -2188,7 +2354,7 @@ func (suite *keyspaceTestSuite) TestGCConfigReservedAndPreallocatedDefaults() {
 	if kerneltype.IsNextGen() {
 		mode = KeyspaceLevelGC
 	}
-	reserved, err := suite.manager.LoadKeyspaceByID(GetBootstrapKeyspaceID())
+	reserved, err := suite.manager.LoadKeyspaceByID(suite.T().Context(), GetBootstrapKeyspaceID())
 	re.NoError(err)
 	re.Equal(mode, reserved.Config[GCManagementType])
 	delete(reserved.Config, GCManagementType)
@@ -2196,7 +2362,7 @@ func (suite *keyspaceTestSuite) TestGCConfigReservedAndPreallocatedDefaults() {
 	re.NoError(suite.manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error { return suite.manager.store.SaveKeyspaceMeta(txn, reserved) }))
 	suite.manager.config.(*mockConfig).PreAlloc = []string{"gc_preallocated"}
 	re.NoError(suite.manager.Bootstrap())
-	loaded, err := suite.manager.LoadKeyspaceByID(reserved.GetId())
+	loaded, err := suite.manager.LoadKeyspaceByID(suite.T().Context(), reserved.GetId())
 	re.NoError(err)
 	re.Equal(reserved.Config, loaded.Config, "restart must retain existing reserved metadata")
 	re.Eventually(func() bool {

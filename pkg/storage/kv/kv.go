@@ -116,6 +116,13 @@ type RawTxnWithContextCapable interface {
 	CreateRawTxnWithContext(context.Context) RawTxn
 }
 
+// ReadWithContextCapable is implemented by KV backends that support binding
+// point and range reads to the caller's context.
+type ReadWithContextCapable interface {
+	LoadWithContext(ctx context.Context, key string) (string, error)
+	LoadRangeWithContext(ctx context.Context, key, endKey string, limit int) (keys, values []string, err error)
+}
+
 // BaseReadWrite is the API set, shared by Base and Txn interfaces, that provides basic KV read and write operations.
 type BaseReadWrite interface {
 	Save(key, value string) error
@@ -156,6 +163,24 @@ func LoadWithRevision(txn Txn, key string) (string, int64, error) {
 	}
 	value, err := txn.Load(key)
 	return value, 0, err
+}
+
+// LoadWithRevisions loads the value, modification revision, and creation revision
+// from the same read. Transactions without creation revisions return zero for it.
+func LoadWithRevisions(txn Txn, key string) (value string, modRevision, createRevision int64, err error) {
+	if versioned, ok := txn.(interface {
+		LoadWithRevisions(string) (string, int64, int64, error)
+	}); ok {
+		return versioned.LoadWithRevisions(key)
+	}
+	value, modRevision, err = LoadWithRevision(txn, key)
+	return value, modRevision, 0, err
+}
+
+// RevisionTxnRunner returns the storage revision at which a transaction
+// succeeded. For keys written by the transaction this is their ModRevision.
+type RevisionTxnRunner interface {
+	RunInTxnWithRevision(ctx context.Context, f func(txn Txn) error) (int64, error)
 }
 
 // ConditionalTxnRunner runs a transaction with additional etcd comparisons.

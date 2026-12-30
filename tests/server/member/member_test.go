@@ -793,7 +793,7 @@ func TestGetLeader(t *testing.T) {
 
 	// Send requests after server has started.
 	requestDone := make(chan struct{})
-	go sendRequest(re, wg, done, requestDone, leaderServer.GetAddr())
+	go sendRequest(ctx, re, wg, done, requestDone, leaderServer.GetAddr())
 	defer func() { close(done); wg.Wait() }()
 	select {
 	case <-requestDone:
@@ -804,7 +804,7 @@ func TestGetLeader(t *testing.T) {
 	re.NotNil(leaderServer.GetLeader())
 }
 
-func sendRequest(re *require.Assertions, wg *sync.WaitGroup, done <-chan bool, requestDone chan struct{}, addr string) {
+func sendRequest(ctx context.Context, re *require.Assertions, wg *sync.WaitGroup, done <-chan bool, requestDone chan struct{}, addr string) {
 	defer wg.Done()
 	notifyRequestDone := sync.OnceFunc(func() { close(requestDone) })
 
@@ -817,9 +817,9 @@ func sendRequest(re *require.Assertions, wg *sync.WaitGroup, done <-chan bool, r
 		default:
 			// We don't need to check the response and error,
 			// just make sure the server will not panic.
-			grpcPDClient, conn := testutil.MustNewGrpcClient(re, addr)
+			grpcPDClient, conn := testutil.MustNewGRPCClient(ctx, re, addr)
 			if grpcPDClient != nil {
-				_, _ = grpcPDClient.AllocID(context.Background(), req)
+				_, _ = grpcPDClient.AllocID(ctx, req)
 			}
 			if conn != nil {
 				conn.Close()

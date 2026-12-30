@@ -37,7 +37,10 @@ import (
 const (
 	// PDControlCallerID is used to set the caller ID for PD client
 	PDControlCallerID = "pd-ctl"
-	clusterPrefix     = "pd/api/v1/cluster"
+	// ErrorsToStderrAnnotation routes errors from a command and its subcommands to stderr when set to "true".
+	ErrorsToStderrAnnotation = "pd-ctl/errors-to-stderr"
+
+	clusterPrefix = "pd/api/v1/cluster"
 )
 
 func initTLSConfig(caPath, certPath, keyPath string) (*tls.Config, error) {

@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/failpoint"
 
 	"github.com/tikv/pd/pkg/id"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/mock/mockid"
@@ -100,7 +101,7 @@ func (suite *keyspaceGroupTestSuite) TestShowKeyspaceGroupShowsKeyspacesByDefaul
 		if keyspaceGroup.ID != constant.DefaultKeyspaceGroupID {
 			return false
 		}
-		return slices.Contains(keyspaceGroup.Keyspaces, constant.DefaultKeyspaceID)
+		return slices.Contains(keyspaceGroup.Keyspaces, keyspace.GetBootstrapKeyspaceID())
 	})
 
 	output, err := tests.ExecuteCommand(cmd, "-u", suite.pdAddr, "keyspace-group", "--hide-keyspaces", defaultKeyspaceGroupID)
@@ -149,7 +150,8 @@ func (suite *keyspaceGroupTestSuite) SetupTest() {
 
 func (suite *keyspaceGroupTestSuite) TearDownTest() {
 	re := suite.Require()
-	defer suite.cancel()
+	// Cancel background keyspace creation before destroying the etcd cluster.
+	suite.cancel()
 	if suite.tsoCluster != nil {
 		suite.tsoCluster.Destroy()
 	}
@@ -166,7 +168,7 @@ func (suite *keyspaceGroupTestSuite) TestSplitKeyspaceGroup() {
 	leaderServer := suite.cluster.GetLeaderServer()
 
 	// Show keyspace group information.
-	suite.checkKeyspaceContains(constant.DefaultKeyspaceGroupID, constant.DefaultKeyspaceID)
+	suite.checkKeyspaceContains(constant.DefaultKeyspaceGroupID, keyspace.GetBootstrapKeyspaceID())
 	args := []string{"-u", suite.pdAddr, "keyspace-group"}
 
 	// Split keyspace group.
@@ -237,7 +239,7 @@ func TestExternalAllocNodeWhenStart(t *testing.T) {
 			return false
 		}
 		return len(keyspaceGroup.Keyspaces) == len(keyspaces)+1 &&
-			slices.Contains(keyspaceGroup.Keyspaces, constant.DefaultKeyspaceID) &&
+			slices.Contains(keyspaceGroup.Keyspaces, keyspace.GetBootstrapKeyspaceID()) &&
 			slices.Equal(keyspaceGroup.Members, []endpoint.KeyspaceGroupMember{
 				{Address: "127.0.0.1:2379", Priority: mcs.DefaultKeyspaceGroupReplicaPriority},
 				{Address: "127.0.0.1:2380", Priority: mcs.DefaultKeyspaceGroupReplicaPriority},

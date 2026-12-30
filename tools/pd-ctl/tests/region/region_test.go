@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -402,7 +403,8 @@ func (suite *regionTestSuite) checkPatrol(cluster *pdTests.TestCluster) {
 		rawIDs, txnIDs, ready := leader.GetRaftCluster().GetKeyspaceBoundaryIDs(bootstrapRange, bootstrapRange, 1, false)
 		return ready && len(rawIDs)+len(txnIDs) == 1
 	})
-	mergeArgs := append(args, "--auto-fix")
+	mergeArgs := slices.Clone(args)
+	mergeArgs = append(mergeArgs, "--auto-fix")
 	output, err = tests.ExecuteCommand(cmd, mergeArgs...)
 	re.NoError(err)
 	re.NoError(json.Unmarshal(output, &res))

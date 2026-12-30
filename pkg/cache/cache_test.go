@@ -130,8 +130,12 @@ func sortIDs(ids []uint64) []uint64 {
 }
 
 func TestLRUCache(t *testing.T) {
+	testCacheEviction(t, newLRU(3))
+}
+
+func testCacheEviction(t *testing.T, cache Cache) {
+	t.Helper()
 	re := require.New(t)
-	cache := newLRU(3)
 
 	cache.Put(1, "1")
 	cache.Put(2, "2")
@@ -266,79 +270,7 @@ func TestFifoFromLastSameElems(t *testing.T) {
 }
 
 func TestTwoQueueCache(t *testing.T) {
-	re := require.New(t)
-	cache := newTwoQueue(3)
-	cache.Put(1, "1")
-	cache.Put(2, "2")
-	cache.Put(3, "3")
-
-	val, ok := cache.Get(3)
-	re.True(ok)
-	re.Equal("3", val)
-
-	val, ok = cache.Get(2)
-	re.True(ok)
-	re.Equal("2", val)
-
-	val, ok = cache.Get(1)
-	re.True(ok)
-	re.Equal("1", val)
-
-	re.Equal(3, cache.Len())
-
-	cache.Put(4, "4")
-
-	re.Equal(3, cache.Len())
-
-	val, ok = cache.Get(3)
-	re.False(ok)
-	re.Nil(val)
-
-	val, ok = cache.Get(1)
-	re.True(ok)
-	re.Equal("1", val)
-
-	val, ok = cache.Get(2)
-	re.True(ok)
-	re.Equal("2", val)
-
-	val, ok = cache.Get(4)
-	re.True(ok)
-	re.Equal("4", val)
-
-	re.Equal(3, cache.Len())
-
-	val, ok = cache.Peek(1)
-	re.True(ok)
-	re.Equal("1", val)
-
-	elems := cache.Elems()
-	re.Len(elems, 3)
-	re.Equal("4", elems[0].Value)
-	re.Equal("2", elems[1].Value)
-	re.Equal("1", elems[2].Value)
-
-	cache.Remove(1)
-	cache.Remove(2)
-	cache.Remove(4)
-
-	re.Equal(0, cache.Len())
-
-	val, ok = cache.Get(1)
-	re.False(ok)
-	re.Nil(val)
-
-	val, ok = cache.Get(2)
-	re.False(ok)
-	re.Nil(val)
-
-	val, ok = cache.Get(3)
-	re.False(ok)
-	re.Nil(val)
-
-	val, ok = cache.Get(4)
-	re.False(ok)
-	re.Nil(val)
+	testCacheEviction(t, newTwoQueue(3))
 }
 
 var _ PriorityQueueItem = PriorityQueueItemTest(0)

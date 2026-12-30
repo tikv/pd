@@ -30,6 +30,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/negroni/v3"
 	"go.uber.org/zap"
@@ -177,29 +178,30 @@ func TestHTTPAuditParity(t *testing.T) {
 				}
 				svr.options.SetAuditConfig(&config.AuditConfig{EnableAudit: tc.enabled})
 				handler := func(w http.ResponseWriter, r *http.Request) {
-					re.Zero(body.reads, "auditing must not read ahead of the handler")
-					re.False(body.closed)
+					as := assert.New(t)
+					as.Zero(body.reads, "auditing must not read ahead of the handler")
+					as.False(body.closed)
 					_, hasInfo := requestutil.RequestInfoFrom(r.Context())
-					re.Equal(tc.existingInfo || tc.enabled && len(tc.labels) > 0, hasInfo)
+					as.Equal(tc.existingInfo || tc.enabled && len(tc.labels) > 0, hasInfo)
 					if redactBody || !tc.enabled || !slices.Contains(tc.labels, audit.LocalLogLabel) || tc.mode == logutil.RedactInfoLogON || tc.captured != "" {
-						re.Same(body, r.Body)
+						as.Same(body, r.Body)
 					}
 					if tc.consume < 0 {
 						data, err := io.ReadAll(r.Body)
-						re.Equal(payload, string(data))
+						as.Equal(payload, string(data))
 						if tc.readErr == nil {
-							re.NoError(err)
+							as.NoError(err)
 						} else {
-							re.ErrorIs(err, tc.readErr)
+							as.ErrorIs(err, tc.readErr)
 						}
 					} else if tc.consume > 0 {
 						data := make([]byte, tc.consume)
 						_, err := io.ReadFull(r.Body, data)
-						re.NoError(err)
-						re.Equal(payload[:tc.consume], string(data))
+						as.NoError(err)
+						as.Equal(payload[:tc.consume], string(data))
 					}
-					re.ErrorIs(r.Body.Close(), io.ErrClosedPipe)
-					re.True(body.closed)
+					as.ErrorIs(r.Body.Close(), io.ErrClosedPipe)
+					as.True(body.closed)
 					events = append(events, "handler")
 					if tc.panic {
 						panic("handler failed")
@@ -339,36 +341,37 @@ func TestHTTPAuditMetricsDuration(t *testing.T) {
 					var originalBody io.ReadCloser
 					started := time.Now()
 					handler := func(w http.ResponseWriter, r *http.Request) {
+						as := assert.New(t)
 						beforeHandler := time.Duration(0)
 						if tc.localLog && !tc.suppressed && (tc.bodyless || tc.mode == logutil.RedactInfoLogON) {
 							beforeHandler = time.Second
 						}
-						re.Equal(beforeHandler, time.Since(started))
+						as.Equal(beforeHandler, time.Since(started))
 						if tc.bodyless {
-							re.Equal(http.NoBody, r.Body)
+							as.Equal(http.NoBody, r.Body)
 						}
 						if tc.suppressed || redactBody {
-							re.Equal(originalBody, r.Body)
+							as.Equal(originalBody, r.Body)
 						}
 						info, ok := requestutil.RequestInfoFrom(r.Context())
-						re.True(ok)
+						as.True(ok)
 						if tc.existingInfo {
 							expected := existing
 							if redactBody {
 								expected.BodyParam = "?"
 							}
-							re.Equal(expected, info)
+							as.Equal(expected, info)
 						} else if version != "v1" && !tc.localLog {
-							re.Empty(info.Method)
-							re.Empty(info.URLParam)
-							re.Empty(info.IP)
-							re.Empty(info.Port)
-							re.Equal("test-caller", info.CallerID)
+							as.Empty(info.Method)
+							as.Empty(info.URLParam)
+							as.Empty(info.IP)
+							as.Empty(info.Port)
+							as.Equal("test-caller", info.CallerID)
 						}
-						re.Equal("one", r.URL.Query().Get("query"))
+						as.Equal("one", r.URL.Query().Get("query"))
 						data, err := io.ReadAll(r.Body)
-						re.NoError(err)
-						re.Equal(payload, string(data))
+						as.NoError(err)
+						as.Equal(payload, string(data))
 						synctest.Sleep(20 * time.Millisecond)
 						if tc.panic {
 							panic("handler failed")

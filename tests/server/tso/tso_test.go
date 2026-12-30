@@ -84,7 +84,7 @@ func (s *tsoTestSuite) checkRequestFollower(cluster *tests.TestCluster) {
 	}
 	re.NotNil(followerServer)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, followerServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(s.T().Context(), re, followerServer.GetAddr())
 	defer conn.Close()
 	clusterID := followerServer.GetClusterID()
 	req := &pdpb.TsoRequest{
@@ -131,7 +131,7 @@ func (s *tsoTestSuite) checkDelaySyncTimestamp(cluster *tests.TestCluster) {
 	}
 	re.NotNil(nextLeaderServer)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, nextLeaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(s.T().Context(), re, nextLeaderServer.GetAddr())
 	defer conn.Close()
 	clusterID := nextLeaderServer.GetClusterID()
 	req := &pdpb.TsoRequest{
@@ -184,7 +184,7 @@ func (s *tsoTestSuite) TestForwardedInvalidCountIsolation() {
 			}
 		}
 		re.NotNil(follower)
-		client, conn := testutil.MustNewGrpcClient(re, follower.GetAddr())
+		client, conn := testutil.MustNewGRPCClient(s.T().Context(), re, follower.GetAddr())
 		defer conn.Close()
 		ctx, cancel := context.WithTimeout(s.T().Context(), 10*time.Second)
 		defer cancel()
@@ -261,7 +261,7 @@ func (s *tsoTestSuite) TestInvalidCount() {
 			}
 		}))
 		defer func() { re.NoError(failpoint.Disable(beforeGenerate)) }()
-		client, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+		client, conn := testutil.MustNewGRPCClient(s.T().Context(), re, leader.GetAddr())
 		defer conn.Close()
 		validCtx, validCancel := context.WithTimeout(s.T().Context(), 10*time.Second)
 		defer validCancel()
@@ -332,7 +332,7 @@ func (s *tsoTestSuite) checkLogicalOverflow(cluster *tests.TestCluster) {
 
 	leaderServer := cluster.GetLeaderServer()
 	re.NotNil(leaderServer)
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(s.T().Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 

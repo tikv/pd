@@ -218,31 +218,34 @@ func (c *httpController) run() {
 	cliNum := int64(len(c.clients))
 	tt := time.Duration(base*burst*cliNum/qps) * time.Microsecond
 	log.Info("begin to run http case", zap.String("case", c.getName()), zap.Int64("qps", qps), zap.Int64("burst", burst), zap.Duration("interval", tt))
-	for _, hCli := range c.clients {
-		c.wg.Add(1)
-		go func(hCli pdHttp.Client) {
-			defer c.wg.Done()
-			c.wg.Add(int(burst))
+	runWorkers(c.ctx, &c.wg, c.clients, burst, tt, c.getName(), "HTTP", c.do)
+}
+
+func runWorkers[T any](ctx context.Context, wg *sync.WaitGroup, clients []T, burst int64, interval time.Duration, name, protocol string, request func(context.Context, T) error) {
+	for _, client := range clients {
+		wg.Add(1)
+		go func(client T) {
+			defer wg.Done()
+			wg.Add(int(burst))
 			for range burst {
 				go func() {
-					defer c.wg.Done()
-					ticker := time.NewTicker(tt)
+					defer wg.Done()
+					ticker := time.NewTicker(interval)
 					defer ticker.Stop()
 					for {
 						select {
 						case <-ticker.C:
-							err := c.do(c.ctx, hCli)
-							if err != nil {
-								log.Error("meet error when doing HTTP request", zap.String("case", c.getName()), zap.Error(err))
+							if err := request(ctx, client); err != nil {
+								log.Error("meet error when doing "+protocol+" request", zap.String("case", name), zap.Error(err))
 							}
-						case <-c.ctx.Done():
-							log.Info("got signal to exit running HTTP case")
+						case <-ctx.Done():
+							log.Info("got signal to exit running " + protocol + " case")
 							return
 						}
 					}
 				}()
 			}
-		}(hCli)
+		}(client)
 	}
 }
 
@@ -287,32 +290,7 @@ func (c *gRPCController) run() {
 	cliNum := int64(len(c.clients))
 	tt := time.Duration(base*burst*cliNum/qps) * time.Microsecond
 	log.Info("begin to run gRPC case", zap.String("case", c.getName()), zap.Int64("qps", qps), zap.Int64("burst", burst), zap.Duration("interval", tt))
-	for _, cli := range c.clients {
-		c.wg.Add(1)
-		go func(cli pd.Client) {
-			defer c.wg.Done()
-			c.wg.Add(int(burst))
-			for range burst {
-				go func() {
-					defer c.wg.Done()
-					ticker := time.NewTicker(tt)
-					defer ticker.Stop()
-					for {
-						select {
-						case <-ticker.C:
-							err := c.unary(c.ctx, cli)
-							if err != nil {
-								log.Error("meet error when doing gRPC request", zap.String("case", c.getName()), zap.Error(err))
-							}
-						case <-c.ctx.Done():
-							log.Info("got signal to exit running gRPC case")
-							return
-						}
-					}
-				}()
-			}
-		}(cli)
-	}
+	runWorkers(c.ctx, &c.wg, c.clients, burst, tt, c.getName(), "gRPC", c.unary)
 }
 
 // stop stops the gRPC api bench.

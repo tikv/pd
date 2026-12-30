@@ -163,6 +163,17 @@ type tsoServiceDiscovery struct {
 
 	// Client option.
 	option *opt.Option
+	// initRetryTimes can differ from ongoing membership retries when the caller
+	// already owns a recovery loop.
+	initRetryTimes int
+}
+
+// TSOServiceDiscovery supports cancelling discovery work before connection teardown.
+type TSOServiceDiscovery interface {
+	ServiceDiscovery
+	// Cancel stops discovery work without closing its connections.
+	// Call Close after clients using the discovery have stopped.
+	Cancel()
 }
 
 // NewTSOServiceDiscovery returns a new client-side service discovery for the independent TSO service.
@@ -170,6 +181,17 @@ func NewTSOServiceDiscovery(
 	ctx context.Context, metacli metastorage.Client, serviceDiscovery ServiceDiscovery,
 	keyspaceID uint32, keyspaceMeta *keyspacepb.KeyspaceMeta, tlsCfg *tls.Config, option *opt.Option,
 ) ServiceDiscovery {
+	return NewTSOServiceDiscoveryWithInitRetry(ctx, metacli, serviceDiscovery,
+		keyspaceID, keyspaceMeta, tlsCfg, option, option.MaxRetryTimes)
+}
+
+// NewTSOServiceDiscoveryWithInitRetry creates TSO discovery with a separate
+// initialization retry budget. One attempt returns immediately on failure.
+func NewTSOServiceDiscoveryWithInitRetry(
+	ctx context.Context, metacli metastorage.Client, serviceDiscovery ServiceDiscovery,
+	keyspaceID uint32, keyspaceMeta *keyspacepb.KeyspaceMeta, tlsCfg *tls.Config, option *opt.Option,
+	initRetryTimes int,
+) TSOServiceDiscovery {
 	ctx, cancel := context.WithCancel(ctx)
 	c := &tsoServiceDiscovery{
 		ctx:               ctx,
@@ -180,6 +202,7 @@ func NewTSOServiceDiscovery(
 		keyspaceMeta:      keyspaceMeta,
 		tlsCfg:            tlsCfg,
 		option:            option,
+		initRetryTimes:    initRetryTimes,
 		checkMembershipCh: make(chan struct{}, 1),
 	}
 	c.keyspaceID.Store(keyspaceID)
@@ -206,9 +229,15 @@ func NewTSOServiceDiscovery(
 // Init initialize the concrete client underlying
 func (c *tsoServiceDiscovery) Init() error {
 	log.Info("initializing tso service discovery",
-		zap.Int("max-retry-times", c.option.MaxRetryTimes),
+		zap.Int("max-retry-times", c.initRetryTimes),
 		zap.Duration("retry-interval", initRetryInterval))
-	if err := retry.Retry(c.ctx, c.option.MaxRetryTimes, initRetryInterval, c.updateMember); err != nil {
+	var err error
+	if c.initRetryTimes == 1 {
+		err = c.updateMember()
+	} else {
+		err = retry.Retry(c.ctx, c.initRetryTimes, initRetryInterval, c.updateMember)
+	}
+	if err != nil {
 		log.Error("failed to update member. initialization failed.", zap.Error(err))
 		c.cancel()
 		return err
@@ -216,6 +245,11 @@ func (c *tsoServiceDiscovery) Init() error {
 	c.wg.Add(1)
 	go c.startCheckMemberLoop()
 	return nil
+}
+
+// Cancel stops discovery work without closing its connections.
+func (c *tsoServiceDiscovery) Cancel() {
+	c.cancel()
 }
 
 // Close releases all resources
@@ -447,7 +481,7 @@ func (c *tsoServiceDiscovery) getSecondaryURLs() []string {
 	return c.keyspaceGroupSD.secondaryURLs
 }
 
-func (c *tsoServiceDiscovery) afterPrimarySwitched(oldPrimary, newPrimary string) error {
+func (c *tsoServiceDiscovery) afterPrimarySwitched(oldPrimary, newPrimary string, keyspaceGroupID uint32) error {
 	// Run callbacks
 	if c.tsoLeaderUpdatedCb != nil {
 		if err := c.tsoLeaderUpdatedCb(newPrimary); err != nil {
@@ -456,7 +490,8 @@ func (c *tsoServiceDiscovery) afterPrimarySwitched(oldPrimary, newPrimary string
 	}
 	log.Info("[tso] switch primary",
 		zap.String("new-primary", newPrimary),
-		zap.String("old-primary", oldPrimary))
+		zap.String("old-primary", oldPrimary),
+		zap.Uint32("keyspace-group-id", keyspaceGroupID))
 	return nil
 }
 
@@ -669,7 +704,7 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 			zap.Uint32("keyspace-id-in-request", keyspaceID),
 			zap.String("tso-server-url", tsoServerURL),
 			zap.String("keyspace-group-service", keyspaceGroup.String()))
-		if err := c.afterPrimarySwitched(oldPrimary, primaryURL); err != nil {
+		if err := c.afterPrimarySwitched(oldPrimary, primaryURL, keyspaceGroup.Id); err != nil {
 			return err
 		}
 	}
@@ -779,7 +814,9 @@ func (c *tsoServiceDiscovery) getTSOServer(sd ServiceDiscovery) (string, error) 
 	if len(t.urls) == 0 || !EqualWithoutOrder(t.urls, urls) {
 		log.Info("update tso server URLs", zap.Strings("sorted-urls", urls))
 		t.urls = urls
-		t.selectIdx = 0
+		// Recovery may create a discovery for just one attempt. Vary the starting
+		// point so an unavailable first URL cannot pin every recovery retry.
+		t.selectIdx = rand.IntN(len(urls))
 	}
 
 	// Pick a TSO server in a round-robin way.

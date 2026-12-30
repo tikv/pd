@@ -15,6 +15,7 @@
 package operator
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand/v2"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
 	sche "github.com/tikv/pd/pkg/schedule/core"
@@ -170,10 +172,50 @@ func CreateSplitRegionOperator(desc string, region *core.RegionInfo, kind OpKind
 	return op, nil
 }
 
+// IsIAMergeCompatible reports whether IA presence and physical table boundaries allow a merge.
+func IsIAMergeCompatible(source, target *core.RegionInfo) bool {
+	sourceIA, targetIA := source.HasIAData(), target.HasIAData()
+	if !sourceIA || !targetIA {
+		return sourceIA == targetIA
+	}
+	identity := codec.Key(source.GetStartKey()).TableIdentity()
+	if identity.TableID == 0 || identity != codec.Key(target.GetStartKey()).TableIdentity() {
+		return false
+	}
+
+	// The exclusive table end is the successor of its raw prefix. Incrementing
+	// the prefix also handles the largest table ID without integer overflow.
+	tableEnd := codec.GenerateTableKey(identity.TableID)
+	for i := len(tableEnd) - 1; i >= 0; i-- {
+		tableEnd[i]++
+		if tableEnd[i] != 0 {
+			if i == 0 {
+				tableEnd = tableEnd[:1]
+			}
+			break
+		}
+	}
+	if identity.HasKeyspace {
+		tableEnd = append(codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, identity.KeyspaceID), tableEnd...)
+	}
+	encodedEnd := codec.EncodeBytes(tableEnd)
+	for _, region := range []*core.RegionInfo{source, target} {
+		if len(region.GetEndKey()) == 0 || bytes.Compare(region.GetStartKey(), region.GetEndKey()) >= 0 ||
+			bytes.Compare(region.GetEndKey(), encodedEnd) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // CreateMergeRegionOperator creates an operator that merge two region into one.
 func CreateMergeRegionOperator(desc string, ci sche.SharedCluster, source *core.RegionInfo, target *core.RegionInfo, kind OpKind) ([]*Operator, error) {
 	if core.IsInJointState(source.GetPeers()...) || core.IsInJointState(target.GetPeers()...) {
 		return nil, errors.Errorf("cannot merge regions which are in joint state")
+	}
+
+	if !IsIAMergeCompatible(source, target) {
+		return nil, errors.New("cannot merge regions with incompatible IA data or table boundaries")
 	}
 
 	var steps []OpStep

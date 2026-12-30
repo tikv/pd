@@ -144,11 +144,12 @@ func TestGCState(t *testing.T) {
 
 	manager := leaderServer.GetServer().GetGCStateManager()
 	now := time.Now()
-	_, err = manager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 100, now)
+	_, err = manager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, 100, now)
 	re.NoError(err)
-	_, _, err = manager.AdvanceGCSafePoint(constant.NullKeyspaceID, 90)
+	_, _, err = manager.AdvanceGCSafePoint(ctx, constant.NullKeyspaceID, 90)
 	re.NoError(err)
 	_, err = manager.SetGCBarrier(
+		ctx,
 		constant.NullKeyspaceID,
 		"z-null",
 		120,
@@ -157,6 +158,7 @@ func TestGCState(t *testing.T) {
 	)
 	re.NoError(err)
 	_, err = manager.SetGCBarrier(
+		ctx,
 		constant.NullKeyspaceID,
 		"a-null",
 		110,
@@ -165,11 +167,12 @@ func TestGCState(t *testing.T) {
 	)
 	re.NoError(err)
 
-	_, err = manager.AdvanceTxnSafePoint(keyspaceLevelID, 200, now)
+	_, err = manager.AdvanceTxnSafePoint(ctx, keyspaceLevelID, 200, now)
 	re.NoError(err)
-	_, _, err = manager.AdvanceGCSafePoint(keyspaceLevelID, 190)
+	_, _, err = manager.AdvanceGCSafePoint(ctx, keyspaceLevelID, 190)
 	re.NoError(err)
 	_, err = manager.SetGCBarrier(
+		ctx,
 		keyspaceLevelID,
 		"z-local",
 		220,
@@ -178,6 +181,7 @@ func TestGCState(t *testing.T) {
 	)
 	re.NoError(err)
 	_, err = manager.SetGCBarrier(
+		ctx,
 		keyspaceLevelID,
 		"a-local",
 		210,
@@ -188,6 +192,7 @@ func TestGCState(t *testing.T) {
 	// Backdate the creation time so the barrier stays persisted until the next
 	// safe-point advancement but is already inactive when the RPC reads it.
 	_, err = manager.SetGCBarrier(
+		ctx,
 		keyspaceLevelID,
 		"expired-local",
 		230,
@@ -198,7 +203,7 @@ func TestGCState(t *testing.T) {
 
 	// Seed the global records, including the expired one, for the read-only command.
 	provider := leaderServer.GetServer().GetStorage().GetGCStateProvider()
-	re.NoError(provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	re.NoError(provider.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
 		expiredAt := now.Add(-time.Hour)
 		for _, barrier := range []*endpoint.GlobalGCBarrier{
 			endpoint.NewGlobalGCBarrier("z-global", 320, nil),
@@ -215,7 +220,7 @@ func TestGCState(t *testing.T) {
 	pdAddr := cluster.GetConfig().GetClientURL()
 	keyspaceLevelIDString := strconv.FormatUint(uint64(keyspaceLevelID), 10)
 	output, err := tests.ExecuteCommand(
-		ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "keyspace", keyspaceLevelIDString,
+		ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "keyspace", keyspaceLevelIDString,
 	)
 	re.NoError(err)
 	var singleProperties map[string]json.RawMessage
@@ -242,7 +247,7 @@ func TestGCState(t *testing.T) {
 	)
 
 	output, err = tests.ExecuteCommand(
-		ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "keyspace", keyspaceLevelIDString,
+		ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "keyspace", keyspaceLevelIDString,
 		"--include-expired",
 	)
 	re.NoError(err)
@@ -267,7 +272,8 @@ func TestGCState(t *testing.T) {
 		ctl.GetRootCmd(),
 		"-u",
 		pdAddr,
-		"gc-state",
+		"gc",
+		"state",
 		"keyspace",
 		keyspaceLevelIDString,
 		"--exclude-global-barriers",
@@ -291,7 +297,8 @@ func TestGCState(t *testing.T) {
 		ctl.GetRootCmd(),
 		"-u",
 		pdAddr,
-		"gc-state",
+		"gc",
+		"state",
 		"keyspace",
 		keyspaceLevelIDString,
 		"--include-expired",
@@ -314,7 +321,7 @@ func TestGCState(t *testing.T) {
 	)
 
 	output, err = tests.ExecuteCommand(
-		ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "keyspace", "4294967295",
+		ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "keyspace", "4294967295",
 	)
 	re.NoError(err)
 	var nullKeyspaceResponse gcStateCommandSingle
@@ -338,11 +345,11 @@ func TestGCState(t *testing.T) {
 	)
 
 	_, err = tests.ExecuteCommand(
-		ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "keyspace", "16770000",
+		ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "keyspace", "16770000",
 	)
 	re.ErrorContains(err, "failed to get GC state for keyspace 16770000")
 
-	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "all")
+	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "all")
 	re.NoError(err)
 	re.Equal(1, bytes.Count(output, []byte(`"global_gc_barriers"`)), string(output))
 	var all gcStateCommandAll
@@ -381,7 +388,7 @@ func TestGCState(t *testing.T) {
 	})
 
 	output, err = tests.ExecuteCommand(
-		ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "all", "--include-expired",
+		ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "all", "--include-expired",
 	)
 	re.NoError(err)
 	var allWithExpired gcStateCommandAll
@@ -407,7 +414,8 @@ func TestGCState(t *testing.T) {
 		ctl.GetRootCmd(),
 		"-u",
 		pdAddr,
-		"gc-state",
+		"gc",
+		"state",
 		"all",
 		"--exclude-global-barriers",
 	)
@@ -449,7 +457,8 @@ func TestGCState(t *testing.T) {
 		ctl.GetRootCmd(),
 		"-u",
 		pdAddr,
-		"gc-state",
+		"gc",
+		"state",
 		"all",
 		"--include-expired",
 		"--exclude-global-barriers",
@@ -499,7 +508,7 @@ func TestGCState(t *testing.T) {
 	} else {
 		unifiedKeyspaceIDString := strconv.FormatUint(uint64(unifiedKeyspaceID), 10)
 		output, err = tests.ExecuteCommand(
-			ctl.GetRootCmd(), "-u", pdAddr, "gc-state", "keyspace", unifiedKeyspaceIDString,
+			ctl.GetRootCmd(), "-u", pdAddr, "gc", "state", "keyspace", unifiedKeyspaceIDString,
 		)
 		re.NoError(err)
 		var unifiedKeyspaceResponse gcStateCommandSingle

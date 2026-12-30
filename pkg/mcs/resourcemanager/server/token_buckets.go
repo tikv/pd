@@ -421,20 +421,19 @@ func (gtb *GroupTokenBucket) getFillRateAndBurstLimit() (fillRate float64, burst
 	return
 }
 
-// NewGroupTokenBucket returns a new GroupTokenBucket
+// NewGroupTokenBucket initializes runtime state even when settings arrive later.
 func NewGroupTokenBucket(resourceGroupName string, tokenBucket *rmpb.TokenBucket) *GroupTokenBucket {
-	if tokenBucket == nil || tokenBucket.GetSettings() == nil {
-		return &GroupTokenBucket{}
-	}
-	settings := proto.Clone(tokenBucket.GetSettings()).(*rmpb.TokenLimitSettings)
-	return &GroupTokenBucket{
-		Settings:           settings,
-		Tokens:             tokenBucket.GetTokens(),
+	gtb := &GroupTokenBucket{
 		resourceGroupName:  resourceGroupName,
 		tokenSlots:         make(map[uint64]*tokenSlot),
 		overrideFillRate:   -1,
 		overrideBurstLimit: -1,
 	}
+	if settings := tokenBucket.GetSettings(); settings != nil {
+		gtb.Settings = proto.Clone(settings).(*rmpb.TokenLimitSettings)
+		gtb.Tokens = tokenBucket.GetTokens()
+	}
+	return gtb
 }
 
 // GetTokenBucket returns the grpc protoc struct of GroupTokenBucket.
@@ -464,7 +463,7 @@ func (gtb *GroupTokenBucket) applySettings(tb *rmpb.TokenBucket) {
 	if tb == nil {
 		return
 	}
-	if settings := tb.GetSettings(); settings != nil {
+	if settings := tb.GetSettings(); settings != nil && !proto.Equal(gtb.Settings, settings) {
 		setting := proto.Clone(settings).(*rmpb.TokenLimitSettings)
 		gtb.Settings = setting
 		gtb.settingChanged = true

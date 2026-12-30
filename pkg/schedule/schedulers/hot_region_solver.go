@@ -762,7 +762,7 @@ func (bs *balanceSolver) isRegionAvailable(region *core.RegionInfo) (*placement.
 	}
 
 	var fit *placement.RegionFit
-	replicated := false
+	var replicated bool
 	if bs.GetSchedulerConfig().IsPlacementRulesEnabled() {
 		fit = bs.GetRuleManager().FitRegion(bs.GetBasicCluster(), region)
 		replicated = fit.IsSatisfied()

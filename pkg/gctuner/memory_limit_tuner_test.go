@@ -66,18 +66,18 @@ func TestMemoryLimitTuner(t *testing.T) {
 	tuner := &memoryLimitTuner{}
 	tuner.SetPercentage(0.8) // 1GB * 80% = 800MB
 	tuner.Start()
-	defer tuner.Stop()
-	tuner.UpdateMemoryLimit()
-	require.True(t, tuner.isTuning.Load())
-
 	allocator := &mockAllocator{}
 	defer func() {
+		// Join callbacks before waiting for their last reset goroutine.
+		tuner.Stop()
 		allocator.freeAll()
 		// Drain the reset while the short test interval is still enabled.
 		require.Eventually(t, func() bool {
-			return !tuner.waitingReset.Load() && !tuner.nextGCTriggeredByMemoryLimit.Load()
+			return !tuner.waitingReset.Load()
 		}, 5*time.Second, 100*time.Millisecond)
 	}()
+	tuner.UpdateMemoryLimit()
+	require.True(t, tuner.isTuning.Load())
 	r := &runtime.MemStats{}
 	getNowGCNum := func() uint32 {
 		runtime.ReadMemStats(r)
@@ -95,8 +95,17 @@ func TestMemoryLimitTuner(t *testing.T) {
 	gcNum := getNowGCNum()
 
 	memory210mb := allocator.alloc(210 << 20)
+	// Only drive finalizers after observing the allocation's automatic GC.
+	// A rearmed finalizer may need another collection after its last call.
 	require.Eventually(t, func() bool {
-		return tuner.waitingReset.Load() && gcNum < getNowGCNum()
+		if gcNum >= getNowGCNum() {
+			return false
+		}
+		if tuner.waitingReset.Load() {
+			return true
+		}
+		runtime.GC()
+		return false
 	}, 5*time.Second, 100*time.Millisecond)
 	// Test waiting for reset
 	require.Eventually(t, func() bool {

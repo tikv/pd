@@ -63,20 +63,22 @@ func TestConfigWithTrailingSlash(t *testing.T) {
 
 func newJSONTestClient(t *testing.T, method, uri, wantBody, response string) Client {
 	t.Helper()
-	re := require.New(t)
+	as := assert.New(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		re.Equal(method, r.Method)
-		re.Equal(uri, r.RequestURI)
+		as.Equal(method, r.Method)
+		as.Equal(uri, r.RequestURI)
 		body, err := io.ReadAll(r.Body)
-		re.NoError(err)
+		if !as.NoError(err) {
+			return
+		}
 		if wantBody == "" {
-			re.Empty(body)
+			as.Empty(body)
 		} else {
-			re.JSONEq(wantBody, string(body))
+			as.JSONEq(wantBody, string(body))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, err = io.WriteString(w, response)
-		re.NoError(err)
+		as.NoError(err)
 	}))
 	t.Cleanup(server.Close)
 	c := newClientWithMockServiceDiscovery(t.Name(), []string{server.URL})

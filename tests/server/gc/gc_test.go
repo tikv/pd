@@ -22,6 +22,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -30,7 +31,10 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -38,6 +42,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/errs"
 	gcmanager "github.com/tikv/pd/pkg/gc"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -50,6 +55,7 @@ import (
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/api"
+	"github.com/tikv/pd/server/apiv2"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 )
@@ -83,9 +89,9 @@ func TestGCMigrationStartupRetry(t *testing.T) {
 	leaderServer := cluster.GetServer(leader)
 	re.NoError(leaderServer.BootstrapCluster())
 	manager := leaderServer.GetServer().GetGCStateManager()
-	_, err = manager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 120, time.Now())
+	_, err = manager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, 120, time.Now())
 	re.NoError(err)
-	_, _, err = manager.AdvanceGCSafePoint(constant.NullKeyspaceID, 100)
+	_, _, err = manager.AdvanceGCSafePoint(ctx, constant.NullKeyspaceID, 100)
 	re.NoError(err)
 	client := leaderServer.GetEtcdClient()
 	follower := cluster.GetServer(cluster.GetFollower())
@@ -199,7 +205,7 @@ func newGCStateLeaderTransitionCluster(t *testing.T, opts ...tests.ConfigOption)
 }
 
 func getGCStateFromAddr(ctx context.Context, re *require.Assertions, addr string, req *pdpb.GetGCStateRequest) (*pdpb.GetGCStateResponse, error) {
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, addr)
+	grpcPDClient, conn := testutil.MustNewGRPCClient(ctx, re, addr)
 	defer conn.Close()
 	return grpcPDClient.GetGCState(ctx, req)
 }
@@ -221,7 +227,7 @@ func TestStarterNativeBRBarrierOnLeaderChange(t *testing.T) {
 	re.NotEmpty(cluster.WaitLeaderChange(oldLeader.GetConfig().Name))
 
 	ctx := t.Context()
-	client, conn := testutil.MustNewGrpcClient(re, cluster.GetLeaderServer().GetAddr())
+	client, conn := testutil.MustNewGRPCClient(t.Context(), re, cluster.GetLeaderServer().GetAddr())
 	defer conn.Close()
 	advance, err := client.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{
 		Header: req.Header, KeyspaceScope: makeKeyspaceScope(keyspace.GetBootstrapKeyspaceID()), Target: 150,
@@ -355,7 +361,7 @@ func newWatchGCStatesCluster(t *testing.T, serverCount int, bootstrap bool, opts
 func newWatchGCStatesClient(t *testing.T, addr string) pdpb.PDClient {
 	t.Helper()
 	re := require.New(t)
-	client, conn := testutil.MustNewGrpcClient(re, addr)
+	client, conn := testutil.MustNewGRPCClient(t.Context(), re, addr)
 	t.Cleanup(func() {
 		re.NoError(conn.Close())
 	})
@@ -541,7 +547,7 @@ func TestLegacyServiceSafePointBarrierTTL(t *testing.T) {
 				duration := time.Duration(ttl) * time.Second
 				earliestExpiry := time.Now().Add(duration)
 				update("cdc", globalTS, ttl)
-				state, err := leader.GetServer().GetGCStateManager().GetGCState(tc.keyspaceID, false)
+				state, err := leader.GetServer().GetGCStateManager().GetGCState(ctx, tc.keyspaceID, false)
 				re.NoError(err)
 				re.Len(state.GCBarriers, 1)
 				barrier := state.GCBarriers[0]
@@ -625,7 +631,7 @@ func TestGCOperations(t *testing.T) {
 	})
 	re.NoError(err)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	header := testutil.NewRequestHeader(clusterID)
@@ -1169,6 +1175,71 @@ func TestGetGCStateRejectsOldLeaderAfterTransfer(t *testing.T) {
 	re.ErrorContains(err, "not leader")
 }
 
+func TestGlobalBarrierReadLeavesCacheColdAfterLeaderTransfer(t *testing.T) {
+	re := require.New(t)
+	cluster := newWatchGCStatesCluster(t, 2, true)
+	oldLeader := cluster.GetLeaderServer()
+	oldClient := newWatchGCStatesClient(t, oldLeader.GetAddr())
+	header := testutil.NewRequestHeader(oldLeader.GetClusterID())
+	scope := makeKeyspaceScope(constant.NullKeyspaceID)
+	advanceWatchGCStatesTxnSafePoint(t, oldClient, header, constant.NullKeyspaceID, 100)
+
+	// A fresh cluster has no migration cutoff, so a write admitted by the old
+	// leader can commit after leadership transfers.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	write := enableBlockingFailpoint(re, "github.com/tikv/pd/pkg/gc/txnSafePointKeyspaceLoaded")
+	defer write.releaseAndDisable(re)
+	var advanced *pdpb.AdvanceTxnSafePointResponse
+	written := make(chan error, 1)
+	go func() {
+		var err error
+		advanced, err = oldClient.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{
+			Header: header, KeyspaceScope: scope, Target: 200,
+		})
+		written <- err
+	}()
+	write.wait(re, "in-flight advancement on old leader")
+	re.NoError(oldLeader.ResignLeaderWithRetry())
+	newLeader := cluster.WaitLeaderChange(oldLeader.GetConfig().Name)
+	re.NotEmpty(newLeader)
+	newClient := newWatchGCStatesClient(t, cluster.GetServer(newLeader).GetAddr())
+
+	type result struct {
+		resp *pdpb.GetGCStateResponse
+		err  error
+	}
+	read := func(includeGlobal bool) result {
+		resp, err := newClient.GetGCState(ctx, &pdpb.GetGCStateRequest{
+			Header: header, KeyspaceScope: scope, ExcludeGcBarriers: true, IncludeGlobalGcBarriers: includeGlobal,
+		})
+		return result{resp: resp, err: err}
+	}
+	check := func(want uint64, got result) {
+		t.Helper()
+		re.NoError(got.err)
+		re.Nil(got.resp.GetHeader().GetError())
+		re.Equal(want, got.resp.GetGcState().GetTxnSafePoint())
+	}
+
+	// Pause the global-only read after it sees 100, with the new leader's cache still cold.
+	snapshot := enableBlockingFailpoint(re, "github.com/tikv/pd/pkg/gc/getGCStateWithGlobalGCBarriersAfterRead")
+	defer snapshot.releaseAndDisable(re)
+	delayed := make(chan result, 1)
+	go func() { delayed <- read(true) }()
+	snapshot.wait(re, "after reading the global barriers and safe points")
+
+	write.releaseAndDisable(re)
+	re.NoError(<-written)
+	re.Nil(advanced.GetHeader().GetError())
+	re.Equal(uint64(200), advanced.GetNewTxnSafePoint())
+
+	snapshot.releaseAndDisable(re)
+	check(100, <-delayed)
+	// The first ordinary read must fetch the completed advance from storage.
+	check(200, read(false))
+}
+
 func TestGetGCStateReturnsCachedStateIfLeaderLostBeforeReply(t *testing.T) {
 	re := require.New(t)
 	cluster, req, cleanup := newGCStateLeaderTransitionCluster(t)
@@ -1180,7 +1251,7 @@ func TestGetGCStateReturnsCachedStateIfLeaderLostBeforeReply(t *testing.T) {
 
 	// Warm the local cache so the blocked request has already obtained its
 	// cached result before the leadership transfer happens.
-	_, err := leaderServer.GetServer().GetGCStateManager().AdvanceTxnSafePoint(constant.NullKeyspaceID, 10, time.Now())
+	_, err := leaderServer.GetServer().GetGCStateManager().AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, 10, time.Now())
 	re.NoError(err)
 	resp, err := getGCStateFromAddr(context.Background(), re, leaderServer.GetAddr(), req)
 	re.NoError(err)
@@ -1190,7 +1261,7 @@ func TestGetGCStateReturnsCachedStateIfLeaderLostBeforeReply(t *testing.T) {
 	point := enableBlockingFailpoint(re, postGetGCStateCallFailpoint)
 	defer point.releaseAndDisable(re)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 
 	type result struct {
@@ -1215,7 +1286,7 @@ func TestGetGCStateReturnsCachedStateIfLeaderLostBeforeReply(t *testing.T) {
 	// Even if another leader advances the persisted state while the request is
 	// blocked, this already-read cache-hit request should still return the value
 	// it obtained before the transfer.
-	_, err = cluster.GetLeaderServer().GetServer().GetGCStateManager().AdvanceTxnSafePoint(constant.NullKeyspaceID, 20, time.Now())
+	_, err = cluster.GetLeaderServer().GetServer().GetGCStateManager().AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, 20, time.Now())
 	re.NoError(err)
 
 	point.releaseAndDisable(re)
@@ -1240,7 +1311,7 @@ func TestGetGCStateReturnsCachedStateAfterLeadershipRecovery(t *testing.T) {
 	oldLeader := leaderServer.GetConfig().Name
 	req.ExcludeGcBarriers = true
 
-	_, err := leaderServer.GetServer().GetGCStateManager().AdvanceTxnSafePoint(constant.NullKeyspaceID, 10, time.Now())
+	_, err := leaderServer.GetServer().GetGCStateManager().AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, 10, time.Now())
 	re.NoError(err)
 	resp, err := getGCStateFromAddr(context.Background(), re, leaderServer.GetAddr(), req)
 	re.NoError(err)
@@ -1256,7 +1327,7 @@ func TestGetGCStateReturnsCachedStateAfterLeadershipRecovery(t *testing.T) {
 	point := enableBlockingFailpoint(re, postGetGCStateCallFailpoint)
 	defer point.releaseAndDisable(re)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 
 	type result struct {
@@ -1281,7 +1352,7 @@ func TestGetGCStateReturnsCachedStateAfterLeadershipRecovery(t *testing.T) {
 	// request should still return its already-read cached value after the old
 	// leader regains leadership, while a later fresh request should see this
 	// newer value.
-	_, err = cluster.GetLeaderServer().GetServer().GetGCStateManager().AdvanceTxnSafePoint(constant.NullKeyspaceID, 20, time.Now())
+	_, err = cluster.GetLeaderServer().GetServer().GetGCStateManager().AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, 20, time.Now())
 	re.NoError(err)
 
 	re.NoError(cluster.GetServer(newLeader).ResignLeaderWithRetry())
@@ -1318,7 +1389,7 @@ func TestGetGCStateSlowPathReadsLatestStateIfLeaderLostBeforeRead(t *testing.T) 
 	point := enableBlockingFailpoint(re, getGCStateBeforeSlowPathFailpoint)
 	defer point.releaseAndDisable(re)
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 
 	type result struct {
@@ -1342,7 +1413,7 @@ func TestGetGCStateSlowPathReadsLatestStateIfLeaderLostBeforeRead(t *testing.T) 
 	// The new leader advances the persisted state while the old leader's request
 	// is blocked. Once released, the in-flight request should still succeed on
 	// the old follower by reading the latest state from storage.
-	_, err := cluster.GetLeaderServer().GetServer().GetGCStateManager().AdvanceTxnSafePoint(constant.NullKeyspaceID, 20, time.Now())
+	_, err := cluster.GetLeaderServer().GetServer().GetGCStateManager().AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, 20, time.Now())
 	re.NoError(err)
 
 	point.releaseAndDisable(re)
@@ -1350,6 +1421,281 @@ func TestGetGCStateSlowPathReadsLatestStateIfLeaderLostBeforeRead(t *testing.T) 
 	re.NoError(res.err)
 	re.Nil(res.resp.GetHeader().GetError())
 	re.Equal(uint64(20), res.resp.GetGcState().GetTxnSafePoint())
+}
+
+func TestGCReadRequestContextAtAPIEntryPoints(t *testing.T) {
+	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
+	svr := leader.GetServer()
+	grpcServer := &server.GrpcServer{Server: svr}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	req := &pdpb.GetGCStateRequest{
+		Header:        testutil.NewRequestHeader(leader.GetClusterID()),
+		KeyspaceScope: makeKeyspaceScope(constant.NullKeyspaceID),
+	}
+	resp, err := grpcServer.GetGCState(ctx, req)
+	require.Nil(t, resp)
+	require.Equal(t, codes.Canceled, status.Code(err))
+	req.IncludeGlobalGcBarriers = true
+	resp, err = grpcServer.GetGCState(expired, req)
+	require.Nil(t, resp)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+
+	check := func(ctx context.Context, code codes.Code) {
+		t.Run(code.String(), func(t *testing.T) {
+			//nolint:staticcheck
+			legacy, err := grpcServer.GetGCSafePoint(ctx, &pdpb.GetGCSafePointRequest{Header: req.Header})
+			require.Nil(t, legacy)
+			require.Equal(t, code, status.Code(err))
+			//nolint:staticcheck
+			v2, err := grpcServer.GetGCSafePointV2(ctx, &pdpb.GetGCSafePointV2Request{Header: req.Header})
+			require.Nil(t, v2)
+			require.Equal(t, code, status.Code(err))
+			//nolint:staticcheck
+			allV2, err := grpcServer.GetAllGCSafePointV2(ctx, &pdpb.GetAllGCSafePointV2Request{Header: req.Header})
+			require.Nil(t, allV2)
+			require.Equal(t, code, status.Code(err))
+			all, err := grpcServer.GetAllKeyspacesGCStates(ctx, &pdpb.GetAllKeyspacesGCStatesRequest{Header: req.Header})
+			require.Nil(t, all)
+			require.Equal(t, code, status.Code(err))
+		})
+	}
+	check(ctx, codes.Canceled)
+	check(expired, codes.DeadlineExceeded)
+
+	v1, _, err := api.NewHandler(t.Context(), svr)
+	require.NoError(t, err)
+	v2, _, err := apiv2.NewV2Handler(t.Context(), svr)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		path    string
+		handler http.Handler
+	}{
+		{path: "/pd/api/v1/gc/safepoint", handler: v1},
+		{path: fmt.Sprintf("/pd/api/v2/gc/safepoint/%d", constant.NullKeyspaceID), handler: v2},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			tc.handler.ServeHTTP(recorder, httptest.NewRequestWithContext(ctx, http.MethodGet, tc.path, nil))
+			require.Equal(t, http.StatusInternalServerError, recorder.Code)
+			require.Contains(t, recorder.Body.String(), context.Canceled.Error())
+		})
+	}
+}
+
+//nolint:staticcheck // Exercise both versions of the legacy GC write API.
+func TestGCWriteRequestContextAtAPIEntryPoints(t *testing.T) {
+	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
+	svr := leader.GetServer()
+	grpcServer := &server.GrpcServer{Server: svr}
+	header := testutil.NewRequestHeader(leader.GetClusterID())
+	scope := makeKeyspaceScope(constant.NullKeyspaceID)
+	handler, _, err := api.NewHandler(t.Context(), svr)
+	require.NoError(t, err)
+
+	// A handler can return the correct status even if it dropped the context
+	// before the manager call. Every write would also advance this revision.
+	before, err := leader.GetEtcdClient().Get(t.Context(), keypath.GCStateRevisionPath())
+	require.NoError(t, err)
+	check := func(ctx context.Context, code codes.Code) {
+		t.Run(code.String(), func(t *testing.T) {
+			checkRPC := func(resp any, err error) {
+				t.Helper()
+				require.Nil(t, resp)
+				require.Equal(t, code, status.Code(err))
+			}
+			checkRPC(grpcServer.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{Header: header, KeyspaceScope: scope, Target: 10}))
+			checkRPC(grpcServer.AdvanceGCSafePoint(ctx, &pdpb.AdvanceGCSafePointRequest{Header: header, KeyspaceScope: scope}))
+			checkRPC(grpcServer.SetGCBarrier(ctx, &pdpb.SetGCBarrierRequest{Header: header, KeyspaceScope: scope, BarrierId: "local", BarrierTs: 20, TtlSeconds: 60}))
+			checkRPC(grpcServer.DeleteGCBarrier(ctx, &pdpb.DeleteGCBarrierRequest{Header: header, KeyspaceScope: scope, BarrierId: "local"}))
+			checkRPC(grpcServer.SetGlobalGCBarrier(ctx, &pdpb.SetGlobalGCBarrierRequest{Header: header, BarrierId: "global", TtlSeconds: 60}))
+			checkRPC(grpcServer.DeleteGlobalGCBarrier(ctx, &pdpb.DeleteGlobalGCBarrierRequest{Header: header, BarrierId: "global"}))
+			checkRPC(grpcServer.UpdateGCSafePoint(ctx, &pdpb.UpdateGCSafePointRequest{Header: header}))
+			checkRPC(grpcServer.UpdateGCSafePointV2(ctx, &pdpb.UpdateGCSafePointV2Request{
+				Header: header, Keyspace: &pdpb.UpdateGCSafePointV2Request_KeyspaceId{KeyspaceId: constant.NullKeyspaceID},
+			}))
+			checkRPC(grpcServer.UpdateServiceGCSafePoint(ctx, &pdpb.UpdateServiceGCSafePointRequest{
+				Header: header, ServiceId: []byte("backup"), SafePoint: 20, TTL: 60,
+			}))
+			checkRPC(grpcServer.UpdateServiceSafePointV2(ctx, &pdpb.UpdateServiceSafePointV2Request{
+				Header: header, Keyspace: &pdpb.UpdateServiceSafePointV2Request_KeyspaceId{KeyspaceId: constant.NullKeyspaceID},
+				ServiceId: []byte(keypath.GCWorkerServiceSafePointID), SafePoint: 10, Ttl: math.MaxInt64,
+			}))
+
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequestWithContext(ctx, http.MethodDelete, "/pd/api/v1/gc/safepoint/backup", nil))
+			require.Equal(t, http.StatusInternalServerError, recorder.Code)
+			require.Contains(t, recorder.Body.String(), ctx.Err().Error())
+			after, err := leader.GetEtcdClient().Get(t.Context(), keypath.GCStateRevisionPath())
+			require.NoError(t, err)
+			require.Equal(t, before.Kvs, after.Kvs)
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	check(ctx, codes.Canceled)
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	check(expired, codes.DeadlineExceeded)
+}
+
+func newGCServerWithInterceptor(t *testing.T, interceptor grpc.UnaryClientInterceptor) (*server.GrpcServer, *pdpb.RequestHeader) {
+	t.Helper()
+	const hook = "github.com/tikv/pd/pkg/utils/etcdutil/configureEtcdClient"
+	require.NoError(t, failpoint.EnableCall(hook, func(cfg *clientv3.Config) {
+		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(interceptor))
+	}))
+	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
+	return &server.GrpcServer{Server: leader.GetServer()}, testutil.NewRequestHeader(leader.GetClusterID())
+}
+
+func TestGCReadGRPCStorageTimeout(t *testing.T) {
+	type timeoutKey struct{}
+	grpcServer, header := newGCServerWithInterceptor(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		read, ok := req.(*etcdserverpb.RangeRequest)
+		key, tagged := ctx.Value(timeoutKey{}).(string)
+		if ok && tagged && string(read.Key) == key {
+			return context.DeadlineExceeded
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+
+	// An etcd timeout while the RPC is still live must keep each API's error mapping.
+	// Unknown below is the status of the handler error. The gRPC transport can
+	// translate the wrapped context deadline into DeadlineExceeded on the wire.
+	ctx := context.WithValue(t.Context(), timeoutKey{}, keypath.GCSafePointPath(constant.NullKeyspaceID))
+	//nolint:staticcheck
+	legacy, err := grpcServer.GetGCSafePoint(ctx, &pdpb.GetGCSafePointRequest{Header: header})
+	require.Nil(t, legacy)
+	require.ErrorIs(t, err, errs.ErrEtcdKVGet)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, codes.Unknown, status.Code(err))
+	//nolint:staticcheck
+	v2, err := grpcServer.GetGCSafePointV2(ctx, &pdpb.GetGCSafePointV2Request{
+		Header: header, Keyspace: &pdpb.GetGCSafePointV2Request_KeyspaceId{KeyspaceId: constant.NullKeyspaceID},
+	})
+	require.ErrorIs(t, err, errs.ErrEtcdKVGet)
+	require.Equal(t, codes.Unknown, status.Code(err))
+	require.Equal(t, pdpb.ErrorType_UNKNOWN, v2.GetHeader().GetError().GetType())
+	require.Equal(t, err.Error(), v2.GetHeader().GetError().GetMessage())
+
+	ctx = context.WithValue(t.Context(), timeoutKey{}, keypath.GlobalGCBarrierPrefix())
+	all, err := grpcServer.GetAllKeyspacesGCStates(ctx, &pdpb.GetAllKeyspacesGCStatesRequest{Header: header})
+	require.NoError(t, err)
+	require.Equal(t, pdpb.ErrorType_UNKNOWN, all.GetHeader().GetError().GetType())
+	require.Contains(t, all.GetHeader().GetError().GetMessage(), string(errs.ErrEtcdKVGet.RFCCode()))
+	require.Contains(t, all.GetHeader().GetError().GetMessage(), context.DeadlineExceeded.Error())
+	require.Empty(t, all.GetGcStates())
+}
+
+func TestGCWriteGRPCCommit(t *testing.T) {
+	type commitKey struct{}
+	grpcServer, header := newGCServerWithInterceptor(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		txn, ok := req.(*etcdserverpb.TxnRequest)
+		onCommit, tagged := ctx.Value(commitKey{}).(func(context.Context, func() error) error)
+		if ok && tagged && slices.ContainsFunc(txn.Success, func(op *etcdserverpb.RequestOp) bool {
+			return string(op.GetRequestPut().GetKey()) == keypath.GCStateRevisionPath()
+		}) {
+			return onCommit(ctx, func() error { return invoke(ctx, method, req, reply, cc, opts...) })
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+	req := &pdpb.AdvanceTxnSafePointRequest{Header: header, KeyspaceScope: makeKeyspaceScope(constant.NullKeyspaceID), Target: 10}
+
+	t.Run("storage timeout", func(t *testing.T) {
+		ctx := context.WithValue(t.Context(), commitKey{}, func(context.Context, func() error) error {
+			return context.DeadlineExceeded
+		})
+		resp, err := grpcServer.AdvanceTxnSafePoint(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, pdpb.ErrorType_UNKNOWN, resp.GetHeader().GetError().GetType())
+		require.Contains(t, resp.GetHeader().GetError().GetMessage(), string(errs.ErrEtcdTxnInternal.RFCCode()))
+		//nolint:staticcheck
+		legacy, err := grpcServer.UpdateGCSafePoint(ctx, &pdpb.UpdateGCSafePointRequest{Header: header})
+		require.Nil(t, legacy)
+		require.ErrorIs(t, err, errs.ErrEtcdTxnInternal)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, codes.Unknown, status.Code(err))
+		require.NoError(t, ctx.Err())
+	})
+
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled after commit=%t", committed), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var storageErr error
+			ctx = context.WithValue(ctx, commitKey{}, func(storageCtx context.Context, commit func() error) error {
+				if committed {
+					if err := commit(); err != nil {
+						return err
+					}
+				}
+				cancel()
+				storageErr = storageCtx.Err()
+				if committed {
+					return nil
+				}
+				return storageErr
+			})
+			resp, err := grpcServer.AdvanceTxnSafePoint(ctx, req)
+			require.ErrorIs(t, storageErr, context.Canceled)
+			require.Nil(t, resp)
+			require.Equal(t, codes.Canceled, status.Code(err))
+			ts, err := grpcServer.GetStorage().GetGCStateProvider().LoadTxnSafePoint(t.Context(), constant.NullKeyspaceID)
+			require.NoError(t, err)
+			if committed {
+				require.Equal(t, req.GetTarget(), ts)
+			} else {
+				require.Zero(t, ts)
+			}
+		})
+	}
+}
+
+func TestGetGCStateGRPCCancelsInFlightSnapshot(t *testing.T) {
+	type onSnapshotTxnKey struct{}
+	grpcServer, header := newGCServerWithInterceptor(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		txn, ok := req.(*etcdserverpb.TxnRequest)
+		onTxn, tagged := ctx.Value(onSnapshotTxnKey{}).(func(context.Context))
+		if ok && tagged && slices.ContainsFunc(txn.Success, func(op *etcdserverpb.RequestOp) bool {
+			return string(op.GetRequestRange().GetKey()) == keypath.TxnSafePointPath(constant.NullKeyspaceID)
+		}) {
+			onTxn(ctx)
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+
+	for _, tc := range []struct {
+		name          string
+		excludeLocal  bool
+		includeGlobal bool
+	}{
+		{name: "local barriers"},
+		{name: "global barriers only", excludeLocal: true, includeGlobal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var storageErr error
+			// Cancel at the etcd client boundary, while the target snapshot is in flight.
+			ctx = context.WithValue(ctx, onSnapshotTxnKey{}, func(storageCtx context.Context) {
+				cancel()
+				storageErr = storageCtx.Err()
+			})
+			resp, err := grpcServer.GetGCState(ctx, &pdpb.GetGCStateRequest{
+				Header:                  header,
+				KeyspaceScope:           makeKeyspaceScope(constant.NullKeyspaceID),
+				ExcludeGcBarriers:       tc.excludeLocal,
+				IncludeGlobalGcBarriers: tc.includeGlobal,
+			})
+			require.ErrorIs(t, storageErr, context.Canceled)
+			require.Nil(t, resp)
+			require.Equal(t, codes.Canceled, status.Code(err))
+		})
+	}
 }
 
 func TestGCReadApplicationErrorsRemainInHeader(t *testing.T) {
@@ -1463,13 +1809,13 @@ func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(cont
 	oldManager := oldLeader.GetServer().GetGCStateManager()
 	newLeader := cluster.GetServer(cluster.GetFollower())
 	re.NotNil(newLeader)
-	_, err := oldManager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 90, time.Now())
+	_, err := oldManager.AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, 90, time.Now())
 	re.NoError(err)
-	_, _, err = oldManager.AdvanceGCSafePoint(constant.NullKeyspaceID, 70)
+	_, _, err = oldManager.AdvanceGCSafePoint(t.Context(), constant.NullKeyspaceID, 70)
 	re.NoError(err)
 	// A rejected real write invalidates both cache paths. Merely forcing a
 	// fast-path miss would still allow the batch loader to find a cached value.
-	_, _, err = oldManager.AdvanceGCSafePoint(constant.NullKeyspaceID, 91)
+	_, _, err = oldManager.AdvanceGCSafePoint(t.Context(), constant.NullKeyspaceID, 91)
 	re.Error(err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1510,7 +1856,7 @@ func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(cont
 		}
 	}))
 	defer func() { re.NoError(failpoint.Disable(joinedFailpoint)) }()
-	client, conn := testutil.MustNewGrpcClient(re, oldLeader.GetAddr())
+	client, conn := testutil.MustNewGRPCClient(t.Context(), re, oldLeader.GetAddr())
 	defer conn.Close()
 	req.ExcludeGcBarriers = true
 	type result struct {
@@ -1585,9 +1931,9 @@ func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(cont
 	// Check the specific successor: the retired node is deliberately still
 	// draining its old load and may not yet report the successor's leadership.
 	re.Eventually(newLeader.IsLeader, 15*time.Second, 10*time.Millisecond)
-	_, err = newLeader.GetServer().GetGCStateManager().AdvanceTxnSafePoint(constant.NullKeyspaceID, 120, time.Now())
+	_, err = newLeader.GetServer().GetGCStateManager().AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, 120, time.Now())
 	re.NoError(err)
-	_, _, err = newLeader.GetServer().GetGCStateManager().AdvanceGCSafePoint(constant.NullKeyspaceID, 100)
+	_, _, err = newLeader.GetServer().GetGCStateManager().AdvanceGCSafePoint(t.Context(), constant.NullKeyspaceID, 100)
 	re.NoError(err)
 	unblock()
 	assertRetired(owner)
@@ -1811,7 +2157,7 @@ func TestWatchGCStatesSendFailureCleansUpPublicHandler(t *testing.T) {
 			re.Equal(uint64(1), limit)
 			re.Equal(uint64(1), current)
 
-			_, err := leaderServer.GetServer().GetGCStateManager().AdvanceTxnSafePoint(constant.NullKeyspaceID, 10, time.Now())
+			_, err := leaderServer.GetServer().GetGCStateManager().AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, 10, time.Now())
 			re.NoError(err)
 			select {
 			case err := <-handlerDone:
@@ -2007,18 +2353,18 @@ func TestWatchGCStatesBlockedSendCleansUpPublicHandler(t *testing.T) {
 			manager := pdServer.GetGCStateManager()
 			if tc.name == "slow consumer" {
 				// Prepare the upper bound once so queue filling does not reload GC barriers.
-				res, err := manager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 11+liveQueueCapacity, time.Now())
+				res, err := manager.AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, 11+liveQueueCapacity, time.Now())
 				re.NoError(err)
 				re.Equal(uint64(11+liveQueueCapacity), res.NewTxnSafePoint)
 			}
 			advance := func(target uint64) {
 				if tc.name == "slow consumer" {
-					_, actual, err := manager.AdvanceGCSafePoint(constant.NullKeyspaceID, target)
+					_, actual, err := manager.AdvanceGCSafePoint(t.Context(), constant.NullKeyspaceID, target)
 					re.NoError(err)
 					re.Equal(target, actual)
 					return
 				}
-				res, err := manager.AdvanceTxnSafePoint(constant.NullKeyspaceID, target, time.Now())
+				res, err := manager.AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, target, time.Now())
 				re.NoError(err)
 				re.Equal(target, res.NewTxnSafePoint)
 			}

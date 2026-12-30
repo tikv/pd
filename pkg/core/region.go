@@ -134,9 +134,9 @@ type RegionInfo struct {
 	readBytes                 uint64
 	readKeys                  uint64
 	approximateSize           int64
-	approximateKvSize         int64 // Unit: MiB
-	approximateIAKvSize       int64 // Unit: MiB
-	approximateColumnarKvSize int64 // Unit: MiB
+	approximateKvSize         int64  // Unit: MiB
+	approximateIAKvSize       uint64 // Unit: bytes
+	approximateColumnarKvSize int64  // Unit: MiB
 	approximateKeys           int64
 	interval                  *pdpb.TimeInterval
 	replicationStatus         *replication_modepb.RegionReplicationStatus
@@ -305,7 +305,9 @@ type RegionHeartbeatRequest interface {
 	GetQueryStats() *pdpb.QueryStats
 	GetApproximateSize() uint64
 	GetApproximateKeys() uint64
+	GetApproximateIaKvSize() uint64
 	GetBucketMeta() *metapb.BucketMeta
+	GetCpuStats() *pdpb.CPUStats
 }
 
 // RegionFromHeartbeat constructs a Region from region heartbeat.
@@ -319,32 +321,32 @@ func RegionFromHeartbeat(heartbeat RegionHeartbeatRequest, flowRoundDivisor uint
 	}
 
 	region := &RegionInfo{
-		term:             heartbeat.GetTerm(),
-		meta:             heartbeat.GetRegion(),
-		leader:           heartbeat.GetLeader(),
-		downPeers:        heartbeat.GetDownPeers(),
-		pendingPeers:     heartbeat.GetPendingPeers(),
-		writtenBytes:     heartbeat.GetBytesWritten(),
-		writtenKeys:      heartbeat.GetKeysWritten(),
-		readBytes:        heartbeat.GetBytesRead(),
-		readKeys:         heartbeat.GetKeysRead(),
-		approximateSize:  int64(regionSize),
-		approximateKeys:  int64(heartbeat.GetApproximateKeys()),
-		interval:         heartbeat.GetInterval(),
-		queryStats:       heartbeat.GetQueryStats(),
-		source:           Heartbeat,
-		flowRoundDivisor: flowRoundDivisor,
-		bucketMeta:       heartbeat.GetBucketMeta(),
+		term:                heartbeat.GetTerm(),
+		meta:                heartbeat.GetRegion(),
+		leader:              heartbeat.GetLeader(),
+		downPeers:           heartbeat.GetDownPeers(),
+		pendingPeers:        heartbeat.GetPendingPeers(),
+		writtenBytes:        heartbeat.GetBytesWritten(),
+		writtenKeys:         heartbeat.GetKeysWritten(),
+		readBytes:           heartbeat.GetBytesRead(),
+		readKeys:            heartbeat.GetKeysRead(),
+		approximateSize:     int64(regionSize),
+		approximateIAKvSize: heartbeat.GetApproximateIaKvSize(),
+		approximateKeys:     int64(heartbeat.GetApproximateKeys()),
+		interval:            heartbeat.GetInterval(),
+		queryStats:          heartbeat.GetQueryStats(),
+		source:              Heartbeat,
+		flowRoundDivisor:    flowRoundDivisor,
+		bucketMeta:          heartbeat.GetBucketMeta(),
+		cpuStats:            heartbeat.GetCpuStats(),
 	}
 
-	// scheduling service doesn't need the following fields.
-	if h, ok := heartbeat.(*pdpb.RegionHeartbeatRequest); ok {
+	// Only PD heartbeats carry legacy CPU usage, storage accounting, and replication status.
+	if h, _ := heartbeat.(*pdpb.RegionHeartbeatRequest); h != nil {
+		region.cpuUsage = h.CpuUsage
 		region.approximateKvSize = int64(h.GetApproximateKvSize() / units.MiB)
-		region.approximateIAKvSize = int64(h.GetApproximateIaKvSize() / units.MiB)
 		region.approximateColumnarKvSize = int64(h.GetApproximateColumnarKvSize() / units.MiB)
 		region.replicationStatus = h.GetReplicationStatus()
-		region.cpuStats = h.GetCpuStats()
-		region.cpuUsage = h.CpuUsage
 	}
 
 	if region.writtenKeys >= ImpossibleFlowSize || region.writtenBytes >= ImpossibleFlowSize {
@@ -383,6 +385,7 @@ func (r *RegionInfo) Inherit(origin *RegionInfo, bucketEnable bool) {
 		if origin != nil {
 			r.approximateSize = origin.approximateSize
 			r.approximateKeys = origin.approximateKeys
+			r.approximateIAKvSize = origin.approximateIAKvSize
 		} else {
 			r.approximateSize = EmptyRegionApproximateSize
 		}
@@ -801,7 +804,13 @@ func (r *RegionInfo) GetApproximateKvSize() int64 {
 
 // GetApproximateIAKvSize returns the approximate IA row-based logical KV size in MiB.
 func (r *RegionInfo) GetApproximateIAKvSize() int64 {
-	return r.approximateIAKvSize
+	return int64(r.approximateIAKvSize / units.MiB)
+}
+
+// HasIAData reports whether the region has a positive IA byte count, including
+// sizes below one MiB that GetApproximateIAKvSize rounds down to zero.
+func (r *RegionInfo) HasIAData() bool {
+	return r.approximateIAKvSize > 0
 }
 
 // GetApproximateColumnarKvSize returns the approximate columnar kv size of the region.
@@ -1054,7 +1063,7 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 				saveKV, saveCache = true, true
 				return
 			}
-			// Once flow has changed, will update the cache.
+			// Once flow has changed, update both the cache and follower sync stream.
 			// Because keys and bytes are strongly related, only bytes are judged.
 			if region.GetRoundBytesWritten() != origin.GetRoundBytesWritten() ||
 				region.GetRoundBytesRead() != origin.GetRoundBytesRead() ||
@@ -1080,6 +1089,7 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 				region.GetApproximateKeys() != origin.GetApproximateKeys() ||
 				region.GetApproximateKvSize() != origin.GetApproximateKvSize() ||
 				region.GetApproximateIAKvSize() != origin.GetApproximateIAKvSize() ||
+				region.HasIAData() != origin.HasIAData() ||
 				region.GetApproximateColumnarKvSize() != origin.GetApproximateColumnarKvSize() {
 				saveCache = true
 				return
@@ -1098,6 +1108,9 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 				return
 			}
 			// Split scatter retries use the cached region read CPU to project leader moves.
+			// SyncRegions does not serialize region CPU fields.
+			// Only cpu_stats drives this refresh. A legacy cpu_usage-only heartbeat must not
+			// republish the whole region, or it can overwrite a newer concurrent flow update.
 			if region.GetReadCPUUsage() != origin.GetReadCPUUsage() {
 				saveCache = true
 			}
@@ -2352,23 +2365,24 @@ func (r *RegionsInfo) GetRegionSizeByRange(startKey, endKey []byte) int64 {
 	for {
 		r.t.RLock()
 		var cnt int
+		var done bool
 		r.tree.scanRange(startKey, func(region *RegionInfo) bool {
 			if len(endKey) > 0 && bytes.Compare(region.GetStartKey(), endKey) >= 0 {
+				done = true
 				return false
 			}
 			if cnt >= ScanRegionLimit {
+				done = false
 				return false
 			}
+			done = true
 			cnt++
 			startKey = region.GetEndKey()
 			size += region.GetApproximateSize()
 			return true
 		})
 		r.t.RUnlock()
-		if cnt == 0 {
-			break
-		}
-		if len(startKey) == 0 {
+		if done || cnt == 0 || len(startKey) == 0 || (len(endKey) > 0 && bytes.Compare(startKey, endKey) >= 0) {
 			break
 		}
 	}

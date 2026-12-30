@@ -63,15 +63,16 @@ func (suite *safePointTestSuite) TearDownTest() {
 
 func (suite *safePointTestSuite) TestLoadGCSafePoint() {
 	re := suite.Require()
+	ctx := suite.T().Context()
 	gcStateManager := suite.server.GetServer().GetGCStateManager()
 	keyspaceID := keyspace.GetBootstrapKeyspaceID()
 	gcKeyspaceID := constant.NullKeyspaceID
 	if kerneltype.IsNextGen() {
 		gcKeyspaceID = keyspaceID
 	}
-	_, err := gcStateManager.AdvanceTxnSafePoint(gcKeyspaceID, 200, time.Now())
+	_, err := gcStateManager.AdvanceTxnSafePoint(ctx, gcKeyspaceID, 200, time.Now())
 	re.NoError(err)
-	_, _, err = gcStateManager.AdvanceGCSafePoint(gcKeyspaceID, 200)
+	_, _, err = gcStateManager.AdvanceGCSafePoint(ctx, gcKeyspaceID, 200)
 	re.NoError(err)
 
 	sp := fmt.Sprintf("/gc/safepoint/%d", keyspaceID)

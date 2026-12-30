@@ -409,8 +409,8 @@ func TestRemovingStoreAfterLeaderTransfer(t *testing.T) {
 		})
 	}
 	re.NoError(rc.RemoveStore(1, false))
-	re.NoError(cluster.ResignLeader())
-	re.NotEqual(leader.GetServer().Name(), cluster.WaitLeader())
+	re.NoError(leader.ResignLeaderWithRetry())
+	re.NotEmpty(cluster.WaitLeaderChange(leader.GetServer().Name()))
 	rc = cluster.GetLeaderServer().GetRaftCluster()
 	re.Equal(len(regions), rc.GetStoreRegionCount(1))
 	re.Zero(rc.GetStore(1).GetRegionSize())

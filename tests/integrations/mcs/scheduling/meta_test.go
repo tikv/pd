@@ -115,6 +115,8 @@ func (suite *metaTestSuite) TestStoreWatch() {
 	})
 	re.Len(cluster.GetStores(), 4)
 	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/doNotBuryStore"))
+	// Exercise the watched transition without waiting for a background store check.
+	re.NoError(suite.getRaftCluster().BuryStore(2, false))
 	testutil.Eventually(re, func() bool {
 		return cluster.GetStore(2).GetState() == metapb.StoreState_Tombstone
 	})

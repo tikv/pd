@@ -34,6 +34,7 @@ type ConnectionCtx[T any] struct {
 type Manager[T any] struct {
 	sync.RWMutex
 	connectionCtxs map[string]*ConnectionCtx[T]
+	updatedCh      chan struct{}
 	// onEvict is called with the stream of a connection context right before the context is
 	// canceled because GC, CleanAllAndStore or an overwriting Store evicts it.
 	onEvict func(T)
@@ -62,6 +63,19 @@ func (c *Manager[T]) Exist(url string) bool {
 	return ok
 }
 
+// ExistIf reports whether any registered connection satisfies predicate.
+// The predicate runs under the read lock and must not modify the manager.
+func (c *Manager[T]) ExistIf(predicate func(*ConnectionCtx[T]) bool) bool {
+	c.RLock()
+	defer c.RUnlock()
+	for _, cc := range c.connectionCtxs {
+		if predicate(cc) {
+			return true
+		}
+	}
+	return false
+}
+
 // Store is used to store the connection context, `overwrite` is used to force the store operation
 // no matter whether the connection context exists before, which is false by default.
 // Overwriting evicts the existing connection context of the url.
@@ -85,6 +99,21 @@ func (c *Manager[T]) Store(ctx context.Context, cancel context.CancelFunc, url s
 func (c *Manager[T]) storeLocked(ctx context.Context, cancel context.CancelFunc, url string, stream T) {
 	c.evictLocked(url)
 	c.connectionCtxs[url] = &ConnectionCtx[T]{ctx, cancel, url, stream}
+	if c.updatedCh != nil {
+		close(c.updatedCh)
+		c.updatedCh = nil
+	}
+}
+
+// Updated returns a channel closed by the next successful store. Capture it before
+// checking for a connection so that a concurrent store cannot be missed.
+func (c *Manager[T]) Updated() <-chan struct{} {
+	c.Lock()
+	defer c.Unlock()
+	if c.updatedCh == nil {
+		c.updatedCh = make(chan struct{})
+	}
+	return c.updatedCh
 }
 
 // CleanAllAndStore is used to store the connection context exclusively. It will evict
@@ -152,6 +181,16 @@ func (c *Manager[T]) Release(url string) {
 	c.Lock()
 	defer c.Unlock()
 	c.releaseLocked(url)
+}
+
+// ReleaseIfCurrent releases the connection only if it is still registered at its URL.
+// It does not call onEvict, matching Release.
+func (c *Manager[T]) ReleaseIfCurrent(connectionCtx *ConnectionCtx[T]) {
+	c.Lock()
+	defer c.Unlock()
+	if c.connectionCtxs[connectionCtx.StreamURL] == connectionCtx {
+		c.releaseLocked(connectionCtx.StreamURL)
+	}
 }
 
 // releaseLocked cancels and deletes a connection context without calling onEvict.

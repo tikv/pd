@@ -294,8 +294,8 @@ func (w *GCStateWatcher) CloseForSlowConsumer() {
 		w.cancel(errs.ErrGCStateWatcherSlowConsumer)
 		return
 	}
-	w.manager.mu.Lock()
-	defer w.manager.mu.Unlock()
+	w.manager.watchersMu.Lock()
+	defer w.manager.watchersMu.Unlock()
 	w.cancel(errs.ErrGCStateWatcherSlowConsumer)
 	reason := watcherTerminationSlowConsumer
 	if w.Err() != errs.ErrGCStateWatcherSlowConsumer {
@@ -344,9 +344,14 @@ func (m *GCStateManager) registerGCStateWatcher(
 		}
 	}
 
-	m.mu.Lock()
+	m.watchersMu.Lock()
+	if err := ctx.Err(); err != nil {
+		m.watchersMu.Unlock()
+		watcher.cancel(err)
+		return nil, err
+	}
 	if m.activeGeneration.Load() != generation {
-		m.mu.Unlock()
+		m.watchersMu.Unlock()
 		watcher.cancel(errs.ErrNotLeader)
 		return nil, errs.ErrNotLeader
 	}
@@ -356,7 +361,7 @@ func (m *GCStateManager) registerGCStateWatcher(
 	watcher.generation = generation
 	m.watchers[watcher.id] = watcher
 	gcStateWatcherGauge.Inc()
-	m.mu.Unlock()
+	m.watchersMu.Unlock()
 
 	failpoint.InjectCall("watchGCStatesRegistered")
 	if !skipLoadingInitial {
@@ -407,7 +412,7 @@ func (m *GCStateManager) loadInitialGCStates(watcher *GCStateWatcher, batchSize 
 	if index := watcher.generation.index; index != nil {
 		err = m.iterateEnabledKeyspacesGCStates(ctx, index, addState)
 	} else {
-		err = m.iterateAllKeyspacesGCStates(ctx, true, func(uint32) bool { return true }, addState, nil)
+		err = m.iterateAllKeyspacesGCStates(ctx, watcher.generation, true, nil, addState)
 	}
 
 	if stopped || watcher.Err() != nil {
@@ -476,8 +481,8 @@ func (m *GCStateManager) terminateGCStateWatcher(
 	cause error,
 	reason gcStateWatcherTerminationReason,
 ) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.watchersMu.Lock()
+	defer m.watchersMu.Unlock()
 	// Retirement cancels initial reads before lifecycle cleanup takes this lock.
 	// Preserve leader loss when the canceled reader reaches termination first.
 	if reason == watcherTerminationInitError && m.activeGeneration.Load() != watcher.generation {
@@ -500,6 +505,9 @@ func (m *GCStateManager) publishGCStateRemovals(generation *gcStateGeneration, i
 	}
 }
 
+// The caller holds mu to order mutations. Serialize delivery with registration
+// under watchersMu and never wait for a consumer while holding either lock.
+//
 // TODO: Reconcile missed updates after uncertain etcd commits; see
 // https://github.com/tikv/pd/issues/11360. A timed-out write may commit after
 // cache invalidation or refill, and cache reloads do not publish updates.
@@ -507,6 +515,8 @@ func (m *GCStateManager) publishGCStateRemovals(generation *gcStateGeneration, i
 // delaying reclamation of data already eligible for GC. The older safe points
 // do not advance the deletion boundary or cause premature deletion.
 func (m *GCStateManager) publishGCStateChangeLocked(change GCStateChange) {
+	m.watchersMu.Lock()
+	defer m.watchersMu.Unlock()
 	for _, watcher := range m.watchers {
 		select {
 		case watcher.liveCh <- change:
@@ -520,6 +530,7 @@ func (m *GCStateManager) publishGCStateChangeLocked(change GCStateChange) {
 	}
 }
 
+// The caller holds watchersMu.
 func (m *GCStateManager) terminateGCStateWatcherLocked(
 	watcher *GCStateWatcher,
 	cause error,
@@ -550,10 +561,13 @@ func recordGCStateWatcherTerminationMetrics(reason gcStateWatcherTerminationReas
 	}
 }
 
+// The caller holds mu during generation cleanup.
 func (m *GCStateManager) terminateAllGCStateWatchersLocked(
 	cause error,
 	reason gcStateWatcherTerminationReason,
 ) {
+	m.watchersMu.Lock()
+	defer m.watchersMu.Unlock()
 	for _, watcher := range m.watchers {
 		m.terminateGCStateWatcherLocked(watcher, cause, reason)
 	}

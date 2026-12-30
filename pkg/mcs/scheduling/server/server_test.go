@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -43,6 +44,8 @@ import (
 	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
 
@@ -502,3 +505,28 @@ func (*mockRegionHeartbeatStream) SetTrailer(metadata.MD)       {}
 func (*mockRegionHeartbeatStream) Context() context.Context     { return context.Background() }
 func (*mockRegionHeartbeatStream) SendMsg(any) error            { return nil }
 func (*mockRegionHeartbeatStream) RecvMsg(any) error            { return nil }
+
+func TestSchedulingRunDoesNotRegisterBeforeBind(t *testing.T) {
+	re := require.New(t)
+	servers, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	_, err := endpoint.InitClusterID(client)
+	re.NoError(err)
+	t.Cleanup(keypath.ResetClusterID)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	re.NoError(err)
+	defer lis.Close()
+	occupiedAddr := "http://" + lis.Addr().String()
+
+	cfg := config.NewConfig()
+	cfg.BackendEndpoints = servers[0].Config().ListenClientUrls[0].String()
+	cfg.ListenAddr = occupiedAddr
+	cfg.AdvertiseListenAddr = occupiedAddr
+	s := CreateServer(t.Context(), cfg)
+	re.Error(s.Run())
+
+	resp, err := client.Get(t.Context(), keypath.RegistryPath(constant.SchedulingServiceName, occupiedAddr))
+	re.NoError(err)
+	re.Empty(resp.Kvs)
+}

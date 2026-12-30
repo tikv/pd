@@ -111,7 +111,7 @@ func newColumnarSyncHeartbeatEnv(t *testing.T) *columnarSyncHeartbeatEnv {
 	re.NotNil(leader)
 	re.NoError(leader.BootstrapCluster())
 
-	client, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+	client, conn := testutil.MustNewGRPCClient(t.Context(), re, leader.GetAddr())
 	rc := leader.GetRaftCluster()
 	re.NotNil(rc)
 	return &columnarSyncHeartbeatEnv{

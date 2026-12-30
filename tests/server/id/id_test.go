@@ -109,7 +109,7 @@ func (s *idAllocatorTestSuite) checkCommand(cluster *tests.TestCluster) {
 	leaderServer := cluster.GetLeaderServer()
 	req := &pdpb.AllocIDRequest{Header: testutil.NewRequestHeader(leaderServer.GetClusterID())}
 
-	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGRPCClient(s.T().Context(), re, leaderServer.GetAddr())
 	defer conn.Close()
 	var last uint64
 	for range 2 * id.DefaultAllocStep {
@@ -157,7 +157,7 @@ func (s *idAllocatorTestSuite) TestBatchAllocIDRPC() {
 	s.env.RunTestInNonMicroserviceEnv(func(cluster *tests.TestCluster) {
 		re := s.Require()
 		leader := cluster.GetLeaderServer()
-		client, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+		client, conn := testutil.MustNewGRPCClient(s.T().Context(), re, leader.GetAddr())
 		defer conn.Close()
 		var previous uint64
 		for _, count := range []uint32{0, 1, 10, 5000, math.MaxUint32, 1} {

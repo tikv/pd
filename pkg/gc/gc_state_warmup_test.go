@@ -213,7 +213,7 @@ func TestGCStateWarmupAcrossPages(t *testing.T) {
 	}))
 	defer func() { require.NoError(t, failpoint.Disable(onPublished)) }()
 	for start := 0; start < len(entries); start += 60 {
-		require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+		require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
 			for _, entry := range entries[start:min(start+60, len(entries))] {
 				if err := wb.SetTxnSafePoint(entry.id, uint64(entry.id)+1000); err != nil {
 					return err
@@ -361,7 +361,7 @@ func TestGCStateWarmupConcurrencyAndForeground(t *testing.T) {
 			}()
 			gcWarmupWait(t, bookkeeping)
 			foreground := make(chan error, 1)
-			go func() { _, err := m.GetGCState(2, true); foreground <- err }()
+			go func() { _, err := m.GetGCState(context.Background(), 2, true); foreground <- err }()
 			select {
 			case err := <-foreground:
 				require.NoError(t, err)
@@ -656,7 +656,7 @@ func TestGCStateWarmupDisabled(t *testing.T) {
 		}
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
-	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
 		for _, id := range []uint32{constant.NullKeyspaceID, 2} {
 			if err := wb.SetTxnSafePoint(id, 90); err != nil {
 				return err
@@ -684,7 +684,7 @@ func TestGCStateWarmupDisabled(t *testing.T) {
 	watcher, err := m.WatchGCStates(ctx, true)
 	require.NoError(t, err)
 	defer watcher.Close()
-	_, _, err = m.AdvanceGCSafePoint(2, 80)
+	_, _, err = m.AdvanceGCSafePoint(t.Context(), 2, 80)
 	require.NoError(t, err)
 	changes, err := watcher.RecvBatch(16)
 	require.NoError(t, err)
@@ -693,7 +693,7 @@ func TestGCStateWarmupDisabled(t *testing.T) {
 
 	require.Zero(t, metadataReads.Load())
 	require.Zero(t, safePointReads.Load())
-	unified, err := m.GetGCState(constant.NullKeyspaceID, true)
+	unified, err := m.GetGCState(ctx, constant.NullKeyspaceID, true)
 	require.NoError(t, err)
 	require.Equal(t, GCState{KeyspaceID: constant.NullKeyspaceID, TxnSafePoint: 90, GCSafePoint: 70}, unified)
 	require.EqualValues(t, 1, safePointReads.Load())
