@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	perrors "github.com/pingcap/errors"
@@ -55,6 +56,7 @@ import (
 	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/caller"
+	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 	"github.com/tikv/pd/client/pkg/utils/tsoutil"
 	sd "github.com/tikv/pd/client/servicediscovery"
 )
@@ -1128,6 +1130,135 @@ func TestExternalTimestampLeaderTransferRecovery(t *testing.T) {
 	ts, err = cli.GetExternalTimestamp(ctx)
 	re.NoError(err)
 	re.Equal(uint64(200), ts)
+}
+
+// routerFallbackPDServer records the metadata of the requests that may be sent to the router service.
+type routerFallbackPDServer struct {
+	*mockCompatibilityPDServer
+	lastMD atomic.Pointer[metadata.MD]
+}
+
+func (s *routerFallbackPDServer) record(ctx context.Context) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	s.lastMD.Store(&md)
+}
+
+func (s *routerFallbackPDServer) GetRegion(ctx context.Context, req *pdpb.GetRegionRequest) (*pdpb.GetRegionResponse, error) {
+	s.record(ctx)
+	return s.mockCompatibilityPDServer.GetRegion(ctx, req)
+}
+
+func (s *routerFallbackPDServer) BatchScanRegions(ctx context.Context, _ *pdpb.BatchScanRegionsRequest) (*pdpb.BatchScanRegionsResponse, error) {
+	s.record(ctx)
+	return &pdpb.BatchScanRegionsResponse{Header: s.responseHeader()}, nil
+}
+
+func (s *routerFallbackPDServer) GetStore(ctx context.Context, _ *pdpb.GetStoreRequest) (*pdpb.GetStoreResponse, error) {
+	s.record(ctx)
+	return &pdpb.GetStoreResponse{Header: s.responseHeader(), Store: &metapb.Store{Id: 1}}, nil
+}
+
+func (s *routerFallbackPDServer) GetAllStores(ctx context.Context, _ *pdpb.GetAllStoresRequest) (*pdpb.GetAllStoresResponse, error) {
+	s.record(ctx)
+	return &pdpb.GetAllStoresResponse{Header: s.responseHeader()}, nil
+}
+
+// TestRouterServiceFallbackRespectsFollowerHandle verifies that, without any router service endpoint,
+// a follower reached instead of the unreachable leader forwards the request unless follower handling is allowed.
+func TestRouterServiceFallbackRespectsFollowerHandle(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	var (
+		listeners [2]net.Listener
+		members   [2]*pdpb.Member
+	)
+	for i := range members {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		re.NoError(err)
+		listeners[i] = listener
+		members[i] = &pdpb.Member{MemberId: uint64(i + 1), ClientUrls: []string{"http://" + listener.Addr().String()}}
+	}
+	leaderURL, followerURL := members[0].GetClientUrls()[0], members[1].GetClientUrls()[0]
+	srv := &routerFallbackPDServer{mockCompatibilityPDServer: &mockCompatibilityPDServer{
+		clusterID: 4242,
+		members:   members[:],
+		leader:    members[0],
+		region:    &metapb.Region{Id: 2, StartKey: []byte("a"), EndKey: []byte("z")},
+		peer:      &metapb.Peer{Id: 3, StoreId: 4},
+	}}
+	var grpcServers [2]*grpc.Server
+	for i, listener := range listeners {
+		grpcServer := grpc.NewServer()
+		pdpb.RegisterPDServer(grpcServer, srv)
+		meta_storagepb.RegisterMetaStorageServer(grpcServer, srv)
+		healthpb.RegisterHealthServer(grpcServer, health.NewServer())
+		go func() { _ = grpcServer.Serve(listener) }()
+		t.Cleanup(grpcServer.Stop)
+		grpcServers[i] = grpcServer
+	}
+
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{leaderURL, followerURL}, SecurityOption{},
+		opt.WithForwardingOption(true), opt.WithEnableRouterClient(false))
+	re.NoError(err)
+	t.Cleanup(cli.Close)
+	// Make the leader unreachable, so the leader client falls back to the follower.
+	grpcServers[0].Stop()
+	re.Eventually(func() bool {
+		return cli.GetServiceDiscovery().GetServiceClient().GetURL() == followerURL
+	}, 5*time.Second, 10*time.Millisecond)
+
+	batchScan := func(opts ...opt.GetRegionOption) func() error {
+		return func() error {
+			_, err := cli.BatchScanRegions(ctx, []router.KeyRange{{StartKey: []byte("a"), EndKey: []byte("z")}}, 1, opts...)
+			return err
+		}
+	}
+	for _, tc := range []struct {
+		name                 string
+		enableFollowerHandle bool
+		request              func() error
+		followerHandle       bool
+	}{
+		{name: "BatchScanRegions leader only", request: batchScan(opt.WithAllowPDLeaderOnly())},
+		{name: "BatchScanRegions router", request: batchScan(opt.WithAllowRouterServiceHandle())},
+		{name: "BatchScanRegions router, follower handle not requested", enableFollowerHandle: true,
+			request: batchScan(opt.WithAllowRouterServiceHandle())},
+		{name: "BatchScanRegions router and follower, follower handle disabled",
+			request: batchScan(opt.WithAllowRouterServiceHandle(), opt.WithAllowFollowerHandle())},
+		{name: "BatchScanRegions router and follower", enableFollowerHandle: true, followerHandle: true,
+			request: batchScan(opt.WithAllowRouterServiceHandle(), opt.WithAllowFollowerHandle())},
+		{name: "BatchScanRegions follower", enableFollowerHandle: true, followerHandle: true,
+			request: batchScan(opt.WithAllowFollowerHandle())},
+		{name: "GetRegion router", request: func() error {
+			_, err := cli.GetRegion(ctx, []byte("b"), opt.WithAllowRouterServiceHandle())
+			return err
+		}},
+		{name: "GetStore router", request: func() error {
+			_, err := cli.GetStore(ctx, 1, opt.WithAllowRouterServiceHandleStoreRequest())
+			return err
+		}},
+		{name: "GetAllStores router", request: func() error {
+			_, err := cli.GetAllStores(ctx, opt.WithAllowRouterServiceHandleStoreRequest())
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			re.NoError(cli.UpdateOption(opt.EnableFollowerHandle, tc.enableFollowerHandle))
+			srv.lastMD.Store(nil)
+			re.NoError(tc.request())
+			md := srv.lastMD.Load()
+			re.NotNil(md)
+			if tc.followerHandle {
+				re.NotEmpty(md.Get(grpcutil.FollowerHandleMetadataKey))
+				re.Empty(md.Get(grpcutil.ForwardMetadataKey))
+			} else {
+				re.Empty(md.Get(grpcutil.FollowerHandleMetadataKey))
+				re.Equal([]string{leaderURL}, md.Get(grpcutil.ForwardMetadataKey))
+			}
+		})
+	}
 }
 
 func TestRouterClientCallbackForwardingOnToggle(t *testing.T) {

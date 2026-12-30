@@ -424,13 +424,14 @@ func (c *innerClient) getServiceClient(ctx context.Context, regionOp *opt.GetReg
 	if len(storeOp) > 0 {
 		allowRouterServiceHandle = allowRouterServiceHandle || storeOp[0].AllowRouterServiceHandle
 	}
+	allowFollowerHandle := regionOp.AllowFollowerHandle && c.option.GetEnableFollowerHandle()
 
 	switch {
 	case allowRouterServiceHandle:
 		isRouterClient = true
 		serviceClient = c.msDiscovery.GetServiceClient()
 		mustLeader = false
-	case regionOp.AllowFollowerHandle && c.option.GetEnableFollowerHandle():
+	case allowFollowerHandle:
 		mustLeader = false
 		serviceClient = c.serviceDiscovery.GetServiceClientByKind(sd.UniversalAPIKind)
 	default:
@@ -440,7 +441,9 @@ func (c *innerClient) getServiceClient(ctx context.Context, regionOp *opt.GetReg
 	if serviceClient != nil && serviceClient.GetClientConn() != nil && serviceClient.Available() {
 		return serviceClient, serviceClient.BuildGRPCTargetContext(ctx, mustLeader), isRouterClient
 	}
-	// Fallback to the leader client.
+	// Fallback to the leader client. It may be a follower if the leader is unreachable, and
+	// allowing the router service to handle the request doesn't allow that follower to do so.
+	mustLeader = !allowFollowerHandle
 	isRouterClient = false
 	serviceClient = c.serviceDiscovery.GetServiceClient()
 	if serviceClient == nil || serviceClient.GetClientConn() == nil {
