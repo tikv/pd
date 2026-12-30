@@ -197,6 +197,61 @@ func TestPrepareBalanceRange(t *testing.T) {
 	re.Equal(1.0/3.0, sc.expectScoreMap[1])
 }
 
+func TestLeaderScatterWithoutPlacementRules(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		removing bool
+		expect   map[uint64]float64
+	}{
+		{"all stores up", false, map[uint64]float64{1: 11.0 / 3, 2: 11.0 / 3, 3: 11.0 / 3}},
+		{"one store removing", true, map[uint64]float64{1: 11.0 / 2, 2: 11.0 / 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			cancel, _, cluster, oc := prepareSchedulersTest()
+			defer cancel()
+			cluster.SetEnablePlacementRules(false)
+			for i := uint64(1); i <= 3; i++ {
+				cluster.AddLeaderStore(i, 0)
+			}
+			if tc.removing {
+				cluster.SetStoreOffline(3)
+			}
+			// All leaders are on store 1.
+			for i := range 11 {
+				cluster.AddLeaderRegionWithRange(uint64(i+1), strconv.Itoa(100+i), strconv.Itoa(101+i), 1, 2, 3)
+			}
+			scheduler, err := CreateScheduler(types.BalanceRangeScheduler, oc, storage.NewStorageWithMemoryBackend(),
+				ConfigSliceDecoder(types.BalanceRangeScheduler, []string{"leader-scatter", "tikv", "1h", "test", "100", "111"}))
+			re.NoError(err)
+			sc := scheduler.(*balanceRangeScheduler)
+			re.True(sc.IsScheduleAllowed(cluster))
+			re.Len(sc.expectScoreMap, len(tc.expect))
+			for id, expect := range tc.expect {
+				re.InDelta(expect, sc.expectScoreMap[id], 1e-9)
+			}
+
+			for range 11 {
+				if !sc.IsScheduleAllowed(cluster) {
+					break
+				}
+				ops, _ := sc.Schedule(cluster, false)
+				re.Len(ops, 1)
+				re.Contains(ops[0].Brief(), "transfer leader: store 1 to")
+				operator.ApplyOperator(cluster, ops[0])
+			}
+			re.Equal(finished, sc.job.Status)
+			total := 0
+			for id, expect := range tc.expect {
+				count := cluster.GetStoreLeaderCountByRange(id, []byte("100"), []byte("111"))
+				re.InDelta(expect, count, 1.5)
+				total += count
+			}
+			re.Equal(11, total)
+		})
+	}
+}
+
 func TestTIKVEngine(t *testing.T) {
 	re := require.New(t)
 	cancel, _, tc, oc := prepareSchedulersTest()

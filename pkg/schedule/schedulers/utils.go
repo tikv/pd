@@ -357,8 +357,18 @@ func getCountThreshold(c sche.SchedulerCluster, stores []*core.StoreInfo, store 
 		var regionCount int
 		var weight float64
 		if rule == core.LeaderScatter {
+			// The leaders are shared equally by the stores that are not being removed.
+			if store.IsRemoving() || store.IsRemoved() {
+				return 0
+			}
+			storeCount := 0
+			for _, s := range stores {
+				if !s.IsRemoving() && !s.IsRemoved() {
+					storeCount++
+				}
+			}
 			regionCount = c.GetRegionCount(kr.StartKey, kr.EndKey)
-			weight = 1
+			weight = 1 / float64(storeCount)
 		} else {
 			regionCount = c.GetRegionCount(kr.StartKey, kr.EndKey) * cfg.GetMaxReplicas()
 			weight = core.GetStoreTopoWeight(store, stores, cfg.GetLocationLabels(), cfg.GetMaxReplicas())
