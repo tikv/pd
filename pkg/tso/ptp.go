@@ -234,6 +234,15 @@ type ptpSampler struct {
 	nextWarning         time.Duration
 }
 
+// Only the sampler changes the window. Keep an open window's cutoff so
+// repeated device errors don't invalidate grants earned during an outage.
+func (s *ptpSampler) reopenWindow() {
+	if s.window.Load() == nil {
+		s.window.Store(&ptpWindow{since: time.Now()})
+		ptpWindowOpen.Set(1)
+	}
+}
+
 // A lease may begin anywhere in the gap before the next usable sample.
 // Retain the earlier offset until even the last such lease has expired.
 func (s *ptpSampler) minOffset(end time.Duration) int64 {
@@ -281,9 +290,8 @@ func (s *ptpSampler) observe(before time.Duration, phc int64, after time.Duratio
 						zap.Duration("offset-gain", time.Duration(gain)), zap.Duration("threshold", s.threshold))
 				}
 			}
-		} else if s.window.Load() == nil {
-			s.window.Store(&ptpWindow{since: time.Now()})
-			ptpWindowOpen.Set(1)
+		} else {
+			s.reopenWindow()
 		}
 		ptpComparisons.Inc()
 	}
@@ -325,7 +333,9 @@ func (s *ptpSampler) run(ctx context.Context, path string, interval time.Duratio
 		}
 		after := time.Since(origin)
 		if err != nil {
-			// A failed observation neither revokes grants nor clears a fence.
+			// Allow recovery while the device is unavailable. A revoked grant
+			// still requires a fresh lease renewal and election confirmation.
+			s.reopenWindow()
 			closeDevice()
 			ptpErrors.Inc()
 			if !failed {

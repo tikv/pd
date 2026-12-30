@@ -16,6 +16,8 @@ package endpoint
 
 import (
 	"context"
+	stderrors "errors"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -112,11 +114,16 @@ func (se *StorageEndpoint) saveTimestampWithTerm(
 	ctx context.Context, leadership *election.Leadership, term election.LeadershipTerm, save func(kv.Txn) error,
 ) error {
 	err := se.RunInTxnWithConditions(ctx, term.Comparisons(), save)
-	if !errs.ErrEtcdTxnConflict.Equal(err) {
+	if err == nil {
+		return nil
+	}
+	// A successor may have already advanced the window. In that case the
+	// callback rejects the write before the commit can compare the term.
+	_, nonIncreasing := stderrors.AsType[*nonIncreasingWindowError](err)
+	if !nonIncreasing && !errs.ErrEtcdTxnConflict.Equal(err) {
 		return err
 	}
-	// A concurrent window update can also cause a conflict. Tell clients to
-	// find a new primary only if the election key no longer matches this term.
+	// A concurrent update in the same term must keep its original error.
 	resp, readErr := etcdutil.EtcdKVGetWithContext(ctx, leadership.GetClient(), term.LeaderKey())
 	if readErr != nil {
 		return err
@@ -126,6 +133,14 @@ func (se *StorageEndpoint) saveTimestampWithTerm(
 		return errors.Errorf("timestamp allocator %s", errs.NotLeaderErr)
 	}
 	return err
+}
+
+type nonIncreasingWindowError struct {
+	proposed, previous int64
+}
+
+func (e *nonIncreasingWindowError) Error() string {
+	return fmt.Sprintf("saving timestamp %d is less than or equal to the previous one %d", e.proposed, e.previous)
 }
 
 func saveTimestampWindow(groupID uint32, ts time.Time, fields []zap.Field) func(kv.Txn) error {
@@ -144,7 +159,7 @@ func saveTimestampWindow(groupID uint32, ts time.Time, fields []zap.Field) func(
 			}
 		}
 		if previousTS != typeutil.ZeroTime && typeutil.SubRealTimeByWallClock(ts, previousTS) <= 0 {
-			return errors.Errorf("saving timestamp %d is less than or equal to the previous one %d", ts.UnixNano(), previousTS.UnixNano())
+			return errors.WithStack(&nonIncreasingWindowError{proposed: ts.UnixNano(), previous: previousTS.UnixNano()})
 		}
 		data := typeutil.Uint64ToBytes(uint64(ts.UnixNano()))
 		return txn.Save(keypath.TimestampPath(groupID), string(data))

@@ -66,22 +66,29 @@ func TestPTPSampling(t *testing.T) {
 	re.NotNil(f.window.Load())
 }
 
+func runPTPReadError(t *testing.T, s *ptpSampler) {
+	t.Helper()
+	before := promtestutil.ToFloat64(ptpErrors)
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	wg.Go(func() { s.run(ctx, os.DevNull, time.Millisecond) })
+	defer wg.Wait()
+	defer cancel()
+	require.Eventually(t, func() bool { return promtestutil.ToFloat64(ptpErrors) > before }, time.Second, time.Millisecond)
+}
+
 func TestPTPReadErrorPreservesWindow(t *testing.T) {
-	for _, window := range []*ptpWindow{{}, nil} {
-		f := newPTPFence(nil, 5*time.Second, 50*time.Millisecond)
-		f.window.Store(window)
-		s := ptpSampler{ptpFence: f, hasSample: true, lastPHC: 123}
-		before := promtestutil.ToFloat64(ptpErrors)
-		ctx, cancel := context.WithCancel(t.Context())
-		var wg sync.WaitGroup
-		wg.Go(func() { s.run(ctx, os.DevNull, time.Millisecond) })
-		require.Eventually(t, func() bool { return promtestutil.ToFloat64(ptpErrors) > before }, time.Second, time.Millisecond)
-		cancel()
-		wg.Wait()
-		require.Same(t, window, f.window.Load())
-		require.True(t, s.hasSample)
-		require.Equal(t, int64(123), s.lastPHC)
-	}
+	const ms = time.Millisecond
+	f := newPTPFence(nil, 5*time.Second, 50*ms)
+	initial := f.window.Load()
+	s := &ptpSampler{ptpFence: f}
+	s.observe(0, 0, 0)
+	s.observe(time.Second, int64(1030*ms), time.Second)
+	runPTPReadError(t, s)
+	require.Same(t, initial, f.window.Load())
+	// The 30 ms gain before the outage still counts toward the threshold.
+	s.observe(2*time.Second, int64(2050*ms), 2*time.Second)
+	require.Nil(t, f.window.Load())
 }
 
 // afterReadKV pauses a sealed round before its result is applied.
@@ -106,7 +113,7 @@ func TestPTPConfirmationRounds(t *testing.T) {
 	re.NotNil(state)
 	window := &ptpWindow{since: time.Now()}
 	f.window.Store(window)
-	// Two later requests must wait for the next round, even if one cancels.
+	// Canceling GetMinTS must leave the other request waiting for the next round.
 	// Only the second round can use the new keepalive to restore the grant.
 	last := make(chan error, 1)
 	first := true
@@ -124,7 +131,7 @@ func TestPTPConfirmationRounds(t *testing.T) {
 
 		canceled, stop := context.WithCancel(ctx)
 		waiter := make(chan error, 1)
-		go func() { _, err := a.GenerateTSO(canceled, 1); waiter <- err }()
+		go func() { _, _, _, err := kgm.GetMinTS(canceled); waiter <- err }()
 		go func() { _, err := a.GenerateTSO(ctx, 1); last <- err }()
 		assert.Eventually(t, func() bool { return len(f.waiters) == 3 }, time.Second, time.Millisecond)
 		stop()

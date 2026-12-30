@@ -260,9 +260,13 @@ func TestPTPFenceAndRecovery(t *testing.T) {
 	re.NoError(err)
 	re.Equal(second.Logical+2, ts.Logical)
 
-	// A first request may reinitialize the same term after sampling recovers.
-	w := &ptpWindow{since: time.Now()}
-	f.window.Store(w)
+	// A device error after a fence allows fresh grants without reviving the
+	// old one, even if the first request reinitializes the same term.
+	sampler := &ptpSampler{ptpFence: f}
+	runPTPReadError(t, sampler)
+	w := f.window.Load()
+	re.NotNil(w)
+	re.False(w.since.IsZero())
 	re.NoError(a.Initialize())
 	s := a.timestampOracle.state.Load()
 	re.NotSame(initial, s)
@@ -277,6 +281,8 @@ func TestPTPFenceAndRecovery(t *testing.T) {
 	_, err = a.GenerateTSO(ctx, 1)
 	re.NoError(err)
 	re.Same(w, s.grant.Load())
+	runPTPReadError(t, sampler)
+	re.Same(w, f.window.Load())
 	_, err = a.GenerateTSO(ctx, 1)
 	re.NoError(err)
 	re.Equal(int64(2), s.confirmations.ExecCount())
@@ -307,8 +313,16 @@ func TestPTPReelectionDuringFinalCheck(t *testing.T) {
 	valid, err := kgm.fence.confirmTerm(kgm.ctx, old)
 	re.NoError(err)
 	re.False(valid)
-	err = a.timestampOracle.saveTimestamp(time.Now().Add(time.Minute), old)
-	re.True(errs.IsLeaderChanged(err), "unexpected error: %v", err)
+	// A larger window reaches the commit. An equal or smaller one is
+	// rejected before the commit can check the old lease.
+	saved, err := kgm.storage.LoadTimestamp(0)
+	re.NoError(err)
+	for _, ts := range []time.Time{saved.Add(time.Millisecond), saved, saved.Add(-time.Millisecond)} {
+		err = a.timestampOracle.saveTimestamp(ts, old)
+		re.True(errs.IsLeaderChanged(err), "unexpected error for %v: %v", ts, err)
+	}
+	err = a.timestampOracle.saveTimestamp(saved, a.timestampOracle.state.Load())
+	re.ErrorContains(err, "less than or equal to the previous one")
 	re.True(m.IsServing())
 }
 
