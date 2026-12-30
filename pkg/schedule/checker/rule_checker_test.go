@@ -2885,6 +2885,15 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 			return r.Clone(core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: storeID, Role: role}))
 		}
 	}
+	// coldLearnerDisconnected adds a learner rule that cannot be satisfied.
+	coldLearnerDisconnected := func() {
+		suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
+		suite.cluster.SetStoreDisconnect(7)
+		suite.Require().NoError(suite.ruleManager.SetRule(&placement.Rule{
+			GroupID: placement.DefaultGroupID, ID: "cold-learner", Index: 101, Role: placement.Learner, Count: 1,
+			LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"cold"}}},
+		}))
+	}
 	testCases := []struct {
 		name     string
 		noJoint  bool
@@ -2987,6 +2996,21 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 				{Peer: r.GetStorePeer(3), DownSeconds: 600},
 			}))
 		}, descs: []string{"remove-unhealthy-orphan-peer", add, "remove-orphan-peer"}, voters: []uint64{4, 5, 6}, minVoters: 3},
+		// While another rule is unsatisfied, a spare orphan voter goes before
+		// the orphan learner: removing the learner first would leave one
+		// orphan, which fixOrphanPeers keeps, and the region would stay at
+		// four voters.
+		// The learner comes first, so fixOrphanPeers picks the voter by default.
+		{name: "spare orphan voter, other rule unsatisfied", storeIDs: []uint64{4, 5, 6}, setup: coldLearnerDisconnected,
+			prepare: func(r *core.RegionInfo) *core.RegionInfo {
+				return r.Clone(core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 1, Role: metapb.PeerRole_Learner}),
+					core.WithAddPeer(&metapb.Peer{Id: 101, StoreId: 3, Role: metapb.PeerRole_Voter}))
+			}, descs: []string{"remove-orphan-peer"}, voters: []uint64{4, 5, 6}, learners: 1},
+		{name: "down spare orphan voter, other rule unsatisfied", storeIDs: []uint64{4, 5, 6, 3}, setup: coldLearnerDisconnected,
+			prepare: func(r *core.RegionInfo) *core.RegionInfo {
+				r = withPeer(1, metapb.PeerRole_Learner)(r)
+				return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(3), DownSeconds: 600}}))
+			}, descs: []string{"remove-unhealthy-orphan-peer"}, voters: []uint64{4, 5, 6}, learners: 1},
 		// A down learner of another rule is not in the quorum either.
 		{name: "down learner", storeIDs: []uint64{4, 2, 3}, setup: func() {
 			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
@@ -3083,6 +3107,7 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeer() {
 			re.Equal(tc.descs, descs)
 			if tc.voters != nil {
 				re.Nil(suite.rc.Check(region))
+				re.Len(region.GetVoters(), len(tc.voters), "%v", region.GetPeers())
 				re.Len(region.GetPeers(), len(tc.voters)+tc.learners)
 				for _, id := range tc.voters {
 					re.True(core.IsVoter(region.GetStorePeer(id)), "%v", region.GetPeers())

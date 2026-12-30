@@ -378,18 +378,20 @@ func sharedLocationLabels(s, target *core.StoreInfo, labels []string) int {
 	return len(labels)
 }
 
-// preferLearnerOrphan returns def if it is not a voter, else the first learner
-// in orphans, or def if there is none. A learner is never in the voter quorum,
-// whatever its health, so removing a learner orphan before a voter orphan
-// keeps the voters a rule may still need, for example after a
-// replace-orphan-rule-peer operator stopped after ChangePeerV2Leave left the
-// replaced orphan as a learner while the next orphan voter is not replaced
-// yet.
-func preferLearnerOrphan(orphans []*metapb.Peer, def *metapb.Peer) *metapb.Peer {
-	if !core.IsVoter(def) {
+// preferLearnerOrphan returns def if it is not a voter or the region has more
+// voters than its rules require, else the first learner orphan of fit, or def
+// if there is none. A learner is never in the voter quorum, whatever its
+// health, so removing a learner orphan before a voter orphan keeps the voters a
+// rule may still need, for example after a replace-orphan-rule-peer operator
+// stopped after ChangePeerV2Leave left the replaced orphan as a learner while
+// the next orphan voter is not replaced yet. A spare orphan voter goes first,
+// since removing the learner instead would leave fewer than two orphans, and
+// fixOrphanPeers keeps the last orphan while another rule is unsatisfied.
+func preferLearnerOrphan(region *core.RegionInfo, fit *placement.RegionFit, def *metapb.Peer) *metapb.Peer {
+	if !core.IsVoter(def) || len(region.GetVoters()) > requiredVoters(fit) {
 		return def
 	}
-	for _, p := range orphans {
+	for _, p := range fit.OrphanPeers {
 		if core.IsLearner(p) {
 			return p
 		}
@@ -650,7 +652,7 @@ func (c *RuleChecker) fixOrphanPeers(region *core.RegionInfo, fit *placement.Reg
 	// If hasUnhealthyFit is false, it is safe to delete the OrphanPeer.
 	if !hasUnhealthyFit {
 		ruleCheckerRemoveOrphanPeerCounter.Inc()
-		return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, preferLearnerOrphan(fit.OrphanPeers, fit.OrphanPeers[0]).StoreId)
+		return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, preferLearnerOrphan(region, fit, fit.OrphanPeers[0]).StoreId)
 	}
 
 	// try to use orphan peers to replace unhealthy down peers.
@@ -710,7 +712,7 @@ func (c *RuleChecker) fixOrphanPeers(region *core.RegionInfo, fit *placement.Reg
 			if isUnhealthyPeer(orphanPeer.GetId()) {
 				ruleCheckerRemoveOrphanPeerCounter.Inc()
 				// a learner orphan goes before an unhealthy orphan voter.
-				target := preferLearnerOrphan(fit.OrphanPeers, orphanPeer)
+				target := preferLearnerOrphan(region, fit, orphanPeer)
 				desc := "remove-unhealthy-orphan-peer"
 				if !isUnhealthyPeer(target.GetId()) {
 					desc = "remove-orphan-peer"
@@ -727,7 +729,7 @@ func (c *RuleChecker) fixOrphanPeers(region *core.RegionInfo, fit *placement.Reg
 				if disconnectedPeer != nil {
 					target = disconnectedPeer
 				}
-				return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, preferLearnerOrphan(fit.OrphanPeers, target).StoreId)
+				return operator.CreateRemovePeerOperator("remove-orphan-peer", c.cluster, 0, region, preferLearnerOrphan(region, fit, target).StoreId)
 			}
 			hasHealthPeer = true
 		}
