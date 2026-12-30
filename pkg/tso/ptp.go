@@ -215,14 +215,10 @@ func (f *ptpFence) confirmTerm(ctx context.Context, s *timestampState) (bool, er
 }
 
 // The sampler belongs to the issuing process and survives leader changes.
-func startPTPFence(
-	ctx context.Context, wg *sync.WaitGroup, client *clientv3.Client, leaseSeconds int64, opts config.TSOPTPConfig,
-) *ptpFence {
+func (f *ptpFence) startSampler(ctx context.Context, wg *sync.WaitGroup, opts config.TSOPTPConfig) {
 	registerPTPMetrics()
-	f := newPTPFence(client, time.Duration(leaseSeconds)*time.Second, opts.FenceThreshold.Duration)
 	sampler := ptpSampler{ptpFence: f}
 	wg.Go(func() { sampler.run(ctx, opts.DevicePath, opts.SampleInterval.Duration) })
-	return f
 }
 
 type ptpOffset struct {

@@ -485,7 +485,8 @@ func NewKeyspaceGroupManager(
 // InitializeWithPTP starts the sampler before the group watch creates allocators.
 func (kgm *KeyspaceGroupManager) InitializeWithPTP(ptp config.TSOPTPConfig) error {
 	if ptp.Enabled {
-		kgm.fence = startPTPFence(kgm.ctx, &kgm.wg, kgm.etcdClient, kgm.cfg.GetLease(), ptp)
+		kgm.fence = newPTPFence(kgm.etcdClient, time.Duration(kgm.cfg.GetLease())*time.Second, ptp.FenceThreshold.Duration)
+		kgm.fence.startSampler(kgm.ctx, &kgm.wg, ptp)
 	}
 	return kgm.Initialize()
 }
@@ -873,7 +874,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 		})
 	}
 	// Initialize all kinds of maps.
-	allocator := newUnstartedAllocator(kgm.ctx, group.ID, participant, kgm.storage, kgm.cfg).start(kgm.fence)
+	allocator := newAllocatorWithFence(kgm.ctx, group.ID, participant, kgm.storage, kgm.cfg, kgm.fence)
 	allocator.startPrimaryElectionLoop()
 	log.Info("created tso allocator",
 		zap.Uint32("keyspace-group-id", group.ID))

@@ -83,7 +83,7 @@ func NewAllocator(
 	storage endpoint.TSOStorage,
 	cfg Config,
 ) *Allocator {
-	return newUnstartedAllocator(ctx, keyspaceGroupID, member, storage, cfg).start(nil)
+	return newAllocatorWithFence(ctx, keyspaceGroupID, member, storage, cfg, nil)
 }
 
 // NewEmbeddedAllocator creates PD's default group allocator. When enabled,
@@ -92,26 +92,28 @@ func NewEmbeddedAllocator(
 	ctx context.Context, member member.Election, storage endpoint.TSOStorage,
 	cfg Config, ptp config.TSOPTPConfig,
 ) *Allocator {
-	a := newUnstartedAllocator(ctx, keyspace.DefaultKeyspaceGroupID, member, storage, cfg)
-	var fence *ptpFence
-	if ptp.Enabled {
-		fence = startPTPFence(a.ctx, &a.wg, member.Client(), cfg.GetLease(), ptp)
+	if !ptp.Enabled {
+		return NewAllocator(ctx, keyspace.DefaultKeyspaceGroupID, member, storage, cfg)
 	}
-	return a.start(fence)
+	fence := newPTPFence(member.Client(), time.Duration(cfg.GetLease())*time.Second, ptp.FenceThreshold.Duration)
+	a := newAllocatorWithFence(ctx, keyspace.DefaultKeyspaceGroupID, member, storage, cfg, fence)
+	fence.startSampler(a.ctx, &a.wg, ptp)
+	return a
 }
 
-func newUnstartedAllocator(
+func newAllocatorWithFence(
 	ctx context.Context, keyspaceGroupID uint32, member member.Election,
-	storage endpoint.TSOStorage, cfg Config,
+	storage endpoint.TSOStorage, cfg Config, fence *ptpFence,
 ) *Allocator {
 	ctx, cancel := context.WithCancel(ctx)
 	keyspaceGroupIDStr := strconv.FormatUint(uint64(keyspaceGroupID), 10)
-	return &Allocator{
+	a := &Allocator{
 		ctx:             ctx,
 		cancel:          cancel,
 		cfg:             cfg,
 		keyspaceGroupID: keyspaceGroupID,
 		member:          member,
+		fence:           fence,
 		timestampOracle: &timestampOracle{
 			keyspaceGroupID:        keyspaceGroupID,
 			member:                 member,
@@ -129,13 +131,10 @@ func newUnstartedAllocator(
 			zap.Uint64("id", member.ID()),
 		},
 	}
-}
 
-// The issuer has already decided whether to enable PTP. A nil fence means off.
-func (a *Allocator) start(fence *ptpFence) *Allocator {
-	a.fence = fence
 	a.wg.Add(1)
 	go a.allocatorUpdater()
+
 	return a
 }
 

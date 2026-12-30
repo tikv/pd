@@ -230,7 +230,7 @@ func newPTPGroup(t *testing.T) *KeyspaceGroupManager {
 	p.InitInfo(&tsopb.Participant{Id: 1, Name: "ptp-test"}, keyspaceGroupPrimaryElectionPurpose(id))
 	require.NoError(t, p.Campaign(kgm.ctx, cfg.LeaderLease))
 	t.Cleanup(p.Resign)
-	a := newUnstartedAllocator(kgm.ctx, id, p, kgm.storage, cfg).start(kgm.fence)
+	a := newAllocatorWithFence(kgm.ctx, id, p, kgm.storage, cfg, kgm.fence)
 	kgm.kgs[id] = &endpoint.KeyspaceGroup{ID: id}
 	kgm.allocators[id] = a
 	require.NoError(t, a.Initialize())
