@@ -26,6 +26,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
@@ -666,8 +667,10 @@ func TestAllowMergeCrossTable(t *testing.T) {
 		pair            adjacentPair
 		crossTableMerge bool
 		expectAllow     bool
+		expectIAAllow   bool
 	}{
 		// Classic: different table IDs.
+<<<<<<< HEAD
 		{"classic/diff-table/cross-enabled", classicDiffTable, true, true},
 		{"classic/diff-table/cross-disabled", classicDiffTable, false, false},
 		// Classic: same table ID (index + record).
@@ -680,15 +683,43 @@ func TestAllowMergeCrossTable(t *testing.T) {
 		// Same keyspace: same table ID (index + record).
 		{"same-keyspace/same-table/cross-enabled", sameKSSameTable, true, true},
 		{"same-keyspace/same-table/cross-disabled", sameKSSameTable, false, true},
+=======
+		{"classic/diff-table/cross-enabled", classicDiffTable, false, true, true, false},
+		{"classic/diff-table/cross-disabled", classicDiffTable, false, false, false, false},
+		// Classic: same table ID (index + record).
+		{"classic/same-table/cross-enabled", classicSameTable, false, true, true, true},
+		{"classic/same-table/cross-disabled", classicSameTable, false, false, true, true},
+
+		// Same keyspace: different table IDs.
+		{"same-keyspace/diff-table/cross-enabled", sameKSDiffTable, false, true, true, false},
+		{"same-keyspace/diff-table/cross-disabled", sameKSDiffTable, false, false, false, false},
+		// Same keyspace: same table ID (index + record).
+		{"same-keyspace/same-table/cross-enabled", sameKSSameTable, false, true, true, true},
+		{"same-keyspace/same-table/cross-disabled", sameKSSameTable, false, false, true, true},
+		{"nextgen/same-keyspace/diff-table/cross-disabled", sameKSDiffTable, true, false, false, false},
+		{"nextgen/same-keyspace/same-table/cross-disabled", sameKSSameTable, true, false, true, true},
+		{"nextgen/same-keyspace/diff-table/cross-enabled", sameKSDiffTable, true, true, true, false},
+		{"nextgen/same-keyspace/same-table/cross-enabled", sameKSSameTable, true, true, true, true},
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 
 		// Different keyspaces: same numeric table ID is not the same logical table.
 		// With cross-table enabled, merge is still allowed by policy (split keys
 		// from keyspace labels normally block this path in production).
+<<<<<<< HEAD
 		{"diff-keyspace/same-table/cross-enabled", diffKSSameTable, true, true},
 		{"diff-keyspace/same-table/cross-disabled", diffKSSameTable, false, false},
 		// Different keyspaces: different table IDs.
 		{"diff-keyspace/diff-table/cross-enabled", diffKSDiffTable, true, true},
 		{"diff-keyspace/diff-table/cross-disabled", diffKSDiffTable, false, false},
+=======
+		{"diff-keyspace/same-table/cross-enabled", diffKSSameTable, false, true, true, false},
+		{"diff-keyspace/same-table/cross-disabled", diffKSSameTable, false, false, false, false},
+		// Different keyspaces: different table IDs.
+		{"diff-keyspace/diff-table/cross-enabled", diffKSDiffTable, false, true, true, false},
+		{"diff-keyspace/diff-table/cross-disabled", diffKSDiffTable, false, false, false, false},
+		{"classic/spans-tables", adjacentPair{classicIndexA, classicRecordA, classicRecordA, classicTableC}, false, true, true, false},
+		{"same-keyspace/spans-tables", adjacentPair{ks1IndexA, ks1RecordA, ks1RecordA, ks1TableC}, true, true, true, false},
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
 	}
 
 	for _, tc := range cases {
@@ -698,6 +729,9 @@ func TestAllowMergeCrossTable(t *testing.T) {
 			regionA := newRegionInfoWithBytes(1, tc.pair.startA, tc.pair.endA)
 			regionB := newRegionInfoWithBytes(2, tc.pair.startB, tc.pair.endB)
 			re.Equal(tc.expectAllow, AllowMerge(cluster, regionA, regionB))
+			regionA = regionA.Clone(core.SetApproximateIAKvSize(1))
+			regionB = regionB.Clone(core.SetApproximateIAKvSize(1))
+			re.Equal(tc.expectIAAllow, AllowMerge(cluster, regionA, regionB))
 		})
 	}
 }
@@ -772,4 +806,40 @@ func newRegionInfoWithBytes(id uint64, startKey, endKey []byte) *core.RegionInfo
 		},
 		peer,
 	)
+}
+
+func (suite *mergeCheckerTestSuite) TestMergeIAData() {
+	re := suite.Require()
+	suite.cluster.SetSplitMergeInterval(0)
+	sourceMeta := suite.regions[2].Clone(
+		core.WithStartKey(codec.EncodeBytes(codec.GenerateRowKey(100, 1))),
+		core.WithEndKey(codec.EncodeBytes(codec.GenerateRowKey(100, 2))),
+	).GetMeta()
+	targetMeta := suite.regions[1].Clone(
+		core.WithStartKey(codec.EncodeBytes(codec.GenerateRowKey(100, 2))),
+		core.WithEndKey(codec.EncodeBytes(codec.GenerateRowKey(100, 3))),
+	).GetMeta()
+	for _, sourceIA := range []uint64{0, 1, 1024 * 1024} {
+		for _, targetIA := range []uint64{0, 1, 1024 * 1024} {
+			source := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+				Region: sourceMeta, Leader: suite.regions[2].GetLeader(),
+				ApproximateSize: 1, ApproximateKeys: 1, ApproximateIaKvSize: sourceIA,
+			}, 1)
+			target := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+				Region: targetMeta, Leader: suite.regions[1].GetLeader(),
+				ApproximateSize: 10 * 1024 * 1024, ApproximateKeys: 10, ApproximateIaKvSize: targetIA,
+			}, 1)
+			suite.cluster.PutRegion(source)
+			suite.cluster.PutRegion(target)
+			allowed := (sourceIA > 0) == (targetIA > 0)
+			re.Equal(allowed, AllowMerge(suite.cluster, source, target))
+			re.Equal(allowed, AllowMerge(suite.cluster, target, source))
+			ops := suite.mc.Check(source)
+			if allowed {
+				re.Len(ops, 2)
+			} else {
+				re.Empty(ops)
+			}
+		}
+	}
 }

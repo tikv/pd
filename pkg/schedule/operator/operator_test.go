@@ -721,3 +721,108 @@ func TestOperatorCheckConcurrently(t *testing.T) {
 	}
 	wg.Wait()
 }
+<<<<<<< HEAD
+=======
+
+// pausedAddPeer pauses IsFinish on the given region until resume is closed.
+type pausedAddPeer struct {
+	AddPeer
+	region  *core.RegionInfo
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (s pausedAddPeer) IsFinish(region *core.RegionInfo) bool {
+	if region == s.region {
+		close(s.entered)
+		<-s.resume
+	}
+	return s.AddPeer.IsFinish(region)
+}
+
+// TestOperatorCheckDoesNotMoveBack checks that a Check with an older region does not move the
+// progress back after a Check with a newer region has finished the operator.
+func TestOperatorCheckDoesNotMoveBack(t *testing.T) {
+	re := require.New(t)
+	older := newTestRegion(1, 1, [2]uint64{1, 1}, [2]uint64{2, 2})
+	newer := older.Clone(core.WithLeader(older.GetStorePeer(2)))
+	entered, resume := make(chan struct{}), make(chan struct{})
+	addPeer := pausedAddPeer{ToStore: 2, PeerID: 2, region: older, entered: entered, resume: resume}
+	op := NewTestOperator(1, &metapb.RegionEpoch{}, OpRegion, addPeer, TransferLeader{FromStore: 1, ToStore: 2})
+	re.True(op.Start())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// It finds the first step finished, then is paused before advancing the progress.
+		op.Check(older)
+	}()
+	<-entered
+	step := op.Check(newer)
+	close(resume)
+	<-done
+
+	re.Nil(step)
+	re.Equal(SUCCESS, op.Status())
+	re.Equal(int32(2), op.currentStep.Load())
+}
+
+func TestOperatorTotalInfluenceConcurrently(t *testing.T) {
+	region := newTestRegion(1, 1, [2]uint64{1, 1}, [2]uint64{2, 2})
+	op := NewTestOperator(1, &metapb.RegionEpoch{}, OpLeader, TransferLeader{FromStore: 1, ToStore: 2})
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			influence := NewOpInfluence()
+			op.TotalInfluence(influence, region)
+			assert.Equal(t, int64(-1), influence.GetStoreInfluence(1).LeaderCount)
+			assert.Equal(t, int64(1), influence.GetStoreInfluence(2).LeaderCount)
+		})
+	}
+	wg.Wait()
+}
+
+func TestOperatorStoreHealthCheck(t *testing.T) {
+	re := require.New(t)
+	op := NewTestOperator(1, &metapb.RegionEpoch{}, OpRegion, AddPeer{ToStore: 1, PeerID: 1})
+	// Not tied to creation: defaults to false, and can be toggled any time after Build/NewOperator.
+	re.False(op.NeedStoreHealthCheck())
+	op.SetStoreHealthCheck(true)
+	re.True(op.NeedStoreHealthCheck())
+	op.SetStoreHealthCheck(false)
+	re.False(op.NeedStoreHealthCheck())
+}
+
+func (suite *operatorTestSuite) TestMergeStepTimeout() {
+	re := suite.Require()
+	merge := MergeRegion{ToRegion: &metapb.Region{StartKey: []byte("a"), EndKey: []byte("b")}}
+	active := NewTestOperator(1, &metapb.RegionEpoch{}, OpMerge, merge)
+	re.True(active.Start())
+	active.SetStatusReachTime(STARTED, time.Now().Add(-time.Minute+time.Second))
+	re.False(active.CheckTimeout())
+	active.SetStatusReachTime(STARTED, time.Now().Add(-time.Minute-time.Second))
+	re.True(active.CheckTimeout())
+
+	merge.IsPassive = true
+	passive := NewTestOperator(2, &metapb.RegionEpoch{}, OpMerge, merge)
+	re.True(passive.Start())
+	passive.SetStatusReachTime(STARTED, time.Now().Add(-2*time.Minute))
+	re.False(passive.CheckTimeout())
+	merged := core.NewRegionInfo(&metapb.Region{Id: 2, StartKey: []byte("a"), EndKey: []byte("c")}, nil)
+	re.Nil(passive.Check(merged))
+	re.Equal(SUCCESS, passive.Status())
+
+	merge.IsPassive = false
+	preparing := NewTestOperator(1, &metapb.RegionEpoch{}, OpMerge, AddLearner{ToStore: 3, PeerID: 3}, merge)
+	re.True(preparing.Start())
+	preparing.SetStatusReachTime(STARTED, time.Now().Add(-2*time.Minute))
+	re.False(preparing.CheckTimeout())
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: []*metapb.Peer{
+		{Id: 1, StoreId: 1}, {Id: 3, StoreId: 3, Role: metapb.PeerRole_Learner},
+	}}, &metapb.Peer{Id: 1, StoreId: 1})
+	re.Equal(merge, preparing.Check(region))
+	re.False(preparing.CheckTimeout())
+	atomic.StoreInt64(&preparing.stepsTime[0], time.Now().Add(-time.Minute-time.Second).UnixNano())
+	re.True(preparing.CheckTimeout())
+}
+>>>>>>> 275371f49a (schedule: reject IA/non-IA merges and bound active merge waits (#11875))
