@@ -17,6 +17,8 @@ package server
 import (
 	"context"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strconv"
 	"strings"
@@ -76,11 +78,11 @@ func allocationSamples(t *testing.T, key groupMetricsKey) map[string]float64 {
 }
 
 func enableAllocation(m *Manager) {
-	m.syncAllocationMetrics(context.Background(), &ControllerConfig{EnableTokenAllocationMetrics: true})
+	m.syncAllocationMetrics(context.Background(), true)
 }
 
 func flushAllocationTick(ctx context.Context, m *Manager, now time.Time) {
-	m.syncAllocationMetrics(ctx, m.GetControllerConfig())
+	m.syncAllocationMetrics(ctx, m.tokenAllocationMetricsEnabled())
 	for _, krgm := range m.getKeyspaceResourceGroupManagers() {
 		if name, err := m.getKeyspaceNameByID(ctx, krgm.keyspaceID); err == nil {
 			m.flushSlotMetrics(ctx, krgm, name, now)
@@ -494,7 +496,7 @@ func TestAllocationOffAndStorageOutage(t *testing.T) {
 	t.Cleanup(m.metrics.resetAll)
 	store := &allocationStorage{Storage: storage.NewStorageWithMemoryBackend()}
 	m.storage = store
-	m.syncAllocationMetrics(ctx, nil)
+	m.syncAllocationMetrics(ctx, false)
 	re.False(m.metrics.allocationEnabled.Load())
 	re.LessOrEqual(reflect.TypeFor[consumptionItem]().Size(), uintptr(64))
 	prepareKeyspaceName(ctx, re, m, keyspaceIDValue(120), key.keyspaceName)
@@ -726,10 +728,10 @@ func TestAllocationSwitchAndCancellation(t *testing.T) {
 	// A canceled term must neither flip the switch nor drain the next term's slot events.
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	m.syncAllocationMetrics(canceled, &ControllerConfig{EnableTokenAllocationMetrics: true})
+	m.syncAllocationMetrics(canceled, true)
 	re.False(m.metrics.allocationEnabled.Load())
 	re.True(g.getSlotMetrics(now).HasEvents)
-	m.syncAllocationMetrics(&endingContext{Context: ctx, calls: 2}, &ControllerConfig{EnableTokenAllocationMetrics: true})
+	m.syncAllocationMetrics(&endingContext{Context: ctx, calls: 2}, true)
 	re.False(m.metrics.allocationEnabled.Load())
 	re.True(g.getSlotMetrics(now).HasEvents)
 
@@ -756,7 +758,7 @@ func TestAllocationSwitchAndCancellation(t *testing.T) {
 	}
 
 	// Disabling removes only allocation series and preserves baseline metrics and slots.
-	m.syncAllocationMetrics(ctx, &ControllerConfig{})
+	m.syncAllocationMetrics(ctx, false)
 	re.False(m.metrics.allocationEnabled.Load())
 	re.Empty(allocationSamples(t, key))
 	re.Empty(m.metrics.allocationMetricsMap)
@@ -919,4 +921,68 @@ func TestFlusherStartsWithSwitchOnAndLiveToggle(t *testing.T) {
 	stopWorkers()
 	m.close()
 	re.Empty(allocationSamples(t, key))
+}
+
+type blockingOnceStorage struct {
+	storage.Storage
+	entered chan struct{}
+	resume  chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingOnceStorage) RunInTxn(ctx context.Context, fn func(kv.Txn) error) error {
+	s.once.Do(func() {
+		close(s.entered)
+		select {
+		case <-s.resume:
+		case <-ctx.Done():
+		}
+	})
+	return s.Storage.RunInTxn(ctx, fn)
+}
+
+// Disabling RU push while a 1s metrics scan is in progress must still stop the
+// push ticker at the end of that same tick, matching master's post-scan read.
+func TestPushMetricsConfigReloadedAfterScan(t *testing.T) {
+	re := require.New(t)
+	svc, _ := newCSETestService(t)
+	m := svc.manager
+	store := &blockingOnceStorage{
+		Storage: storage.NewStorageWithMemoryBackend(),
+		entered: make(chan struct{}),
+		resume:  make(chan struct{}),
+	}
+	resumeOnce := sync.OnceFunc(func() { close(store.resume) })
+	defer resumeOnce()
+	m.storage = store
+
+	pushed := make(chan struct{}, 4)
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		pushed <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sink.Close()
+
+	re.NoError(m.UpdateControllerConfigItem("push-metrics-address", sink.URL))
+	re.NoError(m.UpdateControllerConfigItem("push-metrics-interval", "1.6s"))
+	re.NoError(m.Init(t.Context()))
+	defer m.close()
+
+	m.getOrCreateKeyspaceResourceGroupManager(701, false)
+	re.NoError(m.dispatchConsumption(1, DefaultResourceGroupName, &rmpb.TokenBucketRequest{
+		ResourceGroupName:           DefaultResourceGroupName,
+		ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 12},
+	}))
+	select {
+	case <-store.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("metrics tick did not reach keyspace lookup")
+	}
+	re.NoError(m.UpdateControllerConfigItem("push-metrics-address", ""))
+	resumeOnce()
+	select {
+	case <-pushed:
+		t.Fatal("unexpected push to disabled endpoint after scan completed")
+	case <-time.After(900 * time.Millisecond):
+	}
 }

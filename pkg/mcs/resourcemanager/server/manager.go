@@ -832,7 +832,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 	// Inherit the initial switch state without draining slot events, so events
 	// recorded before the first tick of this term are preserved.
 	initialConfig := m.GetControllerConfig()
-	m.metrics.allocationEnabled.Store(ctx.Err() == nil && isTokenAllocationMetricsEnabled(initialConfig))
+	m.metrics.allocationEnabled.Store(ctx.Err() == nil && initialConfig != nil && initialConfig.EnableTokenAllocationMetrics)
 	cleanUpTicker := time.NewTicker(metricsCleanupInterval)
 	defer cleanUpTicker.Stop()
 	metricsTicker := time.NewTicker(tickPerSecond)
@@ -878,8 +878,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 			}
 			now := time.Now()
 			m.metrics.ruTimeline.flush(now)
-			cfg := m.GetControllerConfig()
-			m.syncAllocationMetrics(ctx, cfg)
+			m.syncAllocationMetrics(ctx, m.tokenAllocationMetricsEnabled())
 			// Prevent from holding the lock too long when there're many keyspaces and resource groups.
 			for _, krgm := range m.getKeyspaceResourceGroupManagers() {
 				// Conciliate the fill rates.
@@ -906,7 +905,7 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 				m.flushSlotMetrics(ctx, krgm, keyspaceName, now)
 			}
 			m.expireAllocationMetrics(ctx, now)
-			newPushMetricsConfig := getPushMetricsConfig(cfg)
+			newPushMetricsConfig := getPushMetricsConfig(m.GetControllerConfig())
 			if pushMetricsConfig != newPushMetricsConfig {
 				pushMetricsTicker = pushMetricsConfig.syncPushMetricsTicker(
 					newPushMetricsConfig,
@@ -945,14 +944,17 @@ func (m *Manager) backgroundMetricsFlush(ctx context.Context) {
 	log.Info("resource group manager background metrics flush loop exits")
 }
 
-func isTokenAllocationMetricsEnabled(cfg *ControllerConfig) bool {
-	return cfg != nil && cfg.EnableTokenAllocationMetrics
+func (m *Manager) tokenAllocationMetricsEnabled() bool {
+	m.RLock()
+	defer m.RUnlock()
+	return m.controllerConfig != nil && m.controllerConfig.EnableTokenAllocationMetrics
 }
 
 // syncAllocationMetrics applies a change of EnableTokenAllocationMetrics.
 // Only the flusher calls it, so token requests follow the change within a tick.
-func (m *Manager) syncAllocationMetrics(ctx context.Context, cfg *ControllerConfig) {
-	enabled := isTokenAllocationMetricsEnabled(cfg)
+// On false->true, slot events for each group start counting once its old events
+// are drained, while request observations start once allocationEnabled is stored.
+func (m *Manager) syncAllocationMetrics(ctx context.Context, enabled bool) {
 	if ctx.Err() != nil || enabled == m.metrics.allocationEnabled.Load() {
 		return
 	}
