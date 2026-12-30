@@ -114,6 +114,14 @@ func newColumnarSyncHeartbeatEnv(t *testing.T) *columnarSyncHeartbeatEnv {
 	client, conn := testutil.MustNewGRPCClient(t.Context(), re, leader.GetAddr())
 	rc := leader.GetRaftCluster()
 	re.NotNil(rc)
+	writer := leader.GetServer().GetMeteringWriter()
+	re.NotNil(writer)
+	_, ok := writer.GetCollectors()[columnarSyncCategory]
+	re.True(ok)
+	// Stop before any heartbeat so the minute loop cannot drain pending
+	// between a report and the test's own Aggregate call. Stop itself
+	// flushes once, which is safe here because nothing has been accepted yet.
+	writer.Stop()
 	return &columnarSyncHeartbeatEnv{
 		cluster:   tc,
 		client:    client,
