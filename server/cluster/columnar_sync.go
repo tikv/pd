@@ -15,7 +15,6 @@
 package cluster
 
 import (
-	"strconv"
 	"sync"
 
 	"go.uber.org/zap"
@@ -131,18 +130,17 @@ func HandleColumnarSyncReport(collector *columnarSyncCollector, storeID uint64, 
 		return
 	}
 	if startTime == 0 {
-		columnarSyncRejectedTotal.WithLabelValues("invalid").Inc()
+		columnarSyncRejectedInvalid.Inc()
 		return
 	}
-	merged, duplicated := mergeColumnarSyncStats(report.GetStats())
-	if len(report.GetStats()) > 0 && len(merged) == 0 {
-		columnarSyncRejectedTotal.WithLabelValues("invalid").Inc()
+	if len(report.GetStats()) > 0 && !hasColumnarSyncStat(report.GetStats()) {
+		columnarSyncRejectedInvalid.Inc()
 		return
 	}
 	if collector == nil {
 		return
 	}
-	collector.accept(storeID, startTime, merged, duplicated)
+	collector.accept(storeID, startTime, report.GetStats())
 }
 
 // HandleColumnarSyncReport records one store heartbeat on this cluster's collector.
@@ -150,37 +148,19 @@ func (c *RaftCluster) HandleColumnarSyncReport(storeID uint64, startTime uint32,
 	HandleColumnarSyncReport(c.columnarSyncCollector, storeID, startTime, report)
 }
 
-// mergeColumnarSyncStats keeps the larger value when one report repeats a keyspace.
-// The returned count is the number of extra occurrences, not the number of keyspaces.
-func mergeColumnarSyncStats(stats []*pdpb.ColumnarSyncStat) (map[uint32]uint64, int) {
-	merged := make(map[uint32]uint64, len(stats))
-	duplicated := 0
+func hasColumnarSyncStat(stats []*pdpb.ColumnarSyncStat) bool {
 	for _, stat := range stats {
-		if stat == nil {
-			continue
+		if stat != nil {
+			return true
 		}
-		keyspaceID := stat.GetKeyspaceId()
-		bytes := stat.GetColumnWriteBytes()
-		if prev, ok := merged[keyspaceID]; ok {
-			duplicated++
-			if bytes > prev {
-				merged[keyspaceID] = bytes
-			}
-			continue
-		}
-		merged[keyspaceID] = bytes
 	}
-	return merged, duplicated
+	return false
 }
 
 // accept records one store heartbeat's cumulative totals for this PD leader term.
-// stats maps a keyspace ID to that process total.
-func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats map[uint32]uint64, duplicated int) {
+func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats []*pdpb.ColumnarSyncStat) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if duplicated > 0 {
-		columnarSyncDuplicateKeyspaceTotal.Add(float64(duplicated))
-	}
 	store, tracked := c.stores[storeID]
 	if !tracked {
 		// This PD leader term has not seen the store. Keep the totals as a
@@ -191,8 +171,15 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 			startTime: startTime,
 			watermark: make(map[uint32]uint64, len(stats)),
 		}
-		for keyspaceID, bytes := range stats {
-			store.watermark[keyspaceID] = bytes
+		for _, stat := range stats {
+			if stat == nil {
+				continue
+			}
+			keyspaceID := stat.GetKeyspaceId()
+			bytes := stat.GetColumnWriteBytes()
+			if prev, ok := store.watermark[keyspaceID]; !ok || bytes > prev {
+				store.watermark[keyspaceID] = bytes
+			}
 		}
 		c.stores[storeID] = store
 		return
@@ -206,7 +193,7 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 			zap.Uint64("store-id", storeID),
 			zap.Uint32("start-time", startTime),
 			zap.Uint32("tracked-start-time", store.startTime))
-		columnarSyncOlderGenerationTotal.WithLabelValues(strconv.FormatUint(storeID, 10)).Inc()
+		columnarSyncOlderGenerationTotal.Inc()
 		return
 	}
 	if startTime > store.startTime {
@@ -217,15 +204,23 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 			watermark: make(map[uint32]uint64, len(stats)),
 		}
 		c.stores[storeID] = store
-		for keyspaceID, bytes := range stats {
-			c.addDeltaLocked(store, storeID, startTime, keyspaceID, bytes)
+		for _, stat := range stats {
+			if stat == nil {
+				continue
+			}
+			c.addDeltaLocked(store, storeID, startTime, stat.GetKeyspaceId(), stat.GetColumnWriteBytes())
 		}
 		return
 	}
 	// start_time is unchanged. A restart in the same second looks like the
 	// same process: the new counter is billed only after it passes the old
 	// watermark, so the bytes below that watermark are missed.
-	for keyspaceID, bytes := range stats {
+	for _, stat := range stats {
+		if stat == nil {
+			continue
+		}
+		keyspaceID := stat.GetKeyspaceId()
+		bytes := stat.GetColumnWriteBytes()
 		prev, ok := store.watermark[keyspaceID]
 		if !ok {
 			// The keyspace was absent from the baseline because its total was
@@ -324,13 +319,13 @@ func (c *columnarSyncCollector) classifyKeyspace(keyspaceID uint32, bytes uint64
 	// keyspace. Default keyspace 0 is billed from its real state: ENABLED in
 	// classic mode, and not found in NextGen when it was never created.
 	if keyspaceID == constant.NullKeyspaceID {
-		columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found").Inc()
+		columnarSyncRejectedNotFound.Inc()
 		return nil, false
 	}
 	state, err := c.keyspaces.GetKeyspaceStateByID(keyspaceID)
 	if err != nil {
 		if errors.ErrorEqual(err, errs.ErrKeyspaceNotFound) {
-			columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found").Inc()
+			columnarSyncRejectedNotFound.Inc()
 			return nil, false
 		}
 		// Any other error means we should retry later.
@@ -349,7 +344,7 @@ func (c *columnarSyncCollector) classifyKeyspace(keyspaceID uint32, bytes uint64
 			columnarSyncBytesField:       metering.NewBytesValue(bytes),
 		}, false
 	case keyspacepb.KeyspaceState_DISABLED:
-		columnarSyncRejectedTotal.WithLabelValues("keyspace_disabled").Inc()
+		columnarSyncRejectedDisabled.Inc()
 		return nil, false
 	default:
 		// ARCHIVED and TOMBSTONE are deleted keyspaces. Any other state is
@@ -358,7 +353,7 @@ func (c *columnarSyncCollector) classifyKeyspace(keyspaceID uint32, bytes uint64
 			zap.Uint32("keyspace-id", keyspaceID),
 			zap.Stringer("state", state),
 			zap.Uint64("bytes", bytes))
-		columnarSyncRejectedTotal.WithLabelValues("keyspace_inactive").Inc()
+		columnarSyncRejectedInactive.Inc()
 		return nil, false
 	}
 }

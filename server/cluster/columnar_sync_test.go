@@ -97,7 +97,7 @@ func TestColumnarSyncRestartAddsTheNewCounterAndDropsTheOldWatermark(t *testing.
 func TestColumnarSyncOlderStartTimeDoesNotRebill(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7))
-	before := testutil.ToFloat64(columnarSyncOlderGenerationTotal.WithLabelValues("1"))
+	before := testutil.ToFloat64(columnarSyncOlderGenerationTotal)
 
 	HandleColumnarSyncReport(collector, 1, 100, columnarReport(columnarStat(7, 1000)))
 	HandleColumnarSyncReport(collector, 1, 200, columnarReport(columnarStat(7, 10)))
@@ -105,7 +105,7 @@ func TestColumnarSyncOlderStartTimeDoesNotRebill(t *testing.T) {
 	HandleColumnarSyncReport(collector, 1, 100, columnarReport(columnarStat(7, 1000)))
 	HandleColumnarSyncReport(collector, 1, 200, columnarReport(columnarStat(7, 20)))
 
-	re.Equal(before+1, testutil.ToFloat64(columnarSyncOlderGenerationTotal.WithLabelValues("1")))
+	re.Equal(before+1, testutil.ToFloat64(columnarSyncOlderGenerationTotal))
 
 	re.Equal(uint64(20), recordBytes(t, collector.Aggregate(), "ks_7"))
 	re.Equal(uint64(20), mustWatermark(t, collector, 1, 7))
@@ -166,7 +166,6 @@ func TestColumnarSyncEmptyStatsEstablishesZeroBaseline(t *testing.T) {
 func TestColumnarSyncDuplicateKeyspaceKeepsTheLargerValue(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7))
-	before := testutil.ToFloat64(columnarSyncDuplicateKeyspaceTotal)
 
 	HandleColumnarSyncReport(collector, 1, 10, columnarReport(columnarStat(7, 10)))
 	HandleColumnarSyncReport(collector, 1, 10, columnarReport(
@@ -175,7 +174,6 @@ func TestColumnarSyncDuplicateKeyspaceKeepsTheLargerValue(t *testing.T) {
 		columnarStat(7, 80),
 	))
 
-	re.Equal(before+2, testutil.ToFloat64(columnarSyncDuplicateKeyspaceTotal))
 	re.Equal(uint64(70), recordBytes(t, collector.Aggregate(), "ks_7"))
 	re.Equal(uint64(80), mustWatermark(t, collector, 1, 7))
 }

@@ -91,29 +91,23 @@ var (
 			Name:      "columnar_sync_rejected_total",
 			Help:      "Columnar sync reports or keyspaces dropped before metering.",
 		}, []string{"reason"})
-
-	// columnarSyncDuplicateKeyspaceTotal counts extra copies of one keyspace
-	// inside a single report. The larger value is kept and the heartbeat still succeeds.
-	columnarSyncDuplicateKeyspaceTotal = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Namespace: "pd",
-			Subsystem: "cluster",
-			Name:      "columnar_sync_duplicate_keyspace_total",
-			Help:      "Extra occurrences of the same keyspace in one columnar sync report.",
-		})
+	columnarSyncRejectedInvalid  = columnarSyncRejectedTotal.WithLabelValues("invalid")
+	columnarSyncRejectedNotFound = columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found")
+	columnarSyncRejectedDisabled = columnarSyncRejectedTotal.WithLabelValues("keyspace_disabled")
+	columnarSyncRejectedInactive = columnarSyncRejectedTotal.WithLabelValues("keyspace_inactive")
 
 	// columnarSyncOlderGenerationTotal counts reports ignored because the store
 	// start_time is older than the generation this PD leader term already tracks.
 	// That includes a delayed old process and a CSE clock step backward. The
-	// backward case lasts until this PD leader term ends. store is the store
-	// id. The previous and current start_time stay in the log.
-	columnarSyncOlderGenerationTotal = prometheus.NewCounterVec(
+	// backward case lasts until this PD leader term ends. The previous and
+	// current start_time stay in the log.
+	columnarSyncOlderGenerationTotal = prometheus.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: "pd",
 			Subsystem: "cluster",
 			Name:      "columnar_sync_older_generation_total",
 			Help:      "Columnar sync reports ignored because the store start_time went backward.",
-		}, []string{"store"})
+		})
 )
 
 func init() {
@@ -126,6 +120,5 @@ func init() {
 	prometheus.MustRegister(storeTriggerNetworkSlowEvict)
 	prometheus.MustRegister(raftClusterStartDuration)
 	prometheus.MustRegister(columnarSyncRejectedTotal)
-	prometheus.MustRegister(columnarSyncDuplicateKeyspaceTotal)
 	prometheus.MustRegister(columnarSyncOlderGenerationTotal)
 }
