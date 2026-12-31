@@ -315,6 +315,7 @@ func AdjustScheduleCfg(scheduleCfg *sc.ScheduleConfig) {
 		}
 	}
 	scheduleCfg.MigrateDeprecatedFlags()
+	scheduleCfg.AdjustTickerIntervals()
 }
 
 // GetReplicationConfig returns replication configurations.

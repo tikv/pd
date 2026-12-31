@@ -898,6 +898,10 @@ func (o *PersistOptions) Reload(storage endpoint.ConfigStorage) error {
 		return err
 	}
 	adjustScheduleCfg(&cfg.Schedule)
+	// An older version may have stored a negative interval, which cannot drive a ticker.
+	if cfg.PDServerCfg.MinResolvedTSPersistenceInterval.Duration < 0 {
+		cfg.PDServerCfg.MinResolvedTSPersistenceInterval.Duration = DefaultMinResolvedTSPersistenceInterval
+	}
 	// Some fields may not be stored in the storage, we need to calculate them manually.
 	cfg.StoreConfig.Adjust()
 	if isExist {
@@ -924,6 +928,7 @@ func adjustScheduleCfg(scheduleCfg *sc.ScheduleConfig) {
 		}
 	}
 	scheduleCfg.MigrateDeprecatedFlags()
+	scheduleCfg.AdjustTickerIntervals()
 }
 
 // CheckLabelProperty checks the label property.
