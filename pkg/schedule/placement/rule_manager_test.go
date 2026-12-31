@@ -56,13 +56,19 @@ func TestDefault(t *testing.T) {
 	_, manager := newTestManager(t, false)
 	rules := manager.GetAllRules()
 	re.Len(rules, 1)
-	re.Equal(DefaultGroupID, rules[0].GroupID)
-	re.Equal(DefaultRuleID, rules[0].ID)
-	re.Equal(0, rules[0].Index)
-	re.Empty(rules[0].StartKey)
-	re.Empty(rules[0].EndKey)
-	re.Equal(Voter, rules[0].Role)
-	re.Equal([]string{"zone", "rack", "host"}, rules[0].LocationLabels)
+	checkDefaultRule(t, rules[0], DefaultRuleID)
+}
+
+func checkDefaultRule(t *testing.T, rule *Rule, id string) {
+	t.Helper()
+	re := require.New(t)
+	re.Equal(DefaultGroupID, rule.GroupID)
+	re.Equal(id, rule.ID)
+	re.Zero(rule.Index)
+	re.Empty(rule.StartKey)
+	re.Empty(rule.EndKey)
+	re.Equal(Voter, rule.Role)
+	re.Equal([]string{"zone", "rack", "host"}, rule.LocationLabels)
 }
 
 type replicaCountTxnStorage struct {
@@ -166,21 +172,9 @@ func TestDefault2(t *testing.T) {
 	_, manager := newTestManager(t, true)
 	rules := manager.GetAllRules()
 	re.Len(rules, 2)
-	re.Equal(DefaultGroupID, rules[0].GroupID)
-	re.Equal(DefaultRuleID, rules[0].ID)
-	re.Equal(0, rules[0].Index)
-	re.Empty(rules[0].StartKey)
-	re.Empty(rules[0].EndKey)
-	re.Equal(Voter, rules[0].Role)
-	re.Equal([]string{"zone", "rack", "host"}, rules[0].LocationLabels)
-	re.Equal(DefaultGroupID, rules[1].GroupID)
-	re.Equal(defaultWitnessRuleID, rules[1].ID)
-	re.Equal(0, rules[1].Index)
-	re.Empty(rules[1].StartKey)
-	re.Empty(rules[1].EndKey)
-	re.Equal(Voter, rules[1].Role)
+	checkDefaultRule(t, rules[0], DefaultRuleID)
+	checkDefaultRule(t, rules[1], defaultWitnessRuleID)
 	re.True(rules[1].IsWitness)
-	re.Equal([]string{"zone", "rack", "host"}, rules[1].LocationLabels)
 }
 
 func TestMayRestrictStoreLoad(t *testing.T) {
@@ -189,34 +183,27 @@ func TestMayRestrictStoreLoad(t *testing.T) {
 	re.False(manager.MayRestrictStoreLoad(true))
 	re.False(manager.MayRestrictStoreLoad(false))
 
-	setConstraints := func(constraints ...LabelConstraint) {
+	zone := LabelConstraint{Key: "zone", Op: In, Values: []string{"z1"}}
+	flash := LabelConstraint{Key: core.EngineKey, Op: In, Values: []string{core.EngineTiFlash}}
+	withoutFlash := LabelConstraint{Key: core.EngineKey, Op: NotIn, Values: []string{core.EngineTiFlash}}
+	for _, test := range []struct {
+		name          string
+		constraints   []LabelConstraint
+		tikv, tiflash bool
+	}{
+		{name: "zone", constraints: []LabelConstraint{zone}, tikv: true},
+		{name: "TiFlash engine", constraints: []LabelConstraint{flash}},
+		{name: "exclude TiFlash engine", constraints: []LabelConstraint{withoutFlash}},
+		{name: "TiFlash zone", constraints: []LabelConstraint{flash, zone}, tiflash: true},
+		{name: "unrestricted"},
+	} {
 		re.NoError(manager.SetRule(&Rule{
 			GroupID: "group", ID: "rule", Role: Voter, Count: 1,
-			LabelConstraints: constraints,
-		}))
+			LabelConstraints: test.constraints,
+		}), test.name)
+		re.Equal(test.tikv, manager.MayRestrictStoreLoad(true), test.name)
+		re.Equal(test.tiflash, manager.MayRestrictStoreLoad(false), test.name)
 	}
-
-	setConstraints(LabelConstraint{Key: "zone", Op: In, Values: []string{"z1"}})
-	re.True(manager.MayRestrictStoreLoad(true))
-	re.False(manager.MayRestrictStoreLoad(false))
-
-	setConstraints(LabelConstraint{Key: core.EngineKey, Op: In, Values: []string{core.EngineTiFlash}})
-	re.False(manager.MayRestrictStoreLoad(true))
-	re.False(manager.MayRestrictStoreLoad(false))
-	setConstraints(LabelConstraint{Key: core.EngineKey, Op: NotIn, Values: []string{core.EngineTiFlash}})
-	re.False(manager.MayRestrictStoreLoad(true))
-	re.False(manager.MayRestrictStoreLoad(false))
-
-	setConstraints(
-		LabelConstraint{Key: core.EngineKey, Op: In, Values: []string{core.EngineTiFlash}},
-		LabelConstraint{Key: "zone", Op: In, Values: []string{"z1"}},
-	)
-	re.False(manager.MayRestrictStoreLoad(true))
-	re.True(manager.MayRestrictStoreLoad(false))
-
-	setConstraints()
-	re.False(manager.MayRestrictStoreLoad(true))
-	re.False(manager.MayRestrictStoreLoad(false))
 
 	re.NoError(manager.SetRule(&Rule{
 		GroupID: "group", ID: "restricted", Role: Voter, Count: 1,
@@ -412,12 +399,7 @@ func TestKeys(t *testing.T) {
 		{"33", "", "", "11", "ff", "22", "dd"},
 	}
 	for _, keys := range ruleByKeys {
-		rules := manager.GetRulesByKey(dhex(keys[0]))
-		re.Len(rules, (len(keys)-1)/2)
-		for i := range rules {
-			re.Equal(keys[i*2+1], rules[i].StartKeyHex)
-			re.Equal(keys[i*2+2], rules[i].EndKeyHex)
-		}
+		checkRuleRanges(t, manager.GetRulesByKey(dhex(keys[0])), keys[1:])
 	}
 
 	rulesByGroup := [][]string{ // first is group, rests are rule keys.
@@ -427,12 +409,17 @@ func TestKeys(t *testing.T) {
 		{"4"},
 	}
 	for _, keys := range rulesByGroup {
-		rules := manager.GetRulesByGroup(keys[0])
-		re.Len(rules, (len(keys)-1)/2)
-		for i := range rules {
-			re.Equal(keys[i*2+1], rules[i].StartKeyHex)
-			re.Equal(keys[i*2+2], rules[i].EndKeyHex)
-		}
+		checkRuleRanges(t, manager.GetRulesByGroup(keys[0]), keys[1:])
+	}
+}
+
+func checkRuleRanges(t *testing.T, rules []*Rule, bounds []string) {
+	t.Helper()
+	re := require.New(t)
+	re.Len(rules, len(bounds)/2)
+	for i, rule := range rules {
+		re.Equal(bounds[2*i], rule.StartKeyHex)
+		re.Equal(bounds[2*i+1], rule.EndKeyHex)
 	}
 }
 
@@ -637,66 +624,33 @@ func TestRuleVersion(t *testing.T) {
 }
 
 func TestCheckApplyRules(t *testing.T) {
-	re := require.New(t)
-	err := checkApplyRules([]*Rule{
+	leader := &Rule{Role: Leader, Count: 1}
+	voter := &Rule{Role: Voter, Count: 1}
+	for _, test := range []struct {
+		name  string
+		rules []*Rule
+		err   string
+	}{
+		{name: "leader", rules: []*Rule{leader}},
+		{name: "voter", rules: []*Rule{voter}},
+		{name: "leader and voter", rules: []*Rule{leader, voter}},
+		{name: "leader count", rules: []*Rule{{Role: Leader, Count: 3}}, err: "multiple leader replicas"},
+		{name: "two leader rules", rules: []*Rule{leader, {Role: Leader, Count: 1}}, err: "multiple leader replicas"},
 		{
-			Role:  Leader,
-			Count: 1,
+			name:  "no leader or voter",
+			rules: []*Rule{{Role: Learner, Count: 1}, {Role: Follower, Count: 1}},
+			err:   "needs at least one leader or voter",
 		},
-	})
-	re.NoError(err)
-
-	err = checkApplyRules([]*Rule{
-		{
-			Role:  Voter,
-			Count: 1,
-		},
-	})
-	re.NoError(err)
-
-	err = checkApplyRules([]*Rule{
-		{
-			Role:  Leader,
-			Count: 1,
-		},
-		{
-			Role:  Voter,
-			Count: 1,
-		},
-	})
-	re.NoError(err)
-
-	err = checkApplyRules([]*Rule{
-		{
-			Role:  Leader,
-			Count: 3,
-		},
-	})
-	re.Regexp("multiple leader replicas", err.Error())
-
-	err = checkApplyRules([]*Rule{
-		{
-			Role:  Leader,
-			Count: 1,
-		},
-		{
-			Role:  Leader,
-			Count: 1,
-		},
-	})
-	re.Regexp("multiple leader replicas", err.Error())
-
-	err = checkApplyRules([]*Rule{
-		{
-			Role:  Learner,
-			Count: 1,
-		},
-		{
-			Role:  Follower,
-			Count: 1,
-		},
-	})
-	re.Regexp("needs at least one leader or voter", err.Error())
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := checkApplyRules(test.rules)
+			if test.err == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, test.err)
+			}
+		})
+	}
 }
 
 func TestCacheManager(t *testing.T) {

@@ -776,25 +776,46 @@ func (suite *ruleCheckerTestSuite) TestLeaderRuleRepair() {
 	})
 }
 
+func (suite *ruleCheckerTestSuite) addWitnessRuleStores(roles ...string) {
+	for i, role := range roles {
+		suite.cluster.AddLabelsStore(uint64(i+1), 1, map[string]string{string(rune('A' + i)): role})
+	}
+}
+
+func witnessRuleForLabel(override bool, count int, label placement.LabelConstraint) *placement.Rule {
+	return &placement.Rule{
+		GroupID:          placement.DefaultGroupID,
+		ID:               "r1",
+		Index:            100,
+		Override:         override,
+		Role:             placement.Voter,
+		Count:            count,
+		IsWitness:        true,
+		LabelConstraints: []placement.LabelConstraint{label},
+	}
+}
+
+func (suite *ruleCheckerTestSuite) setWitnessRuleForStore3() {
+	suite.Require().NoError(suite.ruleManager.SetRules([]*placement.Rule{
+		{
+			GroupID: placement.DefaultGroupID,
+			ID:      placement.DefaultRuleID,
+			Index:   100,
+			Role:    placement.Voter,
+			Count:   2,
+		},
+		witnessRuleForLabel(false, 1, placement.LabelConstraint{Key: "C", Op: placement.In, Values: []string{"voter"}}),
+	}))
+}
+
 func (suite *ruleCheckerTestSuite) TestFixRuleWitness() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"A": "leader"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"B": "follower"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"C": "voter"})
+	suite.addWitnessRuleStores("leader", "follower", "voter")
 	suite.cluster.AddLeaderRegion(1, 1)
 
-	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:   placement.DefaultGroupID,
-		ID:        "r1",
-		Index:     100,
-		Override:  true,
-		Role:      placement.Voter,
-		Count:     1,
-		IsWitness: true,
-		LabelConstraints: []placement.LabelConstraint{
-			{Key: "C", Op: "in", Values: []string{"voter"}},
-		},
-	})
+	err := suite.ruleManager.SetRule(witnessRuleForLabel(true, 1, placement.LabelConstraint{
+		Key: "C", Op: placement.In, Values: []string{"voter"},
+	}))
 	re.NoError(err)
 	op := suite.rc.Check(suite.cluster.GetRegion(1))
 	re.NotNil(op)
@@ -805,24 +826,12 @@ func (suite *ruleCheckerTestSuite) TestFixRuleWitness() {
 
 func (suite *ruleCheckerTestSuite) TestFixRuleWitness2() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"A": "leader"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"B": "voter"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"C": "voter"})
-	suite.cluster.AddLabelsStore(4, 1, map[string]string{"D": "voter"})
+	suite.addWitnessRuleStores("leader", "voter", "voter", "voter")
 	suite.cluster.AddLeaderRegion(1, 1, 2, 3, 4)
 
-	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:   placement.DefaultGroupID,
-		ID:        "r1",
-		Index:     100,
-		Override:  false,
-		Role:      placement.Voter,
-		Count:     1,
-		IsWitness: true,
-		LabelConstraints: []placement.LabelConstraint{
-			{Key: "D", Op: "in", Values: []string{"voter"}},
-		},
-	})
+	err := suite.ruleManager.SetRule(witnessRuleForLabel(false, 1, placement.LabelConstraint{
+		Key: "D", Op: placement.In, Values: []string{"voter"},
+	}))
 	re.NoError(err)
 	op := suite.rc.Check(suite.cluster.GetRegion(1))
 	re.NotNil(op)
@@ -832,9 +841,7 @@ func (suite *ruleCheckerTestSuite) TestFixRuleWitness2() {
 
 func (suite *ruleCheckerTestSuite) TestFixRuleWitness3() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"A": "leader"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"B": "voter"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"C": "voter"})
+	suite.addWitnessRuleStores("leader", "voter", "voter")
 	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
 
 	r := suite.cluster.GetRegion(1)
@@ -850,9 +857,7 @@ func (suite *ruleCheckerTestSuite) TestFixRuleWitness3() {
 
 func (suite *ruleCheckerTestSuite) TestFixRuleWitness4() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"A": "leader"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"B": "voter"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"C": "learner"})
+	suite.addWitnessRuleStores("leader", "voter", "learner")
 	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
 
 	r := suite.cluster.GetRegion(1)
@@ -893,56 +898,22 @@ func (suite *ruleCheckerTestSuite) TestFixRuleWitness4() {
 
 func (suite *ruleCheckerTestSuite) TestFixRuleWitness5() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"A": "leader"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"B": "voter"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"C": "voter"})
+	suite.addWitnessRuleStores("leader", "voter", "voter")
 	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
 
-	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:   placement.DefaultGroupID,
-		ID:        "r1",
-		Index:     100,
-		Override:  true,
-		Role:      placement.Voter,
-		Count:     2,
-		IsWitness: true,
-		LabelConstraints: []placement.LabelConstraint{
-			{Key: "A", Op: "In", Values: []string{"leader"}},
-		},
-	})
+	err := suite.ruleManager.SetRule(witnessRuleForLabel(true, 2, placement.LabelConstraint{
+		Key: "A", Op: "In", Values: []string{"leader"},
+	}))
 	re.Error(err)
 	re.Equal(errs.ErrRuleContent.FastGenByArgs(fmt.Sprintf("define too many witness by count %d", 2)).Error(), err.Error())
 }
 
 func (suite *ruleCheckerTestSuite) TestFixRuleWitness6() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"A": "leader"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"B": "voter"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"C": "voter"})
+	suite.addWitnessRuleStores("leader", "voter", "voter")
 	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
 
-	err := suite.ruleManager.SetRules([]*placement.Rule{
-		{
-			GroupID:   placement.DefaultGroupID,
-			ID:        placement.DefaultRuleID,
-			Index:     100,
-			Role:      placement.Voter,
-			IsWitness: false,
-			Count:     2,
-		},
-		{
-			GroupID:   placement.DefaultGroupID,
-			ID:        "r1",
-			Index:     100,
-			Role:      placement.Voter,
-			Count:     1,
-			IsWitness: true,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "C", Op: "in", Values: []string{"voter"}},
-			},
-		},
-	})
-	re.NoError(err)
+	suite.setWitnessRuleForStore3()
 
 	suite.rc.RecordRegionPromoteToNonWitness(1)
 	op := suite.rc.Check(suite.cluster.GetRegion(1))
@@ -955,33 +926,10 @@ func (suite *ruleCheckerTestSuite) TestFixRuleWitness6() {
 
 func (suite *ruleCheckerTestSuite) TestDisableWitness() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"A": "leader"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"B": "voter"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"C": "voter"})
+	suite.addWitnessRuleStores("leader", "voter", "voter")
 	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
 
-	err := suite.ruleManager.SetRules([]*placement.Rule{
-		{
-			GroupID:   placement.DefaultGroupID,
-			ID:        placement.DefaultRuleID,
-			Index:     100,
-			Role:      placement.Voter,
-			IsWitness: false,
-			Count:     2,
-		},
-		{
-			GroupID:   placement.DefaultGroupID,
-			ID:        "r1",
-			Index:     100,
-			Role:      placement.Voter,
-			Count:     1,
-			IsWitness: true,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "C", Op: "in", Values: []string{"voter"}},
-			},
-		},
-	})
-	re.NoError(err)
+	suite.setWitnessRuleForStore3()
 
 	r := suite.cluster.GetRegion(1)
 	r = r.Clone(core.WithWitnesses([]*metapb.Peer{r.GetPeer(3)}))
@@ -1793,51 +1741,52 @@ func (suite *ruleCheckerTestSuite) TestFastFailoverLeaderTransferWithExhaustedLi
 	re.Zero(influence.GetStoreInfluence(3).GetStepCost(storelimit.TransferLeaderIn))
 }
 
-func (suite *ruleCheckerTestSuite) TestFixDownPeerWithNoWitness() {
-	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z2"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z3"})
+func (suite *ruleCheckerTestSuite) downPeerRegion(heartbeatAge time.Duration, downSeconds uint64, spareStore bool) *core.RegionInfo {
+	addRegionStoresByZone(suite.cluster, "z1", "z2", "z3")
+	if spareStore {
+		suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z3"})
+	}
 	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
-
 	suite.cluster.SetStoreDown(2)
-	suite.cluster.GetStore(2).GetMeta().LastHeartbeat = time.Now().Add(-11 * time.Minute).UnixNano()
-	r := suite.cluster.GetRegion(1)
-	// set peer2 to down
-	r = r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2), DownSeconds: 600}}))
-	re.Nil(suite.rc.Check(r))
+	suite.cluster.GetStore(2).GetMeta().LastHeartbeat = time.Now().Add(-heartbeatAge).UnixNano()
+	region := suite.cluster.GetRegion(1)
+	return region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(2), DownSeconds: downSeconds}}))
 }
 
-func (suite *ruleCheckerTestSuite) TestFixDownWitnessPeer() {
+func addRegionStoresByZone(cluster *mockcluster.Cluster, zones ...string) {
+	for i, zone := range zones {
+		cluster.AddLabelsStore(uint64(i+1), 1, map[string]string{"zone": zone})
+	}
+}
+
+func (suite *ruleCheckerTestSuite) setUnpinnedWitnessRules() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z2"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z3"})
-	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
-
-	suite.cluster.SetStoreDown(2)
-	suite.cluster.GetStore(2).GetMeta().LastHeartbeat = time.Now().Add(-11 * time.Minute).UnixNano()
-	r := suite.cluster.GetRegion(1)
-	// set peer2 to down
-	r = r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2), DownSeconds: 600}}))
-	// set peer2 to witness
-	r = r.Clone(core.WithWitnesses([]*metapb.Peer{r.GetPeer(2)}))
-
-	err := suite.ruleManager.SetRule(&placement.Rule{
+	re.NoError(suite.ruleManager.SetRule(&placement.Rule{
 		GroupID: placement.DefaultGroupID,
 		ID:      placement.DefaultRuleID,
 		Role:    placement.Voter,
 		Count:   2,
-	})
-	re.NoError(err)
-	err = suite.ruleManager.SetRule(&placement.Rule{
+	}))
+	re.NoError(suite.ruleManager.SetRule(&placement.Rule{
 		GroupID:   placement.DefaultGroupID,
 		ID:        "r1",
 		Role:      placement.Voter,
 		Count:     1,
 		IsWitness: true,
-	})
-	re.NoError(err)
+	}))
+}
+
+func (suite *ruleCheckerTestSuite) TestFixDownPeerWithNoWitness() {
+	re := suite.Require()
+	r := suite.downPeerRegion(11*time.Minute, 600, false)
+	re.Nil(suite.rc.Check(r))
+}
+
+func (suite *ruleCheckerTestSuite) TestFixDownWitnessPeer() {
+	re := suite.Require()
+	r := suite.downPeerRegion(11*time.Minute, 600, false)
+	r = r.Clone(core.WithWitnesses([]*metapb.Peer{r.GetPeer(2)}))
+	suite.setUnpinnedWitnessRules()
 	re.Nil(suite.rc.Check(r))
 
 	suite.cluster.GetStore(2).GetMeta().LastHeartbeat = time.Now().Add(-31 * time.Minute).UnixNano()
@@ -1846,34 +1795,9 @@ func (suite *ruleCheckerTestSuite) TestFixDownWitnessPeer() {
 
 func (suite *ruleCheckerTestSuite) TestFixDownPeerWithAvailableWitness() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z2"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z3"})
-	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
-
-	suite.cluster.SetStoreDown(2)
-	suite.cluster.GetStore(2).GetMeta().LastHeartbeat = time.Now().Add(-11 * time.Minute).UnixNano()
-	r := suite.cluster.GetRegion(1)
-	// set peer2 to down
-	r = r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2), DownSeconds: 600}}))
-	// set peer3 to witness
+	r := suite.downPeerRegion(11*time.Minute, 600, false)
 	r = r.Clone(core.WithWitnesses([]*metapb.Peer{r.GetPeer(3)}))
-
-	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID: placement.DefaultGroupID,
-		ID:      placement.DefaultRuleID,
-		Role:    placement.Voter,
-		Count:   2,
-	})
-	re.NoError(err)
-	err = suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:   placement.DefaultGroupID,
-		ID:        "r1",
-		Role:      placement.Voter,
-		Count:     1,
-		IsWitness: true,
-	})
-	re.NoError(err)
+	suite.setUnpinnedWitnessRules()
 
 	op := suite.rc.Check(r)
 
@@ -1887,34 +1811,9 @@ func (suite *ruleCheckerTestSuite) TestFixDownPeerWithAvailableWitness() {
 
 func (suite *ruleCheckerTestSuite) TestFixDownPeerWithAvailableWitness2() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z2"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z3"})
-	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
-
-	suite.cluster.SetStoreDown(2)
-	suite.cluster.GetStore(2).GetMeta().LastHeartbeat = time.Now().Add(-31 * time.Minute).UnixNano()
-	r := suite.cluster.GetRegion(1)
-	// set peer2 to down
-	r = r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2), DownSeconds: 6000}}))
-	// set peer3 to witness
+	r := suite.downPeerRegion(31*time.Minute, 6000, false)
 	r = r.Clone(core.WithWitnesses([]*metapb.Peer{r.GetPeer(3)}))
-
-	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID: placement.DefaultGroupID,
-		ID:      placement.DefaultRuleID,
-		Role:    placement.Voter,
-		Count:   2,
-	})
-	re.NoError(err)
-	err = suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:   placement.DefaultGroupID,
-		ID:        "r1",
-		Role:      placement.Voter,
-		Count:     1,
-		IsWitness: true,
-	})
-	re.NoError(err)
+	suite.setUnpinnedWitnessRules()
 
 	op := suite.rc.Check(r)
 	re.Nil(op)
@@ -1922,63 +1821,25 @@ func (suite *ruleCheckerTestSuite) TestFixDownPeerWithAvailableWitness2() {
 
 func (suite *ruleCheckerTestSuite) TestFixDownPeerWithAvailableWitness3() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z2"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z3"})
-	suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z3"})
-	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
-
-	suite.cluster.SetStoreDown(2)
-	suite.cluster.GetStore(2).GetMeta().LastHeartbeat = time.Now().Add(-31 * time.Minute).UnixNano()
-	r := suite.cluster.GetRegion(1)
-	// set peer2 to down
-	r = r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2), DownSeconds: 6000}}))
-	// set peer3 to witness
+	r := suite.downPeerRegion(31*time.Minute, 6000, true)
 	r = r.Clone(core.WithWitnesses([]*metapb.Peer{r.GetPeer(3)}))
-
-	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID: placement.DefaultGroupID,
-		ID:      placement.DefaultRuleID,
-		Role:    placement.Voter,
-		Count:   2,
-	})
-	re.NoError(err)
-	err = suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:   placement.DefaultGroupID,
-		ID:        "r1",
-		Role:      placement.Voter,
-		Count:     1,
-		IsWitness: true,
-	})
-	re.NoError(err)
+	suite.setUnpinnedWitnessRules()
 
 	op := suite.rc.Check(r)
 
-	re.NotNil(op)
-	re.Equal("fast-replace-rule-down-peer", op.Desc())
-	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
-	re.True(op.Step(0).(operator.AddLearner).IsWitness)
-	re.Equal(uint64(4), op.Step(1).(operator.PromoteLearner).ToStore)
-	re.True(op.Step(1).(operator.PromoteLearner).IsWitness)
-	re.Equal(uint64(2), op.Step(2).(operator.RemovePeer).FromStore)
+	checkFastReplaceDownPeerWithWitness(re, op)
 }
 
 func (suite *ruleCheckerTestSuite) TestFixDownPeerWithAvailableWitness4() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z2"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z3"})
-	suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z3"})
-	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
-
-	suite.cluster.SetStoreDown(2)
-	suite.cluster.GetStore(2).GetMeta().LastHeartbeat = time.Now().Add(-31 * time.Minute).UnixNano()
-	r := suite.cluster.GetRegion(1)
-	// set peer2 to down
-	r = r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2), DownSeconds: 6000}}))
+	r := suite.downPeerRegion(31*time.Minute, 6000, true)
 
 	op := suite.rc.Check(r)
 
+	checkFastReplaceDownPeerWithWitness(re, op)
+}
+
+func checkFastReplaceDownPeerWithWitness(re *require.Assertions, op *operator.Operator) {
 	re.NotNil(op)
 	re.Equal("fast-replace-rule-down-peer", op.Desc())
 	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
@@ -1991,11 +1852,7 @@ func (suite *ruleCheckerTestSuite) TestFixDownPeerWithAvailableWitness4() {
 // See issue: https://github.com/tikv/pd/issues/3705
 func (suite *ruleCheckerTestSuite) TestFixOfflinePeer() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z1"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z2"})
-	suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z3"})
-	suite.cluster.AddLabelsStore(5, 1, map[string]string{"zone": "z3"})
+	addRegionStoresByZone(suite.cluster, "z1", "z1", "z2", "z3", "z3")
 	suite.cluster.AddLeaderRegion(1, 1, 3, 4)
 	rule := &placement.Rule{
 		GroupID:        placement.DefaultGroupID,
@@ -2294,30 +2151,12 @@ func (suite *ruleCheckerTestSuite) TestDoNotPreferTiFlashLearnerOverDownPeer() {
 
 func (suite *ruleCheckerTestSuite) TestFixOfflinePeerWithAvailableWitness() {
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z1"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z2"})
-	suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z3"})
-	suite.cluster.AddLabelsStore(5, 1, map[string]string{"zone": "z3"})
+	addRegionStoresByZone(suite.cluster, "z1", "z1", "z2", "z3", "z3")
 	suite.cluster.AddLeaderRegion(1, 1, 3, 4)
 
 	r := suite.cluster.GetRegion(1)
 	r = r.Clone(core.WithWitnesses([]*metapb.Peer{r.GetPeer(2)}))
-	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID: placement.DefaultGroupID,
-		ID:      placement.DefaultRuleID,
-		Role:    placement.Voter,
-		Count:   2,
-	})
-	re.NoError(err)
-	err = suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:   placement.DefaultGroupID,
-		ID:        "r1",
-		Role:      placement.Voter,
-		Count:     1,
-		IsWitness: true,
-	})
-	re.NoError(err)
+	suite.setUnpinnedWitnessRules()
 	re.Nil(suite.rc.Check(r))
 
 	suite.cluster.SetStoreOffline(4)

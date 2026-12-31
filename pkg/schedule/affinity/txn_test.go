@@ -28,6 +28,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -38,7 +39,6 @@ import (
 	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/storage/endpoint"
@@ -52,7 +52,7 @@ import (
 
 func newTxnTestManager(t *testing.T) *Manager {
 	t.Helper()
-	return newTestAffinityManager(t, storage.NewStorageWithMemoryBackend(), core.NewStoresInfo())
+	return newTestAffinityManager(t, t.Context(), storage.NewStorageWithMemoryBackend(), core.NewStoresInfo())
 }
 
 func transactionRangeForTest(keyspaceID uint32, tableID int64) keyutil.KeyRange {
@@ -160,17 +160,10 @@ func TestNextGenTiDBGroupOperations(t *testing.T) {
 }
 
 func TestGroupValidationMatrix(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		run  func(*testing.T)
-	}{
-		{"skipped inputs", testCreateAffinityGroupsValidatesSkippedInputs},
-		{"invalid range in later chunk", testCreateAffinityGroupsValidatesRangesBeforeWritingChunks},
-		{"duplicate IDs", testCreateAffinityGroupsDuplicateIDs},
-		{"empty and duplicate updates", testUpdateAffinityGroupKeyRangesEmptyOperations},
-	} {
-		t.Run(tc.name, tc.run)
-	}
+	t.Run("skipped inputs", testCreateAffinityGroupsValidatesSkippedInputs)
+	t.Run("invalid range in later chunk", testCreateAffinityGroupsValidatesRangesBeforeWritingChunks)
+	t.Run("duplicate IDs", testCreateAffinityGroupsDuplicateIDs)
+	t.Run("empty and duplicate updates", testUpdateAffinityGroupKeyRangesEmptyOperations)
 }
 
 func testCreateAffinityGroupsValidatesSkippedInputs(t *testing.T) {
@@ -189,6 +182,14 @@ func testCreateAffinityGroupsValidatesSkippedInputs(t *testing.T) {
 	test.ErrorIs(err, errs.ErrInvalidGroupID)
 }
 
+func readEtcdKey(t *testing.T, client *clientv3.Client, key string) *mvccpb.KeyValue {
+	t.Helper()
+	resp, err := client.Get(t.Context(), key)
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	return resp.Kvs[0]
+}
+
 func TestCreateAffinityGroupsAfterLostReply(t *testing.T) {
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	defer clean()
@@ -204,8 +205,7 @@ func TestCreateAffinityGroupsAfterLostReply(t *testing.T) {
 			}
 			ids, changes := makeTestGroupBatch(n, source, true)
 			defer func() { test.NoError(test.DeleteAffinityGroups(append(ids, source), true)) }()
-			_, err := test.UpdateAffinityGroupPolicy(source, BalancePolicyFixed)
-			test.NoError(err)
+			test.setPolicy(source, BalancePolicyFixed)
 			lost := changes
 			if mode == "across chunks" {
 				last := changes[n-1]
@@ -214,7 +214,7 @@ func TestCreateAffinityGroupsAfterLostReply(t *testing.T) {
 			}
 			skip := mode != "conflict"
 			test.loseNextTxnReply()
-			_, err = test.CreateAffinityGroupsWithContext(ctx, lost, skip)
+			_, err := test.CreateAffinityGroupsWithContext(ctx, lost, skip)
 			test.ErrorIs(err, errAffinityTxn)
 			before := make(map[string]*mvccpb.KeyValue)
 			for _, change := range lost {
@@ -222,14 +222,10 @@ func TestCreateAffinityGroupsAfterLostReply(t *testing.T) {
 				test.Nil(test.GetAffinityGroupState(id))
 				test.Nil(test.regionLabeler.GetLabelRule(GetLabelRuleID(id)))
 				for _, key := range []string{keypath.AffinityGroupPath(id), keypath.RegionLabelKeyPath(GetLabelRuleID(id))} {
-					resp, err := client.Get(ctx, key)
-					test.NoError(err)
-					test.Len(resp.Kvs, 1)
-					before[key] = resp.Kvs[0]
+					before[key] = readEtcdKey(t, client, key)
 				}
 			}
-			_, err = test.UpdateAffinityGroupPolicy(source, BalancePolicyAuto)
-			test.NoError(err)
+			test.setPolicy(source, BalancePolicyAuto)
 			retry := slices.Clone(changes)
 			switch mode {
 			case "omit ranges":
@@ -272,9 +268,7 @@ func TestCreateAffinityGroupsAfterLostReply(t *testing.T) {
 				test.Equal(change.KeyRanges, ranges.KeyRanges)
 			}
 			for key, value := range before {
-				resp, err := client.Get(ctx, key)
-				test.NoError(err)
-				test.Equal([]*mvccpb.KeyValue{value}, resp.Kvs)
+				test.Equal(value, readEtcdKey(t, client, key))
 			}
 		})
 	}
@@ -288,7 +282,6 @@ func (test *targetTest) emptyValueInStorage(id string) {
 
 func testCreateAffinityGroupsValidatesRangesBeforeWritingChunks(t *testing.T) {
 	t.Helper()
-	re := require.New(t)
 	test := newTargetTest(t)
 	_, changes := makeTestGroupBatch(61, "", true)
 	changes[60].KeyRanges[0].StartKey = changes[60].KeyRanges[0].EndKey
@@ -297,10 +290,8 @@ func testCreateAffinityGroupsValidatesRangesBeforeWritingChunks(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		wantErr = "affinity group _tidb_ks1_tg_61 key ranges must belong to transaction keyspace 1"
 	}
-	re.ErrorContains(test.CreateAffinityGroups(changes), wantErr)
-	value, err := test.store.LoadAffinityGroup(changes[0].GroupID)
-	re.NoError(err)
-	re.Empty(value)
+	test.ErrorContains(test.CreateAffinityGroups(changes), wantErr)
+	test.emptyValueInStorage(changes[0].GroupID)
 }
 
 func TestAffinityAdministrativeCancellation(t *testing.T) {
@@ -389,31 +380,19 @@ func testKeyRanges(bounds ...string) []keyutil.KeyRange {
 	return ranges
 }
 
-func newTestAffinityManager(t *testing.T, store storage.Storage, stores *core.StoresInfo) *Manager {
-	t.Helper()
-	regionLabeler, err := labeler.NewRegionLabeler(t.Context(), store, 5*time.Second)
-	require.NoError(t, err)
-	manager, err := NewManager(t.Context(), store, stores, mockconfig.NewTestOptions(), regionLabeler)
-	require.NoError(t, err)
-	return manager
-}
-
 func TestTargetCASAndLostReplyWithEtcd(t *testing.T) {
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	defer clean()
 	ctx := t.Context()
 	test := newTargetTestWithStorage(t, ctx, storage.NewStorageWithEtcdBackend(client), "g", "h")
 	store, state := test.store, test.GetAffinityGroupState
-	other := newTestAffinityManager(t, store, test.storeSetInformer.(*core.StoresInfo))
+	other := newTestAffinityManager(t, ctx, store, test.storeSetInformer)
 	adminWrite := func(leader uint64) {
 		_, err := other.UpdateAffinityGroupPeers("g", leader, []uint64{1, 2, 3})
 		test.NoError(err)
 	}
 	read := func() *mvccpb.KeyValue {
-		resp, err := client.Get(ctx, keypath.AffinityGroupPath("g"))
-		test.NoError(err)
-		test.Len(resp.Kvs, 1)
-		return resp.Kvs[0]
+		return readEtcdKey(t, client, keypath.AffinityGroupPath("g"))
 	}
 	test.checkGroupsAvailability()
 	first, stale := test.target("h", 1, 1, 2, 3), test.target("g", 1, 1, 2, 3)
@@ -489,22 +468,16 @@ func testUpdateAffinityGroupTargetsSkipsRangeConflict(t *testing.T) {
 	defer clean()
 	test := newTargetTestWithStorage(t, t.Context(), storage.NewStorageWithEtcdBackend(client), "g", "h")
 	readGroupRevision := func() int64 {
-		resp, err := client.Get(t.Context(), keypath.AffinityGroupPath("g"))
-		test.NoError(err)
-		test.Len(resp.Kvs, 1)
-		return resp.Kvs[0].ModRevision
+		return readEtcdKey(t, client, keypath.AffinityGroupPath("g")).ModRevision
 	}
 
-	_, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2})
-	test.NoError(err)
+	test.setPeers("g", 1, 1, 2)
 	test.NoError(test.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{{GroupID: "g", KeyRanges: testKeyRanges("a", "d")}}, nil))
 	revision := readGroupRevision()
 	changed, unchanged := test.target("g", 2, 1, 2), test.target("g", 1, 1, 2)
 	changed.ExpectedModRevision, unchanged.ExpectedModRevision = revision, revision
 
-	rule := MakeLabelRule(GroupKeyRanges{GroupID: "h", KeyRanges: testKeyRanges("b", "c")})
-	test.NoError(test.regionLabeler.SetLabelRule(rule))
-	test.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
+	ruleID := test.setAndSyncLabelRule(GroupKeyRanges{GroupID: "h", KeyRanges: testKeyRanges("b", "c")})
 	test.ReconcileRangeConflicts()
 	test.True(test.GetAffinityGroupState("g").rangeConflict)
 	test.Equal(revision, readGroupRevision(), "only the label rule changed")
@@ -513,8 +486,8 @@ func testUpdateAffinityGroupTargetsSkipsRangeConflict(t *testing.T) {
 	test.Equal(revision, readGroupRevision(), "neither skipping nor confirming writes a new value")
 	test.Equal(unchanged.result(), test.stored("g"))
 
-	test.NoError(test.regionLabeler.DeleteLabelRule(rule.ID))
-	test.SyncKeyRangesBatch([]LabelRuleChange{{ID: rule.ID}})
+	test.NoError(test.regionLabeler.DeleteLabelRule(ruleID))
+	test.SyncKeyRangesBatch([]LabelRuleChange{{ID: ruleID}})
 	test.ReconcileRangeConflicts()
 	test.False(test.GetAffinityGroupState("g").rangeConflict)
 	test.write([]string{"g"}, changed)
@@ -627,7 +600,7 @@ func testLoadOverlappingAffinityRanges(t *testing.T) {
 			keys, values, err := store.LoadRange("", "\xff", 0)
 			re.NoError(err)
 			logFile := testutil.InitTempFileLogger(t, "warn")
-			manager := newTestAffinityManager(t, store, core.NewStoresInfo())
+			manager := newTestAffinityManager(t, t.Context(), store, core.NewStoresInfo())
 			afterKeys, afterValues, err := store.LoadRange("", "\xff", 0)
 			re.NoError(err)
 			re.Equal(keys, afterKeys)
@@ -672,8 +645,7 @@ func testLoadOverlappingAffinityRanges(t *testing.T) {
 func TestAffinityPersistenceWithLabeler(t *testing.T) {
 	test := newTargetTest(t)
 	ranges := createGroupForTest(test.Assertions, test.Manager, "persist", 10)
-	_, err := test.UpdateAffinityGroupPeers("persist", 1, []uint64{1})
-	test.NoError(err)
+	test.setPeers("persist", 1, 1)
 	reloaded := newTargetTestWithStorage(t, t.Context(), test.store)
 	for _, m := range []*targetTest{test, reloaded} {
 		m.Equal(10, m.GetAffinityGroupState("persist").RangeCount)
@@ -741,8 +713,7 @@ func TestLabelRuleIntegration(t *testing.T) {
 	})
 	t.Run("group without a rule", func(t *testing.T) {
 		test := newTargetTest(t, "g")
-		_, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1})
-		test.NoError(err)
+		test.setPeers("g", 1, 1)
 		test.Nil(test.regionLabeler.GetLabelRule(GetLabelRuleID("g")))
 		test.NoError(test.DeleteAffinityGroups([]string{"g"}, false))
 		test.False(test.IsGroupExist("g"))
@@ -950,7 +921,7 @@ func (s *rangeOrderStorage) DeleteRegionRule(txn kv.Txn, id string) error {
 func TestUpdateAffinityGroupKeyRangesPartialCommit(t *testing.T) {
 	re := require.New(t)
 	store := &rangeOrderStorage{Storage: storage.NewStorageWithMemoryBackend()}
-	manager := newTestAffinityManager(t, store, core.NewStoresInfo())
+	manager := newTestAffinityManager(t, t.Context(), store, core.NewStoresInfo())
 	regionLabeler := manager.regionLabeler
 
 	// Empty operations consume no transaction slots. The first transaction
@@ -1007,7 +978,7 @@ func TestUpdateAffinityGroupKeyRangesPartialCommit(t *testing.T) {
 	}
 	re.Equal(order, store.operations, "storage must follow request order, with all adds before removes")
 
-	reloaded := newTestAffinityManager(t, store, core.NewStoresInfo())
+	reloaded := newTestAffinityManager(t, t.Context(), store, core.NewStoresInfo())
 	reloadedLabeler := reloaded.regionLabeler
 	re.Equal(expected, reloaded.keyRanges, "storage should contain only the committed updates")
 	re.Equal(expected, manager.keyRanges, "cached key ranges should match storage")

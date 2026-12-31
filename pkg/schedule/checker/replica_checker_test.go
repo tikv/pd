@@ -545,23 +545,23 @@ func (suite *replicaCheckerTestSuite) TestOpts() {
 	re.Nil(rc.Check(region))
 }
 
-// See issue: https://github.com/tikv/pd/issues/3705
-func (suite *replicaCheckerTestSuite) TestFixDownPeer() {
-	re := suite.Require()
+func (suite *replicaCheckerTestSuite) newZoneReplicaTest() (*mockcluster.Cluster, *ReplicaChecker, *core.RegionInfo) {
 	opt := mockconfig.NewTestOptions()
 	tc := mockcluster.NewCluster(suite.ctx, opt)
 	tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.Version4_0))
 	tc.SetLocationLabels([]string{"zone"})
 	rc := NewReplicaChecker(tc, tc.GetCheckerConfig(), cache.NewIDTTL(suite.ctx, time.Minute, 3*time.Minute))
 
-	tc.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
-	tc.AddLabelsStore(2, 1, map[string]string{"zone": "z1"})
-	tc.AddLabelsStore(3, 1, map[string]string{"zone": "z2"})
-	tc.AddLabelsStore(4, 1, map[string]string{"zone": "z3"})
-	tc.AddLabelsStore(5, 1, map[string]string{"zone": "z3"})
+	addRegionStoresByZone(tc, "z1", "z1", "z2", "z3", "z3")
 
 	tc.AddLeaderRegion(1, 1, 3, 4)
-	region := tc.GetRegion(1)
+	return tc, rc, tc.GetRegion(1)
+}
+
+// See issue: https://github.com/tikv/pd/issues/3705
+func (suite *replicaCheckerTestSuite) TestFixDownPeer() {
+	re := suite.Require()
+	tc, rc, region := suite.newZoneReplicaTest()
 	re.Nil(rc.Check(region))
 
 	tc.SetStoreDown(4)
@@ -580,20 +580,7 @@ func (suite *replicaCheckerTestSuite) TestFixDownPeer() {
 // See issue: https://github.com/tikv/pd/issues/3705
 func (suite *replicaCheckerTestSuite) TestFixOfflinePeer() {
 	re := suite.Require()
-	opt := mockconfig.NewTestOptions()
-	tc := mockcluster.NewCluster(suite.ctx, opt)
-	tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.Version4_0))
-	tc.SetLocationLabels([]string{"zone"})
-	rc := NewReplicaChecker(tc, tc.GetCheckerConfig(), cache.NewIDTTL(suite.ctx, time.Minute, 3*time.Minute))
-
-	tc.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
-	tc.AddLabelsStore(2, 1, map[string]string{"zone": "z1"})
-	tc.AddLabelsStore(3, 1, map[string]string{"zone": "z2"})
-	tc.AddLabelsStore(4, 1, map[string]string{"zone": "z3"})
-	tc.AddLabelsStore(5, 1, map[string]string{"zone": "z3"})
-
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	region := tc.GetRegion(1)
+	tc, rc, region := suite.newZoneReplicaTest()
 	re.Nil(rc.Check(region))
 
 	tc.SetStoreOffline(4)

@@ -38,8 +38,6 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/mock/mockconfig"
-	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
@@ -63,15 +61,12 @@ func newTargetTest(t *testing.T, ids ...string) *targetTest {
 }
 
 func newTargetTestWithStorage(t *testing.T, ctx context.Context, store storage.Storage, ids ...string) *targetTest {
+	t.Helper()
 	stores := core.NewStoresInfo()
 	for id := uint64(1); id <= 4; id++ {
 		stores.PutStore(core.NewStoreInfo(&metapb.Store{Id: id, NodeState: metapb.NodeState_Serving}, core.SetLastHeartbeatTS(time.Now())))
 	}
-	labels, err := labeler.NewRegionLabeler(ctx, store, 5*time.Second)
-	require.NoError(t, err)
-	manager, err := NewManager(ctx, store, stores, mockconfig.NewTestOptions(), labels)
-	require.NoError(t, err)
-	test := &targetTest{Assertions: require.New(t), Manager: manager, store: store}
+	test := &targetTest{Assertions: require.New(t), Manager: newTestAffinityManager(t, ctx, store, stores), store: store}
 	ranges := make([]GroupKeyRanges, len(ids))
 	for i, id := range ids {
 		ranges[i].GroupID = id
@@ -80,6 +75,22 @@ func newTargetTestWithStorage(t *testing.T, ctx context.Context, store storage.S
 		test.NoError(test.CreateAffinityGroups(ranges))
 	}
 	return test
+}
+
+func (test *targetTest) setPeers(id string, leader uint64, voters ...uint64) *GroupState {
+	state, err := test.UpdateAffinityGroupPeers(id, leader, voters)
+	test.NoError(err)
+	return state
+}
+
+func (test *targetTest) setPolicy(id string, policy BalancePolicy) {
+	_, err := test.UpdateAffinityGroupPolicy(id, policy)
+	test.NoError(err)
+}
+
+func (test *targetTest) assertPolicy(id string, want BalancePolicy) {
+	test.Equal(want, test.GetAffinityGroupState(id).BalancePolicy, id)
+	test.Equal(want, test.stored(id).BalancePolicy, id)
 }
 
 func (test *targetTest) target(id string, leader uint64, voters ...uint64) GroupTarget {
@@ -121,6 +132,13 @@ func (test *targetTest) observedWrites() []GroupTarget {
 func (test *targetTest) observe(id string, voters ...uint64) {
 	test.ObserveAvailableRegion(targetRegion(voters...), test.GetAffinityGroupState(id))
 	synctest.Wait()
+}
+
+func (test *targetTest) watchInitialTarget(revision int64) *Group {
+	group := test.target("g", 1, 1, 2).result()
+	test.SyncGroupFromEtcdWithRevision(group, revision)
+	test.checkGroupsAvailability()
+	return group
 }
 
 func targetRegion(voters ...uint64) *core.RegionInfo {
@@ -210,8 +228,7 @@ func TestClassicFirstWinMatrix(t *testing.T) {
 				test := newTargetTest(t)
 				ranges := createGroupForTest(test.Assertions, test.Manager, "g", 1)
 				if tc.hasTarget {
-					_, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2})
-					test.NoError(err)
+					test.setPeers("g", 1, 1, 2)
 				}
 				if tc.policy != "" {
 					test.loseNextTxnReply()
@@ -353,8 +370,7 @@ func testAdminTargetUsesStoreConditionsAtCommit(t *testing.T) {
 		return err
 	})
 
-	state, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 3})
-	test.NoError(err)
+	state := test.setPeers("g", 1, 1, 2, 3)
 	test.False(state.AffinitySchedulingAllowed)
 	test.applyStoreConditions(map[uint64]storeCondition{2: storeRemoving})
 	test.False(test.GetAffinityGroupState("g").AffinitySchedulingAllowed)
@@ -378,8 +394,7 @@ func TestAdminTargetRecreatesGroup(t *testing.T) {
 					test.checkGroupsAvailability()
 				}
 				voters := []uint64{1, 2, 3}
-				_, err := test.UpdateAffinityGroupPeers("g", 1, voters)
-				test.NoError(err)
+				test.setPeers("g", 1, voters...)
 				for _, change := range []func(string){nil, test.DegradeAffinityGroup, test.ExpireAffinityGroup} {
 					_, aligned := test.GetAndCacheRegionAffinityGroupState(generateRegionForTest(1, voters, ranges[0]))
 					test.True(aligned)
@@ -411,8 +426,7 @@ func TestAdminTargetRecreatesGroup(t *testing.T) {
 					if tc.recreate {
 						leader = 2
 					}
-					state, err := test.UpdateAffinityGroupPeers("g", leader, []uint64{3, 2, 1})
-					test.NoError(err)
+					state := test.setPeers("g", leader, 3, 2, 1)
 					want.LeaderStoreID = leader
 					test.Equal(want, state.Group)
 					test.Equal(&want, test.stored("g"))
@@ -548,11 +562,7 @@ func TestRecreatedGroupKeepsRangeConflict(t *testing.T) {
 			conflict := strings.HasPrefix(scenario, "conflicting")
 			if conflict {
 				ranges := GroupKeyRanges{GroupID: "h", KeyRanges: []keyutil.KeyRange{targetTestRange}}
-				data, err := json.Marshal(MakeLabelRule(ranges))
-				test.NoError(err)
-				rule, err := labeler.NewLabelRuleFromJSON(data)
-				test.NoError(err)
-				test.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
+				test.syncLabelRuleFromJSON(ranges)
 				test.ReconcileRangeConflicts()
 				test.False(test.GetAffinityGroupState("g").AffinitySchedulingAllowed)
 			}
@@ -575,8 +585,7 @@ func TestRecreatedGroupKeepsRangeConflict(t *testing.T) {
 				test.write([]string{"g"}, target)
 				recreated.LeaderStoreID = 2
 			case "conflicting policy":
-				_, err := test.UpdateAffinityGroupPolicy("g", BalancePolicyFixed)
-				test.NoError(err)
+				test.setPolicy("g", BalancePolicyFixed)
 				recreated.BalancePolicy = BalancePolicyFixed
 			}
 			state := test.GetAffinityGroupState("g")
@@ -594,19 +603,12 @@ func TestRecreatedGroupKeepsRangeConflict(t *testing.T) {
 	}
 }
 func TestFirstWinStoreConditions(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		run  func(*testing.T)
-	}{
-		{"write eligibility", testTargetWriteStoreConditions},
-		{"before scan and on watch", testFirstWinBeforeStoreScanAndWatch},
-		{"admin store change at commit", testAdminTargetUsesStoreConditionsAtCommit},
-		{"removing store before scan", testFirstGroupRejectsRemovingStoreBeforeScan},
-		{"replay after concurrent expiry", testUpdateAffinityGroupTargetsReplayPreservesConcurrentExpiration},
-		{"purged voter", testFirstWinDoesNotRestoreTargetWithPurgedVoter},
-	} {
-		t.Run(tc.name, tc.run)
-	}
+	t.Run("write eligibility", testTargetWriteStoreConditions)
+	t.Run("before scan and on watch", testFirstWinBeforeStoreScanAndWatch)
+	t.Run("admin store change at commit", testAdminTargetUsesStoreConditionsAtCommit)
+	t.Run("removing store before scan", testFirstGroupRejectsRemovingStoreBeforeScan)
+	t.Run("replay after concurrent expiry", testUpdateAffinityGroupTargetsReplayPreservesConcurrentExpiration)
+	t.Run("purged voter", testFirstWinDoesNotRestoreTargetWithPurgedVoter)
 }
 
 func testTargetWriteStoreConditions(t *testing.T) {
@@ -852,8 +854,7 @@ func TestFirstWinSkippedGroupDoesNotBlockPatrol(t *testing.T) {
 func TestObserveAvailableRegionRejectsStaleRevision(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		test := newTargetTest(t, "g")
-		before, err := test.UpdateAffinityGroupPeers("g", 2, []uint64{1, 2})
-		test.NoError(err)
+		before := test.setPeers("g", 2, 1, 2)
 		test.applyStoreConditions(map[uint64]storeCondition{2: storeDown})
 		test.SyncGroupFromEtcdWithRevision(&before.Group, 1)
 		observed := test.GetAffinityGroupState("g")
@@ -916,9 +917,7 @@ func TestFirstWinPatrolOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				test := newTargetTest(t, "g", "h")
-				stored := test.target("g", 1, 1, 2).result()
-				test.SyncGroupFromEtcdWithRevision(stored, 1)
-				test.checkGroupsAvailability()
+				stored := test.watchInitialTarget(1)
 				test.ExpireAffinityGroup("g")
 				release := make(chan struct{})
 				defer close(release)
@@ -1076,25 +1075,24 @@ func TestRemoteTargetWatchAndReplyOrdering(t *testing.T) {
 					}
 					test.Len(test.calls, 1)
 					state := test.GetAffinityGroupState(id)
+					if event == "delete before reply" {
+						test.Nil(state)
+						return
+					}
+					want := initial
 					switch event {
-					case "after reply":
-						test.Equal(initial, state.Group)
-						test.False(state.AffinitySchedulingAllowed)
+					case "put before reply":
+						want = target
+					case "superseded":
+						want = superseding
+					}
+					test.Equal(want, state.Group)
+					test.Equal(event != "after reply", state.AffinitySchedulingAllowed)
+					if event == "after reply" {
 						test.observe(id, 1, 2, 3)
 						test.False(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
 						test.SyncGroupFromEtcdWithRevision(&target, 11)
 						test.True(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
-					case "put before reply":
-						test.Equal(target, state.Group)
-						test.True(state.AffinitySchedulingAllowed)
-					case "superseded":
-						test.Equal(superseding, state.Group)
-						test.True(state.AffinitySchedulingAllowed)
-					case "recreate before reply":
-						test.Equal(initial, state.Group)
-						test.True(state.AffinitySchedulingAllowed)
-					case "delete before reply":
-						test.Nil(state)
 					}
 				})
 			})
@@ -1164,30 +1162,21 @@ func TestRemoteTargetWatchAndReplyOrdering(t *testing.T) {
 			test.NoError(err)
 			test.Equal([]string{id}, written)
 			test.Len(test.calls, 1)
-			state := test.GetAffinityGroupState(id)
-			test.Equal(*initial, state.Group)
-			test.Equal(revision, state.modRevision)
+			test.assertWatchedTarget(*initial, revision, true)
 			test.RLock()
 			awaiting := test.groups[id].awaitingTarget
 			test.RUnlock()
 			test.Nil(awaiting)
-			test.True(state.AffinitySchedulingAllowed)
 			assertCachedAffinity(true)
 
 			written, err = test.CommitBalanceTargets(t.Context(), test.balanceSnapshot(), []*Group{&changed})
 			test.NoError(err)
 			test.Equal([]string{id}, written)
 			test.Len(test.calls, 2)
-			state = test.GetAffinityGroupState(id)
-			test.Equal(*initial, state.Group)
-			test.Equal(revision, state.modRevision)
-			test.False(state.AffinitySchedulingAllowed)
+			test.assertWatchedTarget(*initial, revision, false)
 
 			test.SyncGroupFromEtcdWithRevision(&changed, revision+1)
-			state = test.GetAffinityGroupState(id)
-			test.Equal(changed, state.Group)
-			test.Equal(revision+1, state.modRevision)
-			test.True(state.AffinitySchedulingAllowed)
+			test.assertWatchedTarget(changed, revision+1, true)
 		})
 	})
 }
@@ -1331,10 +1320,7 @@ func testFirstWinConfirmationWaitsForReconciliation(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				test := newTargetTest(t, "g")
-				initial := test.target("g", 1, 1, 2)
-				stored := initial.result()
-				test.SyncGroupFromEtcdWithRevision(stored, 1)
-				test.checkGroupsAvailability()
+				stored := test.watchInitialTarget(1)
 				test.ExpireAffinityGroup("g")
 				test.useWriter(func(context.Context, []GroupTarget) (GroupTargetsResponse, error) {
 					if len(test.calls) == 1 {
@@ -1363,8 +1349,7 @@ func testFirstWinConfirmationWaitsForReconciliation(t *testing.T) {
 					persisted.CreateTimestamp++
 					test.SyncGroupFromEtcdWithRevision(persisted, 2)
 				case "local update":
-					_, err := test.UpdateAffinityGroupPeers("g", persisted.LeaderStoreID, persisted.VoterStoreIDs)
-					test.NoError(err)
+					test.setPeers("g", persisted.LeaderStoreID, persisted.VoterStoreIDs...)
 				}
 				test.ExpireAffinityGroup("g")
 				test.observe("g", 2, 3)
@@ -1381,10 +1366,7 @@ func testFirstWinDoesNotRestoreTargetWithPurgedVoter(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				test := newTargetTest(t, "g")
-				initial := test.target("g", 1, 1, 2)
-				stored := initial.result()
-				test.SyncGroupFromEtcdWithRevision(stored, 1)
-				test.checkGroupsAvailability()
+				stored := test.watchInitialTarget(1)
 				stores := test.storeSetInformer.(*core.StoresInfo)
 				stores.PutStore(stores.GetStore(2).Clone(core.SetStoreState(metapb.StoreState_Tombstone)))
 				test.checkGroupsAvailability()
@@ -1692,8 +1674,7 @@ func TestPolicyMismatchKeepsPendingGroupIndexed(t *testing.T) {
 		test.Equal("g", batches[1][0].Expected.ID)
 		test.observe("g", 2, 3)
 
-		_, err := pd.UpdateAffinityGroupPolicy("g", BalancePolicyFixed)
-		test.NoError(err)
+		pd.setPolicy("g", BalancePolicyFixed)
 		store.revision++
 		stored := pd.stored("g")
 		// The ordinary skip in this batch gives the watch and new observations
@@ -1727,9 +1708,7 @@ func TestFirstWinDroppedResponseRetry(t *testing.T) {
 		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				test := newTargetTest(t, "g")
-				initial := test.target("g", 1, 1, 2).result()
-				test.SyncGroupFromEtcdWithRevision(initial, 10)
-				test.checkGroupsAvailability()
+				initial := test.watchInitialTarget(10)
 				test.ExpireAffinityGroup("g")
 				failures := testutil.ToFloat64(targetWriteFailureCounter)
 				test.useWriter(func(_ context.Context, targets []GroupTarget) (GroupTargetsResponse, error) {
@@ -1750,10 +1729,7 @@ func TestFirstWinDroppedResponseRetry(t *testing.T) {
 				test.observe("g", 2, 3)
 				for attempt := 1; attempt <= 2; attempt++ {
 					test.Len(test.observedWrites(), attempt)
-					state := test.GetAffinityGroupState("g")
-					test.Equal(*initial, state.Group)
-					test.Equal(int64(10), state.modRevision)
-					test.False(state.AffinitySchedulingAllowed)
+					test.assertWatchedTarget(*initial, 10, false)
 					synctest.Sleep(time.Second - time.Millisecond)
 					test.Len(test.observedWrites(), attempt, "retry respects global backoff")
 					synctest.Sleep(time.Millisecond)
@@ -1764,10 +1740,7 @@ func TestFirstWinDroppedResponseRetry(t *testing.T) {
 					failures++ // The last response skipped the group without a stale revision.
 				}
 				test.Equal(failures, testutil.ToFloat64(targetWriteFailureCounter))
-				state := test.GetAffinityGroupState("g")
-				test.Equal(*initial, state.Group)
-				test.Equal(int64(10), state.modRevision)
-				test.False(state.AffinitySchedulingAllowed)
+				test.assertWatchedTarget(*initial, 10, false)
 				test.observe("g", 1, 2)
 				test.Equal(!committed, test.GetAffinityGroupState("g").AffinitySchedulingAllowed)
 				if committed {

@@ -31,30 +31,19 @@ import (
 )
 
 func TestTsoRequestWait(t *testing.T) {
-	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	req := &Request{
-		done:       make(chan error, 1),
-		physical:   0,
-		logical:    0,
-		requestCtx: context.TODO(),
-		clientCtx:  ctx,
-	}
 	cancel()
-	_, _, err := req.Wait()
-	re.ErrorIs(errors.Cause(err), context.Canceled)
+	for _, req := range []*Request{
+		newTestRequest(context.TODO(), ctx),
+		newTestRequest(ctx, context.TODO()),
+	} {
+		_, _, err := req.Wait()
+		require.ErrorIs(t, errors.Cause(err), context.Canceled)
+	}
+}
 
-	ctx, cancel = context.WithCancel(context.Background())
-	req = &Request{
-		done:       make(chan error, 1),
-		physical:   0,
-		logical:    0,
-		requestCtx: ctx,
-		clientCtx:  context.TODO(),
-	}
-	cancel()
-	_, _, err = req.Wait()
-	re.ErrorIs(errors.Cause(err), context.Canceled)
+func newTestRequest(requestCtx, clientCtx context.Context) *Request {
+	return &Request{requestCtx: requestCtx, clientCtx: clientCtx, done: make(chan error, 1)}
 }
 
 // contextWithoutDone preserves cancellation state while disabling its select case.
