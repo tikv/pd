@@ -451,6 +451,7 @@ func (suite *ruleTestSuite) checkSetAll(cluster *tests.TestCluster) {
 			}
 		} else {
 			err := testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+"/rules", testCase.rawData,
+				testutil.Status(re, http.StatusBadRequest),
 				testutil.StringEqual(re, testCase.response))
 			re.NoError(err)
 			// A rejected request does not change the replication config.
@@ -847,7 +848,7 @@ func (suite *ruleTestSuite) checkBatch(cluster *tests.TestCluster) {
 			re.NoError(err)
 		} else {
 			err := testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+"/rules/batch", testCase.rawData,
-				testutil.StatusNotOK(re),
+				testutil.Status(re, http.StatusBadRequest),
 				testutil.StringEqual(re, testCase.response))
 			re.NoError(err)
 		}
