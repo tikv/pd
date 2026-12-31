@@ -632,6 +632,9 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 	}
 	// Check again to prevent initializing the same resource group concurrently.
 	if gc, ok = c.loadGroupController(name); ok {
+		if !useTombstone && gc.tombstone.Load() {
+			return nil, NewResourceGroupNotExistErr(name)
+		}
 		return gc, nil
 	}
 	// Initialize the resource group controller.
@@ -644,12 +647,15 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 	var loaded bool
 	if !isUseDegradedResourceGroup {
 		// Check again to prevent initializing the same resource group concurrently.
-		_, loaded = c.loadOrStoreGroupController(name, gc)
+		gc, loaded = c.loadOrStoreGroupController(name, gc)
 		if !loaded {
 			metrics.ResourceGroupStatusGauge.WithLabelValues(name, group.Name).Set(1)
 		}
 	}
 	c.groupSeriesMu.RUnlock()
+	if loaded && !useTombstone && gc.tombstone.Load() {
+		return nil, NewResourceGroupNotExistErr(name)
+	}
 	if !isUseDegradedResourceGroup && !loaded {
 		log.Info("[resource group controller] create resource group cost controller", zap.String("name", name))
 	}

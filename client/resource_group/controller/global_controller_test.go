@@ -22,6 +22,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -364,8 +366,7 @@ func TestTryGetController(t *testing.T) {
 
 func TestCleanupResourceGroupMetrics(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	mockProvider := newMockResourceGroupProvider()
 	controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
@@ -430,8 +431,7 @@ func TestCleanupResourceGroupMetrics(t *testing.T) {
 
 func TestTombstoneMetricsDoNotOverwriteDefault(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	mockProvider := newMockResourceGroupProvider()
 	controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
@@ -569,8 +569,7 @@ func TestTombstoneDirectDeleteCleansUpMetrics(t *testing.T) {
 
 	t.Run("default lookup failure", func(t *testing.T) {
 		re := require.New(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 
 		mockProvider := newMockResourceGroupProvider()
 		controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
@@ -600,8 +599,7 @@ func TestTombstoneDirectDeleteCleansUpMetrics(t *testing.T) {
 
 	t.Run("fallback creation failure", func(t *testing.T) {
 		re := require.New(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 
 		mockProvider := newMockResourceGroupProvider()
 		controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
@@ -1493,6 +1491,110 @@ func TestGroupSeriesMuForcedInterleavings(t *testing.T) {
 		re.NotNil(gc)
 		gc.metrics.demandRUPerSecGauge.Set(15)
 		re.Equal(15.0, promtestutil.ToFloat64(metrics.DemandRUPerSecGauge.WithLabelValues(name)))
+	})
+
+	t.Run("concurrent-first-lookups-share-cached-controller", func(t *testing.T) {
+		re := require.New(t)
+		c, name := setup(t)
+		c.groupSeriesMu.Lock()
+		release := sync.OnceFunc(c.groupSeriesMu.Unlock)
+		t.Cleanup(release)
+		type result struct {
+			gc  *groupCostController
+			err error
+		}
+		const callers = 2
+		looked := make(chan result, callers)
+		for range callers {
+			go func() {
+				gc, err := c.tryGetResourceGroupController(t.Context(), name, false)
+				if err == nil {
+					gc.addRUConsumption(&rmpb.Consumption{RRU: 1})
+				}
+				looked <- result{gc, err}
+			}()
+		}
+		// A lookup reaches groupSeriesMu only after missing the cache twice, so once all
+		// callers are parked there, all but one must lose the LoadOrStore.
+		re.Eventually(func() bool {
+			buf := make([]byte, 1<<20)
+			parked := 0
+			for stack := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+				if strings.Contains(stack, "sync.(*RWMutex).RLock") &&
+					strings.Contains(stack, "tryGetResourceGroupController") {
+					parked++
+				}
+			}
+			return parked == callers
+		}, 5*time.Second, 5*time.Millisecond)
+		release()
+		results := make([]result, 0, callers)
+		for range callers {
+			results = append(results, <-looked)
+		}
+		cachedGC := requireCachedGroup(t, c, name)
+		for _, r := range results {
+			re.NoError(r.err)
+			re.Same(cachedGC, r.gc)
+		}
+		re.Equal(float64(callers), cachedGC.run.requestUnitTokens.getDemandTotalRU())
+		cachedGC.mu.Lock()
+		defer cachedGC.mu.Unlock()
+		re.Equal(float64(callers), cachedGC.mu.consumption.RRU)
+	})
+
+	t.Run("concurrent-first-lookup-rejects-tombstone-when-disallowed", func(t *testing.T) {
+		re := require.New(t)
+		c, name := setup(t)
+		c.groupSeriesMu.Lock()
+		release := sync.OnceFunc(c.groupSeriesMu.Unlock)
+		t.Cleanup(release)
+		type result struct {
+			gc  *groupCostController
+			err error
+		}
+		disallowRes := make(chan result, 1)
+		allowRes := make(chan result, 1)
+		go func() {
+			gc, err := c.tryGetResourceGroupController(t.Context(), name, false)
+			disallowRes <- result{gc, err}
+		}()
+		go func() {
+			gc, err := c.tryGetResourceGroupController(t.Context(), name, true)
+			allowRes <- result{gc, err}
+		}()
+		re.Eventually(func() bool {
+			buf := make([]byte, 1<<20)
+			parked := 0
+			for stack := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+				if strings.Contains(stack, "sync.(*RWMutex).RLock") &&
+					strings.Contains(stack, "tryGetResourceGroupController") {
+					parked++
+				}
+			}
+			return parked == 2
+		}, 5*time.Second, 5*time.Millisecond)
+		defaultGroup := &rmpb.ResourceGroup{
+			Name: defaultResourceGroupName,
+			Mode: rmpb.GroupMode_RUMode,
+			RUSettings: &rmpb.GroupRequestUnitSettings{
+				RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000}},
+			},
+		}
+		tombstone, err := newGroupCostController(defaultGroup, c.clientUniqueID, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+		re.NoError(err)
+		tombstone.metrics = initMetrics(name, name)
+		tombstone.tombstone.Store(true)
+		c.groupsController.Store(name, tombstone)
+		release()
+
+		disallowed := <-disallowRes
+		re.Nil(disallowed.gc)
+		re.ErrorContains(disallowed.err, "does not exist")
+		allowed := <-allowRes
+		re.NoError(allowed.err)
+		re.Same(tombstone, allowed.gc)
+		re.Equal(defaultResourceGroupName, allowed.gc.getMeta().GetName())
 	})
 
 	t.Run("lookup-sets-status-under-lock", func(t *testing.T) {

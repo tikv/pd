@@ -1584,13 +1584,11 @@ func TestRecordDemandAccumulatesConcurrently(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 16 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 1000 {
 				gc.observeDemand(&rmpb.Consumption{RRU: 1})
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -1621,23 +1619,25 @@ func TestRecordDemandPreservesSubRUDemand(t *testing.T) {
 }
 
 func TestAcquireTokensTracksWaitDurationOnContextCancel(t *testing.T) {
-	re := require.New(t)
-	gc := createTestGroupCostController(re, t.Name())
-	gc.mainCfg.LTBMaxWaitDuration = 30 * time.Second
-	gc.mainCfg.WaitRetryTimes = 1
-	counter := gc.run.requestUnitTokens
-	counter.limiter.Reconfigure(time.Now(), tokenBucketReconfigureArgs{
-		newTokens:   0,
-		newFillRate: 1000,
-		newBurst:    0,
-	})
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		gc := createTestGroupCostController(re, t.Name())
+		gc.mainCfg.LTBMaxWaitDuration = 30 * time.Second
+		gc.mainCfg.WaitRetryTimes = 1
+		counter := gc.run.requestUnitTokens
+		counter.limiter.Reconfigure(time.Now(), tokenBucketReconfigureArgs{
+			newTokens:   0,
+			newFillRate: 1000,
+			newBurst:    0,
+		})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	var waitDuration time.Duration
-	_, err := gc.acquireTokens(ctx, &rmpb.Consumption{RRU: 10000}, &waitDuration, false)
-	re.ErrorIs(err, context.DeadlineExceeded)
-	re.Greater(waitDuration, slowNotifyFilterDuration)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+		var waitDuration time.Duration
+		_, err := gc.acquireTokens(ctx, &rmpb.Consumption{RRU: 10000}, &waitDuration, false)
+		re.ErrorIs(err, context.DeadlineExceeded)
+		re.Equal(30*time.Millisecond, waitDuration)
+	})
 }
 
 func TestAcquireTokensTracksWaitDurationOnReservationCancel(t *testing.T) {
