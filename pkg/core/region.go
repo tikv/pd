@@ -209,7 +209,8 @@ func classifyVoterAndLearner(region *RegionInfo) {
 	region.learners = []*metapb.Peer{}
 	region.voters = []*metapb.Peer{}
 	region.witnesses = []*metapb.Peer{}
-	peers := region.meta.Peers
+	// The Region of a heartbeat can be nil.
+	peers := region.meta.GetPeers()
 	if len(peers) == 0 {
 		return
 	}

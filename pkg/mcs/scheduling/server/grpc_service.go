@@ -171,6 +171,11 @@ func (s *Service) RegionHeartbeat(stream schedulingpb.Scheduling_RegionHeartbeat
 		start := time.Now()
 		// scheduling service doesn't sync the pd server config, so we use 0 here
 		region := core.RegionFromHeartbeat(request, 0)
+		if region.GetID() == 0 {
+			regionHeartbeatCounter.WithLabelValues(storeAddress, storeLabel, "invalid-region").Inc()
+			log.Debug("invalid region heartbeat, the region ID is 0", zap.Uint64("store-id", storeID))
+			continue
+		}
 		err = c.HandleRegionHeartbeat(region)
 		if err != nil {
 			regionHeartbeatCounter.WithLabelValues(storeAddress, storeLabel, "error").Inc()

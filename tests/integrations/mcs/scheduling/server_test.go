@@ -658,6 +658,43 @@ func (suite *serverTestSuite) TestDeleteLastStoreAfterRaftClusterRestart() {
 	}
 }
 
+func (suite *serverTestSuite) TestRegionHeartbeatWithoutRegion() {
+	re := suite.Require()
+	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
+	re.NoError(err)
+	defer tc.Destroy()
+	primary := tc.WaitForPrimaryServing(re)
+	schedulingCluster := primary.GetCluster()
+	s := &server.GrpcServer{Server: suite.pdLeader.GetServer()}
+	putResp, err := s.PutStore(suite.ctx, &pdpb.PutStoreRequest{
+		Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
+		Store:  &metapb.Store{Id: 1, Address: "mock://tikv-1:1", State: metapb.StoreState_Up, Version: "7.0.0"},
+	})
+	re.NoError(err)
+	re.Empty(putResp.GetHeader().GetError())
+	testutil.Eventually(re, func() bool {
+		return schedulingCluster.GetStore(1) != nil
+	})
+
+	conn, err := grpc.NewClient(strings.TrimPrefix(primary.GetAdvertiseListenAddr(), "http://"),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	re.NoError(err)
+	defer conn.Close()
+	stream, err := schedulingpb.NewSchedulingClient(conn).RegionHeartbeat(suite.ctx)
+	re.NoError(err)
+	peer := &metapb.Peer{Id: 11, StoreId: 1}
+	re.NoError(stream.Send(&schedulingpb.RegionHeartbeatRequest{Leader: peer}))
+	// The stream still handles the next heartbeat.
+	re.NoError(stream.Send(&schedulingpb.RegionHeartbeatRequest{
+		Region: &metapb.Region{Id: 10081, Peers: []*metapb.Peer{peer}, StartKey: []byte("~nil-a"), EndKey: []byte("~nil-b")},
+		Leader: peer,
+	}))
+	testutil.Eventually(re, func() bool {
+		return schedulingCluster.GetRegion(10081) != nil
+	})
+	re.Nil(schedulingCluster.GetRegion(0))
+}
+
 func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	re := suite.Require()
 	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)

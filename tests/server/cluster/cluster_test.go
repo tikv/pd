@@ -1764,6 +1764,31 @@ func TestUpgradeStoreLimit(t *testing.T) {
 	re.False(oc.RemoveOperator(op))
 }
 
+func TestRegionHeartbeatWithoutRegion(t *testing.T) {
+	re := require.New(t)
+	tc, err := tests.NewTestCluster(t.Context(), 1)
+	re.NoError(err)
+	defer tc.Destroy()
+	re.NoError(tc.RunInitialServers())
+	re.NotEmpty(tc.WaitLeader())
+	leaderServer := tc.GetLeaderServer()
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
+	defer conn.Close()
+	clusterID := leaderServer.GetClusterID()
+	bootstrapCluster(re, clusterID, grpcPDClient)
+
+	stream, err := grpcPDClient.RegionHeartbeat(t.Context())
+	re.NoError(err)
+	re.NoError(stream.Send(&pdpb.RegionHeartbeatRequest{
+		Header: testutil.NewRequestHeader(clusterID),
+		Leader: &metapb.Peer{Id: 3, StoreId: 1},
+	}))
+	resp, err := stream.Recv()
+	re.NoError(err)
+	re.Equal(pdpb.ErrorType_UNKNOWN, resp.GetHeader().GetError().GetType())
+	re.Contains(resp.GetHeader().GetError().GetMessage(), "invalid request region")
+}
+
 func TestStaleTermHeartbeat(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
