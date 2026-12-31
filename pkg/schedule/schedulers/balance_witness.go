@@ -67,17 +67,17 @@ func (conf *balanceWitnessSchedulerConfig) update(data []byte) (int, any) {
 
 	oldc, _ := json.Marshal(conf)
 
-	if err := json.Unmarshal(data, conf); err != nil {
+	// Decode into a copy, because a failed decoding may already have set some fields.
+	param := &balanceWitnessSchedulerConfig{Ranges: slices.Clone(conf.Ranges), Batch: conf.Batch}
+	if err := json.Unmarshal(data, param); err != nil {
 		return http.StatusInternalServerError, err.Error()
 	}
-	newc, _ := json.Marshal(conf)
+	newc, _ := json.Marshal(param)
 	if !bytes.Equal(oldc, newc) {
-		if !conf.validateLocked() {
-			if err := json.Unmarshal(oldc, conf); err != nil {
-				return http.StatusInternalServerError, err.Error()
-			}
+		if !param.validateLocked() {
 			return http.StatusBadRequest, "invalid batch size which should be an integer between 1 and 10"
 		}
+		conf.Ranges, conf.Batch = param.Ranges, param.Batch
 		if err := conf.save(); err != nil {
 			log.Warn("failed to persist config", zap.Error(err))
 		}

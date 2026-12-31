@@ -71,18 +71,16 @@ func (conf *balanceLeaderSchedulerConfig) update(data []byte) (int, any) {
 	conf.Lock()
 	defer conf.Unlock()
 
-	param := &conf.balanceLeaderSchedulerParam
-	oldConfig, _ := json.Marshal(param)
+	oldConfig, _ := json.Marshal(&conf.balanceLeaderSchedulerParam)
 
+	// Decode into a copy, because a failed decoding may already have set some fields.
+	param := &balanceLeaderSchedulerParam{Ranges: slices.Clone(conf.Ranges), Batch: conf.Batch}
 	if err := json.Unmarshal(data, param); err != nil {
 		return http.StatusInternalServerError, err.Error()
 	}
 	newConfig, _ := json.Marshal(param)
 	if !bytes.Equal(oldConfig, newConfig) {
-		if !conf.validateLocked() {
-			if err := json.Unmarshal(oldConfig, param); err != nil {
-				return http.StatusInternalServerError, err.Error()
-			}
+		if !param.validateLocked() {
 			return http.StatusBadRequest, invalidBalanceLeaderBatchSizeMsg
 		}
 		conf.balanceLeaderSchedulerParam = *param
