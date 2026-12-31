@@ -106,300 +106,139 @@ func getEtcdPath(configPath string) string {
 	return globalConfigPath + configPath
 }
 
-func (suite *globalConfigTestSuite) TestLoadWithoutNames() {
-	re := suite.Require()
-	defer func() {
-		// clean up
-		_, err := suite.server.GetClient().Delete(suite.server.Context(), getEtcdPath("test"))
-		re.NoError(err)
-	}()
-	r, err := suite.server.GetClient().Put(suite.server.Context(), getEtcdPath("test"), "test")
-	re.NoError(err)
-	res, err := suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
-		ConfigPath: globalConfigPath,
-	})
-	re.NoError(err)
-	re.Len(res.Items, 1)
-	suite.LessOrEqual(r.Header.GetRevision(), res.Revision)
-	re.Equal("test", string(res.Items[0].Payload))
-}
-
-func (suite *globalConfigTestSuite) TestLoadWithoutConfigPath() {
-	re := suite.Require()
-	defer func() {
-		// clean up
-		_, err := suite.server.GetClient().Delete(suite.server.Context(), getEtcdPath("source_id"))
-		re.NoError(err)
-	}()
-	_, err := suite.server.GetClient().Put(suite.server.Context(), getEtcdPath("source_id"), "1")
-	re.NoError(err)
-	res, err := suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
-		Names: []string{"source_id"},
-	})
-	re.NoError(err)
-	re.Len(res.Items, 1)
-	re.Equal([]byte("1"), res.Items[0].Payload)
-}
-
-func (suite *globalConfigTestSuite) TestRejectInvalidConfigPath() {
-	re := suite.Require()
-	invalidPaths := []string{
-		"OtherConfigPath",
-		"/tmp/codex-repro/",
-		"/global/configuration/",
-		"/",
-		keypath.ControllerConfigPath() + "-other",
-		keypath.ControllerConfigPath() + "s",
-		keypath.ControllerConfigPath() + "/child",
+func (suite *globalConfigTestSuite) TestConfigPathsAndNames() {
+	ctx := suite.ctx
+	etcd := suite.server.GetClient()
+	item := func(name, value string) *pdpb.GlobalConfigItem {
+		return &pdpb.GlobalConfigItem{Kind: pdpb.EventType_PUT, Name: name, Payload: []byte(value)}
 	}
-	for _, configPath := range invalidPaths {
-		_, err := suite.server.StoreGlobalConfig(suite.server.Context(), &pdpb.StoreGlobalConfigRequest{
-			ConfigPath: configPath,
-			Changes: []*pdpb.GlobalConfigItem{{
-				Kind:    pdpb.EventType_PUT,
-				Name:    "",
-				Payload: []byte("1"),
-			}},
-		})
-		re.Equal(codes.InvalidArgument, status.Code(err), configPath)
-
-		_, err = suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
-			Names:      []string{"source_id"},
-			ConfigPath: configPath,
-		})
-		re.Equal(codes.InvalidArgument, status.Code(err), configPath)
-
-		_, err = suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
-			ConfigPath: configPath,
-		})
-		re.Equal(codes.InvalidArgument, status.Code(err), configPath)
-
-		err = suite.server.WatchGlobalConfig(&pdpb.WatchGlobalConfigRequest{
-			ConfigPath: configPath,
-		}, testReceiver{ctx: suite.server.Context()})
-		re.Equal(codes.InvalidArgument, status.Code(err), configPath)
-	}
-}
-
-func (suite *globalConfigTestSuite) TestLiteralConfigPath() {
-	re := suite.Require()
-	configPaths := []string{
-		"/global/config/../pd/",
-		"/global/config/child/../../pd/",
-		"/global/config/./child/",
-		"/global/config//child/",
-		"/global/config//",
-		`/global/config/child\secret/`,
-	}
-	defer func() {
-		for _, configPath := range configPaths {
-			_, err := suite.server.GetClient().Delete(suite.server.Context(), configPath+"source_id")
+	cleanKey := func(key string) {
+		re := suite.Require()
+		suite.T().Cleanup(func() {
+			_, err := etcd.Delete(ctx, key)
 			re.NoError(err)
-		}
-	}()
-
-	for _, configPath := range configPaths {
-		_, err := suite.server.StoreGlobalConfig(suite.server.Context(), &pdpb.StoreGlobalConfigRequest{
-			ConfigPath: configPath,
-			Changes: []*pdpb.GlobalConfigItem{{
-				Kind:    pdpb.EventType_PUT,
-				Name:    "source_id",
-				Payload: []byte(configPath),
-			}},
 		})
-		re.NoError(err, configPath)
-
-		res, err := suite.server.GetClient().Get(suite.server.Context(), configPath+"source_id")
-		re.NoError(err, configPath)
-		re.Len(res.Kvs, 1, configPath)
-		re.Equal([]byte(configPath), res.Kvs[0].Value, configPath)
 	}
-}
+	seed := func(key, value string) int64 {
+		cleanKey(key)
+		resp, err := etcd.Put(ctx, key, value)
+		suite.Require().NoError(err)
+		return resp.Header.Revision
+	}
+	store := func(path string, changes ...*pdpb.GlobalConfigItem) error {
+		_, err := suite.server.StoreGlobalConfig(ctx, &pdpb.StoreGlobalConfigRequest{ConfigPath: path, Changes: changes})
+		return err
+	}
+	load := func(path string, names ...string) (*pdpb.LoadGlobalConfigResponse, error) {
+		return suite.server.LoadGlobalConfig(ctx, &pdpb.LoadGlobalConfigRequest{ConfigPath: path, Names: names})
+	}
+	checkLoad := func(path string, names []string, expected ...*pdpb.GlobalConfigItem) int64 {
+		re := suite.Require()
+		resp, err := load(path, names...)
+		re.NoError(err)
+		re.Equal(expected, resp.Items)
+		return resp.Revision
+	}
+	checkStored := func(key, value string) {
+		re := suite.Require()
+		resp, err := etcd.Get(ctx, key)
+		re.NoError(err)
+		re.Len(resp.Kvs, 1)
+		re.Equal(key, string(resp.Kvs[0].Key))
+		re.Equal(value, string(resp.Kvs[0].Value))
+	}
+	checkRejected := func(path, name string, allowPrefixLoad bool) {
+		re := suite.Require()
+		re.Equal(codes.InvalidArgument, status.Code(store(path, item(name, "1"))), path)
+		_, err := load(path, "source_id")
+		re.Equal(codes.InvalidArgument, status.Code(err), path)
+		if !allowPrefixLoad {
+			_, err = load(path)
+			re.Equal(codes.InvalidArgument, status.Code(err), path)
+		}
+		watchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		err = suite.server.WatchGlobalConfig(&pdpb.WatchGlobalConfigRequest{ConfigPath: path}, testReceiver{ctx: watchCtx})
+		re.Equal(codes.InvalidArgument, status.Code(err), path)
+	}
 
-func (suite *globalConfigTestSuite) TestResourceGroupControllerPrefixLoadCompatibility() {
-	re := suite.Require()
 	controllerPath := keypath.ControllerConfigPath()
-	siblingKey := controllerPath + "-other"
-	defer func() {
-		for _, key := range []string{controllerPath, siblingKey} {
-			_, err := suite.server.GetClient().Delete(suite.server.Context(), key)
-			re.NoError(err)
-		}
-	}()
-
-	_, err := suite.server.GetClient().Put(suite.server.Context(), controllerPath, "controller")
-	re.NoError(err)
-	_, err = suite.server.GetClient().Put(suite.server.Context(), siblingKey, "other")
-	re.NoError(err)
-
-	// LoadGlobalConfig without Names is a prefix query. Keep that legacy result
-	// behavior for the exact controller path while rejecting sibling paths as
-	// direct requests.
-	res, err := suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
-		ConfigPath: controllerPath,
-	})
-	re.NoError(err)
-	re.Equal([]*pdpb.GlobalConfigItem{{
-		Kind:    pdpb.EventType_PUT,
-		Name:    controllerPath,
-		Payload: []byte("controller"),
-	}, {
-		Kind:    pdpb.EventType_PUT,
-		Name:    siblingKey,
-		Payload: []byte("other"),
-	}}, res.Items)
-
-	_, err = suite.server.StoreGlobalConfig(suite.server.Context(), &pdpb.StoreGlobalConfigRequest{
-		ConfigPath: controllerPath,
-		Changes: []*pdpb.GlobalConfigItem{{
-			Kind:    pdpb.EventType_PUT,
-			Name:    "settings",
-			Payload: []byte("1"),
+	for _, tc := range []struct {
+		name string
+		run  func()
+	}{
+		{name: "prefix load", run: func() {
+			key := getEtcdPath("test")
+			revision := seed(key, "test")
+			suite.GreaterOrEqual(checkLoad(globalConfigPath, nil, item(key, "test")), revision)
 		}},
-	})
-	re.Equal(codes.InvalidArgument, status.Code(err))
-
-	_, err = suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
-		Names:      []string{"settings"},
-		ConfigPath: controllerPath,
-	})
-	re.Equal(codes.InvalidArgument, status.Code(err))
-
-	err = suite.server.WatchGlobalConfig(&pdpb.WatchGlobalConfigRequest{
-		ConfigPath: controllerPath,
-	}, testReceiver{ctx: suite.server.Context()})
-	re.Equal(codes.InvalidArgument, status.Code(err))
-}
-
-func (suite *globalConfigTestSuite) TestNestedConfigPath() {
-	re := suite.Require()
-	nestedPath := "/global/config/tidb"
-	nestedKey := nestedPath + "/source_id"
-	siblingKey := "/global/config/tidb-other/source_id"
-	defer func() {
-		for _, key := range []string{nestedKey, siblingKey} {
-			_, err := suite.server.GetClient().Delete(suite.server.Context(), key)
-			re.NoError(err)
-		}
-	}()
-
-	_, err := suite.server.StoreGlobalConfig(suite.server.Context(), &pdpb.StoreGlobalConfigRequest{
-		ConfigPath: nestedPath,
-		Changes: []*pdpb.GlobalConfigItem{{
-			Kind:    pdpb.EventType_PUT,
-			Name:    "source_id",
-			Payload: []byte("1"),
+		{name: "default path", run: func() {
+			seed(getEtcdPath("source_id"), "1")
+			checkLoad("", []string{"source_id"}, item("source_id", "1"))
 		}},
-	})
-	re.NoError(err)
-	_, err = suite.server.GetClient().Put(suite.server.Context(), siblingKey, "2")
-	re.NoError(err)
-
-	res, err := suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
-		ConfigPath: nestedPath + "/",
-	})
-	re.NoError(err)
-	re.Equal([]*pdpb.GlobalConfigItem{{
-		Kind:    pdpb.EventType_PUT,
-		Name:    nestedKey,
-		Payload: []byte("1"),
-	}}, res.Items)
-
-	res, err = suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
-		Names:      []string{"source_id"},
-		ConfigPath: nestedPath + "/",
-	})
-	re.NoError(err)
-	re.Equal([]*pdpb.GlobalConfigItem{{
-		Kind:    pdpb.EventType_PUT,
-		Name:    "source_id",
-		Payload: []byte("1"),
-	}}, res.Items)
-}
-
-func (suite *globalConfigTestSuite) TestEmptyConfigName() {
-	re := suite.Require()
-	rootPath := "/global/config"
-	defer func() {
-		_, err := suite.server.GetClient().Delete(suite.server.Context(), rootPath)
-		re.NoError(err)
-	}()
-
-	_, err := suite.server.StoreGlobalConfig(suite.server.Context(), &pdpb.StoreGlobalConfigRequest{
-		Changes: []*pdpb.GlobalConfigItem{{
-			Kind:    pdpb.EventType_PUT,
-			Name:    "",
-			Payload: []byte("root"),
+		{name: "invalid paths", run: func() {
+			for _, path := range []string{
+				"OtherConfigPath", "/tmp/codex-repro/", "/global/configuration/", "/",
+				controllerPath + "-other", controllerPath + "s", controllerPath + "/child",
+			} {
+				checkRejected(path, "", false)
+			}
 		}},
-	})
-	re.NoError(err)
-	getRes, err := suite.server.GetClient().Get(suite.server.Context(), rootPath)
-	re.NoError(err)
-	re.Len(getRes.Kvs, 1)
-	re.Equal([]byte("root"), getRes.Kvs[0].Value)
-
-	res, err := suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
-		Names: []string{""},
-	})
-	re.NoError(err)
-	re.Equal([]*pdpb.GlobalConfigItem{{
-		Kind:    pdpb.EventType_PUT,
-		Name:    "",
-		Payload: []byte("root"),
-	}}, res.Items)
-}
-
-func (suite *globalConfigTestSuite) TestCompatibleConfigName() {
-	re := suite.Require()
-	names := []string{
-		".",
-		"..",
-		"nested/source_id",
-		"nested/..",
-		"nested/../source_id",
-		"../source_id",
-		"nested/../../pd",
-		`nested\source_id`,
-		"source id",
-		"source:id",
-		"source..id",
-		"配置",
-		"/absolute",
-	}
-	defer func() {
-		for _, name := range names {
-			_, err := suite.server.GetClient().Delete(suite.server.Context(), getEtcdPath(name))
-			re.NoError(err)
-		}
-	}()
-
-	changes := make([]*pdpb.GlobalConfigItem, 0, len(names))
-	for _, name := range names {
-		changes = append(changes, &pdpb.GlobalConfigItem{
-			Kind:    pdpb.EventType_PUT,
-			Name:    name,
-			Payload: []byte(name),
-		})
-	}
-	_, err := suite.server.StoreGlobalConfig(suite.server.Context(), &pdpb.StoreGlobalConfigRequest{
-		Changes: changes,
-	})
-	re.NoError(err)
-
-	res, err := suite.server.LoadGlobalConfig(suite.server.Context(), &pdpb.LoadGlobalConfigRequest{
-		Names: names,
-	})
-	re.NoError(err)
-	re.Len(res.Items, len(names))
-	for i, item := range res.Items {
-		re.Equal(names[i], item.Name)
-		re.Equal([]byte(names[i]), item.Payload)
-
-		expectedKey := getEtcdPath(names[i])
-		getRes, err := suite.server.GetClient().Get(suite.server.Context(), expectedKey)
-		re.NoError(err)
-		re.Len(getRes.Kvs, 1)
-		re.Equal(expectedKey, string(getRes.Kvs[0].Key))
+		{name: "literal paths", run: func() {
+			re := suite.Require()
+			for _, path := range []string{
+				"/global/config/../pd/", "/global/config/child/../../pd/", "/global/config/./child/",
+				"/global/config//child/", "/global/config//", `/global/config/child\secret/`,
+			} {
+				key := path + "source_id"
+				cleanKey(key)
+				re.NoError(store(path, item("source_id", path)), path)
+				checkStored(key, path)
+			}
+		}},
+		{name: "legacy controller prefix only", run: func() {
+			sibling := controllerPath + "-other"
+			seed(controllerPath, "controller")
+			seed(sibling, "other")
+			checkLoad(controllerPath, nil, item(controllerPath, "controller"), item(sibling, "other"))
+			checkRejected(controllerPath, "settings", true)
+		}},
+		{name: "nested path", run: func() {
+			path := "/global/config/tidb"
+			key := path + "/source_id"
+			cleanKey(key)
+			suite.Require().NoError(store(path, item("source_id", "1")))
+			seed("/global/config/tidb-other/source_id", "2")
+			checkLoad(path+"/", nil, item(key, "1"))
+			checkLoad(path+"/", []string{"source_id"}, item("source_id", "1"))
+		}},
+		{name: "empty name", run: func() {
+			const key = "/global/config"
+			cleanKey(key)
+			root := item("", "root")
+			suite.Require().NoError(store("", root))
+			checkStored(key, "root")
+			checkLoad("", []string{""}, root)
+		}},
+		{name: "literal names", run: func() {
+			names := []string{
+				".", "..", "nested/source_id", "nested/..", "nested/../source_id", "../source_id",
+				"nested/../../pd", `nested\source_id`, "source id", "source:id", "source..id", "配置", "/absolute",
+			}
+			changes := make([]*pdpb.GlobalConfigItem, 0, len(names))
+			for _, name := range names {
+				key := getEtcdPath(name)
+				cleanKey(key)
+				changes = append(changes, item(name, name))
+			}
+			suite.Require().NoError(store("", changes...))
+			checkLoad("", names, changes...)
+			for _, name := range names {
+				checkStored(getEtcdPath(name), name)
+			}
+		}},
+	} {
+		suite.Run(tc.name, tc.run)
 	}
 }
 

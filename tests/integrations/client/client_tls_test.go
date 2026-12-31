@@ -267,49 +267,6 @@ func copyFile(src, dst string) error {
 	return w.Sync()
 }
 
-func TestMultiCN(t *testing.T) {
-	re := require.New(t)
-
-	certPath := t.TempDir()
-	generateCerts(re, certPath)
-	testTLSInfo := buildTLSInfo(certPath, "pd-server")
-	testClientTLSInfo := buildTLSInfo(certPath, "client")
-	testTiDBClientTLSInfo := buildTLSInfo(certPath, "tidb-client")
-
-	ctx := t.Context()
-
-	clus, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
-		conf.Security.TLSConfig = grpcutil.TLSConfig{
-			KeyPath:        testTLSInfo.KeyFile,
-			CertPath:       testTLSInfo.CertFile,
-			CAPath:         testTLSInfo.TrustedCAFile,
-			CertAllowedCNs: []string{"tidb", "pd-server"},
-		}
-		conf.AdvertiseClientUrls = strings.ReplaceAll(conf.AdvertiseClientUrls, "http", "https")
-		conf.ClientUrls = strings.ReplaceAll(conf.ClientUrls, "http", "https")
-		conf.AdvertisePeerUrls = strings.ReplaceAll(conf.AdvertisePeerUrls, "http", "https")
-		conf.PeerUrls = strings.ReplaceAll(conf.PeerUrls, "http", "https")
-		conf.InitialCluster = strings.ReplaceAll(conf.InitialCluster, "http", "https")
-	})
-	re.NoError(err)
-	defer clus.Destroy()
-	err = clus.RunInitialServers()
-	re.NoError(err)
-	clus.WaitLeader()
-
-	testServers := clus.GetServers()
-	endpoints := make([]string, 0, len(testServers))
-	for _, s := range testServers {
-		endpoints = append(endpoints, s.GetConfig().AdvertiseClientUrls)
-	}
-
-	// cn TiDB is allowed
-	re.NoError(testAllowedCN(ctx, endpoints, testTiDBClientTLSInfo))
-
-	// cn client is not allowed
-	re.Error(testAllowedCN(ctx, endpoints, testClientTLSInfo))
-}
-
 func TestClientCertAllowedCN(t *testing.T) {
 	re := require.New(t)
 	certPath := t.TempDir()
@@ -328,7 +285,7 @@ func TestClientCertAllowedCN(t *testing.T) {
 		{name: "legacy gateway disabled", allowClient: true, allowTiDB: true},
 		{name: "explicit empty list", clientCNs: []string{}, allowClient: true, allowTiDB: true, enableGateway: true},
 		{name: "legacy single CN", legacyCNs: []string{"pd-server"}, allowClient: true, allowTiDB: true, enableGateway: true},
-		{name: "legacy multiple CNs", legacyCNs: []string{"pd-server", "tidb"}, allowTiDB: true},
+		{name: "legacy multiple CNs", legacyCNs: []string{"tidb", "pd-server"}, allowTiDB: true},
 		{name: "explicit single CN", clientCNs: []string{"pd-server"}},
 		{name: "explicit overrides legacy", legacyCNs: []string{"pd-server", "client"}, clientCNs: []string{"pd-server"}},
 		{name: "explicit multiple CNs", legacyCNs: []string{"pd-server"}, clientCNs: []string{"pd-server", "tidb"}, allowTiDB: true},

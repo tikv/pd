@@ -20,7 +20,6 @@ import (
 	"math/rand/v2"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,13 +62,8 @@ func (s *tsoProxyTestSuite) SetupSuite() {
 	// Create an API cluster with 1 server
 	s.cluster, err = tests.NewTestClusterWithKeyspaceGroup(s.ctx, 1)
 	re.NoError(err)
-	err = s.cluster.RunInitialServers()
-	re.NoError(err)
-	leaderName := s.cluster.WaitLeader()
-	re.NotEmpty(leaderName)
-	s.leader = s.cluster.GetServer(leaderName)
+	s.leader = bootstrapPDCluster(re, s.cluster)
 	s.backendEndpoints = s.leader.GetAddr()
-	re.NoError(s.leader.BootstrapCluster())
 
 	// Create a TSO cluster with 2 servers
 	s.tsoCluster, err = tests.NewTestTSOCluster(s.ctx, 2, s.backendEndpoints)
@@ -115,39 +109,38 @@ func (s *tsoProxyTestSuite) TestTSOProxyWorksWithCancellation() {
 	re.NoError(err)
 	defer cleanupGRPCStreams(baseCleanupFuncs)
 
+	var shortLivedErr, persistentErr error
 	wg := &sync.WaitGroup{}
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for range 3 {
 			streams, cleanupFuncs, err := createTSOStreams(s.ctx, as, s.backendEndpoints, 10)
-			if !as.NoError(err) {
+			if err != nil {
+				shortLivedErr = err
 				return
 			}
-			ok := true
 			for range 10 {
-				err = s.verifyTSOProxy(s.ctx, streams, cleanupFuncs, 10, true)
-				if !as.NoError(err) {
-					ok = false
+				shortLivedErr = s.verifyTSOProxy(s.ctx, streams, cleanupFuncs, 10, true)
+				if shortLivedErr != nil {
 					break
 				}
 			}
 			cleanupGRPCStreams(cleanupFuncs)
-			if !ok {
+			if shortLivedErr != nil {
 				return
 			}
 		}
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		for range 10 {
-			err := s.verifyTSOProxy(s.ctx, baseStreams, baseCleanupFuncs, 10, true)
-			if !as.NoError(err) {
+			persistentErr = s.verifyTSOProxy(s.ctx, baseStreams, baseCleanupFuncs, 10, true)
+			if persistentErr != nil {
 				return
 			}
 		}
-	}()
+	})
 	wg.Wait()
+	re.NoError(shortLivedErr)
+	re.NoError(persistentErr)
 }
 
 // TestTSOProxyStress tests the TSO Proxy can work correctly under the stress. gPRC and TSO failures are allowed,
@@ -223,107 +216,49 @@ func (s *tsoProxyTestSuite) TestTSOProxyClientsWithSameContext() {
 		cleanupFuncs[i] = cleanupFunc
 	}
 
+	defer cleanupGRPCStreams(cleanupFuncs)
 	err := s.verifyTSOProxy(ctx, streams, cleanupFuncs, 100, true)
 	re.NoError(err)
-	cleanupGRPCStreams(cleanupFuncs)
 }
 
-// TestTSOProxyRecvFromClientTimeout tests the TSO Proxy can properly close the grpc stream on the server side
-// when the client does not send any request to the server for a long time.
-func (s *tsoProxyTestSuite) TestTSOProxyRecvFromClientTimeout() {
-	as := assert.New(s.T())
-	re := s.Require()
+func (s *tsoProxyTestSuite) TestTSOProxyStreamFailure() {
+	for _, tc := range []struct {
+		name       string
+		expr       string
+		clientIdle bool
+	}{
+		{name: "RecvFromClientTimeout", expr: "return(1)", clientIdle: true},
+		{name: "FailToSendToClient", expr: "return(true)"},
+		{name: "SendToTSOTimeout", expr: "return(true)"},
+		{name: "RecvFromTSOTimeout", expr: "return(true)"},
+	} {
+		s.Run(tc.name, func() {
+			re := s.Require()
+			as := s.Assert()
+			fp := "github.com/tikv/pd/server/tsoProxy" + tc.name
+			re.NoError(failpoint.Enable(fp, tc.expr))
+			disable := sync.OnceFunc(func() { re.NoError(failpoint.Disable(fp)) })
+			defer disable()
 
-	// Enable the failpoint to make the TSO Proxy's grpc stream timeout on the server side to be 1 second.
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/tsoProxyRecvFromClientTimeout", `return(1)`))
-	disableFP := sync.OnceFunc(func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/server/tsoProxyRecvFromClientTimeout"))
-	})
-	defer disableFP()
-	streams, cleanupFuncs, err := createTSOStreams(s.ctx, as, s.backendEndpoints, 1)
-	re.NoError(err)
-	// Receive the server's idle-stream termination before checking the next send.
-	_, err = streams[0].Recv()
-	re.Error(err)
-	err = streams[0].Send(s.defaultReq)
-	re.Error(err)
-	cleanupGRPCStreams(cleanupFuncs)
-	disableFP()
+			streams, cleanup, err := createTSOStreams(s.ctx, as, s.backendEndpoints, 1)
+			re.NoError(err)
+			defer cleanupGRPCStreams(cleanup)
+			stream := streams[0]
+			if !tc.clientIdle {
+				re.NoError(stream.Send(s.defaultReq))
+			}
+			_, err = stream.Recv()
+			re.Error(err)
+			if tc.clientIdle {
+				// The server closes the idle stream before the client sends anything.
+				re.Error(stream.Send(s.defaultReq))
+			}
 
-	// Verify fresh streams opened after disabling fault injection work correctly.
-	re.NoError(s.verifyWithFreshStreams(1, true))
-}
-
-// TestTSOProxyFailToSendToClient tests the TSO Proxy can properly close the grpc stream on the server side
-// when it fails to send the response to the client.
-func (s *tsoProxyTestSuite) TestTSOProxyFailToSendToClient() {
-	as := assert.New(s.T())
-	re := s.Require()
-
-	// Enable the failpoint to make the TSO Proxy's grpc stream timeout on the server side to be 1 second.
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/tsoProxyFailToSendToClient", `return(true)`))
-	disableFP := sync.OnceFunc(func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/server/tsoProxyFailToSendToClient"))
-	})
-	defer disableFP()
-	streams, cleanupFuncs, err := createTSOStreams(s.ctx, as, s.backendEndpoints, 1)
-	re.NoError(err)
-	err = streams[0].Send(s.defaultReq)
-	re.NoError(err)
-	_, err = streams[0].Recv()
-	re.Error(err)
-	cleanupGRPCStreams(cleanupFuncs)
-	disableFP()
-
-	re.NoError(s.verifyWithFreshStreams(1, true))
-}
-
-// TestTSOProxySendToTSOTimeout tests the TSO Proxy can properly close the grpc stream on the server side
-// when it sends the request to the TSO service and encounters timeout.
-func (s *tsoProxyTestSuite) TestTSOProxySendToTSOTimeout() {
-	as := assert.New(s.T())
-	re := s.Require()
-
-	// Enable the failpoint to make the TSO Proxy's grpc stream timeout on the server side to be 1 second.
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/tsoProxySendToTSOTimeout", `return(true)`))
-	disableFP := sync.OnceFunc(func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/server/tsoProxySendToTSOTimeout"))
-	})
-	defer disableFP()
-	streams, cleanupFuncs, err := createTSOStreams(s.ctx, as, s.backendEndpoints, 1)
-	re.NoError(err)
-	err = streams[0].Send(s.defaultReq)
-	re.NoError(err)
-	_, err = streams[0].Recv()
-	re.Error(err)
-	cleanupGRPCStreams(cleanupFuncs)
-	disableFP()
-
-	re.NoError(s.verifyWithFreshStreams(1, true))
-}
-
-// TestTSOProxyRecvFromTSOTimeout tests the TSO Proxy can properly close the grpc stream on the server side
-// when it receives the response from the TSO service and encounters timeout.
-func (s *tsoProxyTestSuite) TestTSOProxyRecvFromTSOTimeout() {
-	as := assert.New(s.T())
-	re := s.Require()
-
-	// Enable the failpoint to make the TSO Proxy's grpc stream timeout on the server side to be 1 second.
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/tsoProxyRecvFromTSOTimeout", `return(true)`))
-	disableFP := sync.OnceFunc(func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/server/tsoProxyRecvFromTSOTimeout"))
-	})
-	defer disableFP()
-	streams, cleanupFuncs, err := createTSOStreams(s.ctx, as, s.backendEndpoints, 1)
-	re.NoError(err)
-	err = streams[0].Send(s.defaultReq)
-	re.NoError(err)
-	_, err = streams[0].Recv()
-	re.Error(err)
-	cleanupGRPCStreams(cleanupFuncs)
-	disableFP()
-
-	re.NoError(s.verifyWithFreshStreams(1, true))
+			cleanupGRPCStreams(cleanup)
+			disable()
+			re.NoError(s.verifyWithFreshStreams(1, true))
+		})
+	}
 }
 
 func cleanupGRPCStreams(cleanupFuncs []testutil.CleanupFunc) {
@@ -362,16 +297,14 @@ func (s *tsoProxyTestSuite) verifyTSOProxy(
 	as := assert.New(s.T())
 	reqs := s.generateRequests(requestsPerClient)
 
-	var respErr atomic.Value
+	streamErrors := make([]error, len(streams))
 
 	wg := &sync.WaitGroup{}
 	for i := range streams {
 		if streams[i] == nil {
 			continue
 		}
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+		wg.Go(func() {
 			lastPhysical, lastLogical := int64(0), int64(0)
 			for range requestsPerClient {
 				select {
@@ -383,21 +316,22 @@ func (s *tsoProxyTestSuite) verifyTSOProxy(
 
 				req := reqs[rand.IntN(requestsPerClient)]
 				err := streams[i].Send(req)
-				if err != nil && !mustReliable {
-					respErr.Store(err)
-					cleanupGRPCStream(streams, cleanupFuncs, i)
-					return
-				}
-				if !as.NoError(err) {
+				if err != nil {
+					streamErrors[i] = err
+					if !mustReliable {
+						cleanupGRPCStream(streams, cleanupFuncs, i)
+					}
 					return
 				}
 				resp, err := streams[i].Recv()
-				if err != nil && !mustReliable {
-					respErr.Store(err)
-					cleanupGRPCStream(streams, cleanupFuncs, i)
+				if err != nil {
+					streamErrors[i] = err
+					if !mustReliable {
+						cleanupGRPCStream(streams, cleanupFuncs, i)
+					}
 					return
 				}
-				if !as.NoError(err) || !as.Equal(req.GetCount(), resp.GetCount()) {
+				if !as.Equal(req.GetCount(), resp.GetCount()) {
 					return
 				}
 				ts := resp.GetTimestamp()
@@ -408,12 +342,14 @@ func (s *tsoProxyTestSuite) verifyTSOProxy(
 					return
 				}
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 
-	if val := respErr.Load(); val != nil {
-		return val.(error)
+	for _, err := range streamErrors {
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -473,20 +409,17 @@ func tsoProxy(
 		wg := &sync.WaitGroup{}
 		errsReturned := make([]error, len(streams))
 		for index, stream := range streams {
-			streamCopy := stream
-			wg.Add(1)
-			go func(index int, streamCopy pdpb.PD_TsoClient) {
-				defer wg.Done()
+			wg.Go(func() {
 				for range requestsPerClient {
-					if err := streamCopy.Send(tsoReq); err != nil {
+					if err := stream.Send(tsoReq); err != nil {
 						errsReturned[index] = err
 						return
 					}
-					if _, err := streamCopy.Recv(); err != nil {
+					if _, err := stream.Recv(); err != nil {
 						return
 					}
 				}
-			}(index, streamCopy)
+			})
 		}
 		wg.Wait()
 		for _, err := range errsReturned {

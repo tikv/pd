@@ -96,6 +96,9 @@ func sendRequest(
 	}
 	httpReq, err := http.NewRequest(method, path, bodyReader)
 	re.NoError(err)
+	if body != nil {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := tests.TestDialClient.Do(httpReq)
 	re.NoError(err)
 	defer resp.Body.Close()
@@ -141,162 +144,83 @@ func (suite *resourceManagerAPITestSuite) TestResourceGroupAPI() {
 	defer func() {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion"))
 	}()
-	for i := range 3 {
-		// Create keyspace
-		keyspaceName := fmt.Sprint("test_keyspace_", i)
-		leaderServer := suite.cluster.GetLeaderServer()
-		meta, err := leaderServer.GetKeyspaceManager().CreateKeyspace(
-			&keyspace.CreateKeyspaceRequest{
-				Name: keyspaceName,
-			},
-		)
-		re.NoError(err)
-		keyspaceID := &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: meta.GetId()}}
-
-		// Add a resource group.
-		groupToAdd := &rmpb.ResourceGroup{
-			Name:     "test_group",
-			Mode:     rmpb.GroupMode_RUMode,
-			Priority: uint32(5 + i),
-			RUSettings: &rmpb.GroupRequestUnitSettings{
-				RU: &rmpb.TokenBucket{
-					Settings: &rmpb.TokenLimitSettings{
-						FillRate:   uint64(100 + i),
-						BurstLimit: int64(200 + i),
-					},
-				},
-			},
-			KeyspaceId: keyspaceID,
-		}
-		missingGroup := &rmpb.ResourceGroup{
-			Name:     "test_group_non_existing",
-			Mode:     groupToAdd.Mode,
-			Priority: groupToAdd.Priority,
-			RUSettings: &rmpb.GroupRequestUnitSettings{
-				RU: &rmpb.TokenBucket{
-					Settings: &rmpb.TokenLimitSettings{
-						FillRate:   groupToAdd.GetRUSettings().GetRU().GetSettings().GetFillRate(),
-						BurstLimit: groupToAdd.GetRUSettings().GetRU().GetSettings().GetBurstLimit(),
-					},
-				},
-			},
-			KeyspaceId: keyspaceID,
-		}
-		bodyBytes, statusCode := sendRequest(
-			re,
-			suite.cluster.GetLeaderServer().GetAddr(),
-			http.MethodPut,
-			"/config/group",
-			nil,
-			missingGroup,
-		)
-		re.Equal(http.StatusNotFound, statusCode)
-		re.NotEmpty(string(bodyBytes))
-		suite.mustAddResourceGroup(re, groupToAdd)
-		// Get the resource group.
-		group := suite.mustGetResourceGroup(re, groupToAdd.Name, keyspaceName+"_err")
-		re.Nil(group)
-		group = suite.mustGetResourceGroup(re, groupToAdd.Name, keyspaceName)
-		re.NotNil(group)
-		re.Equal(groupToAdd.Name, group.Name)
-		re.Equal(groupToAdd.Mode, group.Mode)
-		re.Equal(groupToAdd.Priority, group.Priority)
-		re.Equal(groupToAdd.RUSettings.RU.Settings.FillRate, group.RUSettings.RU.Settings.FillRate)
-		re.Equal(groupToAdd.RUSettings.RU.Settings.BurstLimit, group.RUSettings.RU.Settings.BurstLimit)
-		// Update the resource group.
-		groupToUpdate := group.Clone(false)
-		groupToUpdate.Priority = 10
-		groupToUpdate.RUSettings.RU.Settings.FillRate = 200
-		groupToUpdateProto := groupToUpdate.IntoProtoResourceGroup(keyspaceID.GetValue())
-		groupToUpdateProto.KeyspaceId = keyspaceID
-		suite.mustUpdateResourceGroup(re, groupToUpdateProto)
-		group = suite.mustGetResourceGroup(re, groupToUpdate.Name, keyspaceName)
-		re.NotNil(group)
-		re.Equal(groupToUpdate.Name, group.Name)
-		re.Equal(groupToUpdate.Mode, group.Mode)
-		re.Equal(groupToUpdate.Priority, group.Priority)
-		re.Equal(groupToUpdate.RUSettings.RU.Settings.FillRate, group.RUSettings.RU.Settings.FillRate)
-		re.Equal(groupToUpdate.RUSettings.RU.Settings.BurstLimit, group.RUSettings.RU.Settings.BurstLimit)
-		// Get the resource group list.
-		groups := suite.mustGetResourceGroupList(re, keyspaceName+"_err")
-		re.Nil(groups)
-		groups = suite.mustGetResourceGroupList(re, keyspaceName)
-		re.NotNil(groups)
-		re.Len(groups, 2) // Include the default resource group.
-		for _, group := range groups {
-			// Skip the default resource group.
-			if group.Name == server.DefaultResourceGroupName {
-				continue
-			}
-			re.Equal(groupToUpdate.Name, group.Name)
-			re.Equal(groupToUpdate.Mode, group.Mode)
-			re.Equal(groupToUpdate.Priority, group.Priority)
-			re.Equal(groupToUpdate.RUSettings.RU.Settings.FillRate, group.RUSettings.RU.Settings.FillRate)
-		}
-		// Delete the resource group.
-		suite.mustDeleteResourceGroup(re, groupToAdd.Name, keyspaceName+"_err")
-		group = suite.mustGetResourceGroup(re, groupToAdd.Name, keyspaceName)
-		re.NotNil(group)
-		suite.mustDeleteResourceGroup(re, groupToAdd.Name+"_err", keyspaceName)
-		group = suite.mustGetResourceGroup(re, groupToAdd.Name, keyspaceName)
-		re.NotNil(group)
-		suite.mustDeleteResourceGroup(re, groupToAdd.Name, keyspaceName)
-		group = suite.mustGetResourceGroup(re, groupToAdd.Name, keyspaceName)
-		re.Nil(group)
-		groups = suite.mustGetResourceGroupList(re, keyspaceName)
-		re.Len(groups, 1)
-		re.Equal(server.DefaultResourceGroupName, groups[0].Name)
-	}
+	suite.Run("crud-by-keyspace-name", suite.checkResourceGroupCRUD)
+	suite.Run("initializes-default-on-first-operation", suite.checkResourceGroupAPIInit)
 }
 
-func (suite *resourceManagerAPITestSuite) TestResourceGroupAPIInit() {
+func (suite *resourceManagerAPITestSuite) checkResourceGroupCRUD() {
 	re := suite.Require()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion"))
-	}()
-	testFuncs := []func(keyspaceID uint32, keyspaceName string){
-		func(_ uint32, keyspaceName string) {
-			group := suite.mustGetResourceGroup(re, "group", keyspaceName)
-			re.Nil(group)
-			group = suite.mustGetResourceGroup(re, "default", keyspaceName)
-			re.NotNil(group)
-		},
-		func(_ uint32, keyspaceName string) {
-			groups := suite.mustGetResourceGroupList(re, keyspaceName)
+	const keyspaceName = "test_keyspace"
+	meta, err := suite.server.GetKeyspaceManager().CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: keyspaceName})
+	re.NoError(err)
+	group := newResourceGroup("test_group", 100)
+	group.Priority = 5
+	group.RUSettings.RU.Settings.BurstLimit = 200
+	group.KeyspaceId = &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: meta.GetId()}}
+
+	body, status := sendRequest(re, suite.server.GetAddr(), http.MethodPut, "/config/group", nil, group)
+	re.Equal(http.StatusNotFound, status)
+	re.NotEmpty(body)
+	suite.mustAddResourceGroup(re, group)
+	re.Nil(suite.mustGetResourceGroup(re, group.Name, keyspaceName+"_err"))
+	re.Nil(suite.mustGetResourceGroupList(re, keyspaceName+"_err"))
+	check := func(actual *server.ResourceGroup) {
+		re.NotNil(actual)
+		re.Equal(group, actual.IntoProtoResourceGroup(meta.GetId()))
+	}
+	check(suite.mustGetResourceGroup(re, group.Name, keyspaceName))
+
+	group.Priority = 10
+	group.RUSettings.RU.Settings.FillRate = 200
+	suite.mustUpdateResourceGroup(re, group)
+	check(suite.mustGetResourceGroup(re, group.Name, keyspaceName))
+	groups := suite.mustGetResourceGroupList(re, keyspaceName)
+	re.Len(groups, 2)
+	re.Equal(server.DefaultResourceGroupName, groups[0].Name)
+	check(groups[1])
+
+	suite.mustDeleteResourceGroup(re, group.Name, keyspaceName+"_err")
+	check(suite.mustGetResourceGroup(re, group.Name, keyspaceName))
+	suite.mustDeleteResourceGroup(re, group.Name+"_err", keyspaceName)
+	check(suite.mustGetResourceGroup(re, group.Name, keyspaceName))
+	suite.mustDeleteResourceGroup(re, group.Name, keyspaceName)
+	re.Nil(suite.mustGetResourceGroup(re, group.Name, keyspaceName))
+	groups = suite.mustGetResourceGroupList(re, keyspaceName)
+	re.Len(groups, 1)
+	re.Equal(server.DefaultResourceGroupName, groups[0].Name)
+}
+
+func (suite *resourceManagerAPITestSuite) checkResourceGroupAPIInit() {
+	re := suite.Require()
+	for _, tc := range []struct {
+		name  string
+		check func(uint32, string)
+	}{
+		{name: "get", check: func(_ uint32, name string) {
+			re.Nil(suite.mustGetResourceGroup(re, "group", name))
+			re.NotNil(suite.mustGetResourceGroup(re, server.DefaultResourceGroupName, name))
+		}},
+		{name: "list", check: func(_ uint32, name string) {
+			groups := suite.mustGetResourceGroupList(re, name)
 			re.Len(groups, 1)
 			re.Equal(server.DefaultResourceGroupName, groups[0].Name)
-		},
-		func(keyspaceID uint32, _ string) {
-			groupToUpdate := &rmpb.ResourceGroup{
-				Name:     server.DefaultResourceGroupName,
-				Mode:     rmpb.GroupMode_RUMode,
-				Priority: 5,
-				RUSettings: &rmpb.GroupRequestUnitSettings{
-					RU: &rmpb.TokenBucket{
-						Settings: &rmpb.TokenLimitSettings{
-							FillRate:   200,
-							BurstLimit: 200,
-						},
-					},
-				},
-				KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}},
-			}
-			suite.mustUpdateResourceGroup(re, groupToUpdate)
-		},
-	}
-	for i, testFunc := range testFuncs {
-		// Create keyspace
-		keyspaceName := fmt.Sprint("test_keyspace_", i)
-		leaderServer := suite.cluster.GetLeaderServer()
-		meta, err := leaderServer.GetKeyspaceManager().CreateKeyspace(
-			&keyspace.CreateKeyspaceRequest{
-				Name: keyspaceName,
-			},
-		)
+		}},
+		{name: "update", check: func(id uint32, name string) {
+			group := newResourceGroup(server.DefaultResourceGroupName, 200)
+			group.Priority = 5
+			group.RUSettings.RU.Settings.BurstLimit = 200
+			group.KeyspaceId = &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: id}}
+			suite.mustUpdateResourceGroup(re, group)
+			actual := suite.mustGetResourceGroup(re, server.DefaultResourceGroupName, name)
+			re.NotNil(actual)
+			re.Equal(group.Priority, actual.Priority)
+			re.Equal(group.RUSettings.RU.Settings, actual.RUSettings.RU.Settings)
+		}},
+	} {
+		name := "test_ks_init_" + tc.name
+		meta, err := suite.server.GetKeyspaceManager().CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: name})
 		re.NoError(err)
-		// Run test
-		testFunc(meta.GetId(), keyspaceName)
+		tc.check(meta.GetId(), name)
 	}
 }
 

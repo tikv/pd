@@ -127,20 +127,38 @@ func newMetaStorageTestClient(t *testing.T) (meta_storagepb.MetaStorageClient, *
 	return meta_storagepb.NewMetaStorageClient(conn), cluster.GetLeaderServer().GetEtcdClient()
 }
 
-func TestMetaStorageRejectOutOfScope(t *testing.T) {
+func TestMetaStorageBoundaries(t *testing.T) {
 	cli, etcd := newMetaStorageTestClient(t)
-	protected := keypath.ClusterPath() + "/meta-storage-boundary-test"
-	allowed := "resource_group/meta-storage-boundary-test"
-	seed, err := etcd.Put(t.Context(), protected, "protected")
-	require.NoError(t, err)
-	_, err = etcd.Put(t.Context(), allowed, "allowed")
-	require.NoError(t, err)
+	t.Run("out of scope", func(t *testing.T) { checkMetaStorageOutOfScope(t, cli, etcd) })
+	t.Run("namespace reads and watches", func(t *testing.T) { checkMetaStorageNamespaces(t, cli, etcd) })
+	t.Run("log backup writes", func(t *testing.T) { checkLogBackupWrites(t, cli, etcd) })
+	t.Run("owner writes", func(t *testing.T) { checkMetaStorageOwnership(t, cli, etcd) })
+}
 
-	for _, tc := range []struct {
-		name string
-		key  string
-		end  string
-	}{
+func checkMetaStorageOutOfScope(t *testing.T, cli meta_storagepb.MetaStorageClient, etcd *clientv3.Client) {
+	re := require.New(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	protected := keypath.ClusterPath() + "/meta-storage-protected"
+	allowed := "resource_group/meta-storage-allowed"
+	seed, err := etcd.Put(ctx, protected, "protected")
+	re.NoError(err)
+	_, err = etcd.Put(ctx, allowed, "allowed")
+	re.NoError(err)
+
+	watchCode := func(t *testing.T, key, end string) codes.Code {
+		t.Helper()
+		watchCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		watch, err := cli.Watch(watchCtx, &meta_storagepb.WatchRequest{
+			Key: []byte(key), RangeEnd: []byte(end), StartRevision: seed.Header.Revision,
+		})
+		if err == nil {
+			_, err = watch.Recv()
+		}
+		return status.Code(err)
+	}
+	for _, tc := range []struct{ name, key, end string }{
 		{name: "protected key", key: protected},
 		{name: "protected empty range", key: protected, end: protected},
 		{name: "protected reversed range", key: protected, end: "/"},
@@ -152,367 +170,248 @@ func TestMetaStorageRejectOutOfScope(t *testing.T) {
 		{name: "past prefix boundary", key: "resource_group/", end: "resource_group0\x00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, operation := range []string{"Get", "Delete", "Watch"} {
-				t.Run(operation, func(t *testing.T) {
-					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-					defer cancel()
-					var err error
-					switch operation {
-					case "Get":
-						_, err = cli.Get(ctx, &meta_storagepb.GetRequest{Key: []byte(tc.key), RangeEnd: []byte(tc.end)})
-					case "Delete":
-						_, err = cli.Delete(ctx, &meta_storagepb.DeleteRequest{Key: []byte(tc.key), RangeEnd: []byte(tc.end)})
-					case "Watch":
-						var stream meta_storagepb.MetaStorage_WatchClient
-						stream, err = cli.Watch(ctx, &meta_storagepb.WatchRequest{
-							Key: []byte(tc.key), RangeEnd: []byte(tc.end), StartRevision: seed.Header.Revision,
-						})
-						if err == nil {
-							_, err = stream.Recv()
-						}
-					}
-					require.Equal(t, codes.PermissionDenied, status.Code(err))
-				})
-			}
+			re := require.New(t)
+			key, end := []byte(tc.key), []byte(tc.end)
+			_, err := cli.Get(ctx, &meta_storagepb.GetRequest{Key: key, RangeEnd: end})
+			re.Equal(codes.PermissionDenied, status.Code(err), "Get")
+			_, err = cli.Delete(ctx, &meta_storagepb.DeleteRequest{Key: key, RangeEnd: end})
+			re.Equal(codes.PermissionDenied, status.Code(err), "Delete")
+			re.Equal(codes.PermissionDenied, watchCode(t, tc.key, tc.end), "Watch")
 		})
 	}
-
-	t.Run("Put", func(t *testing.T) {
-		_, err := cli.Put(t.Context(), &meta_storagepb.PutRequest{Key: []byte(protected), Value: []byte("overwritten")})
-		require.Equal(t, codes.PermissionDenied, status.Code(err))
-	})
-	t.Run("backup read and watch bounds", func(t *testing.T) {
-		key := "/tidb/br-stream/meta-storage-boundary-test"
-		_, err := cli.Get(t.Context(), &meta_storagepb.GetRequest{Key: []byte(key), RangeEnd: []byte{0}})
-		require.Equal(t, codes.PermissionDenied, status.Code(err))
-		for _, end := range []string{key, "/", "\x00", "resource_group0"} {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			stream, err := cli.Watch(ctx, &meta_storagepb.WatchRequest{Key: []byte(key), RangeEnd: []byte(end)})
-			if err == nil {
-				_, err = stream.Recv()
-			}
-			cancel()
-			require.Equal(t, codes.PermissionDenied, status.Code(err))
-		}
-	})
-	resp, err := etcd.Get(t.Context(), protected)
-	require.NoError(t, err)
-	require.Len(t, resp.Kvs, 1)
-	require.Equal(t, "protected", string(resp.Kvs[0].Value))
-	resp, err = etcd.Get(t.Context(), allowed)
-	require.NoError(t, err)
-	require.Len(t, resp.Kvs, 1)
-	require.Equal(t, "allowed", string(resp.Kvs[0].Value))
-}
-
-func TestMetaStorageProtectTSOTimestamps(t *testing.T) {
-	cli, etcd := newMetaStorageTestClient(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	key := keypath.TimestampPath(1)
-	expected := time.Now().Round(0)
-	value := typeutil.Uint64ToBytes(uint64(expected.UnixNano()))
-	seed, err := etcd.Put(ctx, key, string(value))
-	require.NoError(t, err)
-	tsoStorage := storage.NewStorageWithEtcdBackend(etcd)
-
-	for _, operation := range []string{"Put", "Delete", "DeleteWithRangeEnd"} {
-		t.Run(operation, func(t *testing.T) {
-			var err error
-			switch operation {
-			case "Put":
-				_, err = cli.Put(ctx, &meta_storagepb.PutRequest{Key: []byte(key), Value: []byte("invalid"), PrevKv: true})
-			case "Delete":
-				_, err = cli.Delete(ctx, &meta_storagepb.DeleteRequest{Key: []byte(key), PrevKv: true})
-			case "DeleteWithRangeEnd":
-				_, err = cli.Delete(ctx, &meta_storagepb.DeleteRequest{
-					Key: []byte(key), RangeEnd: []byte(clientv3.GetPrefixRangeEnd("/ms/")), PrevKv: true,
-				})
-			}
-			require.Equal(t, codes.PermissionDenied, status.Code(err))
-			stored, err := etcd.Get(ctx, key)
-			require.NoError(t, err)
-			require.Len(t, stored.Kvs, 1)
-			require.Equal(t, value, stored.Kvs[0].Value)
-			loaded, err := tsoStorage.LoadTimestamp(1)
-			require.NoError(t, err)
-			require.Equal(t, expected, loaded)
-		})
+	_, err = cli.Put(ctx, &meta_storagepb.PutRequest{Key: []byte(protected), Value: []byte("overwritten")})
+	re.Equal(codes.PermissionDenied, status.Code(err), "Put")
+	backupKey := "/tidb/br-stream/meta-storage-bounds"
+	_, err = cli.Get(ctx, &meta_storagepb.GetRequest{Key: []byte(backupKey), RangeEnd: []byte{0}})
+	re.Equal(codes.PermissionDenied, status.Code(err), "Get unbounded backup metadata")
+	for _, end := range []string{backupKey, "/", "\x00", "resource_group0"} {
+		re.Equal(codes.PermissionDenied, watchCode(t, backupKey, end), "Watch end %q", end)
 	}
-
-	// Reading and watching an existing timestamp remain compatible.
-	read, err := cli.Get(ctx, &meta_storagepb.GetRequest{Key: []byte(key)})
-	require.NoError(t, err)
-	require.Nil(t, read.GetHeader().GetError())
-	require.Len(t, read.Kvs, 1)
-	require.Equal(t, value, read.Kvs[0].Value)
-	watch, err := cli.Watch(ctx, &meta_storagepb.WatchRequest{Key: []byte(key), StartRevision: seed.Header.Revision})
-	require.NoError(t, err)
-	event, err := watch.Recv()
-	require.NoError(t, err)
-	require.Nil(t, event.GetHeader().GetError())
-	require.Len(t, event.Events, 1)
-	require.Equal(t, key, string(event.Events[0].GetKv().GetKey()))
-	require.Equal(t, value, event.Events[0].GetKv().GetValue())
+	re.Equal("protected", string(requireEtcdKV(t, ctx, etcd, protected).Value))
+	re.Equal("allowed", string(requireEtcdKV(t, ctx, etcd, allowed).Value))
 }
 
-func TestMetaStorageProtectOwnedMetadata(t *testing.T) {
-	cli, etcd := newMetaStorageTestClient(t)
-	for _, tc := range []struct {
-		name   string
-		key    string
-		prefix string
-	}{
-		{name: "default tso primary", key: keypath.ElectionPath(&keypath.MsParam{ServiceName: constant.TSOServiceName}), prefix: "/ms/"},
-		{name: "keyspace group primary", key: keypath.ElectionPath(&keypath.MsParam{ServiceName: constant.TSOServiceName, GroupID: 1}), prefix: "/ms/"},
-		{name: "scheduling primary", key: keypath.ElectionPath(&keypath.MsParam{ServiceName: constant.SchedulingServiceName}), prefix: "/ms/"},
-		{name: "resource manager primary", key: keypath.ElectionPath(&keypath.MsParam{ServiceName: constant.ResourceManagerServiceName}), prefix: "/ms/"},
-		{name: "expected primary", key: keypath.ExpectedPrimaryPath(&keypath.MsParam{ServiceName: constant.TSOServiceName}), prefix: "/ms/"},
-		{name: "service registry", key: keypath.RegistryPath(constant.RouterServiceName, "meta-storage-test"), prefix: "/ms/"},
-		{name: "controller config", key: keypath.ControllerConfigPath(), prefix: "resource_group/"},
-		{name: "default resource group settings", key: "resource_group/settings/default", prefix: "resource_group/"},
-		{name: "default resource group state", key: "resource_group/states/default", prefix: "resource_group/"},
-		{name: "keyspace resource group settings", key: keypath.KeyspaceResourceGroupSettingPath(42, "default"), prefix: "resource_group/"},
-		{name: "keyspace resource group state", key: keypath.KeyspaceResourceGroupStatePath(42, "default"), prefix: "resource_group/"},
-		{name: "keyspace service limit", key: keypath.KeyspaceServiceLimitPath(42), prefix: "resource_group/"},
-		{name: "region label", key: keypath.RegionLabelKeyPath("meta-storage-test"), prefix: strings.TrimSuffix(keypath.RegionLabelPathPrefix(), "/")},
+type etcdKVSnapshot struct {
+	Value       []byte
+	Lease       int64
+	ModRevision int64
+}
+
+func requireEtcdKV(t *testing.T, ctx context.Context, etcd *clientv3.Client, key string) etcdKVSnapshot {
+	t.Helper()
+	resp, err := etcd.Get(ctx, key)
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	kv := resp.Kvs[0]
+	return etcdKVSnapshot{
+		Value:       kv.Value,
+		Lease:       kv.Lease,
+		ModRevision: kv.ModRevision,
+	}
+}
+
+func checkMetaStorageOwnership(t *testing.T, cli meta_storagepb.MetaStorageClient, etcd *clientv3.Client) {
+	const groupID = 1
+	const msPrefix = "/ms/"
+	const resourcePrefix = "resource_group/"
+	for _, tc := range []struct{ name, key, prefix string }{
+		{"tso timestamp", keypath.TimestampPath(groupID), msPrefix},
+		{"default tso primary", keypath.ElectionPath(&keypath.MsParam{ServiceName: constant.TSOServiceName}), msPrefix},
+		{"keyspace group primary", keypath.ElectionPath(&keypath.MsParam{ServiceName: constant.TSOServiceName, GroupID: groupID}), msPrefix},
+		{"scheduling primary", keypath.ElectionPath(&keypath.MsParam{ServiceName: constant.SchedulingServiceName}), msPrefix},
+		{"resource manager primary", keypath.ElectionPath(&keypath.MsParam{ServiceName: constant.ResourceManagerServiceName}), msPrefix},
+		{"expected primary", keypath.ExpectedPrimaryPath(&keypath.MsParam{ServiceName: constant.TSOServiceName}), msPrefix},
+		{"service registry", keypath.RegistryPath(constant.RouterServiceName, "meta-storage-test"), msPrefix},
+		{"controller config", keypath.ControllerConfigPath(), resourcePrefix},
+		{"default resource group settings", "resource_group/settings/default", resourcePrefix},
+		{"default resource group state", "resource_group/states/default", resourcePrefix},
+		{"keyspace resource group settings", keypath.KeyspaceResourceGroupSettingPath(42, "default"), resourcePrefix},
+		{"keyspace resource group state", keypath.KeyspaceResourceGroupStatePath(42, "default"), resourcePrefix},
+		{"keyspace service limit", keypath.KeyspaceServiceLimitPath(42), resourcePrefix},
+		{"region label", keypath.RegionLabelKeyPath("meta-storage-test"), strings.TrimSuffix(keypath.RegionLabelPathPrefix(), "/")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
+			key, upper := []byte(tc.key), []byte(clientv3.GetPrefixRangeEnd(tc.prefix))
 			lease, err := etcd.Grant(ctx, 60)
 			re.NoError(err)
-			upper := clientv3.GetPrefixRangeEnd(tc.prefix)
-			seed, err := etcd.Put(ctx, tc.key, "original", clientv3.WithLease(lease.ID))
+			original := []byte("original")
+			isTimestamp := tc.key == keypath.TimestampPath(groupID)
+			expected := time.Now().Round(0)
+			if isTimestamp {
+				original = typeutil.Uint64ToBytes(uint64(expected.UnixNano()))
+			}
+			seed, err := etcd.Put(ctx, tc.key, string(original), clientv3.WithLease(lease.ID))
 			re.NoError(err)
-
-			for _, operation := range []string{"Put", "PutWithLease", "Delete", "DeleteWithRangeEnd"} {
-				t.Run(operation, func(t *testing.T) {
-					var err error
-					switch operation {
-					case "Put":
-						_, err = cli.Put(ctx, &meta_storagepb.PutRequest{Key: []byte(tc.key), Value: []byte("overwritten")})
-					case "PutWithLease":
-						_, err = cli.Put(ctx, &meta_storagepb.PutRequest{Key: []byte(tc.key), Value: []byte("overwritten"), Lease: int64(lease.ID)})
-					case "Delete":
-						_, err = cli.Delete(ctx, &meta_storagepb.DeleteRequest{Key: []byte(tc.key)})
-					case "DeleteWithRangeEnd":
-						_, err = cli.Delete(ctx, &meta_storagepb.DeleteRequest{Key: []byte(tc.key), RangeEnd: []byte(upper)})
-					}
-					require.Equal(t, codes.PermissionDenied, status.Code(err))
-					stored, err := etcd.Get(ctx, tc.key)
-					require.NoError(t, err)
-					require.Len(t, stored.Kvs, 1)
-					require.Equal(t, "original", string(stored.Kvs[0].Value))
-					require.Equal(t, int64(lease.ID), stored.Kvs[0].Lease)
-					require.Equal(t, seed.Header.Revision, stored.Kvs[0].ModRevision)
-				})
+			unchanged := func(err error, op string) {
+				re.Equal(codes.PermissionDenied, status.Code(err), op)
+				kv := requireEtcdKV(t, ctx, etcd, tc.key)
+				re.Equal(original, kv.Value)
+				re.Equal(int64(lease.ID), kv.Lease)
+				re.Equal(seed.Header.Revision, kv.ModRevision)
+				if isTimestamp {
+					loaded, err := storage.NewStorageWithEtcdBackend(etcd).LoadTimestamp(groupID)
+					re.NoError(err)
+					re.Equal(expected, loaded)
+				}
+			}
+			for _, id := range []int64{0, int64(lease.ID)} {
+				_, err = cli.Put(ctx, &meta_storagepb.PutRequest{Key: key, Value: []byte("overwritten"), Lease: id, PrevKv: isTimestamp})
+				unchanged(err, "Put")
+			}
+			for _, end := range [][]byte{nil, upper} {
+				_, err = cli.Delete(ctx, &meta_storagepb.DeleteRequest{Key: key, RangeEnd: end, PrevKv: isTimestamp})
+				unchanged(err, "Delete")
 			}
 
-			read, err := cli.Get(ctx, &meta_storagepb.GetRequest{Key: []byte(tc.key)})
-			re.NoError(err)
-			re.Nil(read.GetHeader().GetError())
+			read := requireMetaStorageGet(t, ctx, cli, &meta_storagepb.GetRequest{Key: key})
 			re.Len(read.Kvs, 1)
-			re.Equal("original", string(read.Kvs[0].Value))
-			all, err := cli.Get(ctx, &meta_storagepb.GetRequest{Key: []byte(tc.prefix), RangeEnd: []byte(upper)})
-			re.NoError(err)
-			re.Nil(all.GetHeader().GetError())
+			re.Equal(original, read.Kvs[0].GetValue())
+			all := requireMetaStorageGet(t, ctx, cli, &meta_storagepb.GetRequest{Key: []byte(tc.prefix), RangeEnd: upper})
 			re.NotEmpty(all.Kvs)
 			for _, kv := range all.Kvs {
-				re.True(strings.HasPrefix(string(kv.Key), tc.prefix))
+				re.True(strings.HasPrefix(string(kv.GetKey()), tc.prefix))
 			}
-
-			watch, err := cli.Watch(ctx, &meta_storagepb.WatchRequest{
-				Key: []byte(tc.key), StartRevision: seed.Header.Revision, PrevKv: true,
-			})
+			watch, err := cli.Watch(ctx, &meta_storagepb.WatchRequest{Key: key, StartRevision: seed.Header.Revision, PrevKv: true})
 			re.NoError(err)
-			event, err := watch.Recv()
+			event := requireMetaStorageEvents(t, watch)
+			re.Len(event, 1)
+			re.Equal(key, event[0].GetKv().GetKey())
+			re.Equal(original, event[0].GetKv().GetValue())
+			// The owner can still update its metadata directly through etcd.
+			updated := []byte("updated")
+			if isTimestamp {
+				updated = typeutil.Uint64ToBytes(uint64(expected.Add(time.Millisecond).UnixNano()))
+			}
+			_, err = etcd.Put(ctx, tc.key, string(updated), clientv3.WithLease(lease.ID))
 			re.NoError(err)
-			re.Nil(event.GetHeader().GetError())
-			re.Len(event.Events, 1)
-			re.Equal(tc.key, string(event.Events[0].GetKv().GetKey()))
-			re.Equal("original", string(event.Events[0].GetKv().GetValue()))
-
-			// The metadata owner can still update etcd directly, and readers
-			// continue receiving its changes through MetaStorage.
-			_, err = etcd.Put(ctx, tc.key, "updated", clientv3.WithLease(lease.ID))
-			re.NoError(err)
-			event, err = watch.Recv()
-			re.NoError(err)
-			re.Nil(event.GetHeader().GetError())
-			re.Len(event.Events, 1)
-			re.Equal(tc.key, string(event.Events[0].GetKv().GetKey()))
-			re.Equal("updated", string(event.Events[0].GetKv().GetValue()))
-			re.Equal("original", string(event.Events[0].GetPrevKv().GetValue()))
+			event = requireMetaStorageEvents(t, watch)
+			re.Len(event, 1)
+			re.Equal(key, event[0].GetKv().GetKey())
+			re.Equal(updated, event[0].GetKv().GetValue())
+			re.Equal(original, event[0].GetPrevKv().GetValue())
 		})
 	}
 }
 
-func TestMetaStorageNamespaceCompatibility(t *testing.T) {
-	cli, etcd := newMetaStorageTestClient(t)
+func requireMetaStorageGet(t *testing.T, ctx context.Context, cli meta_storagepb.MetaStorageClient, req *meta_storagepb.GetRequest) *meta_storagepb.GetResponse {
+	t.Helper()
+	resp, err := cli.Get(ctx, req)
+	require.NoError(t, err)
+	require.Nil(t, resp.GetHeader().GetError())
+	return resp
+}
+
+func requireMetaStorageEvents(t *testing.T, watch meta_storagepb.MetaStorage_WatchClient) []*meta_storagepb.Event {
+	t.Helper()
+	resp, err := watch.Recv()
+	require.NoError(t, err)
+	require.Nil(t, resp.GetHeader().GetError())
+	return resp.Events
+}
+
+func checkMetaStorageNamespaces(t *testing.T, cli meta_storagepb.MetaStorageClient, etcd *clientv3.Client) {
 	for _, prefix := range []string{
-		"/ms/", "resource_group/", "/tidb/br-stream",
-		strings.TrimSuffix(keypath.RegionLabelPathPrefix(), "/"),
+		"/ms/", "resource_group/", "/tidb/br-stream", strings.TrimSuffix(keypath.RegionLabelPathPrefix(), "/"),
 	} {
 		t.Run(prefix, func(t *testing.T) {
 			re := require.New(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			key := strings.TrimSuffix(prefix, "/") + "/meta-storage-boundary/a"
-			otherKey := strings.TrimSuffix(prefix, "/") + "/meta-storage-boundary/b"
+			base := strings.TrimSuffix(prefix, "/") + "/meta-storage-reads/"
+			key, markerKey, upper := base+"a", base+"marker", clientv3.GetPrefixRangeEnd(prefix)
 			lease, err := etcd.Grant(ctx, 60)
 			re.NoError(err)
 			first, err := etcd.Put(ctx, key, "first", clientv3.WithLease(lease.ID))
 			re.NoError(err)
-			stored, err := etcd.Get(ctx, key)
-			re.NoError(err)
-			re.Len(stored.Kvs, 1)
-			re.Equal(int64(lease.ID), stored.Kvs[0].Lease)
+			re.Equal(int64(lease.ID), requireEtcdKV(t, ctx, etcd, key).Lease)
 			second, err := etcd.Put(ctx, key, "second", clientv3.WithPrevKV())
 			re.NoError(err)
 			re.Equal("first", string(second.PrevKv.Value))
-
-			old, err := cli.Get(ctx, &meta_storagepb.GetRequest{Key: []byte(key), Revision: first.Header.Revision})
-			re.NoError(err)
-			re.Nil(old.GetHeader().GetError())
-			re.Len(old.GetKvs(), 1)
+			old := requireMetaStorageGet(t, ctx, cli, &meta_storagepb.GetRequest{Key: []byte(key), Revision: first.Header.Revision})
+			re.Len(old.Kvs, 1)
 			re.Equal("first", string(old.Kvs[0].Value))
-			_, err = etcd.Put(ctx, otherKey, "other")
-			re.NoError(err)
-			upper := clientv3.GetPrefixRangeEnd(prefix)
-			_, err = etcd.Put(ctx, upper, "outside")
-			re.NoError(err)
-			markerKey := strings.TrimSuffix(prefix, "/") + "/meta-storage-boundary/marker"
+			for _, other := range []string{base + "b", upper} {
+				_, err := etcd.Put(ctx, other, "other")
+				re.NoError(err)
+			}
 			marker, err := etcd.Put(ctx, markerKey, "marker")
 			re.NoError(err)
-			all, err := cli.Get(ctx, &meta_storagepb.GetRequest{Key: []byte(prefix), RangeEnd: []byte(upper)})
-			re.NoError(err)
-			re.Nil(all.GetHeader().GetError())
+			request := &meta_storagepb.GetRequest{Key: []byte(prefix), RangeEnd: []byte(upper)}
+			all := requireMetaStorageGet(t, ctx, cli, request)
 			re.GreaterOrEqual(len(all.Kvs), 2)
 			for _, kv := range all.Kvs {
 				re.True(strings.HasPrefix(string(kv.Key), prefix))
 			}
-			limited, err := cli.Get(ctx, &meta_storagepb.GetRequest{Key: []byte(prefix), RangeEnd: []byte(upper), Limit: 1})
-			re.NoError(err)
-			re.Nil(limited.GetHeader().GetError())
-			re.Len(limited.GetKvs(), 1)
-			re.True(limited.GetMore())
-
-			watchCtx, watchCancel := context.WithCancel(ctx)
-			defer watchCancel()
-			watch, err := cli.Watch(watchCtx, &meta_storagepb.WatchRequest{
+			request.Limit = 1
+			limited := requireMetaStorageGet(t, ctx, cli, request)
+			re.Len(limited.Kvs, 1)
+			re.True(limited.More)
+			for _, end := range []string{key, key[:len(key)-1], "/"} {
+				empty := requireMetaStorageGet(t, ctx, cli, &meta_storagepb.GetRequest{Key: []byte(key), RangeEnd: []byte(end)})
+				re.Empty(empty.Kvs, "end %q", end)
+				re.Zero(empty.Count, "end %q", end)
+				re.False(empty.More, "end %q", end)
+				re.GreaterOrEqual(empty.GetHeader().GetRevision(), first.Header.Revision)
+			}
+			watch, err := cli.Watch(ctx, &meta_storagepb.WatchRequest{
 				Key: []byte(prefix), RangeEnd: []byte(upper), StartRevision: second.Header.Revision, PrevKv: true,
 			})
 			re.NoError(err)
-			event, err := watch.Recv()
-			re.NoError(err)
-			re.Nil(event.GetHeader().GetError())
-			re.GreaterOrEqual(len(event.GetEvents()), 1)
-			re.Equal(key, string(event.Events[0].GetKv().GetKey()))
-			re.Equal("first", string(event.Events[0].GetPrevKv().GetValue()))
+			events := requireMetaStorageEvents(t, watch)
+			re.NotEmpty(events)
+			re.Equal(key, string(events[0].GetKv().GetKey()))
+			re.Equal("first", string(events[0].GetPrevKv().GetValue()))
 			for seenMarker := false; !seenMarker; {
-				for _, e := range event.Events {
-					re.True(strings.HasPrefix(string(e.GetKv().GetKey()), prefix))
-					if string(e.GetKv().GetKey()) == markerKey {
-						re.Equal(marker.Header.Revision, e.GetKv().GetModRevision())
+				for _, event := range events {
+					eventKey := string(event.GetKv().GetKey())
+					re.True(strings.HasPrefix(eventKey, prefix))
+					if eventKey == markerKey {
+						re.Equal(marker.Header.Revision, event.GetKv().GetModRevision())
 						seenMarker = true
 					}
 				}
 				if !seenMarker {
-					event, err = watch.Recv()
-					re.NoError(err)
-					re.Nil(event.GetHeader().GetError())
+					events = requireMetaStorageEvents(t, watch)
 				}
 			}
-			watchCancel()
 		})
 	}
 }
 
-func TestMetaStorageLogBackupWriteCompatibility(t *testing.T) {
-	cli, etcd := newMetaStorageTestClient(t)
+func checkLogBackupWrites(t *testing.T, cli meta_storagepb.MetaStorageClient, etcd *clientv3.Client) {
+	re := require.New(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	key := "/tidb/br-stream/meta-storage-boundary/a"
-	otherKey := "/tidb/br-stream/meta-storage-boundary/b"
+	const key = "/tidb/br-stream/meta-storage-writes/a"
+	const other = "/tidb/br-stream/meta-storage-writes/b"
 	lease, err := etcd.Grant(ctx, 60)
-	require.NoError(t, err)
-	first, err := cli.Put(ctx, &meta_storagepb.PutRequest{Key: []byte(key), Value: []byte("first"), Lease: int64(lease.ID)})
-	require.NoError(t, err)
-	require.Nil(t, first.GetHeader().GetError())
-	stored, err := etcd.Get(ctx, key)
-	require.NoError(t, err)
-	require.Len(t, stored.Kvs, 1)
-	require.Equal(t, int64(lease.ID), stored.Kvs[0].Lease)
-	second, err := cli.Put(ctx, &meta_storagepb.PutRequest{Key: []byte(key), Value: []byte("second"), PrevKv: true})
-	require.NoError(t, err)
-	require.Nil(t, second.GetHeader().GetError())
-	require.Equal(t, "first", string(second.GetPrevKv().GetValue()))
-	_, err = cli.Put(ctx, &meta_storagepb.PutRequest{Key: []byte(otherKey), Value: []byte("other")})
-	require.NoError(t, err)
+	re.NoError(err)
+	put := func(key, value string, lease int64, prev bool) *meta_storagepb.PutResponse {
+		resp, err := cli.Put(ctx, &meta_storagepb.PutRequest{Key: []byte(key), Value: []byte(value), Lease: lease, PrevKv: prev})
+		re.NoError(err)
+		re.Nil(resp.GetHeader().GetError())
+		return resp
+	}
+	put(key, "first", int64(lease.ID), false)
+	re.Equal(int64(lease.ID), requireEtcdKV(t, ctx, etcd, key).Lease)
+	re.Equal("first", string(put(key, "second", 0, true).GetPrevKv().GetValue()))
+	put(other, "other", 0, false)
 
 	// RangeEnd is ignored by the existing single-key Delete.
-	for _, tc := range []struct {
-		name string
-		end  string
-	}{
-		{name: "omitted"},
-		{name: "equal", end: key},
-		{name: "reversed", end: "/"},
-		{name: "prefix boundary", end: clientv3.GetPrefixRangeEnd("/tidb/br-stream")},
-		{name: "unbounded", end: "\x00"},
-		{name: "cross namespace", end: "resource_group0"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := cli.Put(ctx, &meta_storagepb.PutRequest{Key: []byte(key), Value: []byte("second")})
-			require.NoError(t, err)
-			deleted, err := cli.Delete(ctx, &meta_storagepb.DeleteRequest{
-				Key: []byte(key), RangeEnd: []byte(tc.end), PrevKv: true,
-			})
-			require.NoError(t, err)
-			require.Nil(t, deleted.GetHeader().GetError())
-			require.Len(t, deleted.GetPrevKvs(), 1)
-			require.Equal(t, key, string(deleted.PrevKvs[0].Key))
-			require.Equal(t, "second", string(deleted.PrevKvs[0].Value))
-			removed, err := etcd.Get(ctx, key)
-			require.NoError(t, err)
-			require.Empty(t, removed.Kvs)
-			remaining, err := etcd.Get(ctx, otherKey)
-			require.NoError(t, err)
-			require.Len(t, remaining.Kvs, 1)
-			require.Equal(t, "other", string(remaining.Kvs[0].Value))
-		})
-	}
-}
-
-func TestMetaStorageGetEmptyRange(t *testing.T) {
-	cli, etcd := newMetaStorageTestClient(t)
-	for _, key := range []string{
-		"/ms/meta-storage-boundary", "resource_group/meta-storage-boundary",
-		"/tidb/br-stream/meta-storage-boundary", keypath.RegionLabelKeyPath("meta-storage-boundary"),
-	} {
-		t.Run(key, func(t *testing.T) {
-			seed, err := etcd.Put(t.Context(), key, "value")
-			require.NoError(t, err)
-			for _, tc := range []struct {
-				name string
-				end  string
-			}{
-				{name: "equal", end: key},
-				{name: "reversed within namespace", end: key[:len(key)-1]},
-				{name: "reversed outside namespace", end: "/"},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					resp, err := cli.Get(t.Context(), &meta_storagepb.GetRequest{Key: []byte(key), RangeEnd: []byte(tc.end)})
-					require.NoError(t, err)
-					require.Nil(t, resp.GetHeader().GetError())
-					require.Empty(t, resp.GetKvs())
-					require.Zero(t, resp.GetCount())
-					require.False(t, resp.GetMore())
-					require.GreaterOrEqual(t, resp.GetHeader().GetRevision(), seed.Header.Revision)
-				})
-			}
-		})
+	for _, end := range []string{"", key, "/", clientv3.GetPrefixRangeEnd("/tidb/br-stream"), "\x00", "resource_group0"} {
+		put(key, "second", 0, false)
+		deleted, err := cli.Delete(ctx, &meta_storagepb.DeleteRequest{Key: []byte(key), RangeEnd: []byte(end), PrevKv: true})
+		re.NoError(err, "end %q", end)
+		re.Nil(deleted.GetHeader().GetError(), "end %q", end)
+		re.Len(deleted.GetPrevKvs(), 1, "end %q", end)
+		re.Equal(key, string(deleted.PrevKvs[0].Key))
+		re.Equal("second", string(deleted.PrevKvs[0].Value))
+		removed, err := etcd.Get(ctx, key)
+		re.NoError(err)
+		re.Empty(removed.Kvs)
+		re.Equal("other", string(requireEtcdKV(t, ctx, etcd, other).Value))
 	}
 }

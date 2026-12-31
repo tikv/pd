@@ -17,8 +17,6 @@ package scheduling
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -38,15 +36,10 @@ import (
 
 type ruleTestSuite struct {
 	suite.Suite
-
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	// The PD cluster.
-	cluster *tests.TestCluster
-	// pdLeaderServer is the leader server of the PD cluster.
-	pdLeaderServer  *tests.TestServer
-	backendEndpoint string
+	ctx            context.Context
+	cancel         context.CancelFunc
+	cluster        *tests.TestCluster
+	pdLeaderServer *tests.TestServer
 }
 
 func TestRule(t *testing.T) {
@@ -56,17 +49,13 @@ func TestRule(t *testing.T) {
 func (suite *ruleTestSuite) SetupSuite() {
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs", `return(true)`))
-
 	var err error
 	suite.ctx, suite.cancel = context.WithCancel(context.Background())
 	suite.cluster, err = tests.NewTestClusterWithKeyspaceGroup(suite.ctx, 1)
 	re.NoError(err)
-	err = suite.cluster.RunInitialServers()
-	re.NoError(err)
-	leaderName := suite.cluster.WaitLeader()
-	re.NotEmpty(leaderName)
-	suite.pdLeaderServer = suite.cluster.GetServer(leaderName)
-	suite.backendEndpoint = suite.pdLeaderServer.GetAddr()
+	re.NoError(suite.cluster.RunInitialServers())
+	suite.pdLeaderServer = suite.cluster.GetServer(suite.cluster.WaitLeader())
+	re.NotNil(suite.pdLeaderServer)
 	re.NoError(suite.pdLeaderServer.BootstrapCluster())
 }
 
@@ -147,8 +136,7 @@ func (suite *ruleTestSuite) TestRuleWatch() {
 	re.NoError(err)
 	defer tc.Destroy()
 
-	tc.WaitForPrimaryServing(re)
-	cluster := tc.GetPrimaryServer().GetCluster()
+	cluster := tc.WaitForPrimaryServing(re).GetCluster()
 	ruleManager := cluster.GetRuleManager()
 	// Check the default rule and rule group.
 	rules := ruleManager.GetAllRules()
@@ -175,56 +163,36 @@ func (suite *ruleTestSuite) TestRuleWatch() {
 		StartKeyHex: "22",
 		EndKeyHex:   "dd",
 	}
-	err = apiRuleManager.SetRule(rule)
-	re.NoError(err)
+	re.NoError(apiRuleManager.SetRule(rule))
 	testutil.Eventually(re, func() bool {
-		rules = ruleManager.GetAllRules()
-		return len(rules) == 2
+		return ruleManager.GetRulesCount() == 2
 	})
-	sort.Slice(rules, func(i, j int) bool {
-		return rules[i].ID > rules[j].ID
-	})
-	re.Len(rules, 2)
-	re.Equal(rule.GroupID, rules[1].GroupID)
-	re.Equal(rule.ID, rules[1].ID)
-	re.Equal(rule.Role, rules[1].Role)
-	re.Equal(rule.Count, rules[1].Count)
-	re.Equal(rule.StartKeyHex, rules[1].StartKeyHex)
-	re.Equal(rule.EndKeyHex, rules[1].EndKeyHex)
-	// Delete the rule.
-	err = apiRuleManager.DeleteRule(rule.GroupID, rule.ID)
-	re.NoError(err)
+	got := ruleManager.GetRule(rule.GroupID, rule.ID)
+	re.NotNil(got)
+	re.Equal(rule.GroupID, got.GroupID)
+	re.Equal(rule.ID, got.ID)
+	re.Equal(rule.Role, got.Role)
+	re.Equal(rule.Count, got.Count)
+	re.Equal(rule.StartKeyHex, got.StartKeyHex)
+	re.Equal(rule.EndKeyHex, got.EndKeyHex)
+
+	re.NoError(apiRuleManager.DeleteRule(rule.GroupID, rule.ID))
 	testutil.Eventually(re, func() bool {
 		rules = ruleManager.GetAllRules()
 		return len(rules) == 1
 	})
-	re.Len(rules, 1)
 	re.Equal(placement.DefaultGroupID, rules[0].GroupID)
-	// Create a new rule group.
-	ruleGroup := &placement.RuleGroup{
-		ID:       "2",
-		Index:    100,
-		Override: true,
-	}
-	err = apiRuleManager.SetRuleGroup(ruleGroup)
-	re.NoError(err)
-	testutil.Eventually(re, func() bool {
-		ruleGroups = ruleManager.GetRuleGroups()
-		return len(ruleGroups) == 2
-	})
-	re.Len(ruleGroups, 2)
-	re.Equal(ruleGroup.ID, ruleGroups[1].ID)
-	re.Equal(ruleGroup.Index, ruleGroups[1].Index)
-	re.Equal(ruleGroup.Override, ruleGroups[1].Override)
-	// Delete the rule group.
-	err = apiRuleManager.DeleteRuleGroup(ruleGroup.ID)
-	re.NoError(err)
-	testutil.Eventually(re, func() bool {
-		ruleGroups = ruleManager.GetRuleGroups()
-		return len(ruleGroups) == 1
-	})
-	re.Len(ruleGroups, 1)
 
+	ruleGroup := &placement.RuleGroup{ID: "2", Index: 100, Override: true}
+	re.NoError(apiRuleManager.SetRuleGroup(ruleGroup))
+	testutil.Eventually(re, func() bool {
+		return len(ruleManager.GetRuleGroups()) == 2
+	})
+	re.Equal(ruleGroup, ruleManager.GetRuleGroup(ruleGroup.ID))
+	re.NoError(apiRuleManager.DeleteRuleGroup(ruleGroup.ID))
+	testutil.Eventually(re, func() bool {
+		return len(ruleManager.GetRuleGroups()) == 1
+	})
 	// Test the region label rule watch.
 	regionLabeler := cluster.GetRegionLabeler()
 	labelRules := regionLabeler.GetAllLabelRules()
@@ -235,50 +203,37 @@ func (suite *ruleTestSuite) TestRuleWatch() {
 	re.Equal(apiLabelRules[0].Index, labelRules[0].Index)
 	re.Equal(apiLabelRules[0].Labels, labelRules[0].Labels)
 	re.Equal(apiLabelRules[0].RuleType, labelRules[0].RuleType)
-	// Set a new region label rule.
+	checkLabel := func(want *labeler.LabelRule, removed string) {
+		var got *labeler.LabelRule
+		testutil.Eventually(re, func() bool {
+			got = regionLabeler.GetLabelRule(want.ID)
+			return got != nil && len(regionLabeler.GetAllLabelRules()) == 2 &&
+				(removed == "" || regionLabeler.GetLabelRule(removed) == nil)
+		})
+		re.Equal(want.ID, got.ID)
+		re.Equal(want.Labels, got.Labels)
+		re.Equal(want.RuleType, got.RuleType)
+	}
 	labelRule := &labeler.LabelRule{
 		ID:       "rule1",
 		Labels:   []labeler.RegionLabel{{Key: "k1", Value: "v1"}},
 		RuleType: "key-range",
 		Data:     labeler.MakeKeyRanges("1234", "5678"),
 	}
-	err = apiRegionLabeler.SetLabelRule(labelRule)
-	re.NoError(err)
-	testutil.Eventually(re, func() bool {
-		labelRules = regionLabeler.GetAllLabelRules()
-		return len(labelRules) == 2
-	})
-	sort.Slice(labelRules, func(i, j int) bool {
-		return labelRules[i].ID < labelRules[j].ID
-	})
-	re.Len(labelRules, 2)
-	re.Equal(labelRule.ID, labelRules[1].ID)
-	re.Equal(labelRule.Labels, labelRules[1].Labels)
-	re.Equal(labelRule.RuleType, labelRules[1].RuleType)
-	// Patch the region label rule.
-	labelRule = &labeler.LabelRule{
+	re.NoError(apiRegionLabeler.SetLabelRule(labelRule))
+	checkLabel(labelRule, "")
+
+	replacement := &labeler.LabelRule{
 		ID:       "rule2",
 		Labels:   []labeler.RegionLabel{{Key: "k2", Value: "v2"}},
 		RuleType: "key-range",
 		Data:     labeler.MakeKeyRanges("ab12", "cd12"),
 	}
-	patch := labeler.LabelRulePatch{
-		SetRules:    []*labeler.LabelRule{labelRule},
-		DeleteRules: []string{"rule1"},
-	}
-	err = apiRegionLabeler.Patch(patch)
-	re.NoError(err)
-	testutil.Eventually(re, func() bool {
-		labelRules = regionLabeler.GetAllLabelRules()
-		return len(labelRules) == 2
-	})
-	sort.Slice(labelRules, func(i, j int) bool {
-		return labelRules[i].ID < labelRules[j].ID
-	})
-	re.Len(labelRules, 2)
-	re.Equal(labelRule.ID, labelRules[1].ID)
-	re.Equal(labelRule.Labels, labelRules[1].Labels)
-	re.Equal(labelRule.RuleType, labelRules[1].RuleType)
+	re.NoError(apiRegionLabeler.Patch(labeler.LabelRulePatch{
+		SetRules:    []*labeler.LabelRule{replacement},
+		DeleteRules: []string{labelRule.ID},
+	}))
+	checkLabel(replacement, labelRule.ID)
 }
 
 func (suite *ruleTestSuite) TestSchedulingSwitch() {
@@ -289,45 +244,25 @@ func (suite *ruleTestSuite) TestSchedulingSwitch() {
 	defer tc.Destroy()
 	tc.WaitForPrimaryServing(re)
 
-	// Add a new rule from "" to ""
-	url := fmt.Sprintf("%s/pd/api/v1/config/placement-rule", suite.pdLeaderServer.GetAddr())
-	respBundle := make([]placement.GroupBundle, 0)
-	testutil.Eventually(re, func() bool {
-		err = testutil.CheckGetJSON(tests.TestDialClient, url, nil,
-			testutil.StatusOK(re), testutil.ExtractJSON(re, &respBundle))
-		re.NoError(err)
-		return len(respBundle) == 1 && len(respBundle[0].Rules) == 1
-	})
-
-	b2 := placement.GroupBundle{
-		ID:    "pd",
-		Index: 1,
-		Rules: []*placement.Rule{
-			{GroupID: "pd", ID: "rule0", Index: 1, Role: placement.Voter, Count: 3},
-		},
+	url := suite.pdLeaderServer.GetAddr() + "/pd/api/v1/config/placement-rule"
+	checkRule := func(id string) {
+		testutil.Eventually(re, func() bool {
+			var bundles []placement.GroupBundle
+			re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, url, &bundles))
+			return len(bundles) == 1 && len(bundles[0].Rules) == 1 && bundles[0].Rules[0].ID == id
+		})
 	}
-	data, err := json.Marshal(b2)
-	re.NoError(err)
+	checkRule(placement.DefaultRuleID)
 
-	err = testutil.CheckPostJSON(tests.TestDialClient, url+"/pd", data, testutil.StatusOK(re))
+	rule := &placement.Rule{GroupID: "pd", ID: "rule0", Index: 1, Role: placement.Voter, Count: 3}
+	data, err := json.Marshal(placement.GroupBundle{ID: "pd", Index: 1, Rules: []*placement.Rule{rule}})
 	re.NoError(err)
-	testutil.Eventually(re, func() bool {
-		err = testutil.CheckGetJSON(tests.TestDialClient, url, nil,
-			testutil.StatusOK(re), testutil.ExtractJSON(re, &respBundle))
-		re.NoError(err)
-		return len(respBundle) == 1 && len(respBundle[0].Rules) == 1
-	})
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url+"/pd", data, testutil.StatusOK(re)))
+	checkRule(rule.ID)
 
-	// Switch another server
 	oldPrimary := tc.GetPrimaryServer()
 	oldPrimary.Close()
-	tc.WaitForPrimaryServing(re)
-	newPrimary := tc.GetPrimaryServer()
+	newPrimary := tc.WaitForPrimaryServing(re)
 	re.NotEqual(oldPrimary.GetAddr(), newPrimary.GetAddr())
-	testutil.Eventually(re, func() bool {
-		err = testutil.CheckGetJSON(tests.TestDialClient, url, nil,
-			testutil.StatusOK(re), testutil.ExtractJSON(re, &respBundle))
-		re.NoError(err)
-		return len(respBundle) == 1 && len(respBundle[0].Rules) == 1
-	})
+	checkRule(rule.ID)
 }

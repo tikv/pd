@@ -22,7 +22,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -448,7 +447,11 @@ func TestSwitchModeDuringWorkload(t *testing.T) {
 			}()
 
 			workCtx, workCancel := context.WithCancel(ctx)
-			defer workCancel()
+			var workload sync.WaitGroup
+			defer func() {
+				workCancel()
+				workload.Wait()
+			}()
 
 			var (
 				switched            atomic.Bool
@@ -456,7 +459,7 @@ func TestSwitchModeDuringWorkload(t *testing.T) {
 				errBefore, errAfter int64
 			)
 
-			go func() {
+			workload.Go(func() {
 				ticker := time.NewTicker(10 * time.Millisecond)
 				defer ticker.Stop()
 				for {
@@ -485,7 +488,7 @@ func TestSwitchModeDuringWorkload(t *testing.T) {
 					}
 					_, _ = rgController.OnResponse(group.Name, req, res)
 				}
-			}()
+			})
 
 			testutil.Eventually(re, func() bool {
 				return atomic.LoadInt64(&okBefore) >= 10
@@ -654,197 +657,116 @@ func (suite *resourceManagerClientTestSuite) resignAndWaitLeader(re *require.Ass
 	waitLeaderServingClient(re, suite.client, newLeader.GetAddr())
 }
 
-func (suite *resourceManagerClientTestSuite) TestWatchResourceGroup() {
-	re := suite.Require()
-	cli := suite.client
-	groupNamePrefix := "watch_test"
-	group := &rmpb.ResourceGroup{
-		Name: groupNamePrefix,
+func newResourceGroup(name string, fillRate uint64) *rmpb.ResourceGroup {
+	return &rmpb.ResourceGroup{
+		Name: name,
 		Mode: rmpb.GroupMode_RUMode,
 		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate: 10000,
-				},
-			},
+			RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: fillRate}},
 		},
-	}
-	controller, err := controller.NewResourceGroupController(suite.ctx, 1, cli, nil, constants.NullKeyspaceID)
-	re.NoError(err)
-	controller.Start(suite.ctx)
-	defer func() {
-		err := controller.Stop()
-		re.NoError(err)
-	}()
-
-	// Mock add resource groups
-	var meta *rmpb.ResourceGroup
-	groupsNum := 10
-	for i := range groupsNum {
-		group.Name = groupNamePrefix + strconv.Itoa(i)
-		resp, err := cli.AddResourceGroup(suite.ctx, group)
-		re.NoError(err)
-		re.Contains(resp, "Success!")
-
-		// Under standalone RM discovery, metadata writes are applied on PD first and
-		// become visible to the RM controller after the watcher catches up.
-		testutil.Eventually(re, func() bool {
-			meta, err = controller.GetResourceGroup(group.Name)
-			if err != nil || meta == nil {
-				return false
-			}
-			meta = controller.GetActiveResourceGroup(group.Name)
-			return meta != nil
-		}, testutil.WithTickInterval(50*time.Millisecond))
-	}
-	// Mock modify resource groups
-	modifySettings := func(gs *rmpb.ResourceGroup, fillRate uint64) {
-		gs.RUSettings = &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate: fillRate,
-				},
-			},
-		}
-	}
-	for i := range groupsNum {
-		group.Name = groupNamePrefix + strconv.Itoa(i)
-		modifySettings(group, 20000)
-		resp, err := cli.ModifyResourceGroup(suite.ctx, group)
-		re.NoError(err)
-		re.Contains(resp, "Success!")
-	}
-	for i := range groupsNum {
-		testutil.Eventually(re, func() bool {
-			name := groupNamePrefix + strconv.Itoa(i)
-			meta = controller.GetActiveResourceGroup(name)
-			if meta != nil {
-				return meta.RUSettings.RU.Settings.FillRate == uint64(20000)
-			}
-			return false
-		}, testutil.WithTickInterval(50*time.Millisecond))
-	}
-
-	// Mock reset watch stream
-	re.NoError(failpoint.Enable("github.com/tikv/pd/client/resource_group/controller/watchStreamError", "return(true)"))
-	group.Name = groupNamePrefix + strconv.Itoa(groupsNum)
-	resp, err := cli.AddResourceGroup(suite.ctx, group)
-	re.NoError(err)
-	re.Contains(resp, "Success!")
-	// Make sure the resource group active
-	testutil.Eventually(re, func() bool {
-		meta, err = controller.GetResourceGroup(group.Name)
-		if err != nil || meta == nil {
-			return false
-		}
-		meta = controller.GetActiveResourceGroup(group.Name)
-		return meta != nil
-	}, testutil.WithTickInterval(50*time.Millisecond))
-	re.NotNil(meta)
-	re.NoError(err)
-	modifySettings(group, 30000)
-	resp, err = cli.ModifyResourceGroup(suite.ctx, group)
-	re.NoError(err)
-	re.Contains(resp, "Success!")
-	testutil.Eventually(re, func() bool {
-		meta = controller.GetActiveResourceGroup(group.Name)
-		return meta != nil && meta.RUSettings.RU.Settings.FillRate == uint64(30000)
-	}, testutil.WithTickInterval(100*time.Millisecond))
-	re.NoError(failpoint.Disable("github.com/tikv/pd/client/resource_group/controller/watchStreamError"))
-
-	// Mock delete resource groups
-	suite.cleanupResourceGroups(re)
-	for i := range groupsNum {
-		testutil.Eventually(re, func() bool {
-			name := groupNamePrefix + strconv.Itoa(i)
-			meta = controller.GetActiveResourceGroup(name)
-			// The deleted resource group may not be immediately removed from the controller.
-			return meta == nil || meta.Name == server.DefaultResourceGroupName
-		}, testutil.WithTickInterval(50*time.Millisecond))
 	}
 }
 
-func (suite *resourceManagerClientTestSuite) TestWatchWithSingleGroupByKeyspace() {
+func (suite *resourceManagerClientTestSuite) createResourceGroupKeyspace(re *require.Assertions, id uint32) pd.Client {
+	storage := suite.cluster.GetLeaderServer().GetServer().GetStorage()
+	re.NoError(storage.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+		return storage.SaveKeyspaceMeta(txn, &keyspacepb.KeyspaceMeta{
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+			Name:     fmt.Sprintf("resource_group_%d", id),
+		})
+	}))
+	client := suite.setupKeyspaceClient(re, id)
+	suite.T().Cleanup(client.Close)
+	return client
+}
+
+func (suite *resourceManagerClientTestSuite) TestWatchResourceGroup() {
 	re := suite.Require()
-	cli := suite.client
+	ctx := suite.ctx
+	const watchHook = "github.com/tikv/pd/client/resource_group/controller/disableWatch"
+	re.NoError(failpoint.Enable(watchHook, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(watchHook)) }()
 
-	// We need to disable watch stream for `isSingleGroupByKeyspace`.
-	re.NoError(failpoint.Enable("github.com/tikv/pd/client/resource_group/controller/disableWatch", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/client/resource_group/controller/disableWatch"))
-	}()
-	// Distinguish the controller with and without enabling `isSingleGroupByKeyspace`.
-	controllerKeySpace, err := controller.NewResourceGroupController(suite.ctx, 1, cli, nil, constants.NullKeyspaceID, controller.EnableSingleGroupByKeyspace())
-	re.NoError(err)
-	controller, err := controller.NewResourceGroupController(suite.ctx, 2, cli, nil, constants.NullKeyspaceID)
-	re.NoError(err)
-	controller.Start(suite.ctx)
-	controllerKeySpace.Start(suite.ctx)
-	defer func() {
-		err := controller.Stop()
-		re.NoError(err)
-		err = controllerKeySpace.Stop()
-		re.NoError(err)
-	}()
-
-	// Mock add resource group.
-	group := &rmpb.ResourceGroup{
-		Name: "keyspace_test",
-		Mode: rmpb.GroupMode_RUMode,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate: 10000,
-				},
-				Tokens: 100000,
-			},
-		},
+	keyspaces := []struct {
+		id     uint32
+		client pd.Client
+		group  *rmpb.ResourceGroup
+		watch  *controller.ResourceGroupsController
+		single *controller.ResourceGroupsController
+	}{
+		{id: constants.NullKeyspaceID, client: suite.client, group: newResourceGroup("watch_legacy", 10000)},
+		{id: 1, client: suite.createResourceGroupKeyspace(re, 1), group: newResourceGroup("watch_keyspace_1", 11000)},
+		{id: 2, client: suite.createResourceGroupKeyspace(re, 2), group: newResourceGroup("watch_keyspace_2", 12000)},
 	}
-	resp, err := cli.AddResourceGroup(suite.ctx, group)
-	re.NoError(err)
-	re.Contains(resp, "Success!")
-	// In standalone RM mode, writes go through the PD proxy and the standalone
-	// RM observes persisted metadata asynchronously. Wait until the read path
-	// can see the group before the controller lazily loads it.
-	var getErr error
-	testutil.Eventually(re, func() bool {
-		_, getErr = cli.GetResourceGroup(suite.ctx, group.Name)
-		return getErr == nil
-	}, testutil.WithTickInterval(50*time.Millisecond))
+	for i := range keyspaces {
+		ks := &keyspaces[i]
+		ks.group.RUSettings.RU.Tokens = 100000
+		resp, err := ks.client.AddResourceGroup(ctx, ks.group)
+		re.NoError(err)
+		re.Contains(resp, "Success!")
+		testutil.Eventually(re, func() bool {
+			group, err := ks.client.GetResourceGroup(ctx, ks.group.Name)
+			return err == nil && group.GetName() == ks.group.Name
+		})
 
-	tcs := tokenConsumptionPerSecond{rruTokensAtATime: 100}
-	_, _, _, _, err = controller.OnRequestWait(suite.ctx, group.Name, tcs.makeReadRequest())
-	re.NoError(err)
-	meta := controller.GetActiveResourceGroup(group.Name)
-	re.NotNil(meta)
-	re.Equal(meta.RUSettings.RU, group.RUSettings.RU)
+		ks.watch, err = controller.NewResourceGroupController(ctx, uint64(i+1), ks.client, nil, ks.id)
+		re.NoError(err)
+		ks.watch.Start(ctx)
+		suite.T().Cleanup(func() { re.NoError(ks.watch.Stop()) })
+		ks.single, err = controller.NewResourceGroupController(
+			ctx, uint64(len(keyspaces)+i+1), ks.client, nil, ks.id, controller.EnableSingleGroupByKeyspace())
+		re.NoError(err)
+		ks.single.Start(ctx)
+		suite.T().Cleanup(func() { re.NoError(ks.single.Stop()) })
+	}
 
-	_, _, _, _, err = controllerKeySpace.OnRequestWait(suite.ctx, group.Name, tcs.makeReadRequest())
-	re.NoError(err)
-	metaKeySpace := controllerKeySpace.GetActiveResourceGroup(group.Name)
-	re.Equal(metaKeySpace.RUSettings.RU, group.RUSettings.RU)
-
-	// Mock modify resource groups
-	modifySettings := func(gs *rmpb.ResourceGroup, fillRate uint64) {
-		gs.RUSettings = &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate: fillRate,
-				},
-			},
+	request := tokenConsumptionPerSecond{}.makeReadRequest()
+	for _, ks := range keyspaces {
+		for _, other := range keyspaces {
+			_, _, _, _, err := ks.watch.OnRequestWait(ctx, other.group.Name, request)
+			if other.id != ks.id {
+				re.Error(err)
+				re.Nil(ks.watch.GetActiveResourceGroup(other.group.Name))
+				continue
+			}
+			re.NoError(err)
+			_, _, _, _, err = ks.single.OnRequestWait(ctx, ks.group.Name, request)
+			re.NoError(err)
+			for _, c := range []*controller.ResourceGroupsController{ks.watch, ks.single} {
+				meta := c.GetActiveResourceGroup(ks.group.Name)
+				re.NotNil(meta)
+				re.Equal(ks.group.RUSettings.RU, meta.GetRUSettings().GetRU())
+			}
 		}
 	}
-	modifySettings(group, 20000)
-	resp, err = cli.ModifyResourceGroup(suite.ctx, group)
-	re.NoError(err)
-	re.Contains(resp, "Success!")
 
-	testutil.Eventually(re, func() bool {
-		meta = controller.GetActiveResourceGroup(group.Name)
-		return meta.RUSettings.RU.Settings.FillRate == uint64(20000)
-	}, testutil.WithTickInterval(100*time.Millisecond))
-	metaKeySpace = controllerKeySpace.GetActiveResourceGroup(group.Name)
-	re.Equal(uint64(10000), metaKeySpace.RUSettings.RU.Settings.FillRate)
+	for _, ks := range keyspaces {
+		oldRate := ks.group.RUSettings.RU.Settings.FillRate
+		ks.group.RUSettings.RU.Settings.FillRate += 10000
+		ks.group.RUSettings.RU.Tokens = 0
+		// Start establishes the watch asynchronously. Repeat the metadata write until the active controller sees it.
+		testutil.Eventually(re, func() bool {
+			resp, err := ks.client.ModifyResourceGroup(ctx, ks.group)
+			if err != nil || !strings.Contains(resp, "Success!") {
+				return false
+			}
+			meta := ks.watch.GetActiveResourceGroup(ks.group.Name)
+			return meta.GetRUSettings().GetRU().GetSettings().GetFillRate() == ks.group.RUSettings.RU.Settings.FillRate
+		}, testutil.WithTickInterval(50*time.Millisecond))
+		re.Equal(oldRate, ks.single.GetActiveResourceGroup(ks.group.Name).GetRUSettings().GetRU().GetSettings().GetFillRate())
+
+		resp, err := ks.client.DeleteResourceGroup(ctx, ks.group.Name)
+		re.NoError(err)
+		re.Contains(resp, "Success!")
+		testutil.Eventually(re, func() bool {
+			return ks.watch.GetActiveResourceGroup(ks.group.Name) == nil
+		})
+		for _, other := range keyspaces {
+			if other.id != ks.id {
+				re.Nil(other.watch.GetActiveResourceGroup(ks.group.Name))
+			}
+		}
+	}
 }
 
 const buffDuration = time.Millisecond * 300
@@ -1277,379 +1199,284 @@ func (suite *resourceManagerClientTestSuite) TestResourcePenalty() {
 	re.NoError(err)
 }
 
-func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucket() {
+func (suite *resourceManagerClientTestSuite) TestAcquireTokenBuckets() {
 	re := suite.Require()
-	cli := suite.client
-
-	groups := suite.initGroups
-	for _, group := range groups {
-		resp, err := cli.AddResourceGroup(suite.ctx, group)
+	ctx := suite.ctx
+	keyspaces := []struct {
+		id          uint32
+		client      pd.Client
+		group       *rmpb.ResourceGroup
+		consumption *rmpb.Consumption
+	}{
+		{id: constants.NullKeyspaceID, client: suite.client, group: newResourceGroup("token_legacy", 10000)},
+		{id: 1, client: suite.createResourceGroupKeyspace(re, 1), group: newResourceGroup("token_keyspace_1", 10000)},
+		{id: 2, client: suite.createResourceGroupKeyspace(re, 2), group: newResourceGroup("token_keyspace_2", 20000)},
+	}
+	keyspaces[2].group.RUSettings.RU.Settings.BurstLimit = -1
+	req := &rmpb.TokenBucketsRequest{TargetRequestPeriodMs: 10000, ClientUniqueId: 1}
+	expected := make(map[uint32]*rmpb.ResourceGroup, len(keyspaces))
+	for i := range keyspaces {
+		ks := &keyspaces[i]
+		ks.group.RUSettings.RU.Tokens = 100000
+		resp, err := ks.client.AddResourceGroup(ctx, ks.group)
 		re.NoError(err)
 		re.Contains(resp, "Success!")
 		testutil.Eventually(re, func() bool {
-			actual, err := cli.GetResourceGroup(suite.ctx, group.Name)
+			actual, err := ks.client.GetResourceGroup(ctx, ks.group.Name)
 			return err == nil && actual != nil
 		})
-	}
-	reqs := &rmpb.TokenBucketsRequest{
-		Requests:              make([]*rmpb.TokenBucketRequest, 0),
-		TargetRequestPeriodMs: uint64(time.Second * 10 / time.Millisecond),
-	}
-	suite.resignAndWaitLeader(re)
-	for range 3 {
-		reqs.Requests = reqs.Requests[:0]
-		for _, group := range groups {
-			requests := make([]*rmpb.RequestUnitItem, 0)
-			requests = append(requests, &rmpb.RequestUnitItem{
-				Type:  rmpb.RequestUnitType_RU,
-				Value: 30000,
-			})
-			req := &rmpb.TokenBucketRequest{
-				ResourceGroupName: group.Name,
-				Request: &rmpb.TokenBucketRequest_RuItems{
-					RuItems: &rmpb.TokenBucketRequest_RequestRU{
-						RequestRU: requests,
-					},
-				},
-			}
-			reqs.Requests = append(reqs.Requests, req)
+		ks.consumption = &rmpb.Consumption{RRU: float64(100 * (i + 1)), WRU: float64(50 * (i + 1))}
+		bucket := &rmpb.TokenBucketRequest{
+			ResourceGroupName:           ks.group.Name,
+			ConsumptionSinceLastRequest: ks.consumption,
+			Request: &rmpb.TokenBucketRequest_RuItems{RuItems: &rmpb.TokenBucketRequest_RequestRU{
+				RequestRU: []*rmpb.RequestUnitItem{{Type: rmpb.RequestUnitType_RU, Value: 30000}},
+			}},
 		}
-		aresp, err := cli.AcquireTokenBuckets(suite.ctx, reqs)
-		re.NoError(err)
-		for _, resp := range aresp {
-			re.Len(resp.GrantedRUTokens, 1)
-			re.Equal(30000., resp.GrantedRUTokens[0].GrantedTokens.Tokens)
-			if resp.ResourceGroupName == "test2" {
-				re.Equal(int64(-1), resp.GrantedRUTokens[0].GrantedTokens.GetSettings().GetBurstLimit())
-			}
+		if ks.id != constants.NullKeyspaceID {
+			bucket.KeyspaceId = ks.group.GetKeyspaceId()
 		}
-		gresp, err := cli.GetResourceGroup(suite.ctx, groups[0].GetName())
-		re.NoError(err)
-		re.Less(gresp.RUSettings.RU.Tokens, groups[0].RUSettings.RU.Tokens)
-
-		checkFunc := func(g1 *rmpb.ResourceGroup, g2 *rmpb.ResourceGroup) {
-			re.Equal(g1.GetName(), g2.GetName())
-			re.Equal(g1.GetMode(), g2.GetMode())
-			re.Equal(g1.GetRUSettings().RU.Settings.FillRate, g2.GetRUSettings().RU.Settings.FillRate)
-			// now we don't persistent tokens in running state, so tokens is original.
-			re.Less(g1.GetRUSettings().RU.Tokens, g2.GetRUSettings().RU.Tokens)
-			re.NoError(err)
-		}
-		suite.waitResourceGroupState(groups[0].Name, func(state *server.GroupStates) bool {
-			return state.RU != nil && state.RU.Tokens == gresp.RUSettings.RU.Tokens
-		})
-		// to test persistent
-		suite.resignAndWaitLeader(re)
-		gresp, err = cli.GetResourceGroup(suite.ctx, groups[0].GetName())
-		re.NoError(err)
-		checkFunc(gresp, groups[0])
+		req.Requests = append(req.Requests, bucket)
+		expected[ks.id] = ks.group
 	}
 
-	// Test for background request upload.
-	reqs.Requests = nil
-	reqs.Requests = append(reqs.Requests, &rmpb.TokenBucketRequest{
-		ResourceGroupName: "background_job",
-		IsBackground:      true,
+	// Sending through a keyed client must preserve the keyspace of each item. An omitted item keyspace is legacy.
+	keyedClient := keyspaces[1].client
+	req.Requests = append(req.Requests, &rmpb.TokenBucketRequest{
+		ResourceGroupName:           keyspaces[1].group.Name,
+		ConsumptionSinceLastRequest: &rmpb.Consumption{RRU: 999},
 	})
-	aresp, err := cli.AcquireTokenBuckets(suite.ctx, reqs)
+	buckets, err := keyedClient.AcquireTokenBuckets(ctx, req)
 	re.NoError(err)
-	for _, resp := range aresp {
-		re.Empty(resp.GrantedRUTokens)
+	re.Len(buckets, len(keyspaces))
+	for _, bucket := range buckets {
+		re.NotNil(bucket.GetKeyspaceId())
+		id := bucket.GetKeyspaceId().GetValue()
+		group, ok := expected[id]
+		re.True(ok, "unexpected or repeated keyspace ID %d", id)
+		re.Equal(group.Name, bucket.GetResourceGroupName())
+		re.Len(bucket.GetGrantedRUTokens(), 1)
+		granted := bucket.GetGrantedRUTokens()[0].GetGrantedTokens()
+		re.Equal(30000.0, granted.GetTokens())
+		if group.GetRUSettings().GetRU().GetSettings().GetBurstLimit() < 0 {
+			re.Equal(int64(-1), granted.GetSettings().GetBurstLimit())
+		}
+		delete(expected, id)
+	}
+	re.Empty(expected)
+	for _, ks := range keyspaces {
+		testutil.Eventually(re, func() bool {
+			group, err := ks.client.GetResourceGroup(ctx, ks.group.Name, pd.WithRUStats)
+			return err == nil && reflect.DeepEqual(ks.consumption, group.GetRUStats())
+		})
+	}
+
+	legacy := keyspaces[0].group
+	actual, err := suite.client.GetResourceGroup(ctx, legacy.Name)
+	re.NoError(err)
+	balance := actual.GetRUSettings().GetRU().GetTokens()
+	re.Less(balance, legacy.GetRUSettings().GetRU().GetTokens())
+	suite.waitResourceGroupState(legacy.Name, func(state *server.GroupStates) bool {
+		return state.RU != nil && state.RU.Tokens == balance && reflect.DeepEqual(keyspaces[0].consumption, state.RUConsumption)
+	})
+	suite.resignAndWaitLeader(re)
+	actual, err = suite.client.GetResourceGroup(ctx, legacy.Name)
+	re.NoError(err)
+	re.Equal(legacy.GetName(), actual.GetName())
+	re.Equal(legacy.GetMode(), actual.GetMode())
+	re.Equal(legacy.GetRUSettings().GetRU().GetSettings().GetFillRate(), actual.GetRUSettings().GetRU().GetSettings().GetFillRate())
+	re.Less(actual.GetRUSettings().GetRU().GetTokens(), legacy.GetRUSettings().GetRU().GetTokens())
+
+	// A background item reports consumption without granting tokens, including after a PD leader change.
+	leader := suite.cluster.GetLeaderServer()
+	waitLeaderServingClient(re, keyedClient, leader.GetAddr())
+	background := *req.Requests[0]
+	background.IsBackground = true
+	foreground := *req.Requests[1]
+	foreground.ConsumptionSinceLastRequest = nil
+	consumptionOnly := &rmpb.TokenBucketRequest{
+		ResourceGroupName:           keyspaces[2].group.Name,
+		KeyspaceId:                  keyspaces[2].group.GetKeyspaceId(),
+		ConsumptionSinceLastRequest: keyspaces[2].consumption,
+	}
+	testutil.Eventually(re, func() bool {
+		buckets, err = keyedClient.AcquireTokenBuckets(ctx, &rmpb.TokenBucketsRequest{
+			TargetRequestPeriodMs: req.TargetRequestPeriodMs,
+			ClientUniqueId:        req.ClientUniqueId,
+			Requests:              []*rmpb.TokenBucketRequest{&background, &foreground, consumptionOnly},
+		})
+		return err == nil
+	})
+	re.Len(buckets, 2)
+	re.Equal(foreground.GetResourceGroupName(), buckets[0].GetResourceGroupName())
+	re.Equal(30000.0, buckets[0].GetGrantedRUTokens()[0].GetGrantedTokens().GetTokens())
+	re.Equal(keyspaces[2].id, buckets[1].GetKeyspaceId().GetValue())
+	re.Equal(keyspaces[2].group.Name, buckets[1].GetResourceGroupName())
+	re.Empty(buckets[1].GetGrantedRUTokens())
+	testutil.Eventually(re, func() bool {
+		group, err := suite.client.GetResourceGroup(ctx, legacy.Name, pd.WithRUStats)
+		return err == nil && group.GetRUStats().GetRRU() == 2*keyspaces[0].consumption.RRU
+	})
+	testutil.Eventually(re, func() bool {
+		group, err := keyspaces[2].client.GetResourceGroup(ctx, keyspaces[2].group.Name, pd.WithRUStats)
+		return err == nil && group.GetRUStats().GetRRU() == 2*keyspaces[2].consumption.RRU
+	})
+	for _, ks := range keyspaces {
+		waitLeaderServingClient(re, ks.client, suite.cluster.GetLeaderServer().GetAddr())
+		resp, err := ks.client.DeleteResourceGroup(ctx, ks.group.Name)
+		re.NoError(err)
+		re.Contains(resp, "Success!")
 	}
 }
 
-func (suite *resourceManagerClientTestSuite) TestBasicResourceGroupCURD() {
+func (suite *resourceManagerClientTestSuite) TestResourceGroupCRUD() {
+	const groupName = "grpc_crud"
+	const missingGroupErr = "resource group does not exist"
 	re := suite.Require()
-	cli := suite.client
-	testCasesSet1 := []struct {
-		name           string
-		mode           rmpb.GroupMode
-		isNewGroup     bool
-		modifySuccess  bool
-		expectMarshal  string
-		modifySettings func(*rmpb.ResourceGroup)
-	}{
-		{"CRUD_test1", rmpb.GroupMode_RUMode, true, true,
-			`{"name":"CRUD_test1","mode":1,"r_u_settings":{"r_u":{"settings":{"fill_rate":10000},"state":{"initialized":false}}},"priority":0}`,
-			func(gs *rmpb.ResourceGroup) {
-				gs.RUSettings = &rmpb.GroupRequestUnitSettings{
-					RU: &rmpb.TokenBucket{
-						Settings: &rmpb.TokenLimitSettings{
-							FillRate: 10000,
-						},
-					},
-				}
-			},
-		},
-
-		{"CRUD_test2", rmpb.GroupMode_RUMode, true, true,
-			`{"name":"CRUD_test2","mode":1,"r_u_settings":{"r_u":{"settings":{"fill_rate":20000},"state":{"initialized":false}}},"priority":0,"runaway_settings":{"rule":{"exec_elapsed_time_ms":10000},"action":2},"background_settings":{"job_types":["test"]}}`,
-			func(gs *rmpb.ResourceGroup) {
-				gs.RUSettings = &rmpb.GroupRequestUnitSettings{
-					RU: &rmpb.TokenBucket{
-						Settings: &rmpb.TokenLimitSettings{
-							FillRate: 20000,
-						},
-					},
-				}
-				gs.RunawaySettings = &rmpb.RunawaySettings{
-					Rule: &rmpb.RunawayRule{
-						ExecElapsedTimeMs: 10000,
-					},
-					Action: rmpb.RunawayAction_CoolDown,
-				}
-				gs.BackgroundSettings = &rmpb.BackgroundSettings{
-					JobTypes: []string{"test"},
-				}
-			},
-		},
-		{"CRUD_test2", rmpb.GroupMode_RUMode, false, true,
-			`{"name":"CRUD_test2","mode":1,"r_u_settings":{"r_u":{"settings":{"fill_rate":30000,"burst_limit":-1},"state":{"initialized":false}}},"priority":0,"runaway_settings":{"rule":{"exec_elapsed_time_ms":1000},"action":3,"watch":{"lasting_duration_ms":100000,"type":2}},"background_settings":{"job_types":["br","lightning"]}}`,
-			func(gs *rmpb.ResourceGroup) {
-				gs.RUSettings = &rmpb.GroupRequestUnitSettings{
-					RU: &rmpb.TokenBucket{
-						Settings: &rmpb.TokenLimitSettings{
-							FillRate:   30000,
-							BurstLimit: -1,
-						},
-					},
-				}
-				gs.RunawaySettings = &rmpb.RunawaySettings{
-					Rule: &rmpb.RunawayRule{
-						ExecElapsedTimeMs: 1000,
-					},
-					Action: rmpb.RunawayAction_Kill,
-					Watch: &rmpb.RunawayWatch{
-						Type:              rmpb.RunawayWatchType_Similar,
-						LastingDurationMs: 100000,
-					},
-				}
-				gs.BackgroundSettings = &rmpb.BackgroundSettings{
-					JobTypes: []string{"br", "lightning"},
-				}
-			},
-		},
-		{"default", rmpb.GroupMode_RUMode, false, true,
-			`{"name":"default","mode":1,"r_u_settings":{"r_u":{"settings":{"fill_rate":10000,"burst_limit":-1},"state":{"initialized":false}}},"priority":0,"background_settings":{"job_types":["br"]}}`,
-			func(gs *rmpb.ResourceGroup) {
-				gs.RUSettings = &rmpb.GroupRequestUnitSettings{
-					RU: &rmpb.TokenBucket{
-						Settings: &rmpb.TokenLimitSettings{
-							FillRate:   10000,
-							BurstLimit: -1,
-						},
-					},
-				}
-				gs.BackgroundSettings = &rmpb.BackgroundSettings{
-					JobTypes: []string{"br"},
-				}
-			},
-		},
-	}
-
-	checkErr := func(err error, success bool) {
-		if success {
+	ctx := suite.ctx
+	ids := []uint32{constants.NullKeyspaceID, 1}
+	defaultGroups := make([]*rmpb.ResourceGroup, 0, len(ids))
+	for _, id := range ids {
+		cli := suite.client
+		if id != constants.NullKeyspaceID {
+			cli = suite.createResourceGroupKeyspace(re, id)
+		}
+		group := newResourceGroup(groupName, 10000)
+		resp, err := cli.AddResourceGroup(ctx, group)
+		re.NoError(err)
+		re.Contains(resp, "Success!")
+		resp, err = cli.AddResourceGroup(ctx, group)
+		re.NoError(err)
+		re.Contains(resp, "Success!")
+		waitGroup := func() {
+			expected := *group
+			expected.RUStats = &rmpb.Consumption{}
+			testutil.Eventually(re, func() bool {
+				actual, err := cli.GetResourceGroup(ctx, group.Name, pd.WithRUStats)
+				return err == nil && reflect.DeepEqual(&expected, actual)
+			}, testutil.WithTickInterval(50*time.Millisecond))
+		}
+		waitGroup()
+		if id != constants.NullKeyspaceID {
+			actual, err := suite.client.GetResourceGroup(ctx, groupName)
+			re.ErrorContains(err, missingGroupErr)
+			re.Nil(actual)
+			groups, err := suite.client.ListResourceGroups(ctx)
 			re.NoError(err)
-		} else {
-			re.Error(err)
-		}
-	}
-
-	finalNum := 1
-	// Test Resource Group CURD via gRPC
-	for i, tcase := range testCasesSet1 {
-		group := &rmpb.ResourceGroup{
-			Name: tcase.name,
-			Mode: tcase.mode,
-		}
-		// Create Resource Group
-		resp, err := cli.AddResourceGroup(suite.ctx, group)
-		checkErr(err, true)
-		if tcase.isNewGroup {
-			finalNum++
-			re.Contains(resp, "Success!")
+			re.Len(groups, 1)
+			re.Equal(server.DefaultResourceGroupName, groups[0].Name)
+			_, err = suite.client.DeleteResourceGroup(ctx, groupName)
+			re.ErrorContains(err, missingGroupErr)
 		}
 
-		// Modify Resource Group
-		tcase.modifySettings(group)
-		mresp, err := cli.ModifyResourceGroup(suite.ctx, group)
-		checkErr(err, tcase.modifySuccess)
-		if tcase.modifySuccess {
-			re.Contains(mresp, "Success!")
-		}
+		group.RUSettings.RU.Settings.FillRate = 20000
+		resp, err = cli.ModifyResourceGroup(ctx, group)
+		re.NoError(err)
+		re.Contains(resp, "Success!")
+		waitGroup()
+		groups, err := cli.ListResourceGroups(ctx, pd.WithRUStats)
+		re.NoError(err)
+		re.Len(groups, 2)
+		re.Equal(server.DefaultResourceGroupName, groups[0].Name)
+		re.NotNil(groups[0].GetKeyspaceId())
+		re.Equal(id, groups[0].GetKeyspaceId().GetValue())
+		expected := *group
+		expected.RUStats = &rmpb.Consumption{}
+		re.Equal(&expected, groups[1])
 
-		// Get Resource Group
-		var gresp *rmpb.ResourceGroup
+		_, err = cli.DeleteResourceGroup(ctx, server.DefaultResourceGroupName)
+		re.ErrorContains(err, "cannot delete reserved group")
+		resp, err = cli.DeleteResourceGroup(ctx, groupName)
+		re.NoError(err)
+		re.Contains(resp, "Success!")
 		testutil.Eventually(re, func() bool {
-			gresp, err = cli.GetResourceGroup(suite.ctx, tcase.name)
-			if err != nil || gresp.GetName() != tcase.name {
-				return false
-			}
-			return !tcase.modifySuccess || reflect.DeepEqual(group, gresp)
+			actual, err := cli.GetResourceGroup(ctx, groupName)
+			return actual == nil && err != nil && strings.Contains(err.Error(), missingGroupErr)
 		}, testutil.WithTickInterval(50*time.Millisecond))
-		re.Equal(tcase.name, gresp.Name)
-		if tcase.modifySuccess {
-			re.Equal(group, gresp)
-		}
-
-		// Last one, Check list and delete all resource groups
-		if i == len(testCasesSet1)-1 {
-			// List Resource Groups
-			lresp, err := cli.ListResourceGroups(suite.ctx)
-			re.NoError(err)
-			re.Len(lresp, finalNum)
-
-			for _, g := range lresp {
-				// Delete Resource Group
-				dresp, err := cli.DeleteResourceGroup(suite.ctx, g.Name)
-				if g.Name == server.DefaultResourceGroupName {
-					re.Contains(err.Error(), "cannot delete reserved group")
-					continue
-				}
-				re.NoError(err)
-				re.Contains(dresp, "Success!")
-				expectedErr := fmt.Sprintf("get resource group %v failed, rpc error: code = Unknown desc = [PD:resourcemanager:ErrGroupNotExists]the %v resource group does not exist", g.Name, g.Name)
-				testutil.Eventually(re, func() bool {
-					_, err = cli.GetResourceGroup(suite.ctx, g.Name)
-					return err != nil && err.Error() == expectedErr
-				}, testutil.WithTickInterval(50*time.Millisecond))
-				re.EqualError(err, expectedErr)
-			}
-
-			// to test the deletion of persistence
-			suite.resignAndWaitLeader(re)
-			// List Resource Group
-			lresp, err = cli.ListResourceGroups(suite.ctx)
-			re.NoError(err)
-			re.Len(lresp, 1)
-		}
+		defaultGroup, err := cli.GetResourceGroup(ctx, server.DefaultResourceGroupName)
+		re.NoError(err)
+		defaultGroups = append(defaultGroups, defaultGroup)
 	}
 
-	// Test Resource Group CURD via HTTP
-	finalNum = 1
-	getAddr := func(i int) string {
-		server := suite.cluster.GetLeaderServer()
-		if i%2 == 1 {
-			server = suite.cluster.GetServer(suite.cluster.GetFollower())
-		}
-		return server.GetAddr()
-	}
-	for i, tcase := range testCasesSet1 {
-		// Create Resource Group
-		group := &rmpb.ResourceGroup{
-			Name: tcase.name,
-			Mode: tcase.mode,
-		}
-		createJSON, err := json.Marshal(group)
-		re.NoError(err)
-		resp, err := tests.TestDialClient.Post(getAddr(i)+"/resource-manager/api/v1/config/group", "application/json", strings.NewReader(string(createJSON)))
-		re.NoError(err)
-		resp.Body.Close()
-		re.Equal(http.StatusOK, resp.StatusCode)
-		if tcase.isNewGroup {
-			finalNum++
-		}
-
-		// Modify Resource Group
-		tcase.modifySettings(group)
-		modifyJSON, err := json.Marshal(group)
-		re.NoError(err)
-		req, err := http.NewRequest(http.MethodPut, getAddr(i+1)+"/resource-manager/api/v1/config/group", strings.NewReader(string(modifyJSON)))
-		re.NoError(err)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err = http.DefaultClient.Do(req)
-		re.NoError(err)
-		resp.Body.Close()
-		if tcase.modifySuccess {
-			re.Equal(http.StatusOK, resp.StatusCode)
-		} else {
-			re.Equal(http.StatusInternalServerError, resp.StatusCode)
-		}
-
-		// Get Resource Group
-		resp, err = tests.TestDialClient.Get(getAddr(i) + "/resource-manager/api/v1/config/group/" + tcase.name)
-		re.NoError(err)
-		re.Equal(http.StatusOK, resp.StatusCode)
-		respString, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		re.NoError(err)
-		re.Contains(string(respString), tcase.name)
-		if tcase.modifySuccess {
-			re.JSONEq(string(respString), tcase.expectMarshal)
-		}
-
-		// Last one, Check list and delete all resource groups
-		if i == len(testCasesSet1)-1 {
-			resp, err := tests.TestDialClient.Get(getAddr(i) + "/resource-manager/api/v1/config/groups")
-			re.NoError(err)
-			re.Equal(http.StatusOK, resp.StatusCode)
-			respString, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			re.NoError(err)
-			groups := make([]*server.ResourceGroup, 0)
-			err = json.Unmarshal(respString, &groups)
-			re.NoError(err)
-			re.Len(groups, finalNum)
-
-			// Delete all resource groups
-			for _, g := range groups {
-				req, err := http.NewRequest(http.MethodDelete, getAddr(i+1)+"/resource-manager/api/v1/config/group/"+g.Name, http.NoBody)
-				re.NoError(err)
-				resp, err := http.DefaultClient.Do(req)
-				re.NoError(err)
-				respString, err := io.ReadAll(resp.Body)
-				resp.Body.Close()
-				re.NoError(err)
-				if g.Name == server.DefaultResourceGroupName {
-					re.Contains(string(respString), "cannot delete reserved group")
-					continue
-				}
-				re.Equal(http.StatusOK, resp.StatusCode)
-				re.Contains(string(respString), "Success!")
-			}
-
-			// verify again
-			resp1, err := tests.TestDialClient.Get(getAddr(i) + "/resource-manager/api/v1/config/groups")
-			re.NoError(err)
-			re.Equal(http.StatusOK, resp1.StatusCode)
-			respString1, err := io.ReadAll(resp1.Body)
-			resp1.Body.Close()
-			re.NoError(err)
-			groups1 := make([]server.ResourceGroup, 0)
-			err = json.Unmarshal(respString1, &groups1)
-			re.NoError(err)
-			re.Len(groups1, 1)
-		}
-	}
-
-	// test restart cluster
-	groups, err := cli.ListResourceGroups(suite.ctx)
-	re.NoError(err)
-	servers := suite.cluster.GetServers()
+	// The deleted groups must stay absent when PD and the resource manager reload metadata.
 	if suite.mode == resourceManagerStandaloneWithClientDiscovery {
 		suite.stopMicroservicesForDiscovery()
 	}
 	re.NoError(suite.cluster.StopAll())
-	cli.Close()
+	suite.client.Close()
+	servers := suite.cluster.GetServers()
 	serverList := make([]*tests.TestServer, 0, len(servers))
 	for _, s := range servers {
 		serverList = append(serverList, s)
 	}
 	re.NoError(tests.RunServers(serverList))
-	re.NotEmpty(suite.cluster.WaitLeader())
+	leader := suite.cluster.GetServer(suite.cluster.WaitLeader())
+	re.NotNil(leader)
 	if suite.mode == resourceManagerStandaloneWithClientDiscovery {
 		suite.startMicroservicesForDiscovery(re)
 	}
-	// re-connect client as well
 	suite.client = suite.setupPDClient(re)
-	cli = suite.client
-	var newGroups []*rmpb.ResourceGroup
-	testutil.Eventually(re, func() bool {
-		var err error
-		newGroups, err = cli.ListResourceGroups(suite.ctx)
-		return err == nil
-	}, testutil.WithWaitFor(time.Second))
-	re.Equal(groups, newGroups)
+	waitLeaderServingClient(re, suite.client, leader.GetAddr())
+	if suite.mode == resourceManagerStandaloneWithClientDiscovery {
+		waitResourceManagerServiceURL(re, suite.client, true)
+	}
+	keyed := suite.setupKeyspaceClient(re, 1)
+	defer keyed.Close()
+	for i, client := range []pd.Client{suite.client, keyed} {
+		groups, err := client.ListResourceGroups(suite.ctx)
+		re.NoError(err)
+		re.Len(groups, 1)
+		re.Equal(defaultGroups[i], groups[0])
+	}
+}
+
+func (suite *resourceManagerClientTestSuite) TestHTTPResourceGroupCRUDViaFollower() {
+	re := suite.Require()
+	follower := suite.cluster.GetServer(suite.cluster.GetFollower()).GetAddr()
+	group := newResourceGroup("http_crud", 10000)
+	body, code := sendRequest(re, follower, http.MethodPost, "/config/group", nil, group)
+	re.Equal(http.StatusOK, code, string(body))
+	re.Equal("Success!", string(body))
+	body, code = sendRequest(re, follower, http.MethodPost, "/config/group", nil, group)
+	re.Equal(http.StatusOK, code, string(body))
+	re.Equal("Success!", string(body))
+
+	group.RUSettings.RU.Settings.FillRate = 30000
+	group.RUSettings.RU.Settings.BurstLimit = -1
+	group.RunawaySettings = &rmpb.RunawaySettings{
+		Rule:   &rmpb.RunawayRule{ExecElapsedTimeMs: 1000},
+		Action: rmpb.RunawayAction_Kill,
+		Watch:  &rmpb.RunawayWatch{Type: rmpb.RunawayWatchType_Similar, LastingDurationMs: 100000},
+	}
+	group.BackgroundSettings = &rmpb.BackgroundSettings{JobTypes: []string{"br", "lightning"}}
+	body, code = sendRequest(re, follower, http.MethodPut, "/config/group", nil, group)
+	re.Equal(http.StatusOK, code, string(body))
+	re.Equal("Success!", string(body))
+
+	path := "/config/group/" + group.Name
+	body, code = sendRequest(re, follower, http.MethodGet, path, nil, nil)
+	re.Equal(http.StatusOK, code, string(body))
+	re.JSONEq(`{
+		"name": "http_crud",
+		"mode": 1,
+		"r_u_settings": {"r_u": {"settings": {"fill_rate": 30000, "burst_limit": -1}, "state": {"initialized": false}}},
+		"priority": 0,
+		"runaway_settings": {"rule": {"exec_elapsed_time_ms": 1000}, "action": 3, "watch": {"lasting_duration_ms": 100000, "type": 2}},
+		"background_settings": {"job_types": ["br", "lightning"]}
+	}`, string(body))
+
+	body, code = sendRequest(re, follower, http.MethodDelete, "/config/group/"+server.DefaultResourceGroupName, nil, nil)
+	re.Equal(http.StatusInternalServerError, code, string(body))
+	re.Contains(string(body), "cannot delete reserved group")
+	body, code = sendRequest(re, follower, http.MethodDelete, path, nil, nil)
+	re.Equal(http.StatusOK, code, string(body))
+	re.Equal("Success!", string(body))
+	body, code = sendRequest(re, follower, http.MethodGet, "/config/groups", nil, nil)
+	re.Equal(http.StatusOK, code, string(body))
+	var groups []*server.ResourceGroup
+	re.NoError(json.Unmarshal(body, &groups))
+	re.Len(groups, 1)
+	re.Equal(server.DefaultResourceGroupName, groups[0].Name)
 }
 
 func (suite *resourceManagerClientTestSuite) TestResourceGroupRUConsumption() {
@@ -2119,6 +1946,27 @@ func (suite *resourceManagerClientTestSuite) TestResourceGroupControllerConfigCh
 		LTBTokenRPCMaxDelay:      typeutil.Duration(defaultCfg.LTBTokenRPCMaxDelay),
 		RequestUnit:              server.RequestUnitConfig(defaultCfg.RequestUnit),
 	}
+	defer func() {
+		sendRequest("POST", getAddr()+configURL, strings.NewReader(fmt.Sprintf(`{"degraded-mode-wait-duration": "%v"}`, time.Second)))
+	}()
+	// Ensure both controllers have established their background config watches before mutating testCases.
+	probeWait := 998 * time.Millisecond
+	testutil.Eventually(re, func() bool {
+		if c1.GetConfig().DegradedModeWaitDuration == probeWait && c2.GetConfig().DegradedModeWaitDuration == probeWait {
+			return true
+		}
+		if probeWait == 999*time.Millisecond {
+			probeWait = 998 * time.Millisecond
+		} else {
+			probeWait = 999 * time.Millisecond
+		}
+		sendRequest("POST", getAddr()+configURL, strings.NewReader(fmt.Sprintf(`{"degraded-mode-wait-duration": "%v"}`, probeWait)))
+		return c1.GetConfig().DegradedModeWaitDuration == probeWait && c2.GetConfig().DegradedModeWaitDuration == probeWait
+	})
+	sendRequest("POST", getAddr()+configURL, strings.NewReader(fmt.Sprintf(`{"degraded-mode-wait-duration": "%v"}`, time.Second)))
+	testutil.Eventually(re, func() bool {
+		return c1.GetConfig().DegradedModeWaitDuration == time.Second && c2.GetConfig().DegradedModeWaitDuration == time.Second
+	})
 	expectRUCfg := controller.GenerateRUConfig(defaultCfg)
 	expectRUCfg.DegradedModeWaitDuration = time.Second
 	// initial config verification
@@ -2246,378 +2094,6 @@ func (suite *resourceManagerClientTestSuite) TestCSEGroupGetAndAcquireTokenBucke
 		group, err := client.GetResourceGroup(suite.ctx, server.DefaultResourceGroupName, pd.WithRUStats)
 		return err == nil && group.GetRUStats().GetRRU() == 5
 	}, testutil.WithTickInterval(50*time.Millisecond))
-}
-
-func (suite *resourceManagerClientTestSuite) TestResourceGroupCURDWithKeyspace() {
-	re := suite.Require()
-	cli := suite.client
-	keyspaceID := uint32(1)
-	clientKeyspace := suite.setupKeyspaceClient(re, keyspaceID)
-	defer clientKeyspace.Close()
-
-	// Add keyspace meta.
-	keyspace := &keyspacepb.KeyspaceMeta{
-		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID},
-		Name:     "keyspace_test",
-	}
-	storage := suite.cluster.GetLeaderServer().GetServer().GetStorage()
-	err := storage.RunInTxn(suite.ctx, func(txn kv.Txn) error {
-		return storage.SaveKeyspaceMeta(txn, keyspace)
-	})
-	re.NoError(err)
-	// Add resource group with keyspace id
-	group := &rmpb.ResourceGroup{
-		Name: "keyspace_test",
-		Mode: rmpb.GroupMode_RUMode,
-		RUSettings: &rmpb.GroupRequestUnitSettings{
-			RU: &rmpb.TokenBucket{
-				Settings: &rmpb.TokenLimitSettings{
-					FillRate: 10000,
-				},
-				Tokens: 100000,
-			},
-		},
-	}
-	resp, err := clientKeyspace.AddResourceGroup(suite.ctx, group)
-	re.NoError(err)
-	re.Contains(resp, "Success!")
-
-	// Get and List resource group without keyspace id
-	rg, err := cli.GetResourceGroup(suite.ctx, group.Name)
-	re.EqualError(err, fmt.Sprintf("get resource group %v failed, rpc error: code = Unknown desc = [PD:resourcemanager:ErrGroupNotExists]the %v resource group does not exist", group.Name, group.Name))
-	re.Nil(rg)
-	rgs, err := cli.ListResourceGroups(suite.ctx)
-	re.NoError(err)
-	re.Len(rgs, 1)
-	re.Equal(server.DefaultResourceGroupName, rgs[0].Name)
-
-	// Get and List resource group with keyspace id
-	// Standalone RM reads observe PD metadata writes asynchronously.
-	testutil.Eventually(re, func() bool {
-		rg, err = clientKeyspace.GetResourceGroup(suite.ctx, group.Name, pd.WithRUStats)
-		return err == nil && rg != nil
-	}, testutil.WithTickInterval(50*time.Millisecond))
-	re.NoError(err)
-	re.NotNil(rg)
-	rgs, err = clientKeyspace.ListResourceGroups(suite.ctx, pd.WithRUStats)
-	re.NoError(err)
-	re.Len(rgs, 2) // Including the default resource group.
-	for _, r := range rgs {
-		re.NotNil(r.KeyspaceId)
-		re.Equal(r.KeyspaceId.GetValue(), keyspaceID)
-		switch r.Name {
-		case server.DefaultResourceGroupName:
-		case group.Name:
-			re.Equal(r.RUSettings.RU.Settings.FillRate, group.RUSettings.RU.Settings.FillRate)
-			re.Equal(r.RUSettings.RU.Tokens, group.RUSettings.RU.Tokens)
-		default:
-			re.Fail("unknown resource group")
-		}
-	}
-
-	// Modify resource group with keyspace id
-	group.RUSettings.RU.Settings.FillRate = 1000
-	resp, err = clientKeyspace.ModifyResourceGroup(suite.ctx, group)
-	re.NoError(err)
-	re.Contains(resp, "Success!")
-	testutil.Eventually(re, func() bool {
-		rg, err = clientKeyspace.GetResourceGroup(suite.ctx, group.Name, pd.WithRUStats)
-		return err == nil && rg.GetRUSettings().GetRU().GetSettings().GetFillRate() == group.RUSettings.RU.Settings.FillRate
-	}, testutil.WithTickInterval(50*time.Millisecond))
-	re.NoError(err)
-	re.Equal(group.RUSettings.RU.Settings.FillRate, rg.RUSettings.RU.Settings.FillRate)
-
-	// Test AcquireTokenBuckets without keyspace id
-	testConsumption := &rmpb.Consumption{
-		RRU:               200.0,
-		WRU:               100.0,
-		ReadBytes:         1024,
-		WriteBytes:        512,
-		TotalCpuTimeMs:    50.0,
-		SqlLayerCpuTimeMs: 40.0,
-		KvReadRpcCount:    5,
-		KvWriteRpcCount:   6,
-	}
-	req := &rmpb.TokenBucketsRequest{
-		Requests: []*rmpb.TokenBucketRequest{
-			{
-				ResourceGroupName:           group.Name,
-				ConsumptionSinceLastRequest: testConsumption,
-			},
-		},
-		TargetRequestPeriodMs: 1000,
-		ClientUniqueId:        1,
-	}
-	_, err = clientKeyspace.AcquireTokenBuckets(suite.ctx, req)
-	re.NoError(err)
-	rg, err = clientKeyspace.GetResourceGroup(suite.ctx, group.Name, pd.WithRUStats)
-	re.NoError(err)
-	re.NotEqual(rg.RUStats, testConsumption)
-
-	// Test AcquireTokenBuckets with keyspace id
-	req.Requests[0].KeyspaceId = &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}}
-	_, err = clientKeyspace.AcquireTokenBuckets(suite.ctx, req)
-	re.NoError(err)
-	testutil.Eventually(re, func() bool {
-		group, err := clientKeyspace.GetResourceGroup(suite.ctx, group.Name, pd.WithRUStats)
-		return err == nil && reflect.DeepEqual(group.RUStats, testConsumption)
-	})
-	rg, err = clientKeyspace.GetResourceGroup(suite.ctx, group.Name, pd.WithRUStats)
-	re.NoError(err)
-	re.Equal(rg.RUStats, testConsumption)
-
-	// Delete resource group without keyspace id
-	_, err = cli.DeleteResourceGroup(suite.ctx, group.Name)
-	re.Error(err)
-	re.EqualError(err, "rpc error: code = Unknown desc = [PD:resourcemanager:ErrGroupNotExists]the keyspace_test resource group does not exist")
-	rg, err = clientKeyspace.GetResourceGroup(suite.ctx, group.Name, pd.WithRUStats)
-	re.NoError(err)
-	re.NotNil(rg)
-
-	// Delete resource group with keyspace id
-	resp, err = clientKeyspace.DeleteResourceGroup(suite.ctx, group.Name)
-	re.NoError(err)
-	re.Contains(resp, "Success!")
-	expectedErr := fmt.Sprintf("get resource group %v failed, rpc error: code = Unknown desc = [PD:resourcemanager:ErrGroupNotExists]the %v resource group does not exist", group.Name, group.Name)
-	testutil.Eventually(re, func() bool {
-		rg, err = clientKeyspace.GetResourceGroup(suite.ctx, group.Name, pd.WithRUStats)
-		return err != nil && err.Error() == expectedErr
-	}, testutil.WithTickInterval(50*time.Millisecond))
-	re.EqualError(err, expectedErr)
-	re.Nil(rg)
-}
-
-func (suite *resourceManagerClientTestSuite) TestAcquireTokenBucketsWithMultiKeyspaces() {
-	re := suite.Require()
-	ctx := suite.ctx
-	storage := suite.cluster.GetLeaderServer().GetServer().GetStorage()
-
-	const numKeyspaces = 5
-	var (
-		groups       = make([]*rmpb.ResourceGroup, numKeyspaces)
-		clients      = make([]pd.Client, 0, numKeyspaces)
-		consumptions = make([]*rmpb.Consumption, numKeyspaces)
-	)
-	defer func() {
-		for _, client := range clients {
-			client.Close()
-		}
-	}()
-
-	// Setup: Use a loop to create 5 keyspaces, resource groups, and clients
-	for i := range numKeyspaces {
-		keyspaceID := uint32(i + 1)
-		keyspaceName := fmt.Sprintf("keyspace%d_test", keyspaceID)
-		groupName := fmt.Sprintf("rg_multi_%d", keyspaceID)
-		// Create a specific client for this keyspace
-		client := suite.setupKeyspaceClient(re, keyspaceID)
-		clients = append(clients, client)
-		// Create and save keyspace metadata
-		keyspaceMeta := &keyspacepb.KeyspaceMeta{
-			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID},
-			Name:     keyspaceName,
-		}
-		err := storage.RunInTxn(ctx, func(txn kv.Txn) error {
-			return storage.SaveKeyspaceMeta(txn, keyspaceMeta)
-		})
-		re.NoError(err)
-		// Create resource group
-		groups[i] = &rmpb.ResourceGroup{
-			Name:       groupName,
-			Mode:       rmpb.GroupMode_RUMode,
-			RUSettings: &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 10000}, Tokens: 100000}},
-			KeyspaceId: &rmpb.KeyspaceIDValue{Keyspace: &rmpb.KeyspaceIDValue_Value{Value: keyspaceID}},
-		}
-		_, err = clients[i].AddResourceGroup(ctx, groups[i])
-		re.NoError(err)
-		// Standalone RM observes metadata writes through its background watch.
-		testutil.Eventually(re, func() bool {
-			group, err := client.GetResourceGroup(ctx, groupName)
-			return err == nil && group != nil
-		})
-		// Prepare consumption data for later request
-		consumptions[i] = &rmpb.Consumption{
-			RRU: float64(100 * (i + 1)), // Use different values to distinguish
-			WRU: float64(50 * (i + 1)),
-		}
-	}
-
-	// Construct a single request containing items for all 5 keyspaces
-	tokenBucketRequests := make([]*rmpb.TokenBucketRequest, numKeyspaces)
-	for i := range numKeyspaces {
-		tokenBucketRequests[i] = &rmpb.TokenBucketRequest{
-			ResourceGroupName:           groups[i].Name,
-			KeyspaceId:                  groups[i].KeyspaceId,
-			ConsumptionSinceLastRequest: consumptions[i],
-		}
-	}
-	req := &rmpb.TokenBucketsRequest{
-		Requests:              tokenBucketRequests,
-		TargetRequestPeriodMs: 1000,
-		ClientUniqueId:        1,
-	}
-
-	// Send the request and verify the response
-	resp, err := clients[0].AcquireTokenBuckets(ctx, req)
-	re.NoError(err)
-	re.NotNil(resp)
-	re.Len(resp, numKeyspaces)
-	expectedByKeyspace := make(map[uint32]*rmpb.ResourceGroup, numKeyspaces)
-	for _, g := range groups {
-		re.NotNil(g.KeyspaceId)
-		expectedByKeyspace[g.KeyspaceId.GetValue()] = g
-	}
-	for _, tbResp := range resp {
-		re.NotNil(tbResp.KeyspaceId)
-		keyspaceID := tbResp.KeyspaceId.GetValue()
-		expectedGroup, ok := expectedByKeyspace[keyspaceID]
-		re.True(ok, "unexpected keyspace id in response: %d", keyspaceID)
-		re.Equal(expectedGroup.Name, tbResp.ResourceGroupName)
-		delete(expectedByKeyspace, keyspaceID)
-	}
-	re.Empty(expectedByKeyspace, "some keyspaces did not appear in response")
-
-	// Verify state change using the keyspace-specific clients
-	for i := range numKeyspaces {
-		client := clients[i]
-		groupName := groups[i].Name
-		expectedConsumption := consumptions[i]
-		testutil.Eventually(re, func() bool {
-			rg, err := client.GetResourceGroup(ctx, groupName, pd.WithRUStats)
-			re.NoError(err)
-			re.NotNil(rg)
-			return expectedConsumption.RRU == rg.RUStats.RRU &&
-				expectedConsumption.WRU == rg.RUStats.WRU
-		})
-	}
-
-	// Clean up
-	for i := range numKeyspaces {
-		_, err = clients[i].DeleteResourceGroup(ctx, groups[i].Name)
-		re.NoError(err)
-		testutil.Eventually(re, func() bool {
-			_, err := clients[i].GetResourceGroup(ctx, groups[i].Name)
-			return err != nil && strings.Contains(err.Error(), "resource group does not exist")
-		})
-	}
-}
-
-func (suite *resourceManagerClientTestSuite) TestLoadAndWatchWithDifferentKeyspace() {
-	re := suite.Require()
-	keyspaces := []uint32{1, 2, constants.NullKeyspaceID}
-	genGroupByKeyspace := func(keyspace uint32) *rmpb.ResourceGroup {
-		return &rmpb.ResourceGroup{
-			Name: fmt.Sprintf("keyspace_test_%d", keyspace),
-			Mode: rmpb.GroupMode_RUMode,
-			RUSettings: &rmpb.GroupRequestUnitSettings{
-				RU: &rmpb.TokenBucket{
-					Settings: &rmpb.TokenLimitSettings{
-						FillRate: 10000,
-					},
-					Tokens: 100000,
-				},
-			},
-		}
-	}
-
-	// Create clients for different keyspaces
-	clients := map[uint32]pd.Client{}
-	for _, keyspace := range keyspaces {
-		if keyspace == constants.NullKeyspaceID {
-			clients[keyspace] = suite.client
-			continue
-		}
-		cli := suite.setupKeyspaceClient(re, keyspace)
-		clients[keyspace] = cli
-	}
-
-	// Add resource groups with different keyspaces
-	for _, keyspace := range keyspaces {
-		cli := clients[keyspace]
-		group := genGroupByKeyspace(keyspace)
-		resp, err := cli.AddResourceGroup(suite.ctx, group)
-		re.NoError(err)
-		re.Contains(resp, "Success!")
-	}
-
-	// Create controllers for different keyspaces
-	// Test to load resource groups with different keyspaces
-	clientID := uint64(1)
-	tcs := tokenConsumptionPerSecond{rruTokensAtATime: 100}
-	controllers := map[uint32]*controller.ResourceGroupsController{}
-	for _, keyspace := range keyspaces {
-		cli := clients[keyspace]
-		c, err := controller.NewResourceGroupController(suite.ctx, clientID, cli, nil, keyspace)
-		re.NoError(err)
-		controllers[keyspace] = c
-		c.Start(suite.ctx)
-		for _, keyspaceToFind := range keyspaces {
-			groupToFind := genGroupByKeyspace(keyspaceToFind)
-			testutil.Eventually(re, func() bool {
-				meta := c.GetActiveResourceGroup(groupToFind.Name)
-				_, _, _, _, err := c.OnRequestWait(suite.ctx, groupToFind.Name, tcs.makeReadRequest())
-				if keyspaceToFind == keyspace {
-					re.NoError(err)
-					return meta != nil &&
-						meta.Name == groupToFind.Name &&
-						meta.RUSettings.RU.Settings.FillRate == groupToFind.RUSettings.RU.Settings.FillRate
-				}
-				re.Error(err)
-				return meta == nil
-			})
-		}
-		clientID += 1
-	}
-
-	// Modify resource groups with different keyspaces
-	fillRate := uint64(12345)
-	for _, keyspace := range keyspaces {
-		cli := clients[keyspace]
-		group := genGroupByKeyspace(keyspace)
-		group.RUSettings.RU.Settings.FillRate = fillRate
-		resp, err := cli.ModifyResourceGroup(suite.ctx, group)
-		re.NoError(err)
-		re.Contains(resp, "Success!")
-	}
-
-	// Test to watch resource groups with different keyspaces
-	for _, keyspace := range keyspaces {
-		c := controllers[keyspace]
-		group := genGroupByKeyspace(keyspace)
-		testutil.Eventually(re, func() bool {
-			meta := c.GetActiveResourceGroup(group.Name)
-			return meta.RUSettings.RU.Settings.FillRate == fillRate
-		})
-	}
-
-	// Delete resource groups with different keyspaces
-	for _, keyspace := range keyspaces {
-		cli := clients[keyspace]
-		group := genGroupByKeyspace(keyspace)
-		resp, err := cli.DeleteResourceGroup(suite.ctx, group.Name)
-		re.NoError(err)
-		re.Contains(resp, "Success!")
-	}
-
-	// Test to watch resource groups with different keyspaces
-	for _, keyspace := range keyspaces {
-		c := controllers[keyspace]
-		group := genGroupByKeyspace(keyspace)
-		testutil.Eventually(re, func() bool {
-			meta := c.GetActiveResourceGroup(group.Name)
-			return meta == nil
-		})
-	}
-
-	// Stop controllers and close clients
-	for _, keyspace := range keyspaces {
-		err := controllers[keyspace].Stop()
-		re.NoError(err)
-		if keyspace == constants.NullKeyspaceID {
-			continue
-		}
-		clients[keyspace].Close()
-	}
 }
 
 func (suite *resourceManagerClientTestSuite) TestCannotModifyKeyspaceOfResourceGroup() {

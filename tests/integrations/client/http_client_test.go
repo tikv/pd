@@ -19,6 +19,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -48,13 +49,11 @@ import (
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
-	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/versioninfo"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
-	"github.com/tikv/pd/server/api"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 )
@@ -159,59 +158,65 @@ func (suite *httpClientTestSuite) TearDownSuite() {
 
 func (suite *httpClientTestSuite) TestMeta() {
 	re := suite.Require()
-	client := suite.client
-	ctx, cancel := context.WithCancel(suite.ctx)
-	defer cancel()
+	client, ctx := suite.client, suite.ctx
 	replicateConfig, err := client.GetReplicateConfig(ctx)
 	re.NoError(err)
 	re.Equal(3.0, replicateConfig["max-replicas"])
-	region, err := client.GetRegionByID(ctx, 10)
+	byID, err := client.GetRegionByID(ctx, 10)
 	re.NoError(err)
-	re.Equal(int64(10), region.ID)
-	re.Equal(core.HexRegionKeyStr([]byte("a1")), region.StartKey)
-	re.Equal(core.HexRegionKeyStr([]byte("a2")), region.EndKey)
-	region, err = client.GetRegionByKey(ctx, []byte("a2"))
+	byKey, err := client.GetRegionByKey(ctx, []byte("a2"))
 	re.NoError(err)
-	re.Equal(int64(11), region.ID)
-	re.Equal(core.HexRegionKeyStr([]byte("a2")), region.StartKey)
-	re.Equal(core.HexRegionKeyStr([]byte("a3")), region.EndKey)
+	keys := []string{"a1", "a2", "a3"}
+	for i, region := range []*pd.RegionInfo{byID, byKey} {
+		re.Equal(int64(10+i), region.ID)
+		re.Equal(core.HexRegionKeyStr([]byte(keys[i])), region.StartKey)
+		re.Equal(core.HexRegionKeyStr([]byte(keys[i+1])), region.EndKey)
+	}
+	keyRange := pd.NewKeyRange([]byte("a1"), []byte("a3"))
 	regions, err := client.GetRegions(ctx)
 	re.NoError(err)
-	re.Equal(int64(3), regions.Count)
-	re.Len(regions.Regions, 3)
-	regions, err = client.GetRegionsByKeyRange(ctx, pd.NewKeyRange([]byte("a1"), []byte("a3")), -1)
+	byStore, err := client.GetRegionsByStoreID(ctx, 1)
 	re.NoError(err)
-	re.Equal(int64(2), regions.Count)
-	re.Len(regions.Regions, 2)
-	regions, err = client.GetRegionsByStoreID(ctx, 1)
+	empty, err := client.GetEmptyRegions(ctx)
 	re.NoError(err)
-	re.Equal(int64(3), regions.Count)
-	re.Len(regions.Regions, 3)
-	regions, err = client.GetEmptyRegions(ctx)
-	re.NoError(err)
-	re.Equal(int64(3), regions.Count)
-	re.Len(regions.Regions, 3)
-	state, err := client.GetRegionsReplicatedStateByKeyRange(ctx, pd.NewKeyRange([]byte("a1"), []byte("a3")))
+	for _, response := range []*pd.RegionsInfo{regions, byStore, empty} {
+		re.Equal(int64(3), response.Count)
+		re.Len(response.Regions, 3)
+	}
+	for _, tc := range []struct {
+		start, end string
+		limit      int
+		count      int
+	}{
+		{start: "a1", end: "a3", limit: -1, count: 2},
+		{start: "a", end: "a1", limit: 100},
+		{start: "a1", end: "a3", limit: 100, count: 2},
+		{start: "a2", end: "b", limit: 100, count: 2},
+		{limit: 100, count: 3},
+	} {
+		got, err := client.GetRegionsByKeyRange(ctx, pd.NewKeyRange([]byte(tc.start), []byte(tc.end)), tc.limit)
+		re.NoError(err, "%+v", tc)
+		re.Equal(int64(tc.count), got.Count, "%+v", tc)
+		re.Len(got.Regions, tc.count, "%+v", tc)
+	}
+	state, err := client.GetRegionsReplicatedStateByKeyRange(ctx, keyRange)
 	re.NoError(err)
 	re.Equal("INPROGRESS", state)
-	regionStats, err := client.GetRegionStatusByKeyRange(ctx, pd.NewKeyRange([]byte("a1"), []byte("a3")), false)
+	stats, err := client.GetRegionStatusByKeyRange(ctx, keyRange, false)
 	re.NoError(err)
-	re.Positive(regionStats.Count)
-	re.NotEmpty(regionStats.StoreLeaderCount)
-	regionStats, err = client.GetRegionStatusByKeyRange(ctx, pd.NewKeyRange([]byte("a1"), []byte("a3")), true)
+	re.Positive(stats.Count)
+	re.NotEmpty(stats.StoreLeaderCount)
+	stats, err = client.GetRegionStatusByKeyRange(ctx, keyRange, true)
 	re.NoError(err)
-	re.Positive(regionStats.Count)
-	re.Empty(regionStats.StoreLeaderCount)
-	hotReadRegions, err := client.GetHotReadRegions(ctx)
-	re.NoError(err)
-	re.Len(hotReadRegions.AsPeer, 4)
-	re.Len(hotReadRegions.AsLeader, 4)
-	hotWriteRegions, err := client.GetHotWriteRegions(ctx)
-	re.NoError(err)
-	re.Len(hotWriteRegions.AsPeer, 4)
-	re.Len(hotWriteRegions.AsLeader, 4)
-
-	distribution, err := client.GetRegionDistributionByKeyRange(ctx, pd.NewKeyRange([]byte("a1"), []byte("a3")), "tikv")
+	re.Positive(stats.Count)
+	re.Empty(stats.StoreLeaderCount)
+	for _, getHot := range []func(context.Context) (*pd.StoreHotPeersInfos, error){client.GetHotReadRegions, client.GetHotWriteRegions} {
+		got, err := getHot(ctx)
+		re.NoError(err)
+		re.Len(got.AsPeer, 4)
+		re.Len(got.AsLeader, 4)
+	}
+	distribution, err := client.GetRegionDistributionByKeyRange(ctx, keyRange, "tikv")
 	re.NoError(err)
 	re.Len(distribution.RegionDistributions, 4)
 	sort.Slice(distribution.RegionDistributions, func(i, j int) bool {
@@ -219,41 +224,24 @@ func (suite *httpClientTestSuite) TestMeta() {
 	})
 	re.Equal(2, distribution.RegionDistributions[0].RegionLeaderCount)
 	re.Equal(2, distribution.RegionDistributions[0].RegionPeerCount)
-	historyHorRegions, err := client.GetHistoryHotRegions(ctx, &pd.HistoryHotRegionsRequest{
-		StartTime: 0,
-		EndTime:   time.Now().AddDate(0, 0, 1).UnixNano() / int64(time.Millisecond),
-	})
+	history, err := client.GetHistoryHotRegions(ctx, &pd.HistoryHotRegionsRequest{EndTime: time.Now().AddDate(0, 0, 1).UnixMilli()})
 	re.NoError(err)
-	re.Empty(historyHorRegions.HistoryHotRegion)
+	re.Empty(history.HistoryHotRegion)
 	stores, err := client.GetStores(ctx)
 	re.NoError(err)
 	re.Equal(4, stores.Count)
 	re.Len(stores.Stores, 4)
-	storeID := uint64(stores.Stores[0].Store.ID) // TODO: why type is different?
-	store2, err := client.GetStore(ctx, storeID)
+	storeID := uint64(stores.Stores[0].Store.ID)
+	store, err := client.GetStore(ctx, storeID)
 	re.NoError(err)
-	re.EqualValues(storeID, store2.Store.ID)
+	re.EqualValues(storeID, store.Store.ID)
 	version, err := client.GetClusterVersion(ctx)
 	re.NoError(err)
 	re.Equal("1.0.0", version)
-	rgs, err := client.GetRegionsByKeyRange(ctx, pd.NewKeyRange([]byte("a"), []byte("a1")), 100)
+	re.NoError(client.DeleteStore(ctx, 2))
+	store, err = client.GetStore(ctx, 2)
 	re.NoError(err)
-	re.Equal(int64(0), rgs.Count)
-	rgs, err = client.GetRegionsByKeyRange(ctx, pd.NewKeyRange([]byte("a1"), []byte("a3")), 100)
-	re.NoError(err)
-	re.Equal(int64(2), rgs.Count)
-	rgs, err = client.GetRegionsByKeyRange(ctx, pd.NewKeyRange([]byte("a2"), []byte("b")), 100)
-	re.NoError(err)
-	re.Equal(int64(2), rgs.Count)
-	rgs, err = client.GetRegionsByKeyRange(ctx, pd.NewKeyRange([]byte(""), []byte("")), 100)
-	re.NoError(err)
-	re.Equal(int64(3), rgs.Count)
-	// store 2 origin status:offline
-	err = client.DeleteStore(ctx, 2)
-	re.NoError(err)
-	store2, err = client.GetStore(ctx, 2)
-	re.NoError(err)
-	re.Equal(int64(metapb.StoreState_Offline), store2.Store.State)
+	re.Equal(int64(metapb.StoreState_Offline), store.Store.State)
 }
 
 func (suite *httpClientTestSuite) TestGetMinResolvedTSByStoresIDs() {
@@ -292,188 +280,110 @@ func (suite *httpClientTestSuite) TestGetMinResolvedTSByStoresIDs() {
 
 func (suite *httpClientTestSuite) TestRule() {
 	re := suite.Require()
-	client := suite.client
-	ctx, cancel := context.WithCancel(suite.ctx)
-	defer cancel()
+	client, ctx := suite.client, suite.ctx
+	const group = placement.DefaultGroupID
 	bundles, err := client.GetAllPlacementRuleBundles(ctx)
 	re.NoError(err)
 	re.Len(bundles, 1)
-	re.Equal(placement.DefaultGroupID, bundles[0].ID)
-	bundle, err := client.GetPlacementRuleBundleByGroup(ctx, placement.DefaultGroupID)
-	re.NoError(err)
-	re.Equal(bundles[0], bundle)
-	// Check if we have the default rule.
-	suite.checkRuleResult(ctx, re, &pd.Rule{
-		GroupID:  placement.DefaultGroupID,
-		ID:       placement.DefaultRuleID,
-		Role:     pd.Voter,
-		Count:    3,
-		StartKey: []byte{},
-		EndKey:   []byte{},
-	}, 1, true)
-	// Should be the same as the rules in the bundle.
-	suite.checkRuleResult(ctx, re, bundle.Rules[0], 1, true)
-	testRule := &pd.Rule{
-		GroupID:  placement.DefaultGroupID,
-		ID:       "test",
-		Role:     pd.Voter,
-		Count:    3,
-		StartKey: []byte{},
-		EndKey:   []byte{},
+	re.Equal(group, bundles[0].ID)
+	defaultRule := &pd.Rule{GroupID: group, ID: placement.DefaultRuleID, Role: pd.Voter, Count: 3, StartKey: []byte{}, EndKey: []byte{}}
+	re.Equal(bundles[0], suite.checkRuleResult(defaultRule, 1, true))
+
+	testRule := &pd.Rule{GroupID: group, ID: "test", Role: pd.Voter, Count: 3, StartKey: []byte{}, EndKey: []byte{}}
+	testBundle := []*pd.GroupBundle{{ID: group, Rules: []*pd.Rule{testRule}}}
+	for _, tc := range []struct {
+		name   string
+		mutate func() error
+		count  int
+		exists bool
+	}{
+		{name: "set rule", mutate: func() error { return client.SetPlacementRule(ctx, testRule) }, count: 2, exists: true},
+		{name: "delete rule", mutate: func() error { return client.DeletePlacementRule(ctx, group, testRule.ID) }, count: 1},
+		{name: "batch add", mutate: func() error {
+			return client.SetPlacementRuleInBatch(ctx, []*pd.RuleOp{{Rule: testRule, Action: pd.RuleOpAdd}})
+		}, count: 2, exists: true},
+		{name: "batch delete", mutate: func() error {
+			return client.SetPlacementRuleInBatch(ctx, []*pd.RuleOp{{Rule: testRule, Action: pd.RuleOpDel}})
+		}, count: 1},
+		{name: "set bundles", mutate: func() error { return client.SetPlacementRuleBundles(ctx, testBundle, true) }, count: 1, exists: true},
+	} {
+		re.NoError(tc.mutate(), tc.name)
+		suite.checkRuleResult(testRule, tc.count, tc.exists)
 	}
-	err = client.SetPlacementRule(ctx, testRule)
+
+	groups, err := client.GetAllPlacementRuleGroups(ctx)
 	re.NoError(err)
-	suite.checkRuleResult(ctx, re, testRule, 2, true)
-	err = client.DeletePlacementRule(ctx, placement.DefaultGroupID, "test")
+	re.Len(groups, 1)
+	re.Equal(group, groups[0].ID)
+	got, err := client.GetPlacementRuleGroupByID(ctx, group)
 	re.NoError(err)
-	suite.checkRuleResult(ctx, re, testRule, 1, false)
-	testRuleOp := &pd.RuleOp{
-		Rule:   testRule,
-		Action: pd.RuleOpAdd,
-	}
-	err = client.SetPlacementRuleInBatch(ctx, []*pd.RuleOp{testRuleOp})
+	re.Equal(groups[0], got)
+	testGroup := &pd.RuleGroup{ID: "test-group", Index: 1, Override: true}
+	re.NoError(client.SetPlacementRuleGroup(ctx, testGroup))
+	got, err = client.GetPlacementRuleGroupByID(ctx, testGroup.ID)
 	re.NoError(err)
-	suite.checkRuleResult(ctx, re, testRule, 2, true)
-	testRuleOp = &pd.RuleOp{
-		Rule:   testRule,
-		Action: pd.RuleOpDel,
-	}
-	err = client.SetPlacementRuleInBatch(ctx, []*pd.RuleOp{testRuleOp})
-	re.NoError(err)
-	suite.checkRuleResult(ctx, re, testRule, 1, false)
-	err = client.SetPlacementRuleBundles(ctx, []*pd.GroupBundle{
-		{
-			ID:    placement.DefaultGroupID,
-			Rules: []*pd.Rule{testRule},
-		},
-	}, true)
-	re.NoError(err)
-	suite.checkRuleResult(ctx, re, testRule, 1, true)
-	ruleGroups, err := client.GetAllPlacementRuleGroups(ctx)
-	re.NoError(err)
-	re.Len(ruleGroups, 1)
-	re.Equal(placement.DefaultGroupID, ruleGroups[0].ID)
-	ruleGroup, err := client.GetPlacementRuleGroupByID(ctx, placement.DefaultGroupID)
-	re.NoError(err)
-	re.Equal(ruleGroups[0], ruleGroup)
-	testRuleGroup := &pd.RuleGroup{
-		ID:       "test-group",
-		Index:    1,
-		Override: true,
-	}
-	err = client.SetPlacementRuleGroup(ctx, testRuleGroup)
-	re.NoError(err)
-	ruleGroup, err = client.GetPlacementRuleGroupByID(ctx, testRuleGroup.ID)
-	re.NoError(err)
-	re.Equal(testRuleGroup, ruleGroup)
-	err = client.DeletePlacementRuleGroupByID(ctx, testRuleGroup.ID)
-	re.NoError(err)
-	ruleGroup, err = client.GetPlacementRuleGroupByID(ctx, testRuleGroup.ID)
+	re.Equal(testGroup, got)
+	re.NoError(client.DeletePlacementRuleGroupByID(ctx, testGroup.ID))
+	got, err = client.GetPlacementRuleGroupByID(ctx, testGroup.ID)
 	re.ErrorContains(err, http.StatusText(http.StatusNotFound))
-	re.Empty(ruleGroup)
-	// Test the start key and end key.
-	testRule = &pd.Rule{
-		GroupID:  placement.DefaultGroupID,
-		ID:       "test",
-		Role:     pd.Voter,
-		Count:    5,
-		StartKey: []byte("a1"),
-		EndKey:   []byte(""),
-	}
-	err = client.SetPlacementRule(ctx, testRule)
-	re.NoError(err)
-	suite.checkRuleResult(ctx, re, testRule, 1, true)
+	re.Empty(got)
 
-	// ***** Test placement rule failed passing check after transfer leader
-	// Transfer the leader to another store to ensure the PD follower
-	// exists stale store labels.
+	testRule.Count, testRule.StartKey = 5, []byte("a1")
+	re.NoError(client.SetPlacementRule(ctx, testRule))
+	suite.checkRuleResult(testRule, 1, true)
+
+	// Rule validation and reads should use the current leader's store labels after a transfer.
 	suite.transferLeader(ctx, re)
-	tranferLeaderRule := []*pd.GroupBundle{
-		{
-			ID: "test-transfer-leader",
-			Rules: []*pd.Rule{
-				{
-					GroupID:  "test-transfer-leader",
-					ID:       "readonly",
-					Role:     pd.Voter,
-					Count:    3,
-					StartKey: []byte{},
-					EndKey:   []byte{},
-					LabelConstraints: []pd.LabelConstraint{
-						{
-							Key:    "$mode",
-							Op:     pd.In,
-							Values: []string{"readonly"},
-						},
-					},
-				},
-			},
-		},
+	readonly := &pd.Rule{
+		GroupID: "test-transfer-leader", ID: "readonly", Role: pd.Voter, Count: 3,
+		StartKey: []byte{}, EndKey: []byte{},
+		LabelConstraints: []pd.LabelConstraint{{Key: "$mode", Op: pd.In, Values: []string{"readonly"}}},
 	}
-	err = client.SetPlacementRuleBundles(ctx, tranferLeaderRule, true)
-	re.Error(err)
+	readonlyBundle := []*pd.GroupBundle{{ID: readonly.GroupID, Rules: []*pd.Rule{readonly}}}
+	err = client.SetPlacementRuleBundles(ctx, readonlyBundle, true)
 	re.ErrorContains(err, "invalid rule content, rule 'readonly' from rule group 'test-transfer-leader' can not match any store")
-	storeID := suite.setStoreLabels(ctx, re, map[string]string{
-		"$mode": "readonly",
-	})
-	err = client.SetPlacementRuleBundles(ctx, tranferLeaderRule, true)
-	re.NoError(err)
-	suite.checkRuleResult(ctx, re, tranferLeaderRule[0].Rules[0], 1, true)
-
+	storeID := suite.setStoreLabels(ctx, re, map[string]string{"$mode": "readonly"})
+	re.NoError(client.SetPlacementRuleBundles(ctx, readonlyBundle, true))
+	suite.checkRuleResult(readonly, 1, true)
 	suite.transferLeader(ctx, re)
-	suite.checkRuleResult(ctx, re, tranferLeaderRule[0].Rules[0], 1, true)
+	suite.checkRuleResult(readonly, 1, true)
 	re.NoError(client.DeleteStoreLabel(ctx, storeID, "$mode"))
 	store, err := client.GetStore(ctx, uint64(storeID))
 	re.NoError(err)
 	re.Empty(store.Store.Labels)
 }
 
-func (suite *httpClientTestSuite) checkRuleResult(
-	ctx context.Context, re *require.Assertions,
-	rule *pd.Rule, totalRuleCount int, exist bool,
-) {
-	client := suite.client
+func (suite *httpClientTestSuite) checkRuleResult(rule *pd.Rule, count int, exist bool) *pd.GroupBundle {
+	re := suite.Require()
+	client, ctx := suite.client, suite.ctx
+	checkRule := func(got *pd.Rule) {
+		re.NotNil(got)
+		copyRule := *got
+		copyRule.StartKeyHex, copyRule.EndKeyHex = rule.StartKeyHex, rule.EndKeyHex
+		re.Equal(rule, &copyRule)
+	}
+	got, err := client.GetPlacementRule(ctx, rule.GroupID, rule.ID)
 	if exist {
-		got, err := client.GetPlacementRule(ctx, rule.GroupID, rule.ID)
 		re.NoError(err)
-		// skip comparison of the generated field
-		got.StartKeyHex = rule.StartKeyHex
-		got.EndKeyHex = rule.EndKeyHex
-		re.Equal(rule, got)
+		checkRule(got)
 	} else {
-		_, err := client.GetPlacementRule(ctx, rule.GroupID, rule.ID)
 		re.ErrorContains(err, http.StatusText(http.StatusNotFound))
 	}
-	// Check through the `GetPlacementRulesByGroup` API.
 	rules, err := client.GetPlacementRulesByGroup(ctx, rule.GroupID)
 	re.NoError(err)
-	checkRuleFunc(re, rules, rule, totalRuleCount, exist)
-	// Check through the `GetPlacementRuleBundleByGroup` API.
 	bundle, err := client.GetPlacementRuleBundleByGroup(ctx, rule.GroupID)
 	re.NoError(err)
-	checkRuleFunc(re, bundle.Rules, rule, totalRuleCount, exist)
-}
-
-func checkRuleFunc(
-	re *require.Assertions,
-	rules []*pd.Rule, rule *pd.Rule, totalRuleCount int, exist bool,
-) {
-	re.Len(rules, totalRuleCount)
-	for _, r := range rules {
-		if r.ID != rule.ID {
-			continue
+	for _, result := range [][]*pd.Rule{rules, bundle.Rules} {
+		re.Len(result, count)
+		index := slices.IndexFunc(result, func(got *pd.Rule) bool { return got.ID == rule.ID })
+		if exist {
+			re.NotEqual(-1, index, "rule %s/%s", rule.GroupID, rule.ID)
+			checkRule(result[index])
+		} else {
+			re.Equal(-1, index, "rule %s/%s", rule.GroupID, rule.ID)
 		}
-		re.Equal(rule.GroupID, r.GroupID)
-		re.Equal(rule.ID, r.ID)
-		re.Equal(rule.Role, r.Role)
-		re.Equal(rule.Count, r.Count)
-		re.Equal(rule.StartKey, r.StartKey)
-		re.Equal(rule.EndKey, r.EndKey)
-		return
 	}
-	if exist {
-		re.Failf("Failed to check the rule", "rule %+v not found", rule)
-	}
+	return bundle
 }
 
 func (suite *httpClientTestSuite) TestRegionLabel() {
@@ -1197,142 +1107,83 @@ func (suite *httpClientTestSuite) TestRetryOnLeaderChange() {
 
 func (suite *httpClientTestSuite) TestGetGCSafePoint() {
 	re := suite.Require()
-	client := suite.client
-	ctx, cancel := context.WithCancel(suite.ctx)
-	defer cancel()
-
-	// adding some safepoints to the server
+	client, ctx := suite.client, suite.ctx
+	manager := suite.cluster.GetLeaderServer().GetServer().GetGCStateManager()
+	const keyspaceID = constant.NullKeyspaceID
 	now := time.Now().Truncate(time.Second)
-	list := &api.ListServiceGCSafepoint{
-		ServiceGCSafepoints: []*endpoint.ServiceSafePoint{
-			{
-				ServiceID:  "AAA",
-				ExpiredAt:  now.Unix() + 10,
-				SafePoint:  10,
-				KeyspaceID: constant.NullKeyspaceID,
-			},
-			{
-				ServiceID:  "BBB",
-				ExpiredAt:  now.Unix() + 10,
-				SafePoint:  20,
-				KeyspaceID: constant.NullKeyspaceID,
-			},
-			{
-				ServiceID:  "CCC",
-				ExpiredAt:  now.Unix() + 10,
-				SafePoint:  30,
-				KeyspaceID: constant.NullKeyspaceID,
-			},
-			{
-				ServiceID:  "gc_worker",
-				ExpiredAt:  math.MaxInt64,
-				SafePoint:  1,
-				KeyspaceID: constant.NullKeyspaceID,
-			},
-		},
-		GCSafePoint:           1,
-		MinServiceGcSafepoint: 1,
-	}
-
-	gcStateManager := suite.cluster.GetLeaderServer().GetServer().GetGCStateManager()
-	// Skip writing "gc_worker".
-	for _, ssp := range list.ServiceGCSafepoints[:3] {
-		_, _, err := gcStateManager.CompatibleUpdateServiceGCSafePoint(ctx, constant.NullKeyspaceID, ssp.ServiceID, ssp.SafePoint, ssp.ExpiredAt-now.Unix(), now)
+	barriers := map[string]uint64{"AAA": 10, "BBB": 20, "CCC": 30}
+	for id, safePoint := range barriers {
+		_, _, err := manager.CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, id, safePoint, 10, now)
 		re.NoError(err)
 	}
-	_, err := gcStateManager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, 1, now)
+	_, err := manager.AdvanceTxnSafePoint(ctx, keyspaceID, 1, now)
 	re.NoError(err)
-	_, _, err = gcStateManager.AdvanceGCSafePoint(ctx, constant.NullKeyspaceID, 1)
-	re.NoError(err)
-
-	// get the safepoints and start testing
-	l, err := client.GetGCSafePoint(ctx)
+	_, _, err = manager.AdvanceGCSafePoint(ctx, keyspaceID, 1)
 	re.NoError(err)
 
-	re.Equal(uint64(1), l.GCSafePoint)
-	re.Equal(uint64(1), l.MinServiceGcSafepoint)
-	re.Len(l.ServiceGCSafepoints, 4)
-
-	// sort the gc safepoints based on order of ServiceID
-	sort.Slice(l.ServiceGCSafepoints, func(i, j int) bool {
-		return l.ServiceGCSafepoints[i].ServiceID < l.ServiceGCSafepoints[j].ServiceID
-	})
-
-	for i, val := range l.ServiceGCSafepoints {
-		re.Equal(list.ServiceGCSafepoints[i].ServiceID, val.ServiceID)
-		re.Equal(list.ServiceGCSafepoints[i].SafePoint, val.SafePoint)
-	}
-
-	// delete the safepoints
-	for i := range 3 {
-		msg, err := client.DeleteGCSafePoint(ctx, list.ServiceGCSafepoints[i].ServiceID)
+	checkList := func(want map[string]uint64) {
+		list, err := client.GetGCSafePoint(ctx)
 		re.NoError(err)
-		re.Equal("Delete service GC safepoint successfully.", msg)
+		re.Equal(uint64(1), list.GCSafePoint)
+		re.Equal(uint64(1), list.MinServiceGcSafepoint)
+		re.Len(list.ServiceGCSafepoints, len(want))
+		got := make(map[string]uint64, len(want))
+		for _, service := range list.ServiceGCSafepoints {
+			got[service.ServiceID] = service.SafePoint
+		}
+		re.Equal(want, got)
 	}
-
-	// check that the safepoints are indeed deleted.
-	// "gc_worker" will still exist in the result set as it's pseudo.
-	l, err = client.GetGCSafePoint(ctx)
-	re.NoError(err)
-
-	re.Equal(uint64(1), l.GCSafePoint)
-	re.Equal(uint64(1), l.MinServiceGcSafepoint)
-	re.Len(l.ServiceGCSafepoints, 1)
-	re.Equal("gc_worker", l.ServiceGCSafepoints[0].ServiceID)
-
-	// Deleting "gc_worker" should result in an error in earlier version. As the service safe point becomes a
-	// compatibility layer over GC barriers, it won't take any effect except that possibly deleting the residual
-	// service safe point of "gc_worker" that was written by previous version.
+	const deletedMessage = "Delete service GC safepoint successfully."
+	barriers["gc_worker"] = 1
+	checkList(barriers)
+	delete(barriers, "gc_worker")
+	for id := range barriers {
+		msg, err := client.DeleteGCSafePoint(ctx, id)
+		re.NoError(err)
+		re.Equal(deletedMessage, msg)
+	}
+	// The legacy API continues reporting a synthetic gc_worker after a delete.
+	worker := map[string]uint64{"gc_worker": 1}
+	checkList(worker)
 	_, err = client.DeleteGCSafePoint(ctx, "gc_worker")
 	re.NoError(err)
-
-	// However, after the deletion, it doesn't affect the behavior that generates the pseudo service safe point for
-	// "gc_worker".
-	l, err = client.GetGCSafePoint(ctx)
+	checkList(worker)
+	msg, err := client.DeleteGCSafePoint(ctx, "non_exist")
 	re.NoError(err)
-	re.Equal(uint64(1), l.GCSafePoint)
-	re.Equal(uint64(1), l.MinServiceGcSafepoint)
-	re.Len(l.ServiceGCSafepoints, 1)
-	re.Equal("gc_worker", l.ServiceGCSafepoints[0].ServiceID)
-
-	// try delete some non-exist safepoints, should return normally
-	var msg string
-	msg, err = client.DeleteGCSafePoint(ctx, "non_exist")
-	re.NoError(err)
-	re.Equal("Delete service GC safepoint successfully.", msg)
+	re.Equal(deletedMessage, msg)
 
 	suite.Run("force-delete-observation", func() {
 		re := suite.Require()
 		const serviceID = "http-force-delete-observed"
 		now := time.Now()
 		ts := uint64(now.Add(-80*time.Hour).UnixMilli()) << 18
-		_, err := gcStateManager.SetGCBarrier(ctx, constant.NullKeyspaceID, serviceID, ts, time.Duration(math.MaxInt64), now)
+		_, err := manager.SetGCBarrier(ctx, keyspaceID, serviceID, ts, time.Duration(math.MaxInt64), now)
 		re.NoError(err)
-		_, err = gcStateManager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, ts, now)
+		_, err = manager.AdvanceTxnSafePoint(ctx, keyspaceID, ts, now)
 		re.NoError(err)
-		gather := func() []*dto.Metric {
+		count := func() int {
 			families, err := prometheus.DefaultGatherer.Gather()
 			re.NoError(err)
-			var samples []*dto.Metric
+			n := 0
 			for _, family := range families {
 				if family.GetName() != "pd_gc_barrier_timestamp_seconds" {
 					continue
 				}
 				for _, metric := range family.GetMetric() {
-					for _, label := range metric.GetLabel() {
-						if label.GetName() == "barrier_id" && label.GetValue() == serviceID {
-							samples = append(samples, metric)
-						}
+					if slices.ContainsFunc(metric.GetLabel(), func(label *dto.LabelPair) bool {
+						return label.GetName() == "barrier_id" && label.GetValue() == serviceID
+					}) {
+						n++
 					}
 				}
 			}
-			return samples
+			return n
 		}
-		re.Len(gather(), 1, "successful advancement publishes the nonexpiring barrier")
+		re.Equal(1, count(), "successful advancement publishes the nonexpiring barrier")
 		msg, err := client.DeleteGCSafePoint(ctx, serviceID)
 		re.NoError(err)
-		re.Equal("Delete service GC safepoint successfully.", msg)
-		re.Empty(gather(), "successful HTTP deletion must remove the sample without another advancement")
+		re.Equal(deletedMessage, msg)
+		re.Zero(count(), "successful HTTP deletion must remove the sample without another advancement")
 	})
 }
 
@@ -1384,10 +1235,7 @@ func (suite *httpClientTestSuite) TestGetSiblingsRegions() {
 
 func (suite *httpClientTestSuite) TestAffinityGroups() {
 	re := suite.Require()
-	client := suite.client
-	ctx, cancel := context.WithCancel(suite.ctx)
-	defer cancel()
-
+	client, ctx := suite.client, suite.ctx
 	for id := uint64(1); id <= 3; id++ {
 		tests.MustHandleStoreHeartbeat(re, suite.cluster, &pdpb.StoreHeartbeatRequest{
 			Header: &pdpb.RequestHeader{ClusterId: keypath.ClusterID()},
@@ -1399,106 +1247,51 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 			},
 		})
 	}
-
-	testKey1 := testutil.TxnKeyspaceKey([]byte("test_key_1"))
-	testKey2 := testutil.TxnKeyspaceKey([]byte("test_key_2"))
-	testKey3 := testutil.TxnKeyspaceKey([]byte("test_key_3"))
-	testKey4 := testutil.TxnKeyspaceKey([]byte("test_key_4"))
-
-	// Test 1: Create affinity groups
-	affinityGroups := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-1": {{StartKey: testKey1, EndKey: testKey2}},
-		"test-group-2": {{StartKey: testKey3, EndKey: testKey4}},
+	keyRange := func(start, end string) pd.AffinityGroupKeyRange {
+		return pd.AffinityGroupKeyRange{StartKey: testutil.TxnKeyspaceKey([]byte(start)), EndKey: testutil.TxnKeyspaceKey([]byte(end))}
 	}
-
-	createResp, err := client.CreateAffinityGroups(ctx, affinityGroups)
-	re.NoError(err)
-	re.NotNil(createResp)
-	re.Len(createResp, 2)
-	re.Contains(createResp, "test-group-1")
-	re.Contains(createResp, "test-group-2")
-
-	for _, id := range []string{"test-group-1", "test-group-2"} {
-		group := createResp[id]
-		re.NotNil(group)
+	const first, second = "test-group-1", "test-group-2"
+	inputs := map[string][]pd.AffinityGroupKeyRange{
+		first:  {keyRange("test_key_1", "test_key_2")},
+		second: {keyRange("test_key_3", "test_key_4")},
+	}
+	checkRangeCount := func(group *pd.AffinityGroupState, id string, count int) {
+		re.NotNil(group, id)
 		re.Equal(id, group.ID)
-		re.Equal(1, group.RangeCount)
+		re.Equal(count, group.RangeCount)
 	}
-
-	// Test 2: Get single affinity group
-	getGroup, err := client.GetAffinityGroup(ctx, "test-group-1")
+	created, err := client.CreateAffinityGroups(ctx, inputs)
 	re.NoError(err)
-	re.NotNil(getGroup)
-	re.Equal("test-group-1", getGroup.ID)
-	re.Equal(1, getGroup.RangeCount)
-
-	// Test 3: Get all affinity groups
-	allGroups, err := client.GetAllAffinityGroups(ctx)
-	re.NoError(err)
-	re.NotNil(allGroups)
-	re.GreaterOrEqual(len(allGroups), 2)
-	re.Contains(allGroups, "test-group-1")
-	re.Contains(allGroups, "test-group-2")
-
-	// Test 4: Add key ranges to affinity groups
-	testKey5 := testutil.TxnKeyspaceKey([]byte("test_key_5"))
-	testKey6 := testutil.TxnKeyspaceKey([]byte("test_key_6"))
-
-	addRanges := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-1": {{StartKey: testKey5, EndKey: testKey6}},
+	re.Len(created, 2)
+	for _, id := range []string{first, second} {
+		checkRangeCount(created[id], id, 1)
 	}
-
-	modifyResp, err := client.AddAffinityGroupKeyRanges(ctx, addRanges)
+	group, err := client.GetAffinityGroup(ctx, first)
 	re.NoError(err)
-	re.NotNil(modifyResp)
-	re.Contains(modifyResp, "test-group-1")
-	modifiedGroup := modifyResp["test-group-1"]
-	re.Equal(2, modifiedGroup.RangeCount)
-
-	// Test 5: Update affinity group peers
-	updatedGroup, err := client.UpdateAffinityGroupPeers(ctx, "test-group-1", 1, []uint64{1, 2, 3})
+	checkRangeCount(group, first, 1)
+	all, err := client.GetAllAffinityGroups(ctx)
 	re.NoError(err)
-	re.NotNil(updatedGroup)
-	re.Equal(uint64(1), updatedGroup.LeaderStoreID)
-	re.Equal([]uint64{1, 2, 3}, updatedGroup.VoterStoreIDs)
+	re.Contains(all, first)
+	re.Contains(all, second)
 
-	// Test 6: Remove key ranges from affinity groups
-	removeResp, err := client.RemoveAffinityGroupKeyRanges(ctx, addRanges)
+	added := map[string][]pd.AffinityGroupKeyRange{first: {keyRange("test_key_5", "test_key_6")}}
+	modified, err := client.AddAffinityGroupKeyRanges(ctx, added)
 	re.NoError(err)
-	re.NotNil(removeResp)
-	re.Contains(removeResp, "test-group-1")
-	removedGroup := removeResp["test-group-1"]
-	re.Equal(1, removedGroup.RangeCount)
-
-	// Test 7: Delete single affinity group (with force since it still has ranges)
-	err = client.DeleteAffinityGroup(ctx, "test-group-1", true)
+	checkRangeCount(modified[first], first, 2)
+	group, err = client.UpdateAffinityGroupPeers(ctx, first, 1, []uint64{1, 2, 3})
 	re.NoError(err)
+	re.NotNil(group)
+	re.Equal(uint64(1), group.LeaderStoreID)
+	re.Equal([]uint64{1, 2, 3}, group.VoterStoreIDs)
+	modified, err = client.RemoveAffinityGroupKeyRanges(ctx, added)
+	re.NoError(err)
+	checkRangeCount(modified[first], first, 1)
 
-	// Verify deletion
-	_, err = client.GetAffinityGroup(ctx, "test-group-1")
+	// Both groups still have a key range when force-deleting them.
+	re.NoError(client.DeleteAffinityGroup(ctx, first, true))
+	_, err = client.GetAffinityGroup(ctx, first)
 	re.Error(err)
-
-	// Test 8: Batch delete affinity groups (with force since they have ranges)
-	err = client.BatchDeleteAffinityGroups(ctx, []string{"test-group-2"}, true)
-	re.NoError(err)
-
-	// Verify batch deletion
-	_, err = client.GetAffinityGroup(ctx, "test-group-2")
-	re.Error(err)
-
-	// Test 9: Test force delete with non-empty group
-	affinityGroups2 := map[string][]pd.AffinityGroupKeyRange{
-		"test-group-3": {{StartKey: testKey1, EndKey: testKey2}},
-	}
-
-	_, err = client.CreateAffinityGroups(ctx, affinityGroups2)
-	re.NoError(err)
-
-	// Force delete the group
-	err = client.DeleteAffinityGroup(ctx, "test-group-3", true)
-	re.NoError(err)
-
-	// Verify force deletion
-	_, err = client.GetAffinityGroup(ctx, "test-group-3")
+	re.NoError(client.BatchDeleteAffinityGroups(ctx, []string{second}, true))
+	_, err = client.GetAffinityGroup(ctx, second)
 	re.Error(err)
 }

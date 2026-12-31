@@ -17,7 +17,6 @@ package scheduling
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -74,46 +73,24 @@ func (suite *apiTestSuite) TestGetCheckerByName() {
 
 func (suite *apiTestSuite) checkGetCheckerByName(cluster *tests.TestCluster) {
 	re := suite.Require()
-	testCases := []struct {
-		name string
-	}{
-		{name: "learner"},
-		{name: "replica"},
-		{name: "rule"},
-		{name: "split"},
-		{name: "merge"},
-		{name: "joint-state"},
-	}
-
 	s := cluster.GetSchedulingPrimaryServer()
-	urlPrefix := fmt.Sprintf("%s/scheduling/api/v1/checkers", s.GetAddr())
+	urlPrefix := s.GetAddr() + "/scheduling/api/v1/checkers/"
 	co := s.GetCoordinator()
-
-	for _, testCase := range testCases {
-		name := testCase.name
-		// normal run
-		resp := make(map[string]any)
-		err := testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, name), &resp)
-		re.NoError(err)
-		re.False(resp["paused"].(bool))
-		// paused
-		err = co.PauseOrResumeChecker(name, 30)
-		re.NoError(err)
-		resp = make(map[string]any)
-		err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, name), &resp)
-		re.NoError(err)
-		re.True(resp["paused"].(bool))
-		// resumed
-		err = co.PauseOrResumeChecker(name, 1)
-		re.NoError(err)
+	for _, name := range []string{"learner", "replica", "rule", "split", "merge", "joint-state"} {
+		checkPaused := func(want bool) {
+			var resp map[string]any
+			re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix+name, &resp))
+			re.Equal(want, resp["paused"])
+		}
+		checkPaused(false)
+		re.NoError(co.PauseOrResumeChecker(name, 30))
+		checkPaused(true)
+		re.NoError(co.PauseOrResumeChecker(name, 1))
 		testutil.Eventually(re, func() bool {
 			paused, err := co.IsCheckerPaused(name)
 			return err == nil && !paused
 		})
-		resp = make(map[string]any)
-		err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, name), &resp)
-		re.NoError(err)
-		re.False(resp["paused"].(bool))
+		checkPaused(false)
 	}
 }
 
@@ -123,282 +100,161 @@ func (suite *apiTestSuite) TestAPIForward() {
 
 func (suite *apiTestSuite) checkAPIForward(cluster *tests.TestCluster) {
 	re := suite.Require()
-
 	leader := cluster.GetLeaderServer().GetServer()
-	urlPrefix := fmt.Sprintf("%s/pd/api/v1", leader.GetAddr())
-	var respSlice []string
-	var resp map[string]any
+	urlPrefix := leader.GetAddr() + "/pd/api/v1/"
 	testutil.Eventually(re, func() bool {
 		return leader.IsServiceIndependent(constant.SchedulingServiceName)
 	})
 
-	// Test operators
-	err := testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "operators"), &respSlice,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	re.Empty(respSlice)
-
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "operators"), []byte(``),
-		testutil.StatusNotOK(re), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "operators/2"), nil,
-		testutil.StatusNotOK(re), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-
-	err = testutil.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "operators/2"),
-		testutil.StatusNotOK(re), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "operators/records"), nil,
-		testutil.StatusNotOK(re), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-
-	// Test checker
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "checker/merge"), &resp,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	re.False(resp["paused"].(bool))
-
-	// Test pause
-	postChecker := func(delay int) {
-		input := make(map[string]any)
-		input["delay"] = delay
-		pauseArgs, err := json.Marshal(input)
-		re.NoError(err)
-		err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "checker/merge"), pauseArgs,
-			testutil.StatusOK(re), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-		re.NoError(err)
-	}
-	postChecker(30)
-	postChecker(0)
-
-	// Test scheduler:
-	// Need to redirect:
-	//	"/schedulers", http.MethodGet
-	//	"/schedulers/{name}", http.MethodPost
-	//	"/schedulers/diagnostic/{name}", http.MethodGet
-	// 	"/scheduler-config/", http.MethodGet
-	// 	"/scheduler-config/{name}/list", http.MethodGet
-	// 	"/scheduler-config/{name}/roles", http.MethodGet
-	// Should not redirect:
-	//	"/schedulers", http.MethodPost
-	//	"/schedulers/{name}", http.MethodDelete
+	const (
+		balanceLeader = "balance-leader-scheduler"
+		balanceHot    = "balance-hot-region-scheduler"
+		notOK         = -1
+	)
+	var schedulers []string
+	forwarded := testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true")
+	local := testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader)
 	testutil.Eventually(re, func() bool {
-		err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "schedulers"), &respSlice,
-			testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-		re.NoError(err)
-		return slices.Contains(respSlice, "balance-leader-scheduler")
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix+"schedulers", &schedulers, forwarded))
+		return slices.Contains(schedulers, balanceLeader)
 	})
 
-	postScheduler := func(delay int) {
-		input := make(map[string]any)
-		input["delay"] = delay
-		pauseArgs, err := json.Marshal(input)
-		re.NoError(err)
-		err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "schedulers/balance-leader-scheduler"), pauseArgs,
-			testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-		re.NoError(err)
+	type endpointCase struct {
+		method   string
+		path     string
+		body     string
+		local    bool
+		status   int
+		response any
+		check    func()
 	}
-	postScheduler(30)
-	postScheduler(0)
-
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "schedulers/diagnostic/balance-leader-scheduler"), &resp,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "scheduler-config"), &resp,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	re.Contains(resp, "balance-leader-scheduler")
-	re.Contains(resp, "balance-hot-region-scheduler")
-
-	schedulers := []string{
-		"balance-leader-scheduler",
-		"balance-hot-region-scheduler",
+	run := func(cases []endpointCase) {
+		for _, tc := range cases {
+			suite.T().Logf("%s %s", tc.method, tc.path)
+			checkRoute := forwarded
+			if tc.local {
+				checkRoute = local
+			}
+			checks := []func([]byte, int, http.Header){checkRoute}
+			switch {
+			case tc.status == notOK:
+				checks = append(checks, testutil.StatusNotOK(re))
+			case tc.status != 0:
+				checks = append(checks, testutil.Status(re, tc.status))
+			}
+			if tc.response != nil {
+				checks = append(checks, testutil.StatusOK(re), testutil.ExtractJSON(re, tc.response))
+			}
+			url := urlPrefix + tc.path
+			switch tc.method {
+			case http.MethodGet:
+				re.NoError(testutil.CheckGetJSON(tests.TestDialClient, url, []byte(tc.body), checks...))
+			case http.MethodPost:
+				re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, []byte(tc.body), checks...))
+			case http.MethodDelete:
+				re.NoError(testutil.CheckDelete(tests.TestDialClient, url, checks...))
+			default:
+				re.FailNow("unsupported HTTP method", "%s %s", tc.method, url)
+			}
+			if tc.check != nil {
+				tc.check()
+			}
+		}
 	}
-	for _, schedulerName := range schedulers {
-		err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s/%s/%s", urlPrefix, "scheduler-config", schedulerName, "list"), &resp,
-			testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-		re.NoError(err)
-	}
 
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "schedulers"), nil,
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
+	var operators []string
+	var checker, schedulerConfig map[string]any
+	const (
+		pause  = `{"delay":30}`
+		resume = `{"delay":0}`
+	)
+	accelerate := fmt.Sprintf(`{"start_key":"%x","end_key":"%x"}`, "a1", "a3")
+	run([]endpointCase{
+		{method: http.MethodGet, path: "operators", response: &operators, check: func() { re.Empty(operators) }},
+		{method: http.MethodPost, path: "operators", status: notOK},
+		{method: http.MethodGet, path: "operators/2", status: notOK},
+		{method: http.MethodDelete, path: "operators/2", status: notOK},
+		{method: http.MethodGet, path: "operators/records", status: notOK},
+		{method: http.MethodGet, path: "checker/merge", response: &checker, check: func() {
+			re.False(checker["paused"].(bool))
+		}},
+		{method: http.MethodPost, path: "checker/merge", body: pause, status: http.StatusOK},
+		{method: http.MethodPost, path: "checker/merge", body: resume, status: http.StatusOK},
+		{method: http.MethodPost, path: "schedulers/" + balanceLeader, body: pause},
+		{method: http.MethodPost, path: "schedulers/" + balanceLeader, body: resume},
+		{method: http.MethodGet, path: "schedulers/diagnostic/" + balanceLeader, response: new(map[string]any)},
+		{method: http.MethodGet, path: "scheduler-config", response: &schedulerConfig, check: func() {
+			re.Contains(schedulerConfig, balanceLeader)
+			re.Contains(schedulerConfig, balanceHot)
+		}},
+		{method: http.MethodGet, path: "scheduler-config/" + balanceLeader + "/list", response: new(map[string]any)},
+		{method: http.MethodGet, path: "scheduler-config/" + balanceHot + "/list", response: new(map[string]any)},
+		{method: http.MethodPost, path: "schedulers", local: true},
+		{method: http.MethodDelete, path: "schedulers/" + balanceLeader, local: true},
+		{method: http.MethodPost, path: "schedulers", body: `{"name":"balance-leader-scheduler"}`, local: true},
+		{method: http.MethodGet, path: "hotspot/regions/write", response: new(statistics.StoreHotPeersInfos)},
+		{method: http.MethodGet, path: "hotspot/regions/read", response: new(statistics.StoreHotPeersInfos)},
+		{method: http.MethodGet, path: "hotspot/stores", response: new(handler.HotStoreStats)},
+		{method: http.MethodGet, path: "hotspot/buckets", response: new(handler.HotBucketsResponse)},
+		{method: http.MethodGet, path: "hotspot/regions/history", response: new(storage.HistoryHotRegions)},
+		{method: http.MethodGet, path: "config/region-label/rules", response: new([]*labeler.LabelRule)},
+		{method: http.MethodGet, path: "config/region-label/rules/ids", body: `["rule1", "rule3"]`, response: new([]*labeler.LabelRule)},
+		{method: http.MethodGet, path: "config/region-label/rule/rule1", status: notOK},
+		{method: http.MethodGet, path: "region/id/1", local: true},
+		{method: http.MethodGet, path: "region/id/1/label/key"},
+		{method: http.MethodGet, path: "region/id/1/labels"},
+		{method: http.MethodPost, path: "regions/accelerate-schedule", body: accelerate, status: http.StatusOK},
+		{method: http.MethodPost, path: "regions/accelerate-schedule/batch", status: http.StatusOK,
+			body: fmt.Sprintf(`[%s,{"start_key":"%x","end_key":"%x"}]`, accelerate, "a4", "a6")},
+		{method: http.MethodPost, path: "regions/scatter", body: fmt.Sprintf(`{"start_key":"%x","end_key":"%x"}`, "b1", "b3")},
+		{method: http.MethodPost, path: "regions/split", status: http.StatusOK,
+			body: fmt.Sprintf(`{"retry_limit":3,"split_keys":["%x","%x","%x"]}`, "bbb", "ccc", "ddd")},
+		{method: http.MethodPost, path: "regions/split", body: `{"split_keys":"not-an-array"}`, status: http.StatusBadRequest},
+		{method: http.MethodPost, path: "regions/split", body: `{"split_keys":[1]}`, status: http.StatusBadRequest},
+		{method: http.MethodGet, path: fmt.Sprintf("regions/replicated?startKey=%x&endKey=%x", "a1", "a2"), status: http.StatusOK},
+	})
 
-	err = testutil.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "schedulers/balance-leader-scheduler"),
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-
-	input := make(map[string]any)
-	input["name"] = "balance-leader-scheduler"
-	b, err := json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "schedulers"), b,
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-
-	// Test hotspot
-	var hotRegions statistics.StoreHotPeersInfos
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "hotspot/regions/write"), &hotRegions,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "hotspot/regions/read"), &hotRegions,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	var stores handler.HotStoreStats
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "hotspot/stores"), &stores,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	var buckets handler.HotBucketsResponse
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "hotspot/buckets"), &buckets,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	var history storage.HistoryHotRegions
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "hotspot/regions/history"), &history,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-
-	// Test region label
-	var labelRules []*labeler.LabelRule
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/region-label/rules"), &labelRules,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.ReadGetJSONWithBody(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/region-label/rules/ids"), []byte(`["rule1", "rule3"]`),
-		&labelRules, testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/region-label/rule/rule1"), nil,
-		testutil.StatusNotOK(re), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "region/id/1"), nil,
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "region/id/1/label/key"), nil,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "region/id/1/labels"), nil,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-
-	// Test Region
-	body := fmt.Sprintf(`{"start_key":"%s", "end_key": "%s"}`, hex.EncodeToString([]byte("a1")), hex.EncodeToString([]byte("a3")))
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "regions/accelerate-schedule"), []byte(body),
-		testutil.StatusOK(re), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	body = fmt.Sprintf(`[{"start_key":"%s", "end_key": "%s"}, {"start_key":"%s", "end_key": "%s"}]`, hex.EncodeToString([]byte("a1")), hex.EncodeToString([]byte("a3")), hex.EncodeToString([]byte("a4")), hex.EncodeToString([]byte("a6")))
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "regions/accelerate-schedule/batch"), []byte(body),
-		testutil.StatusOK(re), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	body = fmt.Sprintf(`{"start_key":"%s", "end_key": "%s"}`, hex.EncodeToString([]byte("b1")), hex.EncodeToString([]byte("b3")))
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "regions/scatter"), []byte(body),
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	body = fmt.Sprintf(`{"retry_limit":%v, "split_keys": ["%s","%s","%s"]}`, 3,
-		hex.EncodeToString([]byte("bbb")),
-		hex.EncodeToString([]byte("ccc")),
-		hex.EncodeToString([]byte("ddd")))
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "regions/split"), []byte(body),
-		testutil.StatusOK(re), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	for _, body := range []string{
-		`{"split_keys":"not-an-array"}`,
-		`{"split_keys":[1]}`,
-	} {
-		err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "regions/split"), []byte(body),
-			testutil.Status(re, http.StatusBadRequest), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-		re.NoError(err)
-	}
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf(`%s/regions/replicated?startKey=%s&endKey=%s`, urlPrefix, hex.EncodeToString([]byte("a1")), hex.EncodeToString([]byte("a2"))), nil,
-		testutil.StatusOK(re), testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	// Test rules: only forward `GET` request
-	var rules []*placement.Rule
 	tests.MustPutRegion(re, cluster, 2, 1, []byte("a"), []byte("b"), core.SetApproximateSize(60))
-	rules = []*placement.Rule{
-		{
-			GroupID:        placement.DefaultGroupID,
-			ID:             placement.DefaultRuleID,
-			Role:           placement.Voter,
-			Count:          3,
-			LocationLabels: []string{},
-		},
-	}
-	rulesArgs, err := json.Marshal(rules)
+	rulesArgs, err := json.Marshal([]*placement.Rule{{
+		GroupID:        placement.DefaultGroupID,
+		ID:             placement.DefaultRuleID,
+		Role:           placement.Voter,
+		Count:          3,
+		LocationLabels: []string{},
+	}})
 	re.NoError(err)
+	ruleBody := string(rulesArgs)
+	run([]endpointCase{
+		{method: http.MethodGet, path: "config/rules", response: new([]*placement.Rule)},
+		{method: http.MethodPost, path: "config/rules", body: ruleBody, local: true},
+		{method: http.MethodPost, path: "config/rules/batch", body: ruleBody, local: true},
+		{method: http.MethodGet, path: "config/rules/group/pd", response: new([]*placement.Rule)},
+		{method: http.MethodGet, path: "config/rules/region/2", response: new([]*placement.Rule)},
+		{method: http.MethodGet, path: "config/rules/region/2/detail", response: new(placement.RegionFit)},
+		{method: http.MethodGet, path: "config/rules/key/0000000000000001", response: new([]*placement.Rule)},
+		{method: http.MethodGet, path: "config/rule/pd/2"},
+		{method: http.MethodDelete, path: "config/rule/pd/2", local: true},
+		{method: http.MethodPost, path: "config/rule", body: ruleBody, local: true},
+		{method: http.MethodGet, path: "config/rule_group/pd"},
+		{method: http.MethodDelete, path: "config/rule_group/pd", local: true},
+		{method: http.MethodPost, path: "config/rule_group", body: ruleBody, local: true},
+		{method: http.MethodGet, path: "config/rule_groups"},
+		{method: http.MethodGet, path: "config/placement-rule"},
+		{method: http.MethodPost, path: "config/placement-rule", body: ruleBody, local: true},
+		{method: http.MethodGet, path: "config/placement-rule/pd"},
+		{method: http.MethodDelete, path: "config/placement-rule/pd", local: true},
+		{method: http.MethodPost, path: "config/placement-rule/pd", body: ruleBody, local: true},
+		{method: http.MethodGet, path: "config/placement-rule/pd"},
+	})
 
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rules"), &rules,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rules"), rulesArgs,
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rules/batch"), rulesArgs,
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rules/group/pd"), &rules,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rules/region/2"), &rules,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	var fit placement.RegionFit
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rules/region/2/detail"), &fit,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rules/key/0000000000000001"), &rules,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rule/pd/2"), nil,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rule/pd/2"),
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rule"), rulesArgs,
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rule_group/pd"), nil,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rule_group/pd"),
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rule_group"), rulesArgs,
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/rule_groups"), nil,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/placement-rule"), nil,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/placement-rule"), rulesArgs,
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/placement-rule/pd"), nil,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	err = testutil.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/placement-rule/pd"),
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/placement-rule/pd"), rulesArgs,
-		testutil.WithoutHeader(re, apiutil.XForwardedToMicroserviceHeader))
-	re.NoError(err)
-
-	// test redirect is disabled
-	err = testutil.CheckGetJSON(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "config/placement-rule/pd"), nil,
-		testutil.WithHeader(re, apiutil.XForwardedToMicroserviceHeader, "true"))
-	re.NoError(err)
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/%s", urlPrefix, "config/placement-rule/pd"), http.NoBody)
+	req, err := http.NewRequest(http.MethodGet, urlPrefix+"config/placement-rule/pd", http.NoBody)
 	re.NoError(err)
 	req.Header.Set(apiutil.XForbiddenForwardToMicroserviceHeader, "true")
-	httpResp, err := tests.TestDialClient.Do(req)
+	resp, err := tests.TestDialClient.Do(req)
 	re.NoError(err)
-	re.Equal(http.StatusOK, httpResp.StatusCode)
-	defer httpResp.Body.Close()
-	re.Empty(httpResp.Header.Get(apiutil.XForwardedToMicroserviceHeader))
+	defer resp.Body.Close()
+	re.Equal(http.StatusOK, resp.StatusCode)
+	re.Empty(resp.Header.Get(apiutil.XForwardedToMicroserviceHeader))
 }
 
 func (suite *apiTestSuite) TestConfig() {
@@ -430,111 +286,80 @@ func (suite *apiTestSuite) TestConfigForward() {
 
 func (suite *apiTestSuite) checkConfigForward(cluster *tests.TestCluster) {
 	re := suite.Require()
-	sche := cluster.GetSchedulingPrimaryServer()
-	opts := sche.GetPersistConfig()
-	var cfg map[string]any
-	addr := cluster.GetLeaderServer().GetAddr()
-	urlPrefix := fmt.Sprintf("%s/pd/api/v1/config", addr)
-
-	// Test config forward
-	// Expect to get same config in scheduling server and PD
+	opts := cluster.GetSchedulingPrimaryServer().GetPersistConfig()
+	url := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1/config"
+	readConfig := func() config.Config {
+		var cfg config.Config
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, url, &cfg))
+		return cfg
+	}
 	testutil.Eventually(re, func() bool {
-		err := testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &cfg)
-		re.NoError(err)
-		re.Equal(cfg["schedule"].(map[string]any)["leader-schedule-limit"],
-			float64(opts.GetLeaderScheduleLimit()))
-		return cfg["replication"].(map[string]any)["max-replicas"] == float64(opts.GetReplicationConfig().MaxReplicas)
+		cfg := readConfig()
+		re.Equal(opts.GetLeaderScheduleLimit(), cfg.Schedule.LeaderScheduleLimit)
+		return cfg.Replication.MaxReplicas == opts.GetReplicationConfig().MaxReplicas
 	})
 
-	// Test to change config in PD
-	// Expect to get new config in scheduling server and PD
-	reqData, err := json.Marshal(map[string]any{
-		"max-replicas": 4,
-	})
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, reqData, testutil.StatusOK(re))
-	re.NoError(err)
+	// PD's update must be visible in both the HTTP response and the scheduling service.
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, []byte(`{"max-replicas":4}`), testutil.StatusOK(re)))
 	testutil.Eventually(re, func() bool {
-		err := testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &cfg)
-		re.NoError(err)
-		return cfg["replication"].(map[string]any)["max-replicas"] == 4. &&
-			opts.GetReplicationConfig().MaxReplicas == 4.
+		return readConfig().Replication.MaxReplicas == 4 && opts.GetReplicationConfig().MaxReplicas == 4
 	})
 
-	// Test to change config only in scheduling server
-	// Expect to get new config in scheduling server but not old config in PD
-	scheCfg := opts.GetScheduleConfig().Clone()
-	scheCfg.LeaderScheduleLimit = 100
-	opts.SetScheduleConfig(scheCfg)
-	re.Equal(100, int(opts.GetLeaderScheduleLimit()))
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &cfg)
-	re.NoError(err)
-	re.Equal(100., cfg["schedule"].(map[string]any)["leader-schedule-limit"])
-	repCfg := opts.GetReplicationConfig().Clone()
-	repCfg.MaxReplicas = 5
-	opts.SetReplicationConfig(repCfg)
-	re.Equal(5, int(opts.GetReplicationConfig().MaxReplicas))
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &cfg)
-	re.NoError(err)
-	re.Equal(5., cfg["replication"].(map[string]any)["max-replicas"])
+	// Changing the scheduling service alone distinguishes forwarding from a local read.
+	schedule := opts.GetScheduleConfig().Clone()
+	schedule.LeaderScheduleLimit = 100
+	opts.SetScheduleConfig(schedule)
+	re.EqualValues(100, opts.GetLeaderScheduleLimit())
+	re.EqualValues(100, readConfig().Schedule.LeaderScheduleLimit)
+	replication := opts.GetReplicationConfig().Clone()
+	replication.MaxReplicas = 5
+	opts.SetReplicationConfig(replication)
+	re.EqualValues(5, opts.GetReplicationConfig().MaxReplicas)
+	re.EqualValues(5, readConfig().Replication.MaxReplicas)
 }
 
 func (suite *apiTestSuite) TestAdminRegionCache() {
-	suite.env.RunTestInMicroserviceEnv(suite.checkAdminRegionCache)
-}
-
-func (suite *apiTestSuite) checkAdminRegionCache(cluster *tests.TestCluster) {
-	re := suite.Require()
-	r1 := core.NewTestRegionInfo(10, 1, []byte(""), []byte("b"), core.SetRegionConfVer(100), core.SetRegionVersion(100))
-	tests.MustPutRegionInfo(re, cluster, r1)
-	r2 := core.NewTestRegionInfo(20, 1, []byte("b"), []byte("c"), core.SetRegionConfVer(100), core.SetRegionVersion(100))
-	tests.MustPutRegionInfo(re, cluster, r2)
-	r3 := core.NewTestRegionInfo(30, 1, []byte("c"), []byte(""), core.SetRegionConfVer(100), core.SetRegionVersion(100))
-	tests.MustPutRegionInfo(re, cluster, r3)
-
-	schedulingServer := cluster.GetSchedulingPrimaryServer()
-	re.Equal(3, schedulingServer.GetCluster().GetRegionCount([]byte{}, []byte{}))
-
-	addr := schedulingServer.GetAddr()
-	urlPrefix := fmt.Sprintf("%s/scheduling/api/v1/admin/cache/regions", addr)
-	err := testutil.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "30"), testutil.StatusOK(re))
-	re.NoError(err)
-	re.Equal(2, schedulingServer.GetCluster().GetRegionCount([]byte{}, []byte{}))
-
-	err = testutil.CheckDelete(tests.TestDialClient, urlPrefix, testutil.StatusOK(re))
-	re.NoError(err)
-	re.Equal(0, schedulingServer.GetCluster().GetRegionCount([]byte{}, []byte{}))
+	suite.env.RunTestInMicroserviceEnv(func(cluster *tests.TestCluster) {
+		suite.checkAdminRegionCache(cluster, false)
+	})
 }
 
 func (suite *apiTestSuite) TestAdminRegionCacheForward() {
-	suite.env.RunTestInMicroserviceEnv(suite.checkAdminRegionCacheForward)
+	suite.env.RunTestInMicroserviceEnv(func(cluster *tests.TestCluster) {
+		suite.checkAdminRegionCache(cluster, true)
+	})
 }
 
-func (suite *apiTestSuite) checkAdminRegionCacheForward(cluster *tests.TestCluster) {
+func (suite *apiTestSuite) checkAdminRegionCache(cluster *tests.TestCluster, forwarded bool) {
 	re := suite.Require()
-	r1 := core.NewTestRegionInfo(10, 1, []byte(""), []byte("b"), core.SetRegionConfVer(100), core.SetRegionVersion(100))
-	tests.MustPutRegionInfo(re, cluster, r1)
-	r2 := core.NewTestRegionInfo(20, 1, []byte("b"), []byte("c"), core.SetRegionConfVer(100), core.SetRegionVersion(100))
-	tests.MustPutRegionInfo(re, cluster, r2)
-	r3 := core.NewTestRegionInfo(30, 1, []byte("c"), []byte(""), core.SetRegionConfVer(100), core.SetRegionVersion(100))
-	tests.MustPutRegionInfo(re, cluster, r3)
+	for _, region := range []struct {
+		id         uint64
+		start, end string
+	}{{10, "", "b"}, {20, "b", "c"}, {30, "c", ""}} {
+		info := core.NewTestRegionInfo(region.id, 1, []byte(region.start), []byte(region.end),
+			core.SetRegionConfVer(100), core.SetRegionVersion(100))
+		tests.MustPutRegionInfo(re, cluster, info)
+	}
 
-	pdServer := cluster.GetLeaderServer().GetServer()
-	schedulingServer := cluster.GetSchedulingPrimaryServer()
-	re.Equal(3, schedulingServer.GetCluster().GetRegionCount([]byte{}, []byte{}))
-	re.Equal(3, pdServer.GetRaftCluster().GetRegionCount([]byte{}, []byte{}))
-
-	addr := cluster.GetLeaderServer().GetAddr()
-	urlPrefix := fmt.Sprintf("%s/pd/api/v1/admin/cache/region", addr)
-	err := testutil.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/%s", urlPrefix, "30"), testutil.StatusOK(re))
-	re.NoError(err)
-	re.Equal(2, schedulingServer.GetCluster().GetRegionCount([]byte{}, []byte{}))
-	re.Equal(2, pdServer.GetRaftCluster().GetRegionCount([]byte{}, []byte{}))
-
-	err = testutil.CheckDelete(tests.TestDialClient, urlPrefix+"s", testutil.StatusOK(re))
-	re.NoError(err)
-	re.Equal(0, schedulingServer.GetCluster().GetRegionCount([]byte{}, []byte{}))
-	re.Equal(0, pdServer.GetRaftCluster().GetRegionCount([]byte{}, []byte{}))
+	leader := cluster.GetLeaderServer()
+	scheduling := cluster.GetSchedulingPrimaryServer()
+	checkCount := func(want int) {
+		re.Equal(want, scheduling.GetCluster().GetRegionCount(nil, nil))
+		if forwarded {
+			re.Equal(want, leader.GetRaftCluster().GetRegionCount(nil, nil))
+		}
+	}
+	allURL := scheduling.GetAddr() + "/scheduling/api/v1/admin/cache/regions"
+	oneURL := allURL + "/30"
+	if forwarded {
+		allURL = leader.GetAddr() + "/pd/api/v1/admin/cache/regions"
+		oneURL = leader.GetAddr() + "/pd/api/v1/admin/cache/region/30"
+	}
+	checkCount(3)
+	re.NoError(testutil.CheckDelete(tests.TestDialClient, oneURL, testutil.StatusOK(re)))
+	checkCount(2)
+	re.NoError(testutil.CheckDelete(tests.TestDialClient, allURL, testutil.StatusOK(re)))
+	checkCount(0)
 }
 
 func (suite *apiTestSuite) TestFollowerForward() {
@@ -636,81 +461,53 @@ func (suite *apiTestSuite) checkStores(cluster *tests.TestCluster) {
 	re := suite.Require()
 	// prevent the offline store from changing to tombstone
 	tests.MustPutRegion(re, cluster, 3, 6, []byte("a"), []byte("b"))
-	stores := []*metapb.Store{
-		{
-			// metapb.StoreState_Up == 0
-			Id:        1,
-			Address:   "mock://tikv-1:1",
-			State:     metapb.StoreState_Up,
-			NodeState: metapb.NodeState_Serving,
+	stores := []struct {
+		id        uint64
+		state     metapb.StoreState
+		nodeState metapb.NodeState
+		stateName string
+	}{
+		{1, metapb.StoreState_Up, metapb.NodeState_Serving, "Up"},
+		{4, metapb.StoreState_Up, metapb.NodeState_Serving, ""},
+		{6, metapb.StoreState_Offline, metapb.NodeState_Removing, "Offline"},
+		{7, metapb.StoreState_Tombstone, metapb.NodeState_Removed, "Tombstone"},
+	}
+	address := func(id uint64) string { return fmt.Sprintf("mock://tikv-%d:%d", id, id) }
+	const doNotBury = "github.com/tikv/pd/server/cluster/doNotBuryStore"
+	re.NoError(failpoint.Enable(doNotBury, `return(true)`))
+	defer func() { re.NoError(failpoint.Disable(doNotBury)) }()
+	for _, store := range stores {
+		tests.MustPutStore(re, cluster, &metapb.Store{
+			Id:        store.id,
+			Address:   address(store.id),
+			State:     store.state,
+			NodeState: store.nodeState,
 			Version:   "2.0.0",
-		},
-		{
-			Id:        4,
-			Address:   "mock://tikv-4:4",
-			State:     metapb.StoreState_Up,
-			NodeState: metapb.NodeState_Serving,
-			Version:   "2.0.0",
-		},
-		{
-			// metapb.StoreState_Offline == 1
-			Id:        6,
-			Address:   "mock://tikv-6:6",
-			State:     metapb.StoreState_Offline,
-			NodeState: metapb.NodeState_Removing,
-			Version:   "2.0.0",
-		},
-		{
-			// metapb.StoreState_Tombstone == 2
-			Id:        7,
-			Address:   "mock://tikv-7:7",
-			State:     metapb.StoreState_Tombstone,
-			NodeState: metapb.NodeState_Removed,
-			Version:   "2.0.0",
-		},
+		})
 	}
 
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/doNotBuryStore", `return(true)`))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/doNotBuryStore"))
-	}()
-	for _, store := range stores {
-		tests.MustPutStore(re, cluster, store)
+	pdURL := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1/stores"
+	schedulingURL := cluster.GetSchedulingPrimaryServer().GetAddr() + "/scheduling/api/v1/stores"
+	for _, url := range []string{pdURL, schedulingURL} {
+		var resp map[string]any
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, url, &resp))
+		re.Equal(3, int(resp["count"].(float64)))
+		re.Len(resp["stores"].([]any), 3)
 	}
-	// Test /stores
-	pdAddr := cluster.GetLeaderServer().GetAddr()
-	urlPrefix := fmt.Sprintf("%s/pd/api/v1/stores", pdAddr)
-	var resp map[string]any
-	err := testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &resp)
-	re.NoError(err)
-	re.Equal(3, int(resp["count"].(float64)))
-	re.Len(resp["stores"].([]any), 3)
-	scheServerAddr := cluster.GetSchedulingPrimaryServer().GetAddr()
-	urlPrefix = fmt.Sprintf("%s/scheduling/api/v1/stores", scheServerAddr)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &resp)
-	re.NoError(err)
-	re.Equal(3, int(resp["count"].(float64)))
-	re.Len(resp["stores"].([]any), 3)
-	// Test /stores/{id}
-	urlPrefix = fmt.Sprintf("%s/scheduling/api/v1/stores/1", scheServerAddr)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &resp)
-	re.NoError(err)
-	re.Equal("mock://tikv-1:1", resp["store"].(map[string]any)["address"])
-	re.Equal("Up", resp["store"].(map[string]any)["state_name"])
-	urlPrefix = fmt.Sprintf("%s/scheduling/api/v1/stores/6", scheServerAddr)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &resp)
-	re.NoError(err)
-	re.Equal("mock://tikv-6:6", resp["store"].(map[string]any)["address"])
-	re.Equal("Offline", resp["store"].(map[string]any)["state_name"])
-	urlPrefix = fmt.Sprintf("%s/scheduling/api/v1/stores/7", scheServerAddr)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &resp)
-	re.NoError(err)
-	re.Equal("mock://tikv-7:7", resp["store"].(map[string]any)["address"])
-	re.Equal("Tombstone", resp["store"].(map[string]any)["state_name"])
-	urlPrefix = fmt.Sprintf("%s/scheduling/api/v1/stores/233", scheServerAddr)
-	err = testutil.CheckGetJSON(tests.TestDialClient, urlPrefix, nil,
-		testutil.Status(re, http.StatusNotFound), testutil.StringContain(re, "not found"))
-	re.NoError(err)
+
+	for _, store := range stores {
+		if store.stateName == "" {
+			continue
+		}
+		var resp map[string]any
+		url := fmt.Sprintf("%s/%d", schedulingURL, store.id)
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, url, &resp))
+		stats := resp["store"].(map[string]any)
+		re.Equal(address(store.id), stats["address"])
+		re.Equal(store.stateName, stats["state_name"])
+	}
+	re.NoError(testutil.CheckGetJSON(tests.TestDialClient, schedulingURL+"/233", nil,
+		testutil.Status(re, http.StatusNotFound), testutil.StringContain(re, "not found")))
 }
 
 func (suite *apiTestSuite) TestRegions() {
@@ -722,38 +519,22 @@ func (suite *apiTestSuite) checkRegions(cluster *tests.TestCluster) {
 	tests.MustPutRegion(re, cluster, 1, 1, []byte("a"), []byte("b"))
 	tests.MustPutRegion(re, cluster, 2, 2, []byte("c"), []byte("d"))
 	tests.MustPutRegion(re, cluster, 3, 1, []byte("e"), []byte("f"))
-	// Test /regions
-	pdAddr := cluster.GetLeaderServer().GetAddr()
-	urlPrefix := fmt.Sprintf("%s/pd/api/v1/regions", pdAddr)
-	var resp map[string]any
-	err := testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &resp)
-	re.NoError(err)
-	re.Equal(3, int(resp["count"].(float64)))
-	re.Len(resp["regions"].([]any), 3)
-	scheServerAddr := cluster.GetSchedulingPrimaryServer().GetAddr()
-	urlPrefix = fmt.Sprintf("%s/scheduling/api/v1/regions", scheServerAddr)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &resp)
-	re.NoError(err)
-	re.Equal(3, int(resp["count"].(float64)))
-	re.Len(resp["regions"].([]any), 3)
-	// Test /regions/{id} and /regions/count
-	urlPrefix = fmt.Sprintf("%s/scheduling/api/v1/regions/1", scheServerAddr)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &resp)
-	re.NoError(err)
-	key := fmt.Sprintf("%x", "a")
-	re.Equal(key, resp["start_key"])
-	urlPrefix = fmt.Sprintf("%s/scheduling/api/v1/regions/count", scheServerAddr)
-	err = testutil.ReadGetJSON(re, tests.TestDialClient, urlPrefix, &resp)
-	re.NoError(err)
-	re.Equal(3., resp["count"])
-	urlPrefix = fmt.Sprintf("%s/scheduling/api/v1/regions/0", scheServerAddr)
-	err = testutil.CheckGetJSON(tests.TestDialClient, urlPrefix, nil,
-		testutil.Status(re, http.StatusBadRequest))
-	re.NoError(err)
-	urlPrefix = fmt.Sprintf("%s/scheduling/api/v1/regions/233", scheServerAddr)
-	err = testutil.CheckGetJSON(tests.TestDialClient, urlPrefix, nil,
-		testutil.Status(re, http.StatusNotFound), testutil.StringContain(re, "not found"))
-	re.NoError(err)
+	pdURL := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1/regions"
+	schedulingURL := cluster.GetSchedulingPrimaryServer().GetAddr() + "/scheduling/api/v1/regions"
+	for _, url := range []string{pdURL, schedulingURL} {
+		var resp map[string]any
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, url, &resp))
+		re.Equal(3, int(resp["count"].(float64)))
+		re.Len(resp["regions"].([]any), 3)
+	}
+	var region, count map[string]any
+	re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, schedulingURL+"/1", &region))
+	re.Equal(fmt.Sprintf("%x", "a"), region["start_key"])
+	re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, schedulingURL+"/count", &count))
+	re.Equal(3., count["count"])
+	re.NoError(testutil.CheckGetJSON(tests.TestDialClient, schedulingURL+"/0", nil, testutil.Status(re, http.StatusBadRequest)))
+	re.NoError(testutil.CheckGetJSON(tests.TestDialClient, schedulingURL+"/233", nil,
+		testutil.Status(re, http.StatusNotFound), testutil.StringContain(re, "not found")))
 }
 
 func (suite *apiTestSuite) TestHealth() {

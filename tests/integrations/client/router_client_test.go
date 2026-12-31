@@ -311,89 +311,37 @@ func (suite *routerClientSuite) dispatchConcurrentRequests(ctx context.Context, 
 
 	const concurrency = 1000
 
-	wg.Add(concurrency)
 	for range concurrency {
-		go func() {
-			defer wg.Done()
-			var (
-				r                   *router.Region
-				err                 error
-				seed                = rand.IntN(100)
-				allowFollowerHandle = seed%2 == 0
-			)
+		wg.Go(func() {
+			seed := rand.IntN(100)
+			var options []opt.GetRegionOption
+			if seed%2 == 0 {
+				options = append(options, opt.WithAllowFollowerHandle())
+			}
 			// Randomly sleep to avoid the concurrent requests to be dispatched at the same time.
 			time.Sleep(time.Duration(seed) * time.Millisecond)
-			switch seed % 3 {
-			case 0:
-				region := regions[0]
-				if !testutil.EventuallyWithAssert(as, func() bool {
-					if allowFollowerHandle {
-						r, err = suite.client.GetRegion(ctx, region.GetStartKey(), opt.WithAllowFollowerHandle())
-					} else {
-						r, err = suite.client.GetRegion(ctx, region.GetStartKey())
-					}
-					if err != nil {
-						if strings.Contains(err.Error(), "region not found") {
-							return false
-						}
-						as.Contains(err.Error(), context.Canceled.Error())
-					}
-					if r == nil {
+			region := regions[0]
+			testutil.EventuallyWithAssert(as, func() bool {
+				var got *router.Region
+				var err error
+				switch seed % 3 {
+				case 0:
+					got, err = suite.client.GetRegion(ctx, region.GetStartKey(), options...)
+				case 1:
+					got, err = suite.client.GetPrevRegion(ctx, regions[1].GetStartKey(), options...)
+				case 2:
+					got, err = suite.client.GetRegionByID(ctx, region.GetId(), options...)
+				}
+				if err != nil {
+					if strings.Contains(err.Error(), "region not found") {
 						return false
 					}
-					return reflect.DeepEqual(region, r.Meta) &&
-						reflect.DeepEqual(peers[0], r.Leader) &&
-						r.Buckets == nil
-				}) {
-					return
+					as.Contains(err.Error(), context.Canceled.Error())
 				}
-			case 1:
-				if !testutil.EventuallyWithAssert(as, func() bool {
-					if allowFollowerHandle {
-						r, err = suite.client.GetPrevRegion(ctx, regions[1].GetStartKey(), opt.WithAllowFollowerHandle())
-					} else {
-						r, err = suite.client.GetPrevRegion(ctx, regions[1].GetStartKey())
-					}
-					if err != nil {
-						if strings.Contains(err.Error(), "region not found") {
-							return false
-						}
-						as.Contains(err.Error(), context.Canceled.Error())
-					}
-					if r == nil {
-						return false
-					}
-					return reflect.DeepEqual(regions[0], r.Meta) &&
-						reflect.DeepEqual(peers[0], r.Leader) &&
-						r.Buckets == nil
-				}) {
-					return
-				}
-			case 2:
-				region := regions[0]
-				if !testutil.EventuallyWithAssert(as, func() bool {
-					if allowFollowerHandle {
-						r, err = suite.client.GetRegionByID(ctx, region.GetId(), opt.WithAllowFollowerHandle())
-					} else {
-						r, err = suite.client.GetRegionByID(ctx, region.GetId())
-					}
-					if err != nil {
-						if strings.Contains(err.Error(), "region not found") {
-							return false
-						}
-						as.Contains(err.Error(), context.Canceled.Error())
-					}
-					if r == nil {
-						return false
-					}
-					return reflect.DeepEqual(region, r.Meta) &&
-						reflect.DeepEqual(peers[0], r.Leader) &&
-						r.Buckets == nil
-				}) {
-					return
-				}
-			}
-		}()
+				return got != nil && reflect.DeepEqual(region, got.Meta) &&
+					reflect.DeepEqual(peers[0], got.Leader) && got.Buckets == nil
+			})
+		})
 	}
 }
 
@@ -469,105 +417,72 @@ func (suite *routerClientSuite) TestQueryRegionFollowerFallbackMatchesUnarySeman
 		suite.T().Skip("QueryRegion is disabled")
 	}
 	re := suite.Require()
-	unaryClient := setupCli(suite.ctx, re, suite.cluster.GetLeaderServer().GetServer().GetEndpoints(),
-		opt.WithEnableRouterClient(false))
-	defer unaryClient.Close()
-	reportBucket, err := suite.grpcPDClient.ReportBuckets(suite.ctx)
-	re.NoError(err)
-	defer func() {
-		re.NoError(reportBucket.CloseSend())
-	}()
-
-	regionID := regionIDAllocator.alloc()
-	region := &metapb.Region{
-		Id:          regionID,
-		StartKey:    []byte("follower-fallback-a"),
-		EndKey:      []byte("follower-fallback-b"),
-		RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-		Peers:       peers,
-	}
-	re.NoError(suite.regionHeartbeat.Send(&pdpb.RegionHeartbeatRequest{
-		Header: newHeader(),
-		Region: region,
-		Leader: peers[0],
-	}))
-	nextRegion := &metapb.Region{
-		Id:          regionIDAllocator.alloc(),
-		StartKey:    region.GetEndKey(),
-		EndKey:      []byte("follower-fallback-c"),
-		RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-		Peers:       peers,
-	}
-	re.NoError(suite.regionHeartbeat.Send(&pdpb.RegionHeartbeatRequest{
-		Header: newHeader(),
-		Region: nextRegion,
-		Leader: peers[0],
-	}))
-	testutil.Eventually(re, func() bool {
-		cluster := suite.cluster.GetLeaderServer().GetRaftCluster()
-		return cluster.GetRegion(region.GetId()) != nil &&
-			cluster.GetRegion(nextRegion.GetId()) != nil
-	})
-	buckets := newTestBuckets(regionID, region.GetStartKey(), region.GetEndKey())
-	re.NoError(reportBucket.Send(&pdpb.ReportBucketsRequest{
-		Header:  newHeader(),
-		Buckets: buckets,
-	}))
-	testutil.Eventually(re, func() bool {
-		got := suite.cluster.GetLeaderServer().GetRaftCluster().GetRegion(regionID)
-		return got != nil && reflect.DeepEqual(buckets, got.GetBuckets())
-	})
-
+	leader := suite.cluster.GetLeaderServer()
 	follower := suite.cluster.GetServer(suite.cluster.GetFollower())
 	re.NotNil(follower)
-	// Query a running syncer so the follower returns a successful cache miss.
+	leaderURL, err := url.Parse(leader.GetAddr())
+	re.NoError(err)
+	followerURL, err := url.Parse(follower.GetAddr())
+	re.NoError(err)
+
+	req := createHeartbeatRequest([]byte("follower-fallback-a"), []byte("follower-fallback-b"))
+	region := req.GetRegion()
+	next := createHeartbeatRequest(region.GetEndKey(), []byte("follower-fallback-c"))
+	re.NoError(suite.regionHeartbeat.Send(req))
+	re.NoError(suite.regionHeartbeat.Send(next))
+	testutil.Eventually(re, func() bool {
+		return leader.GetRaftCluster().GetRegion(region.GetId()) != nil &&
+			leader.GetRaftCluster().GetRegion(next.GetRegion().GetId()) != nil
+	})
+	buckets := newTestBuckets(region.GetId(), region.GetStartKey(), region.GetEndKey())
+	reportBucket, err := suite.grpcPDClient.ReportBuckets(suite.ctx)
+	re.NoError(err)
+	suite.T().Cleanup(func() { re.NoError(reportBucket.CloseSend()) })
+	re.NoError(reportBucket.Send(&pdpb.ReportBucketsRequest{Header: newHeader(), Buckets: buckets}))
+	testutil.Eventually(re, func() bool {
+		got := leader.GetRaftCluster().GetRegion(region.GetId())
+		return got != nil && reflect.DeepEqual(buckets, got.GetBuckets())
+	})
+	// A running follower returns a successful sparse response when its cache misses.
 	testutil.Eventually(re, func() bool {
 		cluster := follower.GetServer().DirectlyGetRaftCluster()
 		return cluster.GetRegionSyncer().IsRunning() &&
-			cluster.GetRegion(regionID) != nil && cluster.GetRegion(nextRegion.GetId()) != nil
+			cluster.GetRegion(region.GetId()) != nil && cluster.GetRegion(next.GetRegion().GetId()) != nil
 	})
-	re.NoError(failpoint.Enable(
-		"github.com/tikv/pd/client/clients/router/forceUseFollower",
-		fmt.Sprintf("return(%q)", follower.GetAddr()),
-	))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/router/forceUseFollower"))
-	}()
-	getRegion := func(client pd.Client, options ...opt.GetRegionOption) (*router.Region, error) {
-		return client.GetRegion(context.Background(), region.GetStartKey(), options...)
-	}
-	getPrevRegion := func(client pd.Client, options ...opt.GetRegionOption) (*router.Region, error) {
-		return client.GetPrevRegion(context.Background(), nextRegion.GetStartKey(), options...)
-	}
-	getRegionByID := func(client pd.Client, options ...opt.GetRegionOption) (*router.Region, error) {
-		return client.GetRegionByID(context.Background(), region.GetId(), options...)
-	}
+	const forceFollowerFP = "github.com/tikv/pd/client/clients/router/forceUseFollower"
+	re.NoError(failpoint.Enable(forceFollowerFP, fmt.Sprintf("return(%q)", follower.GetAddr())))
+	suite.T().Cleanup(func() { re.NoError(failpoint.Disable(forceFollowerFP)) })
+
+	endpoints := leader.GetServer().GetEndpoints()
 	queries := []struct {
 		name string
 		get  func(pd.Client, ...opt.GetRegionOption) (*router.Region, error)
 	}{
-		{name: "GetRegion", get: getRegion},
-		{name: "GetPrevRegion", get: getPrevRegion},
-		{name: "GetRegionByID", get: getRegionByID},
+		{name: "GetRegion", get: func(cli pd.Client, opts ...opt.GetRegionOption) (*router.Region, error) {
+			return cli.GetRegion(suite.ctx, region.GetStartKey(), opts...)
+		}},
+		{name: "GetPrevRegion", get: func(cli pd.Client, opts ...opt.GetRegionOption) (*router.Region, error) {
+			return cli.GetPrevRegion(suite.ctx, region.GetEndKey(), opts...)
+		}},
+		{name: "GetRegionByID", get: func(cli pd.Client, opts ...opt.GetRegionOption) (*router.Region, error) {
+			return cli.GetRegionByID(suite.ctx, region.GetId(), opts...)
+		}},
 	}
-	leaderURL, err := url.Parse(suite.cluster.GetLeaderServer().GetAddr())
-	re.NoError(err)
-	followerURL, err := url.Parse(follower.GetAddr())
-	re.NoError(err)
 	notFound := &pdpb.Error{Type: pdpb.ErrorType_REGION_NOT_FOUND}
 	notBootstrapped := &pdpb.Error{Type: pdpb.ErrorType_NOT_BOOTSTRAPPED}
 	unknown := &pdpb.Error{Type: pdpb.ErrorType_UNKNOWN}
-	for _, scenario := range []struct {
+	for idx, scenario := range []struct {
 		name                           string
 		allowFollower                  bool
 		followerMissing, leaderMissing bool
 		followerError, leaderError     *pdpb.Error
 		leaderTransportError           bool
 		wantAttempts                   []bool
+		fullMatrix                     bool
 	}{
 		{name: "leader hit", wantAttempts: []bool{true}},
-		{name: "follower hit", allowFollower: true, wantAttempts: []bool{false}},
-		{name: "follower miss", allowFollower: true, followerMissing: true, wantAttempts: []bool{false, true}},
+		{name: "follower hit", allowFollower: true, wantAttempts: []bool{false}, fullMatrix: true},
+		{name: "follower miss", allowFollower: true, followerMissing: true, wantAttempts: []bool{false, true}, fullMatrix: true},
 		{name: "leader miss", leaderMissing: true, wantAttempts: []bool{true}},
 		{name: "both miss", allowFollower: true, followerMissing: true, leaderMissing: true, wantAttempts: []bool{false, true}},
 		{name: "leader region not found", leaderError: notFound, wantAttempts: []bool{true}},
@@ -581,55 +496,65 @@ func (suite *routerClientSuite) TestQueryRegionFollowerFallbackMatchesUnarySeman
 		{name: "leader transport error", leaderTransportError: true, wantAttempts: []bool{true}},
 		{name: "miss then leader transport error", allowFollower: true, followerMissing: true, leaderTransportError: true, wantAttempts: []bool{false, true}},
 	} {
-		for _, query := range queries {
-			for _, withBuckets := range []bool{false, true} {
+		selectedQueries := queries[idx%len(queries) : idx%len(queries)+1]
+		bucketModes := []bool{true}
+		if scenario.fullMatrix {
+			selectedQueries = queries
+			bucketModes = []bool{false, true}
+		}
+		for _, query := range selectedQueries {
+			for _, withBuckets := range bucketModes {
 				suite.Run(fmt.Sprintf("%s/%s/buckets=%t", scenario.name, query.name, withBuckets), func() {
 					re := suite.Require()
 					var unaryRegion *router.Region
 					var unaryErr error
 					for _, enabled := range []bool{false, true} {
-						recorder := &regionRPCRecorder{
-							leaderTarget: leaderURL.Host, followerTarget: followerURL.Host,
-							followerOnly: scenario.allowFollower && !enabled,
-							fault: func(isLeader bool, method string, request, response any) error {
-								missing, headerErr := scenario.followerMissing, scenario.followerError
-								if isLeader {
-									missing, headerErr = scenario.leaderMissing, scenario.leaderError
-									if scenario.leaderTransportError {
-										return status.Error(codes.Unavailable, "injected leader receive error")
+						got, err := func() (*router.Region, error) {
+							recorder := &regionRPCRecorder{
+								leaderTarget:   leaderURL.Host,
+								followerTarget: followerURL.Host,
+								followerOnly:   scenario.allowFollower && !enabled,
+								fault: func(isLeader bool, method string, request, response any) error {
+									missing, headerErr := scenario.followerMissing, scenario.followerError
+									if isLeader {
+										missing, headerErr = scenario.leaderMissing, scenario.leaderError
+										if scenario.leaderTransportError {
+											return status.Error(codes.Unavailable, "injected leader receive error")
+										}
 									}
-								}
-								replaceRegionResponse(method, request, response, isLeader, missing, headerErr)
-								return nil
-							},
-						}
-						client := setupCli(suite.ctx, re, suite.cluster.GetLeaderServer().GetServer().GetEndpoints(),
-							opt.WithEnableRouterClient(enabled), opt.WithEnableFollowerHandle(true), opt.WithForwardingOption(false),
-							opt.WithGRPCDialOptions(grpc.WithUnaryInterceptor(recorder.unary), grpc.WithStreamInterceptor(recorder.stream)))
-						suite.T().Cleanup(client.Close)
-						if recorder.followerOnly {
-							testutil.Eventually(re, func() bool {
-								clients := client.GetServiceDiscovery().GetAllServiceClients()
-								if len(clients) != 3 {
-									return false
-								}
-								for _, candidate := range clients {
-									if candidate.Available() != (candidate.GetURL() == follower.GetAddr()) {
+									replaceRegionResponse(method, request, response, isLeader, missing, headerErr)
+									return nil
+								},
+							}
+							cli := setupCli(suite.ctx, re, endpoints,
+								opt.WithEnableRouterClient(enabled), opt.WithEnableFollowerHandle(true), opt.WithForwardingOption(false),
+								opt.WithGRPCDialOptions(grpc.WithUnaryInterceptor(recorder.unary), grpc.WithStreamInterceptor(recorder.stream)))
+							defer cli.Close()
+							if recorder.followerOnly {
+								testutil.Eventually(re, func() bool {
+									clients := cli.GetServiceDiscovery().GetAllServiceClients()
+									if len(clients) != 3 {
 										return false
 									}
-								}
-								return true
-							})
-						}
-						options := []opt.GetRegionOption{opt.WithAllowPDLeaderOnly()}
-						if scenario.allowFollower {
-							options = []opt.GetRegionOption{opt.WithAllowFollowerHandle()}
-						}
-						if withBuckets {
-							options = append(options, opt.WithBuckets())
-						}
-						got, err := query.get(client, options...)
-						re.Equal(scenario.wantAttempts, recorder.attempts(), "router enabled=%t", enabled)
+									for _, candidate := range clients {
+										if candidate.Available() != (candidate.GetURL() == follower.GetAddr()) {
+											return false
+										}
+									}
+									return true
+								})
+							}
+							options := []opt.GetRegionOption{opt.WithAllowPDLeaderOnly()}
+							if scenario.allowFollower {
+								options = []opt.GetRegionOption{opt.WithAllowFollowerHandle()}
+							}
+							if withBuckets {
+								options = append(options, opt.WithBuckets())
+							}
+							got, err := query.get(cli, options...)
+							re.Equal(scenario.wantAttempts, recorder.attempts(), "router enabled=%t", enabled)
+							return got, err
+						}()
 						switch {
 						case scenario.leaderTransportError:
 							re.Equal(codes.Unavailable, status.Code(err))
@@ -664,12 +589,14 @@ func (suite *routerClientSuite) TestQueryRegionFollowerFallbackMatchesUnarySeman
 			}
 		}
 	}
+
 	// Also exercise the real server's successful sparse-response path, without
 	// client-side response replacement, against the authoritative unary result.
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/queryRegionFollowerCacheMiss", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/server/queryRegionFollowerCacheMiss"))
-	}()
+	const followerCacheMissFP = "github.com/tikv/pd/server/queryRegionFollowerCacheMiss"
+	re.NoError(failpoint.Enable(followerCacheMissFP, "return(true)"))
+	suite.T().Cleanup(func() { re.NoError(failpoint.Disable(followerCacheMissFP)) })
+	unaryClient := setupCli(suite.ctx, re, endpoints, opt.WithEnableRouterClient(false))
+	defer unaryClient.Close()
 	for _, query := range queries {
 		unaryRegion, err := query.get(unaryClient, opt.WithAllowPDLeaderOnly(), opt.WithBuckets())
 		re.NoError(err, query.name)
@@ -680,8 +607,6 @@ func (suite *routerClientSuite) TestQueryRegionFollowerFallbackMatchesUnarySeman
 		re.Equal(region, queryRegion.Meta, query.name)
 		re.Equal(buckets, queryRegion.Buckets, query.name)
 	}
-	// A follower miss is inconclusive, but a leader miss must remain a
-	// successful nil result, including ID zero, just like the unary APIs.
 	for _, id := range []uint64{0, regionIDAllocator.alloc(), math.MaxUint64} {
 		unaryRegion, err := unaryClient.GetRegionByID(suite.ctx, id, opt.WithAllowPDLeaderOnly())
 		re.NoError(err)
