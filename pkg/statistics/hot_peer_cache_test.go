@@ -66,23 +66,20 @@ func TestCache(t *testing.T) {
 		{utils.Write, movePeer, 4, utils.Remove},
 		{utils.Write, addReplica, 4, utils.Remove},
 	}
+	const peerCount = 3
 	for _, test := range tests {
-		defaultSize := map[utils.RWType]int{
-			utils.Read:  3, // all peers
-			utils.Write: 3, // all peers
-		}
 		cluster := core.NewBasicCluster()
 		ctx, cancel := context.WithCancel(context.Background())
 		cache := NewHotPeerCache(ctx, cluster, test.kind)
-		region, err := buildRegion(cluster, test.kind, 3, 60)
+		region, err := buildRegion(cluster, test.kind, peerCount, 60)
 		re.NoError(err)
-		checkAndUpdate(re, cache, region, defaultSize[test.kind])
+		checkAndUpdate(re, cache, region, peerCount)
 		checkHit(re, cache, region, test.kind, utils.Add) // all peers are new
 
 		srcStore, region := schedule(re, test.operator, region, 10)
 		res := checkAndUpdate(re, cache, region, test.expect)
 		checkHit(re, cache, region, test.kind, utils.Update) // hit cache
-		if test.expect != defaultSize[test.kind] {
+		if test.expect != peerCount {
 			checkOp(re, res, srcStore, test.actionType)
 		}
 		cancel()
@@ -137,50 +134,45 @@ func TestFindOldHotPeerStatForInheritance(t *testing.T) {
 		return &hotRegionInfo{meta: &metapb.Region{Id: regionID, Peers: peers}}
 	}
 
-	t.Run("inherit-from-old-store", func(t *testing.T) {
-		cache := newCache()
-		want := putPeer(cache, 1, true)
-		cache.storesOfRegion[regionID] = map[uint64]struct{}{1: {}}
-		got, source := cache.findOldHotPeerStatForInheritance(newRegion(2))
-		require.Same(t, want, got)
-		require.Equal(t, utils.Inherit, source)
-	})
-
-	t.Run("inherit-from-new-store", func(t *testing.T) {
-		cache := newCache()
-		putPeer(cache, 1, false)
-		want := putPeer(cache, 2, true)
-		cache.storesOfRegion[regionID] = map[uint64]struct{}{1: {}}
-		got, source := cache.findOldHotPeerStatForInheritance(newRegion(2))
-		require.Same(t, want, got)
-		require.Equal(t, utils.Inherit, source)
-	})
-
-	t.Run("preserve-last-direct-item", func(t *testing.T) {
-		cache := newCache()
-		want := putPeer(cache, 1, false)
-		cache.storesOfRegion[regionID] = map[uint64]struct{}{1: {}}
-		got, source := cache.findOldHotPeerStatForInheritance(newRegion(1))
-		require.Same(t, want, got)
-		require.Equal(t, utils.Direct, source)
-	})
-
-	t.Run("preserve-final-miss", func(t *testing.T) {
-		cache := newCache()
-		putPeer(cache, 1, false)
-		cache.storesOfRegion[regionID] = map[uint64]struct{}{1: {}}
-		got, source := cache.findOldHotPeerStatForInheritance(newRegion(2))
-		require.Nil(t, got)
-		require.Equal(t, utils.Direct, source)
-	})
-
-	t.Run("deduplicate-new-stores", func(t *testing.T) {
-		cache := newCache()
-		putPeer(cache, 2, false)
-		got, source := cache.findOldHotPeerStatForInheritance(newRegion(2, 3, 2))
-		require.Nil(t, got)
-		require.Equal(t, utils.Direct, source)
-	})
+	type peerState struct {
+		storeID        uint64
+		allowInherited bool
+	}
+	for _, tc := range []struct {
+		name        string
+		peers       []peerState
+		oldStore    bool
+		storeIDs    []uint64
+		wantStoreID uint64
+		wantSource  utils.SourceKind
+	}{
+		{"inherit-from-old-store", []peerState{{1, true}}, true, []uint64{2}, 1, utils.Inherit},
+		{"inherit-from-new-store", []peerState{{1, false}, {2, true}}, true, []uint64{2}, 2, utils.Inherit},
+		{"preserve-last-direct-item", []peerState{{1, false}}, true, []uint64{1}, 1, utils.Direct},
+		{"preserve-final-miss", []peerState{{1, false}}, true, []uint64{2}, 0, utils.Direct},
+		{"deduplicate-new-stores", []peerState{{2, false}}, false, []uint64{2, 3, 2}, 0, utils.Direct},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newCache()
+			var want *HotPeerStat
+			for _, peer := range tc.peers {
+				stat := putPeer(cache, peer.storeID, peer.allowInherited)
+				if peer.storeID == tc.wantStoreID {
+					want = stat
+				}
+			}
+			if tc.oldStore {
+				cache.storesOfRegion[regionID] = map[uint64]struct{}{1: {}}
+			}
+			got, source := cache.findOldHotPeerStatForInheritance(newRegion(tc.storeIDs...))
+			if tc.wantStoreID == 0 {
+				require.Nil(t, got)
+			} else {
+				require.Same(t, want, got)
+			}
+			require.Equal(t, tc.wantSource, source)
+		})
+	}
 }
 
 func orderingPeers(cache *HotPeerCache, region *core.RegionInfo) []*metapb.Peer {
@@ -211,26 +203,21 @@ func updateFlow(cache *HotPeerCache, res []*HotPeerStat) []*HotPeerStat {
 
 type check func(re *require.Assertions, cache *HotPeerCache, region *core.RegionInfo, expect ...int) (res []*HotPeerStat)
 
-func checkAndUpdate(re *require.Assertions, cache *HotPeerCache, region *core.RegionInfo, expect ...int) (res []*HotPeerStat) {
-	res = checkFlow(cache, region, region.GetPeers())
-	if len(expect) != 0 {
-		re.Len(res, expect[0])
-	}
-	return updateFlow(cache, res)
+func checkAndUpdate(re *require.Assertions, cache *HotPeerCache, region *core.RegionInfo, expect ...int) []*HotPeerStat {
+	return checkAndUpdatePeers(re, cache, region, region.GetPeers(), expect...)
 }
 
-// Check and update peers in the specified order that old item that he items that have not expired come first, and the items that have expired come second.
-// This order is also similar to the previous version. By the way the order in now version is random.
-func checkAndUpdateWithOrdering(re *require.Assertions, cache *HotPeerCache, region *core.RegionInfo, expect ...int) (res []*HotPeerStat) {
-	res = checkFlow(cache, region, orderingPeers(cache, region))
-	if len(expect) != 0 {
-		re.Len(res, expect[0])
-	}
-	return updateFlow(cache, res)
+// Report peers with an existing cache entry before peers without one.
+func checkAndUpdateWithOrdering(re *require.Assertions, cache *HotPeerCache, region *core.RegionInfo, expect ...int) []*HotPeerStat {
+	return checkAndUpdatePeers(re, cache, region, orderingPeers(cache, region), expect...)
 }
 
-func checkAndUpdateSkipOne(re *require.Assertions, cache *HotPeerCache, region *core.RegionInfo, expect ...int) (res []*HotPeerStat) {
-	res = checkFlow(cache, region, region.GetPeers()[1:])
+func checkAndUpdateSkipOne(re *require.Assertions, cache *HotPeerCache, region *core.RegionInfo, expect ...int) []*HotPeerStat {
+	return checkAndUpdatePeers(re, cache, region, region.GetPeers()[1:], expect...)
+}
+
+func checkAndUpdatePeers(re *require.Assertions, cache *HotPeerCache, region *core.RegionInfo, peers []*metapb.Peer, expect ...int) []*HotPeerStat {
+	res := checkFlow(cache, region, peers)
 	if len(expect) != 0 {
 		re.Len(res, expect[0])
 	}
@@ -436,70 +423,69 @@ func TestUpdateHotPeerStat(t *testing.T) {
 		return loads
 	}
 
+	setReadThresholds := func(threshold float64) {
+		utils.MinHotThresholds[utils.RegionReadBytes] = threshold
+		utils.MinHotThresholds[utils.RegionReadKeys] = threshold
+		utils.MinHotThresholds[utils.RegionReadQueryNum] = threshold
+	}
+
+	checkPeer := func(loads []float64, interval uint64) []*HotPeerStat {
+		return cache.CheckPeerFlow(region, []*metapb.Peer{peer}, loads, interval)
+	}
 	// skip interval=0
 	interval := uint64(0)
 	deltaLoads := makeReadDeltaLoads(0.0, 0.0, 0.0)
-	utils.MinHotThresholds[utils.RegionReadBytes] = 0.0
-	utils.MinHotThresholds[utils.RegionReadKeys] = 0.0
-	utils.MinHotThresholds[utils.RegionReadQueryNum] = 0.0
+	setReadThresholds(0.0)
 
-	newItem := cache.CheckPeerFlow(region, []*metapb.Peer{peer}, deltaLoads, interval)
+	newItem := checkPeer(deltaLoads, interval)
 	re.Nil(newItem)
 
 	// new peer, interval is larger than report interval, but no hot
 	interval = 10
 	deltaLoads = makeReadDeltaLoads(0.0, 0.0, 0.0)
-	utils.MinHotThresholds[utils.RegionReadBytes] = 1.0
-	utils.MinHotThresholds[utils.RegionReadKeys] = 1.0
-	utils.MinHotThresholds[utils.RegionReadQueryNum] = 1.0
-	newItem = cache.CheckPeerFlow(region, []*metapb.Peer{peer}, deltaLoads, interval)
+	setReadThresholds(1.0)
+	newItem = checkPeer(deltaLoads, interval)
 	re.Empty(newItem)
 
 	// new peer, interval is less than report interval
 	interval = 4
 	deltaLoads = makeReadDeltaLoads(60.0, 60.0, 60.0)
-	utils.MinHotThresholds[utils.RegionReadBytes] = 0.0
-	utils.MinHotThresholds[utils.RegionReadKeys] = 0.0
-	utils.MinHotThresholds[utils.RegionReadQueryNum] = 0.0
-	newItem = cache.CheckPeerFlow(region, []*metapb.Peer{peer}, deltaLoads, interval)
+	setReadThresholds(0.0)
+	newItem = checkPeer(deltaLoads, interval)
 	re.NotNil(newItem)
 	re.Equal(0, newItem[0].HotDegree)
 	re.Equal(0, newItem[0].AntiCount)
+	updateAndCheckPeer := func() {
+		cache.UpdateStat(newItem[0])
+		newItem = checkPeer(deltaLoads, interval)
+	}
 	// sum of interval is less than report interval
 	deltaLoads = makeReadDeltaLoads(60.0, 60.0, 60.0)
-	cache.UpdateStat(newItem[0])
-	newItem = cache.CheckPeerFlow(region, []*metapb.Peer{peer}, deltaLoads, interval)
+	updateAndCheckPeer()
 	re.Equal(0, newItem[0].HotDegree)
 	re.Equal(0, newItem[0].AntiCount)
 	// sum of interval is larger than report interval, and hot
 	newItem[0].AntiCount = utils.Read.DefaultAntiCount()
-	cache.UpdateStat(newItem[0])
-	newItem = cache.CheckPeerFlow(region, []*metapb.Peer{peer}, deltaLoads, interval)
+	updateAndCheckPeer()
 	re.Equal(1, newItem[0].HotDegree)
 	re.Equal(2*m, newItem[0].AntiCount)
 	// sum of interval is less than report interval
-	cache.UpdateStat(newItem[0])
-	newItem = cache.CheckPeerFlow(region, []*metapb.Peer{peer}, deltaLoads, interval)
+	updateAndCheckPeer()
 	re.Equal(1, newItem[0].HotDegree)
 	re.Equal(2*m, newItem[0].AntiCount)
 	// sum of interval is larger than report interval, and hot
 	interval = 10
-	cache.UpdateStat(newItem[0])
-	newItem = cache.CheckPeerFlow(region, []*metapb.Peer{peer}, deltaLoads, interval)
+	updateAndCheckPeer()
 	re.Equal(2, newItem[0].HotDegree)
 	re.Equal(2*m, newItem[0].AntiCount)
 	// sum of interval is larger than report interval, and cold
-	utils.MinHotThresholds[utils.RegionReadBytes] = 10.0
-	utils.MinHotThresholds[utils.RegionReadKeys] = 10.0
-	utils.MinHotThresholds[utils.RegionReadQueryNum] = 10.0
-	cache.UpdateStat(newItem[0])
-	newItem = cache.CheckPeerFlow(region, []*metapb.Peer{peer}, deltaLoads, interval)
+	setReadThresholds(10.0)
+	updateAndCheckPeer()
 	re.Equal(1, newItem[0].HotDegree)
 	re.Equal(2*m-1, newItem[0].AntiCount)
 	// sum of interval is larger than report interval, and cold
 	for range 2*m - 1 {
-		cache.UpdateStat(newItem[0])
-		newItem = cache.CheckPeerFlow(region, []*metapb.Peer{peer}, deltaLoads, interval)
+		updateAndCheckPeer()
 	}
 	re.Negative(newItem[0].HotDegree)
 	re.Equal(0, newItem[0].AntiCount)
@@ -511,11 +497,9 @@ func TestThresholdWithUpdateHotPeerStat(t *testing.T) {
 	ctx := t.Context()
 	byteRate := utils.MinHotThresholds[utils.RegionReadBytes] * 2
 	expectThreshold := byteRate * HotThresholdRatio
-	testMetrics(ctx, re, 120., byteRate, expectThreshold)
-	testMetrics(ctx, re, 60., byteRate, expectThreshold)
-	testMetrics(ctx, re, 30., byteRate, expectThreshold)
-	testMetrics(ctx, re, 17., byteRate, expectThreshold)
-	testMetrics(ctx, re, 1., byteRate, expectThreshold)
+	for _, interval := range []float64{120, 60, 30, 17, 1} {
+		testMetrics(ctx, re, interval, byteRate, expectThreshold)
+	}
 }
 
 func TestHotPeerStatIsHotUsesCPULastAverage(t *testing.T) {
@@ -776,14 +760,31 @@ func TestRemoveLastHotPeerClearsRegionIndex(t *testing.T) {
 			re.NotNil(cache.getHotPeerStat(regionID, 2))
 			cache.UpdateStat(&HotPeerStat{RegionID: regionID, StoreID: 2, actionType: utils.Remove})
 			re.NotContains(cache.storesOfRegion, regionID)
-			cache.lastGCTime = time.Time{}
-			cache.gc()
+			forceHotPeerCacheGC(cache)
 			re.Empty(cache.storesOfRegion)
 			for storeID := uint64(1); storeID <= 2; storeID++ {
 				re.Empty(cache.regionsOfStore[storeID])
 				re.Zero(cache.peersOfStore[storeID].Len())
 			}
 		})
+	}
+}
+
+func forceHotPeerCacheGC(cache *HotPeerCache) {
+	cache.lastGCTime = time.Time{}
+	cache.gc()
+}
+
+func checkAndCoolRegionPeers(re *require.Assertions, cache *HotPeerCache, region *core.RegionInfo) {
+	reportedRegions := map[uint64]struct{}{}
+	for _, peer := range region.GetPeers() {
+		storeID := peer.GetStoreId()
+		stats := cache.checkColdPeerByRegionIDs(storeID, reportedRegions, uint64(utils.StoreHeartBeatReportInterval))
+		re.Len(stats, 1)
+		updateFlow(cache, stats)
+		item := cache.getOldHotPeerStat(region.GetID(), storeID)
+		re.NotNil(item)
+		re.True(item.inCold)
 	}
 }
 
@@ -807,20 +808,10 @@ func TestGcClearsColdItemsOfRemovedRegion(t *testing.T) {
 
 	// Mark the retained peers as cold through the same helper used by store
 	// heartbeats after the region stopped being reported.
-	reportedRegions := map[uint64]struct{}{}
-	for _, peer := range region.GetPeers() {
-		storeID := peer.GetStoreId()
-		stats := cache.checkColdPeerByRegionIDs(storeID, reportedRegions, uint64(utils.StoreHeartBeatReportInterval))
-		re.Len(stats, 1)
-		updateFlow(cache, stats)
-		item := cache.getOldHotPeerStat(region.GetID(), storeID)
-		re.NotNil(item)
-		re.True(item.inCold)
-	}
+	checkAndCoolRegionPeers(re, cache, region)
 
 	// gc() is throttled by topNTTL; force it to run.
-	cache.lastGCTime = time.Time{}
-	cache.gc()
+	forceHotPeerCacheGC(cache)
 
 	// The cold items of the removed region must be reclaimed from every store,
 	// and the reverse indexes must be consistent.
@@ -835,6 +826,23 @@ func TestGcClearsColdItemsOfRemovedRegion(t *testing.T) {
 	}
 }
 
+func newHotReadRegion(regionID, storeID, peerID uint64) *core.RegionInfo {
+	peer := &metapb.Peer{Id: peerID, StoreId: storeID}
+	const interval = uint64(utils.StoreHeartBeatReportInterval)
+	return core.NewRegionInfo(
+		&metapb.Region{
+			Id:          regionID,
+			Peers:       []*metapb.Peer{peer},
+			RegionEpoch: &metapb.RegionEpoch{ConfVer: 6, Version: 6},
+		},
+		peer,
+		core.SetReportInterval(0, interval),
+		core.SetReadBytes(10*units.MiB*interval),
+		core.SetReadKeys(10*units.MiB*interval),
+		core.SetReadQuery(1024*interval),
+	)
+}
+
 // TestGcClearsOrphanedColdItemsOfRemovedStore covers a cold candidate whose
 // reverse index was cleared by another store's TTL cleanup before this store
 // was removed from the cluster.
@@ -844,19 +852,7 @@ func TestGcClearsOrphanedColdItemsOfRemovedStore(t *testing.T) {
 	cluster := core.NewBasicCluster()
 	cache := NewHotPeerCache(ctx, cluster, utils.Read)
 	const storeID, regionID uint64 = 1001, 2001
-	peer := &metapb.Peer{Id: 3001, StoreId: storeID}
-	region := core.NewRegionInfo(
-		&metapb.Region{
-			Id:          regionID,
-			Peers:       []*metapb.Peer{peer},
-			RegionEpoch: &metapb.RegionEpoch{ConfVer: 6, Version: 6},
-		},
-		peer,
-		core.SetReportInterval(0, uint64(utils.StoreHeartBeatReportInterval)),
-		core.SetReadBytes(10*units.MiB*uint64(utils.StoreHeartBeatReportInterval)),
-		core.SetReadKeys(10*units.MiB*uint64(utils.StoreHeartBeatReportInterval)),
-		core.SetReadQuery(1024*uint64(utils.StoreHeartBeatReportInterval)),
-	)
+	region := newHotReadRegion(regionID, storeID, 3001)
 	cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: storeID}, core.SetLastHeartbeatTS(time.Now())))
 	cluster.PutRegion(region)
 	checkAndUpdate(re, cache, region, 1)
@@ -872,8 +868,7 @@ func TestGcClearsOrphanedColdItemsOfRemovedStore(t *testing.T) {
 	delete(cache.storesOfRegion, regionID)
 	cluster.DeleteStore(cluster.GetStore(storeID))
 
-	cache.lastGCTime = time.Time{}
-	cache.gc()
+	forceHotPeerCacheGC(cache)
 
 	re.NotContains(cache.peersOfStore, storeID)
 	re.NotContains(cache.coldPeersOfStore, storeID)
@@ -892,23 +887,12 @@ func TestGcKeepsColdItemsOfLiveRegion(t *testing.T) {
 	// Keep the region registered in the cluster so GetRegion still hits.
 	cluster.PutRegion(region)
 	checkAndUpdate(re, cache, region, 3)
-	reportedRegions := map[uint64]struct{}{}
-	for _, peer := range region.GetPeers() {
-		storeID := peer.GetStoreId()
-		stats := cache.checkColdPeerByRegionIDs(storeID, reportedRegions, uint64(utils.StoreHeartBeatReportInterval))
-		re.Len(stats, 1)
-		updateFlow(cache, stats)
-		item := cache.getOldHotPeerStat(region.GetID(), storeID)
-		re.NotNil(item)
-		re.True(item.inCold)
-	}
+	checkAndCoolRegionPeers(re, cache, region)
 
 	// Two gc() cycles; because the region is live, every store's copy must
 	// survive.
-	cache.lastGCTime = time.Time{}
-	cache.gc()
-	cache.lastGCTime = time.Time{}
-	cache.gc()
+	forceHotPeerCacheGC(cache)
+	forceHotPeerCacheGC(cache)
 	re.Equal(len(region.GetPeers()), cache.coldPeerSweepQueue.Len())
 	for _, peer := range region.GetPeers() {
 		storeID := peer.GetStoreId()
@@ -934,19 +918,7 @@ func TestGcColdSweepWithStoreChurn(t *testing.T) {
 	// makeCold adds a store+region to the cluster, makes its peer hot and
 	// cold, then removes the region so the cold peer is a GC candidate.
 	makeCold := func(storeID, regionID uint64) {
-		peer := &metapb.Peer{Id: 3000 + regionID, StoreId: storeID}
-		region := core.NewRegionInfo(
-			&metapb.Region{
-				Id:          regionID,
-				Peers:       []*metapb.Peer{peer},
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 6, Version: 6},
-			},
-			peer,
-			core.SetReportInterval(0, uint64(utils.StoreHeartBeatReportInterval)),
-			core.SetReadBytes(10*units.MiB*uint64(utils.StoreHeartBeatReportInterval)),
-			core.SetReadKeys(10*units.MiB*uint64(utils.StoreHeartBeatReportInterval)),
-			core.SetReadQuery(1024*uint64(utils.StoreHeartBeatReportInterval)),
-		)
+		region := newHotReadRegion(regionID, storeID, 3000+regionID)
 		cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: storeID}, core.SetLastHeartbeatTS(time.Now())))
 		cluster.PutRegion(region)
 		checkAndUpdate(re, cache, region, 1)
@@ -955,10 +927,6 @@ func TestGcColdSweepWithStoreChurn(t *testing.T) {
 		stats := cache.checkColdPeerByRegionIDs(storeID, reported, uint64(utils.StoreHeartBeatReportInterval))
 		re.Len(stats, 1)
 		updateFlow(cache, stats)
-	}
-	gc := func() {
-		cache.lastGCTime = time.Time{}
-		cache.gc()
 	}
 	// Keep automatic UpdateStat GC calls throttled while setting up the cold
 	// candidates; the test explicitly controls the partial sweep below.
@@ -993,12 +961,12 @@ func TestGcColdSweepWithStoreChurn(t *testing.T) {
 	// sweep, and both it and the newcomer are still queued before GC.
 	re.Contains(cache.coldPeersOfStore[storeIDs[storeCount-1]], regionIDs[storeCount-1])
 	re.Contains(cache.coldPeersOfStore[newStoreID], newRegionID)
-	gc()
+	forceHotPeerCacheGC(cache)
 	re.Empty(cache.coldPeersOfStore, "one bounded batch should reclaim these candidates")
 	re.Zero(cache.coldPeerSweepQueue.Len())
 
 	// A second pass should be a no-op after the first batch drained the queue.
-	gc()
+	forceHotPeerCacheGC(cache)
 	re.Empty(cache.coldPeersOfStore, "all cold entries should be reclaimed")
 	re.Zero(cache.coldPeerSweepQueue.Len(), "all candidates should leave the sweep queue")
 	for i := range storeCount {
@@ -1039,33 +1007,19 @@ func TestGcColdSweepUsesBoundedIndex(t *testing.T) {
 	const hotPeers = 100
 	const coldRegionID uint64 = 5000
 
-	newRegion := func(regionID uint64) *core.RegionInfo {
-		peer := &metapb.Peer{Id: regionID + 10000, StoreId: storeID}
-		return core.NewRegionInfo(
-			&metapb.Region{
-				Id:          regionID,
-				Peers:       []*metapb.Peer{peer},
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 6, Version: 6},
-			},
-			peer,
-			core.SetReportInterval(0, uint64(utils.StoreHeartBeatReportInterval)),
-			core.SetReadBytes(10*units.MiB*uint64(utils.StoreHeartBeatReportInterval)),
-			core.SetReadKeys(10*units.MiB*uint64(utils.StoreHeartBeatReportInterval)),
-			core.SetReadQuery(1024*uint64(utils.StoreHeartBeatReportInterval)),
-		)
-	}
 	cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: storeID}, core.SetLastHeartbeatTS(time.Now())))
 
 	// Fill the TopN with hotPeers non-cold hot regions; keep them live.
 	for r := range hotPeers {
-		region := newRegion(uint64(4000 + r))
+		regionID := uint64(4000 + r)
+		region := newHotReadRegion(regionID, storeID, regionID+10000)
 		cluster.PutRegion(region)
 		checkAndUpdate(re, cache, region, 1)
 	}
 
 	// Add one region that will become the cold peer, then remove it so it is
 	// a GC candidate.
-	coldRegion := newRegion(coldRegionID)
+	coldRegion := newHotReadRegion(coldRegionID, storeID, coldRegionID+10000)
 	cluster.PutRegion(coldRegion)
 	checkAndUpdate(re, cache, coldRegion, 1)
 	cluster.RemoveRegion(coldRegion)
@@ -1089,8 +1043,7 @@ func TestGcColdSweepUsesBoundedIndex(t *testing.T) {
 		"cold index should only contain cold peers, not hot ones")
 
 	// gc() must evict the cold region while leaving the hot ones intact.
-	cache.lastGCTime = time.Time{}
-	cache.gc()
+	forceHotPeerCacheGC(cache)
 	re.Zero(cache.coldPeerSweepQueue.Len())
 	re.Nil(cache.peersOfStore[storeID].Get(coldRegionID),
 		"cold region %d should be evicted by gc()", coldRegionID)
@@ -1170,52 +1123,35 @@ func checkCoolDown(re *require.Assertions, cache *HotPeerCache, region *core.Reg
 
 func TestCoolDownTransferLeader(t *testing.T) {
 	re := require.New(t)
-	cluster := core.NewBasicCluster()
 	ctx := t.Context()
-	cache := NewHotPeerCache(ctx, cluster, utils.Read)
-	region, err := buildRegion(cluster, utils.Read, 3, 60)
-	re.NoError(err)
 
-	moveLeader := func() {
-		_, region = schedule(re, movePeer, region, 10)
-		checkAndUpdate(re, cache, region)
-		checkCoolDown(re, cache, region, false)
-		_, region = schedule(re, transferLeader, region, 10)
-		checkAndUpdate(re, cache, region)
-		checkCoolDown(re, cache, region, true)
+	type step struct {
+		operator operator
+		targets  []uint64
+		coolDown bool
 	}
-	transferLeader := func() {
-		_, region = schedule(re, transferLeader, region)
-		checkAndUpdate(re, cache, region)
-		checkCoolDown(re, cache, region, true)
+	testCases := [][]step{
+		{{movePeer, []uint64{10}, false}, {transferLeader, []uint64{10}, true}},
+		{{transferLeader, nil, true}},
+		{{movePeer, []uint64{10}, false}},
+		{{addReplica, []uint64{10}, false}},
+		{{removeReplica, []uint64{10}, false}},
 	}
-	movePeer := func() {
-		_, region = schedule(re, movePeer, region, 10)
-		checkAndUpdate(re, cache, region)
-		checkCoolDown(re, cache, region, false)
-	}
-	addReplica := func() {
-		_, region = schedule(re, addReplica, region, 10)
-		checkAndUpdate(re, cache, region)
-		checkCoolDown(re, cache, region, false)
-	}
-	removeReplica := func() {
-		_, region = schedule(re, removeReplica, region, 10)
-		checkAndUpdate(re, cache, region)
-		checkCoolDown(re, cache, region, false)
-	}
-	testCases := []func(){moveLeader, transferLeader, movePeer, addReplica, removeReplica}
 	for _, testCase := range testCases {
-		cluster = core.NewBasicCluster()
+		cluster := core.NewBasicCluster()
 		cctx, ccancel := context.WithCancel(ctx)
-		cache = NewHotPeerCache(cctx, cluster, utils.Read)
-		region, err = buildRegion(cluster, utils.Read, 3, 60)
+		cache := NewHotPeerCache(cctx, cluster, utils.Read)
+		region, err := buildRegion(cluster, utils.Read, 3, 60)
 		re.NoError(err)
 		for i := 1; i <= 200; i++ {
 			checkAndUpdate(re, cache, region)
 		}
 		checkCoolDown(re, cache, region, false)
-		testCase()
+		for _, step := range testCase {
+			_, region = schedule(re, step.operator, region, step.targets...)
+			checkAndUpdate(re, cache, region)
+			checkCoolDown(re, cache, region, step.coolDown)
+		}
 		ccancel()
 	}
 }
@@ -1232,35 +1168,31 @@ func TestCacheInherit(t *testing.T) {
 	for i := 1; i <= 200; i++ {
 		checkAndUpdate(re, cache, region)
 	}
-	// move peer
-	newStoreID := uint64(10)
-	_, region = schedule(re, addReplica, region, newStoreID)
-	checkAndUpdate(re, cache, region)
-	newStoreID, region = schedule(re, removeReplica, region)
-	rets := checkAndUpdate(re, cache, region)
-	for _, ret := range rets {
-		if ret.actionType != utils.Remove {
-			flow := ret.Loads[utils.ByteDim]
-			re.Equal(float64(region.GetBytesRead()/utils.StoreHeartBeatReportInterval), flow)
+	moveReplica := func(target uint64) (uint64, []*HotPeerStat) {
+		_, region = schedule(re, addReplica, region, target)
+		checkAndUpdate(re, cache, region)
+		removedStore, updated := schedule(re, removeReplica, region)
+		region = updated
+		return removedStore, checkAndUpdate(re, cache, region)
+	}
+	checkInheritedFlow := func(rets []*HotPeerStat, bytesRead uint64) {
+		for _, ret := range rets {
+			if ret.actionType != utils.Remove {
+				re.Equal(float64(bytesRead/utils.StoreHeartBeatReportInterval), ret.Loads[utils.ByteDim])
+			}
 		}
 	}
-	// new flow
+
+	removedStore, rets := moveReplica(10)
+	checkInheritedFlow(rets, region.GetBytesRead())
+
 	newFlow := region.GetBytesRead() * 10
 	region = region.Clone(core.SetReadBytes(newFlow))
 	for i := 1; i <= 200; i++ {
 		checkAndUpdate(re, cache, region)
 	}
-	// move peer
-	_, region = schedule(re, addReplica, region, newStoreID)
-	checkAndUpdate(re, cache, region)
-	_, region = schedule(re, removeReplica, region)
-	rets = checkAndUpdate(re, cache, region)
-	for _, ret := range rets {
-		if ret.actionType != utils.Remove {
-			flow := ret.Loads[utils.ByteDim]
-			re.Equal(float64(newFlow/utils.StoreHeartBeatReportInterval), flow)
-		}
-	}
+	_, rets = moveReplica(removedStore)
+	checkInheritedFlow(rets, newFlow)
 }
 
 type testMovingAverageCase struct {
@@ -1419,13 +1351,16 @@ func TestRemoveExpiredPeerPreservesOtherStores(t *testing.T) {
 	expiredStoreID := region.GetPeers()[0].GetStoreId()
 	// Different TTLs make only the first peer expire without relying on sleeps.
 	cache.peersOfStore[expiredStoreID] = utils.NewTopN(utils.DimLen, TopNN, -time.Second)
+	checkCachedPeer := func(stat *HotPeerStat) {
+		re.Same(stat, cache.getHotPeerStat(regionID, stat.StoreID))
+		re.Contains(cache.storesOfRegion[regionID], stat.StoreID)
+		re.Contains(cache.regionsOfStore[stat.StoreID], regionID)
+	}
 	stats := cache.CheckPeerFlow(region, region.GetPeers(), region.GetLoads(), interval)
 	re.Len(stats, 3)
 	for _, stat := range stats {
 		cache.putItem(stat)
-		re.Same(stat, cache.getHotPeerStat(regionID, stat.StoreID))
-		re.Contains(cache.storesOfRegion[regionID], stat.StoreID)
-		re.Contains(cache.regionsOfStore[stat.StoreID], regionID)
+		checkCachedPeer(stat)
 	}
 
 	cache.gc()
@@ -1435,9 +1370,7 @@ func TestRemoveExpiredPeerPreservesOtherStores(t *testing.T) {
 	re.NotContains(cache.regionsOfStore[expiredStoreID], regionID)
 	re.Len(cache.storesOfRegion[regionID], 2)
 	for _, stat := range stats[1:] {
-		re.Same(stat, cache.getHotPeerStat(regionID, stat.StoreID))
-		re.Contains(cache.storesOfRegion[regionID], stat.StoreID)
-		re.Contains(cache.regionsOfStore[stat.StoreID], regionID)
+		checkCachedPeer(stat)
 	}
 
 	// A surviving peer omitted from the next store heartbeat must still cool down.

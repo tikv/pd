@@ -180,10 +180,7 @@ func (suite *createOperatorTestSuite) TestCreateMergeRegionOperator() {
 	}
 	testCases := []testCase{
 		{
-			[]*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-			},
+			testVoterPeers(1, 2),
 			[]*metapb.Peer{
 				{Id: 3, StoreId: 1, Role: metapb.PeerRole_Voter},
 				{Id: 4, StoreId: 2, Role: metapb.PeerRole_Voter},
@@ -193,10 +190,7 @@ func (suite *createOperatorTestSuite) TestCreateMergeRegionOperator() {
 			[]OpStep{},
 		},
 		{
-			[]*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-			},
+			testVoterPeers(1, 2),
 			[]*metapb.Peer{
 				{Id: 4, StoreId: 2, Role: metapb.PeerRole_Voter},
 				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
@@ -231,10 +225,7 @@ func (suite *createOperatorTestSuite) TestCreateMergeRegionOperator() {
 			nil,
 		},
 		{
-			[]*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-			},
+			testVoterPeers(1, 2),
 			[]*metapb.Peer{
 				{Id: 3, StoreId: 1, Role: metapb.PeerRole_Voter},
 				{Id: 4, StoreId: 2, Role: metapb.PeerRole_IncomingVoter},
@@ -324,27 +315,9 @@ func (suite *createOperatorTestSuite) TestCreateMergeRegionOperator() {
 			case RemovePeer:
 				re.Equal(expectedSteps[i].(RemovePeer).FromStore, step.FromStore)
 			case ChangePeerV2Enter:
-				re.Len(step.PromoteLearners, len(expectedSteps[i].(ChangePeerV2Enter).PromoteLearners))
-				re.Len(step.DemoteVoters, len(expectedSteps[i].(ChangePeerV2Enter).DemoteVoters))
-				for j, p := range expectedSteps[i].(ChangePeerV2Enter).PromoteLearners {
-					re.Equal(p.ToStore, step.PromoteLearners[j].ToStore)
-					re.Equal(p.IsWitness, step.PromoteLearners[j].IsWitness)
-				}
-				for j, d := range expectedSteps[i].(ChangePeerV2Enter).DemoteVoters {
-					re.Equal(d.ToStore, step.DemoteVoters[j].ToStore)
-					re.Equal(d.IsWitness, step.DemoteVoters[j].IsWitness)
-				}
+				checkJointPeerChanges(re, expectedSteps[i].(ChangePeerV2Enter), step, true)
 			case ChangePeerV2Leave:
-				re.Len(step.PromoteLearners, len(expectedSteps[i].(ChangePeerV2Leave).PromoteLearners))
-				re.Len(step.DemoteVoters, len(expectedSteps[i].(ChangePeerV2Leave).DemoteVoters))
-				for j, p := range expectedSteps[i].(ChangePeerV2Leave).PromoteLearners {
-					re.Equal(p.ToStore, step.PromoteLearners[j].ToStore)
-					re.Equal(p.IsWitness, step.PromoteLearners[j].IsWitness)
-				}
-				for j, d := range expectedSteps[i].(ChangePeerV2Leave).DemoteVoters {
-					re.Equal(d.ToStore, step.DemoteVoters[j].ToStore)
-					re.Equal(d.IsWitness, step.DemoteVoters[j].IsWitness)
-				}
+				checkJointPeerChanges(re, ChangePeerV2Enter(expectedSteps[i].(ChangePeerV2Leave)), ChangePeerV2Enter(step), true)
 			case MergeRegion:
 				re.Equal(expectedSteps[i].(MergeRegion), step)
 			}
@@ -687,14 +660,7 @@ func (suite *createOperatorTestSuite) TestCreateLeaveJointStateOperator() {
 				re.Equal(testCase.steps[i].(TransferLeader).FromStore, step.FromStore)
 				re.Equal(testCase.steps[i].(TransferLeader).ToStore, step.ToStore)
 			case ChangePeerV2Leave:
-				re.Len(step.PromoteLearners, len(testCase.steps[i].(ChangePeerV2Leave).PromoteLearners))
-				re.Len(step.DemoteVoters, len(testCase.steps[i].(ChangePeerV2Leave).DemoteVoters))
-				for j, p := range testCase.steps[i].(ChangePeerV2Leave).PromoteLearners {
-					re.Equal(p.ToStore, step.PromoteLearners[j].ToStore)
-				}
-				for j, d := range testCase.steps[i].(ChangePeerV2Leave).DemoteVoters {
-					re.Equal(d.ToStore, step.DemoteVoters[j].ToStore)
-				}
+				checkJointPeerChanges(re, ChangePeerV2Enter(testCase.steps[i].(ChangePeerV2Leave)), ChangePeerV2Enter(step), false)
 			default:
 				suite.T().Errorf("unexpected type: %s", step.String())
 			}
@@ -790,12 +756,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: nil,
 		},
 		{
-			name: "move region partially with incoming learner, demote leader",
-			originPeers: []*metapb.Peer{
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming learner, demote leader",
+			originPeers: testVoterPeers(2, 1, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Learner,
 				3: placement.Voter,
@@ -945,12 +907,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			expectedError: errors.New("region need at least 1 voter or leader"),
 		},
 		{
-			name: "only leader transfer",
-			originPeers: []*metapb.Peer{
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "only leader transfer",
+			originPeers: testVoterPeers(3, 4, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				3: placement.Follower,
 				4: placement.Voter,
@@ -961,12 +919,8 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 			},
 		},
 		{
-			name: "add peer and transfer leader",
-			originPeers: []*metapb.Peer{
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "add peer and transfer leader",
+			originPeers: testVoterPeers(3, 4, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				3: placement.Follower,
 				4: placement.Voter,
@@ -1002,23 +956,9 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 				re.Equal(testCase.steps[i].(TransferLeader).FromStore, step.FromStore)
 				re.Equal(testCase.steps[i].(TransferLeader).ToStore, step.ToStore)
 			case ChangePeerV2Leave:
-				re.Len(step.PromoteLearners, len(testCase.steps[i].(ChangePeerV2Leave).PromoteLearners))
-				re.Len(step.DemoteVoters, len(testCase.steps[i].(ChangePeerV2Leave).DemoteVoters))
-				for j, p := range testCase.steps[i].(ChangePeerV2Leave).PromoteLearners {
-					re.Equal(p.ToStore, step.PromoteLearners[j].ToStore)
-				}
-				for j, d := range testCase.steps[i].(ChangePeerV2Leave).DemoteVoters {
-					re.Equal(d.ToStore, step.DemoteVoters[j].ToStore)
-				}
+				checkJointPeerChanges(re, ChangePeerV2Enter(testCase.steps[i].(ChangePeerV2Leave)), ChangePeerV2Enter(step), false)
 			case ChangePeerV2Enter:
-				re.Len(step.PromoteLearners, len(testCase.steps[i].(ChangePeerV2Enter).PromoteLearners))
-				re.Len(step.DemoteVoters, len(testCase.steps[i].(ChangePeerV2Enter).DemoteVoters))
-				for j, p := range testCase.steps[i].(ChangePeerV2Enter).PromoteLearners {
-					re.Equal(p.ToStore, step.PromoteLearners[j].ToStore)
-				}
-				for j, d := range testCase.steps[i].(ChangePeerV2Enter).DemoteVoters {
-					re.Equal(d.ToStore, step.DemoteVoters[j].ToStore)
-				}
+				checkJointPeerChanges(re, testCase.steps[i].(ChangePeerV2Enter), step, false)
 			case AddLearner:
 				re.Equal(testCase.steps[i].(AddLearner).ToStore, step.ToStore)
 			case PromoteLearner:
@@ -1128,12 +1068,8 @@ func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 			},
 		},
 		{
-			name: "move region partially with incoming learner, demote leader",
-			originPeers: []*metapb.Peer{
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-			},
+			name:        "move region partially with incoming learner, demote leader",
+			originPeers: testVoterPeers(2, 1, 3),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				2: placement.Learner,
 				3: placement.Voter,
@@ -1159,12 +1095,8 @@ func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 			expectedError: errors.New("region need at least 1 voter or leader"),
 		},
 		{
-			name: "only leader transfer",
-			originPeers: []*metapb.Peer{
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "only leader transfer",
+			originPeers: testVoterPeers(3, 4, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				3: placement.Follower,
 				4: placement.Voter,
@@ -1175,12 +1107,8 @@ func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 			},
 		},
 		{
-			name: "add peer and transfer leader",
-			originPeers: []*metapb.Peer{
-				{Id: 3, StoreId: 3, Role: metapb.PeerRole_Voter},
-				{Id: 4, StoreId: 4, Role: metapb.PeerRole_Voter},
-				{Id: 5, StoreId: 5, Role: metapb.PeerRole_Voter},
-			},
+			name:        "add peer and transfer leader",
+			originPeers: testVoterPeers(3, 4, 5),
 			targetPeerRoles: map[uint64]placement.PeerRoleType{
 				3: placement.Follower,
 				4: placement.Voter,
@@ -1403,32 +1331,19 @@ func (suite *createOperatorTestSuite) TestCreateMergeRegionIAData() {
 
 func (suite *createOperatorTestSuite) TestCreateNonWitnessPeerOperator() {
 	re := suite.Require()
-	type testCase struct {
-		originPeers   []*metapb.Peer // first is leader
-		kind          OpKind
-		expectedError bool
-		prepareSteps  []OpStep
-	}
-	testCases := []testCase{
+	testCases := []struct {
+		role          metapb.PeerRole
+		expectedSteps []OpStep
+	}{
 		{
-			[]*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Learner, IsWitness: true},
-			},
-			OpRegion | OpWitness,
-			false,
-			[]OpStep{
+			role: metapb.PeerRole_Learner,
+			expectedSteps: []OpStep{
 				BecomeNonWitness{StoreID: 2, PeerID: 2},
 			},
 		},
 		{
-			[]*metapb.Peer{
-				{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
-				{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter, IsWitness: true},
-			},
-			OpRegion | OpWitness,
-			false,
-			[]OpStep{
+			role: metapb.PeerRole_Voter,
+			expectedSteps: []OpStep{
 				ChangePeerV2Enter{
 					DemoteVoters: []DemoteVoter{{ToStore: 2, PeerID: 2, IsWitness: true}},
 				},
@@ -1441,13 +1356,16 @@ func (suite *createOperatorTestSuite) TestCreateNonWitnessPeerOperator() {
 	}
 
 	for _, testCase := range testCases {
-		region := core.NewRegionInfo(&metapb.Region{Id: 68, Peers: testCase.originPeers}, testCase.originPeers[0])
-		op, err := CreateNonWitnessPeerOperator("test", suite.cluster, region, testCase.originPeers[1])
+		peers := testVoterPeers(1, 2)
+		peers[1].Role = testCase.role
+		peers[1].IsWitness = true
+		region := core.NewRegionInfo(&metapb.Region{Id: 68, Peers: peers}, peers[0])
+		op, err := CreateNonWitnessPeerOperator("test", suite.cluster, region, peers[1])
 		re.NoError(err)
 		re.NotNil(op)
-		re.Equal(testCase.kind, op.kind)
+		re.Equal(OpRegion|OpWitness, op.kind)
 
-		expectedSteps := testCase.prepareSteps
+		expectedSteps := testCase.expectedSteps
 		for i := range op.Len() {
 			switch step := op.Step(i).(type) {
 			case ChangePeerV2Enter:

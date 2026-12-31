@@ -94,16 +94,14 @@ func TestBalanceTableLifecycle(t *testing.T) {
 	test.checkGroupsAvailability()
 	changed()
 	test.False(test.IsBalanceTableEligible(balanceTestTableID))
-	_, err := test.UpdateAffinityGroupPeers(ids[0], 1, []uint64{1, 2, 3})
-	test.NoError(err)
+	test.setPeers(ids[0], 1, 1, 2, 3)
 	changed()
 	// Region cache updates keep the version.
 	test.GetAndCacheRegionAffinityGroupState(generateRegionForTest(1, []uint64{1, 2, 3}, ranges.KeyRanges[0]))
 	unchanged, exists := test.GetBalanceVersion(balanceTestTableID)
 	test.True(exists)
 	test.Equal(version, unchanged)
-	_, err = test.UpdateAffinityGroupPolicy(ids[0], BalancePolicyFixed)
-	test.NoError(err)
+	test.setPolicy(ids[0], BalancePolicyFixed)
 	changed()
 	test.Equal(1, test.GetAffinityGroupState(ids[0]).AffinityRegionCount)
 	synced := test.GetAffinityGroupState(ids[0]).Group
@@ -118,8 +116,7 @@ func TestBalanceTableLifecycle(t *testing.T) {
 	test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: ids[1]}, {GroupID: ids[2]}, {GroupID: ids[3]}}))
 	changed()
 	for _, id := range ids[1:] {
-		_, err = test.UpdateAffinityGroupPeers(id, 1, []uint64{1, 2, 3})
-		test.NoError(err)
+		test.setPeers(id, 1, 1, 2, 3)
 	}
 	changed()
 	test.True(test.IsBalanceTableEligible(balanceTestTableID))
@@ -153,8 +150,7 @@ func TestBalanceTableLifecycle(t *testing.T) {
 	// A table whose groups are all fixed is not eligible. Deleting its last group
 	// removes it, and creating the group again gives a larger version.
 	for _, id := range ids[:2] {
-		_, err = test.UpdateAffinityGroupPolicy(id, BalancePolicyFixed)
-		test.NoError(err)
+		test.setPolicy(id, BalancePolicyFixed)
 		changed()
 	}
 	test.False(test.IsBalanceTableEligible(balanceTestTableID))
@@ -188,11 +184,9 @@ func TestCommitBalanceTargets(t *testing.T) {
 			snapshot := test.balanceSnapshot()
 			switch scenario {
 			case "admin":
-				_, err := test.UpdateAffinityGroupPeers(id, 3, []uint64{1, 3, 4})
-				test.NoError(err)
+				test.setPeers(id, 3, 1, 3, 4)
 			case "fixed":
-				_, err := test.UpdateAffinityGroupPolicy(id, BalancePolicyFixed)
-				test.NoError(err)
+				test.setPolicy(id, BalancePolicyFixed)
 			case "recreated":
 				recreated := test.stored(id)
 				recreated.CreateTimestamp++
@@ -224,25 +218,21 @@ func testCommitBalanceTargetsRejectsStaleRevision(t *testing.T) {
 	defer clean()
 	const id = balanceTestGroupID
 	test := newTargetTestWithStorage(t, t.Context(), storage.NewStorageWithEtcdBackend(client), id)
-	_, err := test.UpdateAffinityGroupPeers(id, 1, []uint64{1, 2, 3})
-	test.NoError(err)
+	test.setPeers(id, 1, 1, 2, 3)
 	key := keypath.AffinityGroupPath(id)
-	before, err := client.Get(t.Context(), key)
-	test.NoError(err)
-	test.Len(before.Kvs, 1)
-	test.SyncGroupFromEtcdWithRevision(test.stored(id), before.Kvs[0].ModRevision)
+	before := readEtcdKey(t, client, key)
+	test.SyncGroupFromEtcdWithRevision(test.stored(id), before.ModRevision)
 	snapshot := test.balanceSnapshot()
 	target := snapshot.Group(id).Group
 	target.LeaderStoreID = 2
-	_, err = client.Put(t.Context(), key, string(before.Kvs[0].Value))
+	_, err := client.Put(t.Context(), key, string(before.Value))
 	test.NoError(err)
 	written, err := test.CommitBalanceTargets(t.Context(), snapshot, []*Group{&target})
 	test.NoError(err)
 	test.Empty(written)
-	after, err := client.Get(t.Context(), key)
-	test.NoError(err)
-	test.Equal(before.Kvs[0].Value, after.Kvs[0].Value)
-	test.Greater(after.Kvs[0].ModRevision, before.Kvs[0].ModRevision)
+	after := readEtcdKey(t, client, key)
+	test.Equal(before.Value, after.Value)
+	test.Greater(after.ModRevision, before.ModRevision)
 }
 
 // TestCommitBalanceTargetsAfterLostReply checks a commit that succeeded but
@@ -252,7 +242,7 @@ func testCommitBalanceTargetsAfterLostReply(t *testing.T) {
 	t.Helper()
 	const id = balanceTestGroupID
 	test := newTargetTest(t, id)
-	test.storage = &lostReplyStorage{AffinityStorage: test.storage, lose: true}
+	test.loseNextTxnReply()
 	commit := func(leader uint64) ([]string, error) {
 		return test.CommitBalanceTargets(t.Context(), test.balanceSnapshot(), []*Group{test.groupTarget(id, leader, 1, 2, 3)})
 	}
@@ -461,8 +451,7 @@ func testCommitBalanceTargetsSkipsEmptyAndIneligibleTargets(t *testing.T) {
 	t.Helper()
 	const id = balanceTestGroupID
 	test := newTargetTest(t, id)
-	_, err := test.UpdateAffinityGroupPolicy(id, BalancePolicyFixed)
-	test.NoError(err)
+	test.setPolicy(id, BalancePolicyFixed)
 	snapshot := test.balanceSnapshot()
 	test.True(snapshot.Group(id).BalancePolicy.IsFixed())
 	ineligible := []*Group{

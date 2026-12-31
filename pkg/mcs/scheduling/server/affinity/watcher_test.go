@@ -66,14 +66,12 @@ func TestAffinityWatcherLifecycle(t *testing.T) {
 	ctx, client, clean := prepare(t)
 	defer clean()
 
-	affinityManager, watcher, err := setupAffinityManager(ctx, client)
-	re.NoError(err)
+	affinityManager, watcher := requireAffinityManager(t, ctx, client)
 	defer watcher.Close()
 
 	// Step 1: Create an affinity group
 	testGroup := makeTestGroup("test-group-lifecycle", 1, []uint64{1, 2, 3})
-	err = putGroup(ctx, client, testGroup)
-	re.NoError(err)
+	re.NoError(putGroup(ctx, client, testGroup))
 	testutil.Eventually(re, func() bool {
 		groupState := affinityManager.GetAffinityGroupState(testGroup.ID)
 		return groupState != nil &&
@@ -83,30 +81,21 @@ func TestAffinityWatcherLifecycle(t *testing.T) {
 
 	// Step 2: Add a label rule
 	labelRule := makeTestLabelRule(testGroup.ID, "7480000000000000ff0000000000000000f8", "7480000000000000ff1000000000000000f8")
-	err = putLabelRule(ctx, client, labelRule)
-	re.NoError(err)
-	testutil.Eventually(re, func() bool {
-		groupState := affinityManager.GetAffinityGroupState(testGroup.ID)
-		return groupState != nil && groupState.RangeCount == 1
-	})
+	re.NoError(putLabelRule(ctx, client, labelRule))
+	waitForGroupRangeCount(t, affinityManager, testGroup.ID, 1)
 
 	// Step 3: Update the label rule (add more ranges)
 	labelRule = makeTestLabelRule(testGroup.ID,
 		"7480000000000000ff0000000000000000f8", "7480000000000000ff1000000000000000f8",
 		"7480000000000000ff2000000000000000f8", "7480000000000000ff3000000000000000f8",
 	)
-	err = putLabelRule(ctx, client, labelRule)
-	re.NoError(err)
-	testutil.Eventually(re, func() bool {
-		groupState := affinityManager.GetAffinityGroupState(testGroup.ID)
-		return groupState != nil && groupState.RangeCount == 2
-	})
+	re.NoError(putLabelRule(ctx, client, labelRule))
+	waitForGroupRangeCount(t, affinityManager, testGroup.ID, 2)
 
 	// Step 4: Update the group (change leader and voters)
 	testGroup.LeaderStoreID = 2
 	testGroup.VoterStoreIDs = []uint64{2, 3, 4}
-	err = putGroup(ctx, client, testGroup)
-	re.NoError(err)
+	re.NoError(putGroup(ctx, client, testGroup))
 	testutil.Eventually(re, func() bool {
 		groupState := affinityManager.GetAffinityGroupState(testGroup.ID)
 		return groupState != nil &&
@@ -117,12 +106,9 @@ func TestAffinityWatcherLifecycle(t *testing.T) {
 	})
 
 	// Step 5: Delete the label rule
-	_, err = client.Delete(ctx, keypath.RegionLabelKeyPath(labelRule.ID))
+	_, err := client.Delete(ctx, keypath.RegionLabelKeyPath(labelRule.ID))
 	re.NoError(err)
-	testutil.Eventually(re, func() bool {
-		groupState := affinityManager.GetAffinityGroupState(testGroup.ID)
-		return groupState != nil && groupState.RangeCount == 0
-	})
+	waitForGroupRangeCount(t, affinityManager, testGroup.ID, 0)
 
 	// Step 6: Delete the affinity group
 	_, err = client.Delete(ctx, keypath.AffinityGroupPath(testGroup.ID))
@@ -149,8 +135,7 @@ func TestOnlyProcessAffinityGroupLabelRules(t *testing.T) {
 		RuleType: labeler.KeyRange,
 		Data:     labeler.MakeKeyRanges("01", "02"),
 	}))
-	affinityManager, watcher, err := setupAffinityManager(ctx, client)
-	re.NoError(err)
+	affinityManager, watcher := requireAffinityManager(t, ctx, client)
 	defer watcher.Close()
 
 	testGroup := makeTestGroup("test-group", 1, []uint64{1, 2, 3})
@@ -170,18 +155,12 @@ func TestOnlyProcessAffinityGroupLabelRules(t *testing.T) {
 
 	re.NoError(putLabelRule(ctx, client, nonStandardRule))
 
-	testutil.Eventually(re, func() bool {
-		groupState := affinityManager.GetAffinityGroupState(testGroup.ID)
-		return groupState != nil && groupState.RangeCount == 0
-	})
+	waitForGroupRangeCount(t, affinityManager, testGroup.ID, 0)
 
 	affinityRule := makeTestLabelRule(testGroup.ID, "7480000000000000ff2000000000000000f8", "7480000000000000ff3000000000000000f8")
 	re.NoError(putLabelRule(ctx, client, affinityRule))
 
-	testutil.Eventually(re, func() bool {
-		groupState := affinityManager.GetAffinityGroupState(testGroup.ID)
-		return groupState != nil && groupState.RangeCount == 1
-	})
+	waitForGroupRangeCount(t, affinityManager, testGroup.ID, 1)
 }
 
 // TestWatcherLoadExistingData tests that the watcher can load data that already exists in etcd before it starts.
@@ -202,8 +181,7 @@ func TestWatcherLoadExistingData(t *testing.T) {
 	re.NoError(err)
 
 	// Step 2: NOW create the affinity manager and watcher
-	affinityManager, watcher, err := setupAffinityManager(ctx, client)
-	re.NoError(err)
+	affinityManager, watcher := requireAffinityManager(t, ctx, client)
 	defer watcher.Close()
 
 	// Step 3: Verify the watcher loaded the existing data
@@ -227,8 +205,7 @@ func TestWatcherLoadExistingData(t *testing.T) {
 	re.Error(err)
 	// A later valid snapshot must still reconcile range conflicts.
 	re.NoError(putLabelRule(ctx, client, makeTestLabelRule(testGroup.ID, "61", "64", "62", "63")))
-	reloaded, closeReloaded, err := setupAffinityManager(ctx, client)
-	re.NoError(err)
+	reloaded, closeReloaded := requireAffinityManager(t, ctx, client)
 	defer closeReloaded.Close()
 	reloaded.RestoreAffinityGroup(testGroup.ID)
 	re.False(reloaded.GetAffinityGroupState(testGroup.ID).AffinitySchedulingAllowed)
@@ -250,8 +227,7 @@ func TestAffinityWatcherSyncOrder(t *testing.T) {
 	ordinaryRule.Labels = []labeler.RegionLabel{{Key: "schedule", Value: "deny", TTL: "1h", StartAt: expiredStart}}
 	re.NoError(putLabelRule(ctx, client, ordinaryRule))
 
-	manager, watcher, err := setupAffinityManager(ctx, client)
-	re.NoError(err)
+	manager, watcher := requireAffinityManager(t, ctx, client)
 	defer watcher.Close()
 	re.Zero(manager.GetAffinityGroupState(group.ID).RangeCount)
 	manager.RestoreAffinityGroup(group.ID)
@@ -290,10 +266,7 @@ func TestAffinityWatcherSyncOrder(t *testing.T) {
 		return manager.GetAffinityGroupState(peer.ID).RangeCount == 2
 	})
 	re.NoError(putGroup(ctx, client, lateGroup))
-	testutil.Eventually(re, func() bool {
-		state := manager.GetAffinityGroupState(lateGroup.ID)
-		return state != nil && state.RangeCount == 1
-	})
+	waitForGroupRangeCount(t, manager, lateGroup.ID, 1)
 }
 
 func TestAffinityLabelWatcherLogRedact(t *testing.T) {
@@ -337,8 +310,7 @@ func TestAffinityLabelWatcherLogRedact(t *testing.T) {
 			labelRule := makeTestLabelRule(group.ID, startKey, endKey)
 			re.NoError(putGroup(ctx, client, group))
 			re.NoError(putLabelRule(ctx, client, labelRule))
-			manager, watcher, err := setupAffinityManager(watchCtx, client)
-			re.NoError(err)
+			manager, watcher := requireAffinityManager(t, watchCtx, client)
 			closeWatcher := sync.OnceFunc(watcher.Close)
 			t.Cleanup(closeWatcher)
 			re.Equal(1, manager.GetAffinityGroupState(group.ID).RangeCount)
@@ -518,10 +490,7 @@ func TestAffinityWatcherCompaction(t *testing.T) {
 			manager.GetAffinityGroupState(labelGroup.ID).RangeCount == 0
 	})
 	re.NoError(putGroup(ctx, client, makeTestGroup(bufferedGroup, 3, []uint64{3})))
-	testutil.Eventually(re, func() bool {
-		state := manager.GetAffinityGroupState(bufferedGroup)
-		return state != nil && state.RangeCount == 0
-	})
+	waitForGroupRangeCount(t, manager, bufferedGroup, 0)
 
 	// The sender must finish handling the first reply before sending this observation.
 	manager.ExpireAffinityGroup(labelGroup.ID)
@@ -681,8 +650,7 @@ func TestConcurrentLabelRuleUpdates(t *testing.T) {
 	ctx, client, clean := prepare(t)
 	defer clean()
 
-	affinityManager, watcher, err := setupAffinityManager(ctx, client)
-	re.NoError(err)
+	affinityManager, watcher := requireAffinityManager(t, ctx, client)
 	defer watcher.Close()
 
 	// Step 1: Create multiple groups
@@ -694,8 +662,7 @@ func TestConcurrentLabelRuleUpdates(t *testing.T) {
 			uint64(i+1),
 			[]uint64{uint64(i + 1), uint64(i + 2), uint64(i + 3)},
 		)
-		err = putGroup(ctx, client, groups[i])
-		re.NoError(err)
+		re.NoError(putGroup(ctx, client, groups[i]))
 	}
 	testutil.Eventually(re, func() bool {
 		for i := range groupCount {
@@ -706,58 +673,36 @@ func TestConcurrentLabelRuleUpdates(t *testing.T) {
 		return true
 	})
 
-	// Step 2: Concurrently create label rules for all groups
+	// Create one range per group concurrently, then grow each rule to two ranges.
+	keySuffixes := []string{
+		"000000000000000f8", "100000000000000f8",
+		"200000000000000f8", "300000000000000f8",
+	}
 	wg := &sync.WaitGroup{}
-	for i := range groupCount {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			labelRule := makeTestLabelRule(groups[idx].ID,
-				"7480000000000000ff"+string(rune('0'+idx))+"000000000000000f8",
-				"7480000000000000ff"+string(rune('0'+idx))+"100000000000000f8",
-			)
-			_ = putLabelRule(ctx, client, labelRule)
-		}(i)
-	}
-	wg.Wait()
-	testutil.Eventually(re, func() bool {
-		for i := range groupCount {
-			groupState := affinityManager.GetAffinityGroupState(groups[i].ID)
-			if groupState == nil || groupState.RangeCount != 1 {
-				return false
-			}
+	for _, rangeCount := range []int{1, 2} {
+		for i, group := range groups {
+			wg.Go(func() {
+				prefix := "7480000000000000ff" + string(rune('0'+i))
+				keys := make([]string, 0, 2*rangeCount)
+				for _, suffix := range keySuffixes[:2*rangeCount] {
+					keys = append(keys, prefix+suffix)
+				}
+				_ = putLabelRule(ctx, client, makeTestLabelRule(group.ID, keys...))
+			})
 		}
-		return true
-	})
-
-	// Step 3: Concurrently update all label rules
-	for i := range groupCount {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			labelRule := makeTestLabelRule(groups[idx].ID,
-				"7480000000000000ff"+string(rune('0'+idx))+"000000000000000f8",
-				"7480000000000000ff"+string(rune('0'+idx))+"100000000000000f8",
-				"7480000000000000ff"+string(rune('0'+idx))+"200000000000000f8",
-				"7480000000000000ff"+string(rune('0'+idx))+"300000000000000f8",
-			)
-			_ = putLabelRule(ctx, client, labelRule)
-		}(i)
-	}
-	wg.Wait()
-
-	testutil.Eventually(re, func() bool {
-		for i := range groupCount {
-			groupState := affinityManager.GetAffinityGroupState(groups[i].ID)
-			if groupState == nil || groupState.RangeCount != 2 {
-				return false
+		wg.Wait()
+		testutil.Eventually(re, func() bool {
+			for _, group := range groups {
+				state := affinityManager.GetAffinityGroupState(group.ID)
+				if state == nil || state.RangeCount != rangeCount {
+					return false
+				}
 			}
-		}
-		return true
-	})
+			return true
+		})
+	}
 }
 
-// TestLabelRuleBeforeGroup tests the scenario where a label rule arrives before the group is created.
 func prepare(t testing.TB, opts ...etcdutil.CreateEtcdClientOpt) (context.Context, *clientv3.Client, func()) {
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -797,6 +742,21 @@ func (w *affinityWatchFixture) Close() {
 	w.labels.Close()
 }
 
+func requireAffinityManager(t *testing.T, ctx context.Context, client *clientv3.Client) (*affinity.Manager, *affinityWatchFixture) {
+	t.Helper()
+	manager, watcher, err := setupAffinityManager(ctx, client)
+	require.NoError(t, err)
+	return manager, watcher
+}
+
+func waitForGroupRangeCount(t *testing.T, manager *affinity.Manager, groupID string, count int) {
+	t.Helper()
+	testutil.Eventually(require.New(t), func() bool {
+		state := manager.GetAffinityGroupState(groupID)
+		return state != nil && state.RangeCount == count
+	})
+}
+
 func setupAffinityManager(ctx context.Context, client *clientv3.Client) (*affinity.Manager, *affinityWatchFixture, error) {
 	return startAffinityWatchers(ctx, client, mockcluster.NewCluster(ctx, mockconfig.NewTestOptions()))
 }
@@ -817,25 +777,20 @@ func startAffinityWatchers(ctx context.Context, client *clientv3.Client, cluster
 	return manager, &affinityWatchFixture{groups: groups, labels: labels}, nil
 }
 
-// putGroup writes an affinity group to etcd.
 func putGroup(ctx context.Context, client *clientv3.Client, group *affinity.Group) error {
-	groupKey := keypath.AffinityGroupPath(group.ID)
-	groupValue, err := json.Marshal(group)
-	if err != nil {
-		return err
-	}
-	_, err = client.Put(ctx, groupKey, string(groupValue))
-	return err
+	return putJSON(ctx, client, keypath.AffinityGroupPath(group.ID), group)
 }
 
-// putLabelRule writes a label rule to etcd.
-func putLabelRule(ctx context.Context, client *clientv3.Client, labelRule *labeler.LabelRule) error {
-	labelKey := keypath.RegionLabelKeyPath(labelRule.ID)
-	labelValue, err := json.Marshal(labelRule)
+func putLabelRule(ctx context.Context, client *clientv3.Client, rule *labeler.LabelRule) error {
+	return putJSON(ctx, client, keypath.RegionLabelKeyPath(rule.ID), rule)
+}
+
+func putJSON(ctx context.Context, client *clientv3.Client, key string, value any) error {
+	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	_, err = client.Put(ctx, labelKey, string(labelValue))
+	_, err = client.Put(ctx, key, string(data))
 	return err
 }
 

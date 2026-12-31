@@ -40,7 +40,6 @@ import (
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
-	sd "github.com/tikv/pd/client/servicediscovery"
 )
 
 func TestSyncTSORetryPolicy(t *testing.T) {
@@ -84,9 +83,7 @@ func TestSyncTSORetryPolicy(t *testing.T) {
 
 func readTSORetryHistogram(t *testing.T) *dto.Histogram {
 	t.Helper()
-	var snapshot dto.Metric
-	require.NoError(t, metrics.TSORetryCount.Write(&snapshot))
-	return snapshot.GetHistogram()
+	return readHistogram(t, metrics.TSORetryCount)
 }
 
 func requireTSORetrySample(t *testing.T, before *dto.Histogram, retries int) {
@@ -268,19 +265,6 @@ func TestAsyncTSORetryObservability(t *testing.T) {
 	})
 }
 
-type tsoRetryTestDiscovery struct {
-	sd.ServiceDiscovery
-	conn *grpc.ClientConn
-}
-
-func (d *tsoRetryTestDiscovery) ExecAndAddLeaderSwitchedCallback(cb sd.LeaderSwitchedCallbackFunc) {
-	_ = cb(d.conn.Target())
-}
-
-func (d *tsoRetryTestDiscovery) GetOrCreateGRPCConn(string) (*grpc.ClientConn, error) {
-	return d.conn, nil
-}
-
 type tsoRetryTestServer struct {
 	pdpb.UnimplementedPDServer
 	firstErr       error
@@ -322,8 +306,7 @@ func newTSORetryTestClient(t *testing.T, ctx context.Context, server *tsoRetryTe
 	grpcServer := grpc.NewServer()
 	pdpb.RegisterPDServer(grpcServer, server)
 	listener := bufconn.Listen(1024 * 1024)
-	t.Cleanup(grpcServer.Stop)
-	go func() { _ = grpcServer.Serve(listener) }()
+	serveTestGRPC(t, listener, grpcServer)
 
 	conn, err := grpc.NewClient("passthrough:///tso",
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -332,7 +315,7 @@ func newTSORetryTestClient(t *testing.T, ctx context.Context, server *tsoRetryTe
 		}))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
-	discovery := &tsoRetryTestDiscovery{ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil), conn: conn}
+	discovery := newTestServiceDiscovery(conn.Target(), conn)
 	cli := tso.NewClient(ctx, opt.NewOption(), discovery, &tso.PDStreamBuilderFactory{})
 	cli.Setup()
 	t.Cleanup(cli.Close)
@@ -351,9 +334,8 @@ func TestGetTSAsyncRetriesFailedStream(t *testing.T) {
 			server := &tsoRetryTestServer{firstErr: tc.err, received: make(chan struct{})}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			cli := newTSORetryTestClient(t, ctx, server)
 			inner := &innerClient{ctx: ctx}
-			inner.tsoClient = cli
+			inner.tsoClient = newTSORetryTestClient(t, ctx, server)
 			c := &client{inner: inner}
 
 			future := c.GetTSAsync(ctx)

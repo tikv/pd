@@ -48,8 +48,7 @@ func TestInitial(t *testing.T) {
 	store := storage.NewStorageWithMemoryBackend()
 	conf := config.ReplicationModeConfig{ReplicationMode: modeMajority}
 	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
-	rep, err := NewReplicationModeManager(conf, store, cluster, newMockReplicator([]uint64{1}))
-	re.NoError(err)
+	rep := newTestModeManager(t, conf, store, cluster, newMockReplicator([]uint64{1}))
 	re.Equal(&pb.ReplicationStatus{Mode: pb.ReplicationMode_MAJORITY}, rep.GetReplicationStatus())
 
 	conf = config.ReplicationModeConfig{ReplicationMode: modeDRAutoSync, DRAutoSync: config.DRAutoSyncReplicationConfig{
@@ -60,8 +59,7 @@ func TestInitial(t *testing.T) {
 		DRReplicas:       1,
 		WaitStoreTimeout: typeutil.Duration{Duration: time.Minute},
 	}}
-	rep, err = NewReplicationModeManager(conf, store, cluster, newMockReplicator([]uint64{1}))
-	re.NoError(err)
+	rep = newTestModeManager(t, conf, store, cluster, newMockReplicator([]uint64{1}))
 	re.Equal(&pb.ReplicationStatus{
 		Mode: pb.ReplicationMode_DR_AUTO_SYNC,
 		DrAutoSync: &pb.DRAutoSync{
@@ -81,8 +79,7 @@ func TestStatus(t *testing.T) {
 		LabelKey: "dr-label",
 	}}
 	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
-	rep, err := NewReplicationModeManager(conf, store, cluster, newMockReplicator([]uint64{1}))
-	re.NoError(err)
+	rep := newTestModeManager(t, conf, store, cluster, newMockReplicator([]uint64{1}))
 	re.Equal(&pb.ReplicationStatus{
 		Mode: pb.ReplicationMode_DR_AUTO_SYNC,
 		DrAutoSync: &pb.DRAutoSync{
@@ -117,12 +114,10 @@ func TestStatus(t *testing.T) {
 	}, rep.GetReplicationStatus())
 
 	// test reload
-	rep, err = NewReplicationModeManager(conf, store, cluster, newMockReplicator([]uint64{1}))
-	re.NoError(err)
+	rep = newTestModeManager(t, conf, store, cluster, newMockReplicator([]uint64{1}))
 	re.Equal(drStateSyncRecover, rep.drAutoSync.State)
 
-	err = rep.drSwitchToSync()
-	re.NoError(err)
+	re.NoError(rep.drSwitchToSync())
 	re.Equal(&pb.ReplicationStatus{
 		Mode: pb.ReplicationMode_DR_AUTO_SYNC,
 		DrAutoSync: &pb.DRAutoSync{
@@ -180,29 +175,12 @@ func assertLastData(t *testing.T, data string, state string, stateID uint64, ava
 
 func TestStateSwitch(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-	store := storage.NewStorageWithMemoryBackend()
-	conf := config.ReplicationModeConfig{ReplicationMode: modeDRAutoSync, DRAutoSync: config.DRAutoSyncReplicationConfig{
-		LabelKey:         "zone",
-		Primary:          "zone1",
-		DR:               "zone2",
-		WaitStoreTimeout: typeutil.Duration{Duration: time.Minute},
-	}}
-	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+	store, conf, cluster := newZoneDRTestCluster(t.Context())
 	replicator := newMockReplicator([]uint64{1})
-	rep, err := NewReplicationModeManager(conf, store, cluster, replicator)
-	re.NoError(err)
-	err = cluster.GetRuleManager().SetAllGroupBundles(
-		genPlacementRuleConfig([]ruleConfig{
-			{key: "zone", value: "zone1", role: placement.Voter, count: 4},
-			{key: "zone", value: "zone2", role: placement.Voter, count: 2},
-		}), true)
-	re.NoError(err)
+	rep := newTestModeManager(t, conf, store, cluster, replicator)
+	setZoneTestPlacementRules(t, cluster, 4, 2)
 
-	cluster.AddLabelsStore(1, 1, map[string]string{"zone": "zone1"})
-	cluster.AddLabelsStore(2, 1, map[string]string{"zone": "zone1"})
-	cluster.AddLabelsStore(3, 1, map[string]string{"zone": "zone1"})
-	cluster.AddLabelsStore(4, 1, map[string]string{"zone": "zone1"})
+	addZoneTestStores(cluster, "zone1", "zone1", "zone1", "zone1")
 
 	// initial state is sync
 	re.Equal(drStateSync, rep.drGetState())
@@ -230,8 +208,7 @@ func TestStateSwitch(t *testing.T) {
 
 	re.False(rep.GetReplicationStatus().GetDrAutoSync().GetPauseRegionSplit())
 	conf.DRAutoSync.PauseRegionSplit = true
-	err = rep.UpdateConfig(conf)
-	re.NoError(err)
+	re.NoError(rep.UpdateConfig(conf))
 	re.True(rep.GetReplicationStatus().GetDrAutoSync().GetPauseRegionSplit())
 
 	syncStoreStatus(1, 2, 3, 4)
@@ -246,8 +223,7 @@ func TestStateSwitch(t *testing.T) {
 	// async -> sync
 	rep.tickUpdateState()
 	re.Equal(drStateSyncRecover, rep.drGetState())
-	err = rep.drSwitchToSync()
-	re.NoError(err)
+	re.NoError(rep.drSwitchToSync())
 	re.Equal(drStateSync, rep.drGetState())
 	assertStateIDUpdate()
 
@@ -271,8 +247,7 @@ func TestStateSwitch(t *testing.T) {
 	rep.tickUpdateState()
 	re.Equal(drStateAsyncWait, rep.drGetState())
 
-	err = rep.drSwitchToSync()
-	re.NoError(err)
+	re.NoError(rep.drSwitchToSync())
 	replicator.errors[2] = errors.New("fail to replicate")
 	rep.tickUpdateState()
 	re.Equal(drStateAsyncWait, rep.drGetState())
@@ -391,27 +366,11 @@ func TestStateSwitch(t *testing.T) {
 }
 
 func TestReplicateState(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-	store := storage.NewStorageWithMemoryBackend()
-	conf := config.ReplicationModeConfig{ReplicationMode: modeDRAutoSync, DRAutoSync: config.DRAutoSyncReplicationConfig{
-		LabelKey:         "zone",
-		Primary:          "zone1",
-		DR:               "zone2",
-		WaitStoreTimeout: typeutil.Duration{Duration: time.Minute},
-	}}
-	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
-	err := cluster.GetRuleManager().SetAllGroupBundles(
-		genPlacementRuleConfig([]ruleConfig{
-			{key: "zone", value: "zone1", role: placement.Voter, count: 2},
-			{key: "zone", value: "zone2", role: placement.Voter, count: 1},
-		}), true)
-	re.NoError(err)
+	store, conf, cluster := newZoneDRTestCluster(t.Context())
+	setZoneTestPlacementRules(t, cluster, 2, 1)
 	replicator := newMockReplicator([]uint64{1})
-	rep, err := NewReplicationModeManager(conf, store, cluster, replicator)
-	re.NoError(err)
-	cluster.AddLabelsStore(1, 1, map[string]string{"zone": "zone1"})
-	cluster.AddLabelsStore(2, 1, map[string]string{"zone": "zone1"})
+	rep := newTestModeManager(t, conf, store, cluster, replicator)
+	addZoneTestStores(cluster, "zone1", "zone1")
 
 	stateID := rep.drAutoSync.StateID
 	// replicate after initialized
@@ -441,28 +400,12 @@ func TestReplicateState(t *testing.T) {
 
 func TestAsynctimeout(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-	store := storage.NewStorageWithMemoryBackend()
-	conf := config.ReplicationModeConfig{ReplicationMode: modeDRAutoSync, DRAutoSync: config.DRAutoSyncReplicationConfig{
-		LabelKey:         "zone",
-		Primary:          "zone1",
-		DR:               "zone2",
-		WaitStoreTimeout: typeutil.Duration{Duration: time.Minute},
-	}}
-	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
-	err := cluster.GetRuleManager().SetAllGroupBundles(
-		genPlacementRuleConfig([]ruleConfig{
-			{key: "zone", value: "zone1", role: placement.Voter, count: 2},
-			{key: "zone", value: "zone2", role: placement.Voter, count: 1},
-		}), true)
-	re.NoError(err)
+	store, conf, cluster := newZoneDRTestCluster(t.Context())
+	setZoneTestPlacementRules(t, cluster, 2, 1)
 	var replicator mockFileReplicator
-	rep, err := NewReplicationModeManager(conf, store, cluster, &replicator)
-	re.NoError(err)
+	rep := newTestModeManager(t, conf, store, cluster, &replicator)
 
-	cluster.AddLabelsStore(1, 1, map[string]string{"zone": "zone1"})
-	cluster.AddLabelsStore(2, 1, map[string]string{"zone": "zone1"})
-	cluster.AddLabelsStore(3, 1, map[string]string{"zone": "zone2"})
+	addZoneTestStores(cluster, "zone1", "zone1", "zone2")
 
 	setStoreState(cluster, "up", "up", "down")
 	rep.tickUpdateState()
@@ -485,110 +428,41 @@ func setStoreState(cluster *mockcluster.Cluster, states ...string) {
 
 func TestRecoverProgress(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
+	cluster, rep := newRecoveryTestCluster(t)
 
-	regionScanBatchSize = 10
-	regionMinSampleSize = 5
-
-	store := storage.NewStorageWithMemoryBackend()
-	conf := config.ReplicationModeConfig{ReplicationMode: modeDRAutoSync, DRAutoSync: config.DRAutoSyncReplicationConfig{
-		LabelKey:         "zone",
-		Primary:          "zone1",
-		DR:               "zone2",
-		WaitStoreTimeout: typeutil.Duration{Duration: time.Minute},
-	}}
-	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
-	err := cluster.GetRuleManager().SetAllGroupBundles(
-		genPlacementRuleConfig([]ruleConfig{
-			{key: "zone", value: "zone1", role: placement.Voter, count: 2},
-			{key: "zone", value: "zone2", role: placement.Voter, count: 1},
-		}), true)
-	re.NoError(err)
-	cluster.AddLabelsStore(1, 1, map[string]string{})
-	rep, err := NewReplicationModeManager(conf, store, cluster, newMockReplicator([]uint64{1}))
-	re.NoError(err)
-
-	prepare := func(n int, asyncRegions []int) {
-		re.NoError(rep.drSwitchToSyncRecover())
-		regions := genRegions(cluster, rep.drAutoSync.StateID, n)
-		for _, i := range asyncRegions {
-			regions[i] = regions[i].Clone(core.SetReplicationStatus(&pb.RegionReplicationStatus{
-				State:   pb.RegionReplicationState_SIMPLE_MAJORITY,
-				StateId: regions[i].GetReplicationStatus().GetStateId(),
-			}))
-		}
-		for _, r := range regions {
-			cluster.PutRegion(r)
-		}
-		rep.updateProgress()
-	}
-
-	prepare(20, nil)
+	prepareRecoveryTestRegions(t, cluster, rep, 20)
+	rep.updateProgress()
 	re.Equal(20, rep.drRecoverCount)
 	re.Equal(float32(1.0), rep.estimateProgress())
 
-	prepare(10, []int{9})
-	re.Equal(9, rep.drRecoverCount)
-	re.Equal(10, rep.drTotalRegion)
-	re.Equal(1, rep.drSampleTotalRegion)
-	re.Equal(0, rep.drSampleRecoverCount)
-	re.Equal(float32(9)/float32(10), rep.estimateProgress())
-
-	prepare(30, []int{3, 4, 5, 6, 7, 8, 9})
-	re.Equal(3, rep.drRecoverCount)
-	re.Equal(30, rep.drTotalRegion)
-	re.Equal(7, rep.drSampleTotalRegion)
-	re.Equal(0, rep.drSampleRecoverCount)
-	re.Equal(float32(3)/float32(30), rep.estimateProgress())
-
-	prepare(30, []int{9, 13, 14})
-	re.Equal(9, rep.drRecoverCount)
-	re.Equal(30, rep.drTotalRegion)
-	re.Equal(6, rep.drSampleTotalRegion) // 9 + 10,11,12,13,14
-	re.Equal(3, rep.drSampleRecoverCount)
-	re.Equal((float32(9)+float32(30-9)/2)/float32(30), rep.estimateProgress())
+	for _, tc := range []struct {
+		regionCount     int
+		asyncRegions    []int
+		recovered       int
+		sampled         int
+		sampleRecovered int
+		progress        float32
+	}{
+		{10, []int{9}, 9, 1, 0, float32(9) / float32(10)},
+		{30, []int{3, 4, 5, 6, 7, 8, 9}, 3, 7, 0, float32(3) / float32(30)},
+		{30, []int{9, 13, 14}, 9, 6, 3, (float32(9) + float32(30-9)/2) / float32(30)},
+	} {
+		prepareRecoveryTestRegions(t, cluster, rep, tc.regionCount, tc.asyncRegions...)
+		rep.updateProgress()
+		re.Equal(tc.recovered, rep.drRecoverCount)
+		re.Equal(tc.regionCount, rep.drTotalRegion)
+		re.Equal(tc.sampled, rep.drSampleTotalRegion)
+		re.Equal(tc.sampleRecovered, rep.drSampleRecoverCount)
+		re.Equal(tc.progress, rep.estimateProgress())
+	}
 }
 
 func TestRecoverProgressWithSplitAndMerge(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-	regionScanBatchSize = 10
-	regionMinSampleSize = 5
-
-	store := storage.NewStorageWithMemoryBackend()
-	conf := config.ReplicationModeConfig{ReplicationMode: modeDRAutoSync, DRAutoSync: config.DRAutoSyncReplicationConfig{
-		LabelKey:         "zone",
-		Primary:          "zone1",
-		DR:               "zone2",
-		WaitStoreTimeout: typeutil.Duration{Duration: time.Minute},
-	}}
-	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
-	err := cluster.GetRuleManager().SetAllGroupBundles(
-		genPlacementRuleConfig([]ruleConfig{
-			{key: "zone", value: "zone1", role: placement.Voter, count: 2},
-			{key: "zone", value: "zone2", role: placement.Voter, count: 1},
-		}), true)
-	re.NoError(err)
-	cluster.AddLabelsStore(1, 1, map[string]string{})
-	rep, err := NewReplicationModeManager(conf, store, cluster, newMockReplicator([]uint64{1}))
-	re.NoError(err)
-
-	prepare := func(n int, asyncRegions []int) {
-		re.NoError(rep.drSwitchToSyncRecover())
-		regions := genRegions(cluster, rep.drAutoSync.StateID, n)
-		for _, i := range asyncRegions {
-			regions[i] = regions[i].Clone(core.SetReplicationStatus(&pb.RegionReplicationStatus{
-				State:   pb.RegionReplicationState_SIMPLE_MAJORITY,
-				StateId: regions[i].GetReplicationStatus().GetStateId(),
-			}))
-		}
-		for _, r := range regions {
-			cluster.PutRegion(r)
-		}
-	}
+	cluster, rep := newRecoveryTestCluster(t)
 
 	// merged happened in ahead of the scan
-	prepare(20, nil)
+	prepareRecoveryTestRegions(t, cluster, rep, 20)
 	r := cluster.GetRegion(1).Clone(core.WithEndKey(cluster.GetRegion(2).GetEndKey()))
 	cluster.PutRegion(r)
 	rep.updateProgress()
@@ -596,7 +470,7 @@ func TestRecoverProgressWithSplitAndMerge(t *testing.T) {
 	re.Equal(float32(1.0), rep.estimateProgress())
 
 	// merged happened during the scan
-	prepare(20, nil)
+	prepareRecoveryTestRegions(t, cluster, rep, 20)
 	r1 := cluster.GetRegion(1)
 	r2 := cluster.GetRegion(2)
 	r = r1.Clone(core.WithEndKey(r2.GetEndKey()))
@@ -620,40 +494,50 @@ func TestRecoverProgressWithSplitAndMerge(t *testing.T) {
 	re.Equal(float32(1.0), rep.estimateProgress())
 }
 
+func newRecoveryTestCluster(t *testing.T) (*mockcluster.Cluster, *ModeManager) {
+	t.Helper()
+	regionScanBatchSize = 10
+	regionMinSampleSize = 5
+
+	store, conf, cluster := newZoneDRTestCluster(t.Context())
+	setZoneTestPlacementRules(t, cluster, 2, 1)
+	cluster.AddLabelsStore(1, 1, map[string]string{})
+	rep := newTestModeManager(t, conf, store, cluster, newMockReplicator([]uint64{1}))
+	return cluster, rep
+}
+
+func prepareRecoveryTestRegions(t *testing.T, cluster *mockcluster.Cluster, rep *ModeManager, n int, asyncRegions ...int) {
+	t.Helper()
+	require.NoError(t, rep.drSwitchToSyncRecover())
+	regions := genRegions(cluster, rep.drAutoSync.StateID, n)
+	for _, i := range asyncRegions {
+		regions[i] = regions[i].Clone(core.SetReplicationStatus(&pb.RegionReplicationStatus{
+			State:   pb.RegionReplicationState_SIMPLE_MAJORITY,
+			StateId: regions[i].GetReplicationStatus().GetStateId(),
+		}))
+	}
+	for _, r := range regions {
+		cluster.PutRegion(r)
+	}
+}
+
 func TestComplexPlacementRules(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-	store := storage.NewStorageWithMemoryBackend()
-	conf := config.ReplicationModeConfig{ReplicationMode: modeDRAutoSync, DRAutoSync: config.DRAutoSyncReplicationConfig{
-		LabelKey:         "zone",
-		Primary:          "zone1",
-		DR:               "zone2",
-		WaitStoreTimeout: typeutil.Duration{Duration: time.Minute},
-	}}
-	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+	store, conf, cluster := newZoneDRTestCluster(t.Context())
 	replicator := newMockReplicator([]uint64{1})
-	rep, err := NewReplicationModeManager(conf, store, cluster, replicator)
-	re.NoError(err)
-	err = cluster.GetRuleManager().SetAllGroupBundles(
-		genPlacementRuleConfig([]ruleConfig{
-			{key: "logic", value: "logic1", role: placement.Voter, count: 1},
-			{key: "logic", value: "logic2", role: placement.Voter, count: 1},
-			{key: "logic", value: "logic3", role: placement.Voter, count: 1},
-			{key: "logic", value: "logic4", role: placement.Voter, count: 1},
-			{key: "logic", value: "logic5", role: placement.Voter, count: 1},
-		}), true)
-	re.NoError(err)
+	rep := newTestModeManager(t, conf, store, cluster, replicator)
+	setTestPlacementRules(t, cluster,
+		ruleConfig{key: "logic", value: "logic1", role: placement.Voter, count: 1},
+		ruleConfig{key: "logic", value: "logic2", role: placement.Voter, count: 1},
+		ruleConfig{key: "logic", value: "logic3", role: placement.Voter, count: 1},
+		ruleConfig{key: "logic", value: "logic4", role: placement.Voter, count: 1},
+		ruleConfig{key: "logic", value: "logic5", role: placement.Voter, count: 1},
+	)
 
-	cluster.AddLabelsStore(1, 1, map[string]string{"zone": "zone1", "logic": "logic1"})
-	cluster.AddLabelsStore(2, 1, map[string]string{"zone": "zone1", "logic": "logic1"})
-	cluster.AddLabelsStore(3, 1, map[string]string{"zone": "zone1", "logic": "logic2"})
-	cluster.AddLabelsStore(4, 1, map[string]string{"zone": "zone1", "logic": "logic2"})
-	cluster.AddLabelsStore(5, 1, map[string]string{"zone": "zone1", "logic": "logic3"})
-	cluster.AddLabelsStore(6, 1, map[string]string{"zone": "zone1", "logic": "logic3"})
-	cluster.AddLabelsStore(7, 1, map[string]string{"zone": "zone2", "logic": "logic4"})
-	cluster.AddLabelsStore(8, 1, map[string]string{"zone": "zone2", "logic": "logic4"})
-	cluster.AddLabelsStore(9, 1, map[string]string{"zone": "zone2", "logic": "logic5"})
-	cluster.AddLabelsStore(10, 1, map[string]string{"zone": "zone2", "logic": "logic5"})
+	addLogicTestStores(cluster,
+		[]string{"logic1", "logic1", "logic2", "logic2", "logic3", "logic3"},
+		[]string{"logic4", "logic4", "logic5", "logic5"},
+	)
 
 	// initial state is sync
 	re.Equal(drStateSync, rep.drGetState())
@@ -683,33 +567,19 @@ func TestComplexPlacementRules(t *testing.T) {
 
 func TestComplexPlacementRules2(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-	store := storage.NewStorageWithMemoryBackend()
-	conf := config.ReplicationModeConfig{ReplicationMode: modeDRAutoSync, DRAutoSync: config.DRAutoSyncReplicationConfig{
-		LabelKey:         "zone",
-		Primary:          "zone1",
-		DR:               "zone2",
-		WaitStoreTimeout: typeutil.Duration{Duration: time.Minute},
-	}}
-	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+	store, conf, cluster := newZoneDRTestCluster(t.Context())
 	replicator := newMockReplicator([]uint64{1})
-	rep, err := NewReplicationModeManager(conf, store, cluster, replicator)
-	re.NoError(err)
-	err = cluster.GetRuleManager().SetAllGroupBundles(
-		genPlacementRuleConfig([]ruleConfig{
-			{key: "logic", value: "logic1", role: placement.Voter, count: 2},
-			{key: "logic", value: "logic2", role: placement.Voter, count: 1},
-			{key: "logic", value: "logic3", role: placement.Voter, count: 2},
-		}), true)
-	re.NoError(err)
+	rep := newTestModeManager(t, conf, store, cluster, replicator)
+	setTestPlacementRules(t, cluster,
+		ruleConfig{key: "logic", value: "logic1", role: placement.Voter, count: 2},
+		ruleConfig{key: "logic", value: "logic2", role: placement.Voter, count: 1},
+		ruleConfig{key: "logic", value: "logic3", role: placement.Voter, count: 2},
+	)
 
-	cluster.AddLabelsStore(1, 1, map[string]string{"zone": "zone1", "logic": "logic1"})
-	cluster.AddLabelsStore(2, 1, map[string]string{"zone": "zone1", "logic": "logic1"})
-	cluster.AddLabelsStore(3, 1, map[string]string{"zone": "zone1", "logic": "logic2"})
-	cluster.AddLabelsStore(4, 1, map[string]string{"zone": "zone1", "logic": "logic2"})
-	cluster.AddLabelsStore(5, 1, map[string]string{"zone": "zone2", "logic": "logic3"})
-	cluster.AddLabelsStore(6, 1, map[string]string{"zone": "zone2", "logic": "logic3"})
-	cluster.AddLabelsStore(7, 1, map[string]string{"zone": "zone2", "logic": "logic3"})
+	addLogicTestStores(cluster,
+		[]string{"logic1", "logic1", "logic2", "logic2"},
+		[]string{"logic3", "logic3", "logic3"},
+	)
 
 	// initial state is sync
 	re.Equal(drStateSync, rep.drGetState())
@@ -734,31 +604,19 @@ func TestComplexPlacementRules2(t *testing.T) {
 
 func TestComplexPlacementRules3(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-	store := storage.NewStorageWithMemoryBackend()
-	conf := config.ReplicationModeConfig{ReplicationMode: modeDRAutoSync, DRAutoSync: config.DRAutoSyncReplicationConfig{
-		LabelKey:         "zone",
-		Primary:          "zone1",
-		DR:               "zone2",
-		WaitStoreTimeout: typeutil.Duration{Duration: time.Minute},
-	}}
-	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+	store, conf, cluster := newZoneDRTestCluster(t.Context())
 	replicator := newMockReplicator([]uint64{1})
-	rep, err := NewReplicationModeManager(conf, store, cluster, replicator)
-	re.NoError(err)
-	err = cluster.GetRuleManager().SetAllGroupBundles(
-		genPlacementRuleConfig([]ruleConfig{
-			{key: "logic", value: "logic1", role: placement.Voter, count: 2},
-			{key: "logic", value: "logic2", role: placement.Learner, count: 1},
-			{key: "logic", value: "logic3", role: placement.Voter, count: 1},
-		}), true)
-	re.NoError(err)
+	rep := newTestModeManager(t, conf, store, cluster, replicator)
+	setTestPlacementRules(t, cluster,
+		ruleConfig{key: "logic", value: "logic1", role: placement.Voter, count: 2},
+		ruleConfig{key: "logic", value: "logic2", role: placement.Learner, count: 1},
+		ruleConfig{key: "logic", value: "logic3", role: placement.Voter, count: 1},
+	)
 
-	cluster.AddLabelsStore(1, 1, map[string]string{"zone": "zone1", "logic": "logic1"})
-	cluster.AddLabelsStore(2, 1, map[string]string{"zone": "zone1", "logic": "logic1"})
-	cluster.AddLabelsStore(3, 1, map[string]string{"zone": "zone1", "logic": "logic2"})
-	cluster.AddLabelsStore(4, 1, map[string]string{"zone": "zone1", "logic": "logic2"})
-	cluster.AddLabelsStore(5, 1, map[string]string{"zone": "zone2", "logic": "logic3"})
+	addLogicTestStores(cluster,
+		[]string{"logic1", "logic1", "logic2", "logic2"},
+		[]string{"logic3"},
+	)
 
 	// initial state is sync
 	re.Equal(drStateSync, rep.drGetState())
@@ -769,6 +627,61 @@ func TestComplexPlacementRules3(t *testing.T) {
 	re.Equal(drStateAsyncWait, rep.drGetState())
 	rep.tickReplicateStatus()
 	assertLastData(t, replicator.lastData[1], "async_wait", rep.drAutoSync.StateID, []uint64{1, 2, 3, 4})
+}
+
+func newZoneDRTestCluster(ctx context.Context) (storage.Storage, config.ReplicationModeConfig, *mockcluster.Cluster) {
+	store := storage.NewStorageWithMemoryBackend()
+	conf := config.ReplicationModeConfig{ReplicationMode: modeDRAutoSync, DRAutoSync: config.DRAutoSyncReplicationConfig{
+		LabelKey:         "zone",
+		Primary:          "zone1",
+		DR:               "zone2",
+		WaitStoreTimeout: typeutil.Duration{Duration: time.Minute},
+	}}
+	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+	return store, conf, cluster
+}
+
+func newTestModeManager(
+	t *testing.T,
+	conf config.ReplicationModeConfig,
+	store storage.Storage,
+	cluster *mockcluster.Cluster,
+	replicator *mockFileReplicator,
+) *ModeManager {
+	t.Helper()
+	rep, err := NewReplicationModeManager(conf, store, cluster, replicator)
+	require.NoError(t, err)
+	return rep
+}
+
+func setZoneTestPlacementRules(t *testing.T, cluster *mockcluster.Cluster, primaryReplicas, drReplicas int) {
+	t.Helper()
+	setTestPlacementRules(t, cluster,
+		ruleConfig{key: "zone", value: "zone1", role: placement.Voter, count: primaryReplicas},
+		ruleConfig{key: "zone", value: "zone2", role: placement.Voter, count: drReplicas},
+	)
+}
+
+func setTestPlacementRules(t *testing.T, cluster *mockcluster.Cluster, rules ...ruleConfig) {
+	t.Helper()
+	require.NoError(t, cluster.GetRuleManager().SetAllGroupBundles(genPlacementRuleConfig(rules), true))
+}
+
+func addZoneTestStores(cluster *mockcluster.Cluster, zones ...string) {
+	for i, zone := range zones {
+		cluster.AddLabelsStore(uint64(i+1), 1, map[string]string{"zone": zone})
+	}
+}
+
+func addLogicTestStores(cluster *mockcluster.Cluster, primary, dr []string) {
+	storeID := uint64(1)
+	zones := []string{"zone1", "zone2"}
+	for i, labels := range [][]string{primary, dr} {
+		for _, logic := range labels {
+			cluster.AddLabelsStore(storeID, 1, map[string]string{"zone": zones[i], "logic": logic})
+			storeID++
+		}
+	}
 }
 
 func genRegions(cluster *mockcluster.Cluster, stateID uint64, n int) []*core.RegionInfo {

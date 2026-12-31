@@ -94,57 +94,27 @@ func TestFinishCollectedRequests(t *testing.T) {
 }
 
 func TestFetchPendingRequests(t *testing.T) {
-	ctx := t.Context()
-
 	re := require.New(t)
 	bc := NewController[int](testMaxBatchSize, nil, nil)
 	requestCh := make(chan int, testMaxBatchSize+1)
-	// Fetch a nil `tokenCh`.
-	requestCh <- 1
-	re.NoError(bc.FetchPendingRequests(ctx, requestCh, nil, 0))
-	re.Empty(requestCh)
-	re.Equal(1, bc.collectedRequestCount)
-	// Fetch a nil `tokenCh` with max batch size.
-	for i := range testMaxBatchSize {
-		requestCh <- i
-	}
-	re.NoError(bc.FetchPendingRequests(ctx, requestCh, nil, 0))
-	re.Empty(requestCh)
-	re.Equal(testMaxBatchSize, bc.collectedRequestCount)
-	// Fetch a nil `tokenCh` with max batch size + 1.
-	for i := range testMaxBatchSize + 1 {
-		requestCh <- i
-	}
-	re.NoError(bc.FetchPendingRequests(ctx, requestCh, nil, 0))
-	re.Len(requestCh, 1)
-	re.Equal(testMaxBatchSize, bc.collectedRequestCount)
-	// Drain the requestCh.
-	<-requestCh
-	// Fetch a non-nil `tokenCh`.
 	tokenCh := make(chan struct{}, 1)
-	requestCh <- 1
-	tokenCh <- struct{}{}
-	re.NoError(bc.FetchPendingRequests(ctx, requestCh, tokenCh, 0))
-	re.Empty(requestCh)
-	re.Equal(1, bc.collectedRequestCount)
-	// Fetch a non-nil `tokenCh` with max batch size.
-	for i := range testMaxBatchSize {
-		requestCh <- i
+	for _, tokens := range []chan struct{}{nil, tokenCh} {
+		for _, count := range []int{1, testMaxBatchSize, testMaxBatchSize + 1} {
+			for i := range count {
+				requestCh <- i
+			}
+			if tokens != nil {
+				tokens <- struct{}{}
+			}
+			re.NoError(bc.FetchPendingRequests(t.Context(), requestCh, tokens, 0))
+			collected := min(count, testMaxBatchSize)
+			re.Equal(collected, bc.collectedRequestCount)
+			re.Len(requestCh, count-collected)
+			if count > collected {
+				<-requestCh
+			}
+		}
 	}
-	tokenCh <- struct{}{}
-	re.NoError(bc.FetchPendingRequests(ctx, requestCh, tokenCh, 0))
-	re.Empty(requestCh)
-	re.Equal(testMaxBatchSize, bc.collectedRequestCount)
-	// Fetch a non-nil `tokenCh` with max batch size + 1.
-	for i := range testMaxBatchSize + 1 {
-		requestCh <- i
-	}
-	tokenCh <- struct{}{}
-	re.NoError(bc.FetchPendingRequests(ctx, requestCh, tokenCh, 0))
-	re.Len(requestCh, 1)
-	re.Equal(testMaxBatchSize, bc.collectedRequestCount)
-	// Drain the requestCh.
-	<-requestCh
 }
 
 func TestFetchPendingRequestsFillsBatchBeforeToken(t *testing.T) {
@@ -538,56 +508,25 @@ func TestFetchCancelsMidCollectionCleansUpAndStopsConsuming(t *testing.T) {
 			re.Empty(tokChOK)
 			re.Equal(2, bcOK.GetCollectedRequestCount())
 
-			// Verify cancellation while blocked waiting for a token finishes collected requests.
-			{
+			for _, cancelOnAcquire := range []bool{false, true} {
 				ctx, cancel := context.WithCancel(t.Context())
-				finished := 0
-				bc := NewController[*testRequest](2, func(_ int, req *testRequest, err error) {
-					req.err = err
-					finished++
-				}, nil)
-				req1 := &testRequest{idx: 1}
-				req2 := &testRequest{idx: 2}
-				requestCh := make(chan *testRequest, 2)
-				tokenCh := make(chan struct{}, 1)
-				requestCh <- req1
-				requestCh <- req2
-
-				resultCh := make(chan error, 1)
-				go func() {
-					resultCh <- bc.FetchPendingRequests(ctx, requestCh, tokenCh, 0)
-				}()
-				synctest.Wait()
-				re.Empty(requestCh)
-				re.Equal(2, bc.GetCollectedRequestCount())
-
-				cancel()
-				re.ErrorIs(<-resultCh, context.Canceled)
-				re.Empty(tokenCh)
-				re.Zero(bc.GetCollectedRequestCount())
-				re.Equal(2, finished)
-				re.ErrorIs(req1.err, context.Canceled)
-				re.ErrorIs(req2.err, context.Canceled)
-			}
-
-			// Verify cancellation right as the token is acquired returns the token and finishes collected requests.
-			{
-				baseCtx, cancel := context.WithCancel(t.Context())
-				ctx := &cancelOnErrContext{
-					Context: baseCtx,
-					cancel:  cancel,
+				t.Cleanup(cancel)
+				var acquireCtx *cancelOnErrContext
+				if cancelOnAcquire {
+					acquireCtx = &cancelOnErrContext{Context: ctx, cancel: cancel}
+					ctx = acquireCtx
 				}
 				finished := 0
 				bc := NewController[*testRequest](2, func(_ int, req *testRequest, err error) {
 					req.err = err
 					finished++
 				}, nil)
-				req1 := &testRequest{idx: 1}
-				req2 := &testRequest{idx: 2}
-				requestCh := make(chan *testRequest, 2)
+				requests := []*testRequest{{idx: 1}, {idx: 2}}
+				requestCh := make(chan *testRequest, len(requests))
 				tokenCh := make(chan struct{}, 1)
-				requestCh <- req1
-				requestCh <- req2
+				for _, req := range requests {
+					requestCh <- req
+				}
 
 				resultCh := make(chan error, 1)
 				go func() {
@@ -597,74 +536,62 @@ func TestFetchCancelsMidCollectionCleansUpAndStopsConsuming(t *testing.T) {
 				re.Empty(requestCh)
 				re.Equal(2, bc.GetCollectedRequestCount())
 
-				// Arm cancellation only after the goroutine is blocked waiting for tokenCh,
-				// so the very next ctx.Err() call (immediately after acquiring tokenCh) cancels.
-				ctx.armed.Store(true)
-				tokenCh <- struct{}{}
+				expectedTokens := 0
+				if cancelOnAcquire {
+					// The next ctx.Err() call, immediately after acquiring the token, cancels.
+					acquireCtx.armed.Store(true)
+					tokenCh <- struct{}{}
+					expectedTokens = 1
+				} else {
+					cancel()
+				}
 				re.ErrorIs(<-resultCh, context.Canceled)
-				re.Len(tokenCh, 1)
+				re.Len(tokenCh, expectedTokens)
 				re.Zero(bc.GetCollectedRequestCount())
 				re.Equal(2, finished)
-				re.ErrorIs(req1.err, context.Canceled)
-				re.ErrorIs(req2.err, context.Canceled)
+				for _, req := range requests {
+					re.ErrorIs(req.err, context.Canceled)
+				}
 			}
 		})
 	})
 
 	t.Run("fetch with timer stops consuming on mid-collection cancel", func(t *testing.T) {
-		t.Run("during timed batching", func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				re := require.New(t)
-				for range 20 {
-					ctx, cancel := context.WithCancel(t.Context())
-					bc := NewController[int](8, nil, nil)
-					bc.SetRequestFilter(func(req int) bool {
-						if req == 1 {
-							cancel()
+		for _, tc := range []struct {
+			name string
+			wait time.Duration
+		}{
+			{name: "during timed batching", wait: time.Second},
+			{name: "during non-waiting drain"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					re := require.New(t)
+					for range 20 {
+						ctx, cancel := context.WithCancel(t.Context())
+						bc := NewController[int](8, nil, nil)
+						bc.SetRequestFilter(func(req int) bool {
+							if req == 1 {
+								cancel()
+							}
+							return true
+						})
+						requestCh := make(chan int, 3)
+						for i := 1; i <= cap(requestCh); i++ {
+							requestCh <- i
 						}
-						return true
-					})
-
-					requestCh := make(chan int, 3)
-					requestCh <- 1
-					requestCh <- 2
-					requestCh <- 3
-					timer := time.NewTimer(time.Second)
-
-					re.ErrorIs(bc.FetchRequestsWithTimer(ctx, requestCh, timer), context.Canceled)
-					timer.Stop()
-					re.Equal([]int{1}, bc.GetCollectedRequests())
-					re.Len(requestCh, 2)
-				}
-			})
-		})
-
-		t.Run("during non-waiting drain", func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				re := require.New(t)
-				for range 20 {
-					ctx, cancel := context.WithCancel(t.Context())
-					bc := NewController[int](8, nil, nil)
-					bc.SetRequestFilter(func(req int) bool {
-						if req == 1 {
-							cancel()
+						timer := time.NewTimer(tc.wait)
+						if tc.wait == 0 {
+							synctest.Wait()
 						}
-						return true
-					})
 
-					requestCh := make(chan int, 3)
-					requestCh <- 1
-					requestCh <- 2
-					requestCh <- 3
-					timer := time.NewTimer(0)
-					synctest.Wait()
-
-					re.ErrorIs(bc.FetchRequestsWithTimer(ctx, requestCh, timer), context.Canceled)
-					timer.Stop()
-					re.Equal([]int{1}, bc.GetCollectedRequests())
-					re.Len(requestCh, 2)
-				}
+						re.ErrorIs(bc.FetchRequestsWithTimer(ctx, requestCh, timer), context.Canceled)
+						timer.Stop()
+						re.Equal([]int{1}, bc.GetCollectedRequests())
+						re.Len(requestCh, 2)
+					}
+				})
 			})
-		})
+		}
 	})
 }
