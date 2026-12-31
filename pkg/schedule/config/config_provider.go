@@ -52,7 +52,6 @@ type SchedulerConfigProvider interface {
 	Persist(endpoint.ConfigStorage) error
 
 	GetRegionScheduleLimit() uint64
-	GetLeaderScheduleLimit() uint64
 	GetHotRegionScheduleLimit() uint64
 	GetWitnessScheduleLimit() uint64
 
@@ -95,6 +94,8 @@ type CheckerConfigProvider interface {
 
 // SharedConfigProvider is the interface for shared configurations.
 type SharedConfigProvider interface {
+	IsIAStickyLeaderEnabled() bool
+	GetLeaderScheduleLimit() uint64
 	GetMaxReplicas() int
 	IsPlacementRulesEnabled() bool
 	GetAffinityScheduleLimit() uint64

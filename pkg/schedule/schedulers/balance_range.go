@@ -366,6 +366,25 @@ func (s *balanceRangeScheduler) EncodeConfig() ([]byte, error) {
 	return EncodeConfig(s.conf.jobs)
 }
 
+// Check the job itself. A restored running job skips the pending-to-running
+// transition that registers its ranges in the key range manager.
+func (s *balanceRangeScheduler) coversRegion(region *core.RegionInfo) bool {
+	if !s.conf.TryLock() {
+		return true
+	}
+	defer s.conf.Unlock()
+	_, job := s.conf.peekLocked()
+	if job == nil || job.Status != running {
+		return false
+	}
+	for _, kr := range job.Ranges {
+		if overlapsRegion(region, kr.StartKey, kr.EndKey) {
+			return true
+		}
+	}
+	return false
+}
+
 // ReloadConfig reloads the config.
 func (s *balanceRangeScheduler) ReloadConfig() error {
 	s.conf.Lock()

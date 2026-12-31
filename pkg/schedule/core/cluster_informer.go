@@ -15,6 +15,8 @@
 package core
 
 import (
+	"context"
+
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	sc "github.com/tikv/pd/pkg/schedule/config"
@@ -48,6 +50,7 @@ type SchedulerCluster interface {
 // CheckerCluster is an aggregate interface that wraps multiple interfaces
 type CheckerCluster interface {
 	SharedCluster
+	RegionHotStatus(context.Context, *core.RegionInfo) (hot, available bool)
 
 	GetCheckerConfig() sc.CheckerConfigProvider
 	GetStoreConfig() sc.StoreConfigProvider

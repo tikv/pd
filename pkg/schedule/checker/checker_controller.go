@@ -53,6 +53,7 @@ const (
 	MaxPatrolScanRegionLimit = 8192
 	patrolRegionPartition    = 1024
 	patrolRegionChanLen      = MaxPatrolScanRegionLimit
+	iaLeaderLimit            = 128
 )
 
 var (
@@ -75,11 +76,17 @@ type Controller struct {
 	mergeChecker            *MergeChecker
 	affinityChecker         *AffinityChecker
 	jointStateChecker       *JointStateChecker
+	iaLeader                *iaLeaderChecker
 	priorityInspector       *PriorityInspector
 	splitScatter            *splitScatterController
 	pendingProcessedRegions *cache.TTLUint64
 	suspectKeyRanges        *cache.TTLString // suspect key-range regions that may need fix
 	patrolRegionContext     *PatrolRegionContext
+
+	// Pending IA checks and running IA operators share one limit.
+	iaMu       sync.Mutex
+	iaChecking map[uint64]struct{}
+	iaJobs     sync.WaitGroup
 
 	// duration is the duration of the last patrol round.
 	// It's exported, so it should be protected by a mutex.
@@ -113,6 +120,8 @@ func NewController(ctx context.Context, cluster sche.CheckerCluster, conf config
 		mergeChecker:            NewMergeChecker(ctx, cluster, conf),
 		affinityChecker:         NewAffinityChecker(ctx, cluster, conf),
 		jointStateChecker:       NewJointStateChecker(cluster),
+		iaLeader:                newIALeaderChecker(ctx),
+		iaChecking:              make(map[uint64]struct{}),
 		priorityInspector:       NewPriorityInspector(cluster, conf),
 		pendingProcessedRegions: pendingProcessedRegions,
 		suspectKeyRanges:        cache.NewStringTTL(ctx, time.Minute, 3*time.Minute),
@@ -132,6 +141,8 @@ func (c *Controller) PatrolRegions() {
 	c.patrolRegionContext.init(c.ctx)
 	c.patrolRegionContext.startPatrolRegionWorkers(c)
 	defer c.splitScatter.clearPendingSplitScatter()
+	// Stop all producers before joining the asynchronous IA checks.
+	defer c.iaJobs.Wait()
 	defer c.patrolRegionContext.stop()
 	ticker := time.NewTicker(c.interval)
 	defer ticker.Stop()
@@ -400,12 +411,21 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 		return
 	}
 	id := region.GetID()
-	if c.opController.GetOperator(id) != nil {
+	// Repairs can preempt a running IA return. A CREATED operator may
+	// still be waiting for the controller to count it.
+	current := c.opController.GetOperator(id)
+	if current != nil && (current.SchedulerKind() != operator.OpIA || current.Status() != operator.STARTED) {
 		c.RemovePendingProcessedRegion(id)
 		return
 	}
 	ops := c.CheckRegion(region)
 	if len(ops) == 0 {
+		// Repairs take precedence over voluntary leader returns.
+		if current == nil && c.conf.IsIAStickyLeaderEnabled() {
+			measure(c.metrics.checkRegionHistograms[iaLeaderCheckerName], func() {
+				c.tryReturnIALeader(region, time.Now())
+			})
+		}
 		return
 	}
 
@@ -415,6 +435,44 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 	} else {
 		c.AddPendingProcessedRegions(true, id)
 	}
+}
+
+// Keep hot-cache lookups off patrol workers. Reserve the Region and its slot
+// until AddOperator publishes the return or the check stops.
+func (c *Controller) tryReturnIALeader(r *core.RegionInfo, now time.Time) {
+	election, ok := newIAElection(r)
+	if !ok || c.conf.GetLeaderScheduleLimit() == 0 {
+		return
+	}
+	id := r.GetID()
+	c.iaMu.Lock()
+	defer c.iaMu.Unlock()
+	if _, busy := c.iaChecking[id]; busy || !election.stable(c, id, now) {
+		return
+	}
+	if uint64(len(c.iaChecking))+c.opController.OperatorCount(operator.OpIA) >= iaLeaderLimit {
+		operator.IncOperatorLimitCounter(iaLeaderCheckerName, operator.OpIA)
+		return
+	}
+	c.iaChecking[id] = struct{}{}
+	c.iaJobs.Go(func() {
+		defer logutil.LogPanic()
+		defer func() {
+			c.iaMu.Lock()
+			delete(c.iaChecking, id)
+			c.iaMu.Unlock()
+		}()
+		op := election.buildOperator(c, r)
+		if op == nil {
+			return
+		}
+		if !c.opController.AddOperator(op) {
+			iaLeaderRejectedCounter.Inc()
+			return
+		}
+		iaLeaderAddedCounter.Inc()
+		election.record(c, id, op.GetStartTime())
+	})
 }
 
 // GetMergeChecker returns the merge checker.

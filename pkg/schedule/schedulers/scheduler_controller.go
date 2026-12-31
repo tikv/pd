@@ -15,6 +15,7 @@
 package schedulers
 
 import (
+	"bytes"
 	"context"
 	"maps"
 	"net/http"
@@ -103,6 +104,38 @@ func (c *Controller) GetScheduler(name string) *ScheduleController {
 	c.RLock()
 	defer c.RUnlock()
 	return c.schedulers[name]
+}
+
+// IsRangeScheduling reports whether a range policy may cover the Region.
+// Treat a busy registry or config as covered so voluntary IA returns can
+// wait for the next patrol without blocking on range scheduling.
+func (c *Controller) IsRangeScheduling(region *core.RegionInfo) bool {
+	type rangeScheduler interface {
+		coversRegion(*core.RegionInfo) bool
+	}
+	// Release the registry lock before taking any scheduler config lock.
+	var policies []rangeScheduler
+	if !c.TryRLock() {
+		return true
+	}
+	for _, sc := range c.schedulers {
+		if policy, ok := sc.Scheduler.(rangeScheduler); ok {
+			policies = append(policies, policy)
+		}
+	}
+	c.RUnlock()
+	for _, policy := range policies {
+		if policy.coversRegion(region) {
+			return true
+		}
+	}
+	return false
+}
+
+// Both ranges are half-open. An empty end key denotes positive infinity.
+func overlapsRegion(region *core.RegionInfo, start, end []byte) bool {
+	return (len(end) == 0 || bytes.Compare(region.GetStartKey(), end) < 0) &&
+		(len(region.GetEndKey()) == 0 || bytes.Compare(start, region.GetEndKey()) < 0)
 }
 
 // GetEvictLeaderStoreIDs returns the evict-leader store IDs, including while

@@ -266,6 +266,10 @@ func (o *Operator) SchedulerKind() OpKind {
 	if o.kind&OpSplitScatter != 0 {
 		return OpSplitScatter
 	}
+	// IA transfers also carry OpLeader, but use their own concurrency limit.
+	if o.kind&OpIA != 0 {
+		return OpIA
+	}
 	// LowBit ref: https://en.wikipedia.org/wiki/Find_first_set
 	// 6(110) ==> 2(10)
 	// 5(101) ==> 1(01)

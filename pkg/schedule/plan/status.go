@@ -98,6 +98,8 @@ const (
 	StatusRegionSendSnapshotThrottled
 	// StatusRegionAffinity indicates that the Region is in an affinity state and therefore should not be scheduled.
 	StatusRegionAffinity
+	// StatusRegionStickyLeader marks a move excluded by the IA leader policy.
+	StatusRegionStickyLeader
 )
 
 const (
@@ -142,6 +144,7 @@ var statusText = map[StatusCode]string{
 	StatusRegionNotMatchRule:  "RegionNotMatchRule",
 	StatusRegionNoLeader:      "RegionNoLeader",
 	StatusRegionAffinity:      "RegionAffinity",
+	StatusRegionStickyLeader:  "RegionStickyLeader",
 
 	// non-filter
 	StatusNoTargetRegion:    "NoTargetRegion",

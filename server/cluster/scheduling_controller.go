@@ -345,6 +345,11 @@ func (sc *schedulingController) IsRegionHot(region *core.RegionInfo) bool {
 	return sc.hotStat.IsRegionHot(region, sc.opt.GetHotRegionCacheHitsThreshold())
 }
 
+// RegionHotStatus reports whether the Region is hot and the lookup succeeded.
+func (sc *schedulingController) RegionHotStatus(ctx context.Context, region *core.RegionInfo) (hot, available bool) {
+	return sc.hotStat.RegionHotStatus(ctx, region, sc.opt.GetHotRegionCacheHitsThreshold())
+}
+
 // GetHotPeerStat returns hot peer stat with specified regionID and storeID.
 func (sc *schedulingController) GetHotPeerStat(rw utils.RWType, regionID, storeID uint64) *statistics.HotPeerStat {
 	return sc.hotStat.GetHotPeerStat(rw, regionID, storeID)

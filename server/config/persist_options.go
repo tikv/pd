@@ -481,6 +481,11 @@ func (o *PersistOptions) GetMaxStorePreparingTime() time.Duration {
 	return o.GetScheduleConfig().MaxStorePreparingTime.Duration
 }
 
+// IsIAStickyLeaderEnabled reports whether PD should preserve and restore IA leader affinity.
+func (o *PersistOptions) IsIAStickyLeaderEnabled() bool {
+	return o.GetScheduleConfig().EnableIAStickyLeader
+}
+
 // GetLeaderScheduleLimit returns the limit for leader schedule.
 func (o *PersistOptions) GetLeaderScheduleLimit() uint64 {
 	return o.getTTLNumberOr(sc.LeaderScheduleLimitKey, o.GetScheduleConfig().LeaderScheduleLimit)

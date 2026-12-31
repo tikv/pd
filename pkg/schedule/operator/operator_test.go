@@ -375,6 +375,9 @@ func (suite *operatorTestSuite) TestOperatorKind() {
 	re.Equal(OpRegion|OpLeader, k)
 	_, err = ParseOperatorKind("leader,region")
 	re.NoError(err)
+	k, err = ParseOperatorKind((OpLeader | OpIA).String())
+	re.NoError(err)
+	re.Equal(OpLeader|OpIA, k)
 	_, err = ParseOperatorKind("foobar")
 	re.Error(err)
 }
@@ -617,6 +620,7 @@ func (suite *operatorTestSuite) TestOpKindValues() {
 		{"witness-leader", OpWitnessLeader, 1 << 9},
 		{"witness", OpWitness, 1 << 10},
 		{"split-scatter", OpSplitScatter, 1 << 11},
+		{"ia", OpIA, 1 << 12},
 	}
 	for _, testCase := range testCases {
 		re.Equal(testCase.want, testCase.kind, "unexpected %s kind value", testCase.name)
