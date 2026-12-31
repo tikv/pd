@@ -6999,3 +6999,55 @@ func BenchmarkHandleRegionHeartbeat(b *testing.B) {
 		re.NoError(err)
 	}
 }
+
+func TestMinResolvedTSWaitsForUnreportedLeaders(t *testing.T) {
+	re := require.New(t)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	tc := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	for _, store := range newTestStores(3, "6.0.0") {
+		re.NoError(tc.setStore(store))
+	}
+	newRegion := func(id, leaderStoreID uint64, source core.RegionSource) *core.RegionInfo {
+		peers := make([]*metapb.Peer, 0, 3)
+		for storeID := uint64(1); storeID <= 3; storeID++ {
+			peers = append(peers, &metapb.Peer{Id: id*10 + storeID, StoreId: storeID})
+		}
+		var leader *metapb.Peer
+		if source == core.Heartbeat {
+			leader = peers[leaderStoreID-1]
+		}
+		return core.NewRegionInfo(&metapb.Region{
+			Id:          id,
+			Peers:       peers,
+			StartKey:    []byte{byte(id)},
+			EndKey:      []byte{byte(id + 1)},
+			RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+		}, leader, core.SetSource(source))
+	}
+
+	// A new PD leader loads the regions from storage, without their leaders.
+	tc.PutRegion(newRegion(1, 1, core.Storage))
+	tc.PutRegion(newRegion(2, 2, core.Storage))
+	re.NoError(tc.SetMinResolvedTS(1, 200))
+	re.NoError(tc.SetMinResolvedTS(2, 100))
+	re.NoError(tc.SetMinResolvedTS(3, 50))
+	_, updated := tc.CheckAndUpdateMinResolvedTS()
+	re.False(updated)
+
+	// Store 1 has reported its region. Store 2 has not, but it still resolves
+	// region 2, so its resolved ts must not be passed.
+	tc.PutRegion(newRegion(1, 1, core.Heartbeat))
+	tc.UpdateAllStoreStatus()
+	_, updated = tc.CheckAndUpdateMinResolvedTS()
+	re.False(updated)
+
+	// Every leader is known now. Store 3 leads no region and is left out.
+	tc.PutRegion(newRegion(2, 2, core.Heartbeat))
+	ts, updated := tc.CheckAndUpdateMinResolvedTS()
+	re.True(updated)
+	re.Equal(uint64(100), ts)
+	tc.UpdateAllStoreStatus()
+	_, updated = tc.CheckAndUpdateMinResolvedTS()
+	re.False(updated)
+}
