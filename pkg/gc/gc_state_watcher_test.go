@@ -21,18 +21,22 @@ import (
 	"maps"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
@@ -67,19 +71,29 @@ func TestGCStateWatcherInitialThenLive(t *testing.T) {
 }
 
 func TestGCStateWatcherLiveSuppressesOlderInitial(t *testing.T) {
-	w := newGCStateWatcher(context.Background(), gcStateWatchConfig{initChannelCapacity: 1, liveChannelCapacity: 2}, false)
-	w.liveCh <- NewGCStateUpsert(GCState{KeyspaceID: 7, TxnSafePoint: 2})
+	for _, tc := range []struct {
+		name string
+		live GCStateChange
+	}{
+		{"upsert", NewGCStateUpsert(GCState{KeyspaceID: 7, TxnSafePoint: 2})},
+		{"removal", NewGCStateRemoved(7)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newGCStateWatcher(t.Context(), gcStateWatchConfig{initChannelCapacity: 1, liveChannelCapacity: 1}, false)
+			t.Cleanup(w.Close)
+			w.liveCh <- tc.live
+			got, err := w.RecvBatch(1)
+			require.NoError(t, err)
+			require.Equal(t, []GCStateChange{tc.live}, got)
 
-	got, err := w.RecvBatch(1)
-	require.NoError(t, err)
-	require.Equal(t, uint64(2), mustUpsert(t, got[0]).TxnSafePoint)
-
-	w.initCh <- []GCStateChange{NewGCStateUpsert(GCState{KeyspaceID: 7, TxnSafePoint: 1})}
-	close(w.initCh)
-	_, ok, err := w.receiveOne(false)
-	require.NoError(t, err)
-	require.False(t, ok)
-	require.True(t, w.initDone)
+			w.initCh <- []GCStateChange{NewGCStateUpsert(GCState{KeyspaceID: 7, TxnSafePoint: 1})}
+			close(w.initCh)
+			_, ok, err := w.receiveOne(false)
+			require.NoError(t, err)
+			require.False(t, ok)
+			require.True(t, w.initDone)
+		})
+	}
 }
 
 func TestGCStateWatcherQueuedLivePrecedesNewerInitial(t *testing.T) {
@@ -216,23 +230,6 @@ func queueLiveWhenInitialReceived(t *testing.T, w *GCStateWatcher, changes ...GC
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(name)) })
 }
 
-func TestGCStateWatcherRemovedSuppressesInitial(t *testing.T) {
-	w := newGCStateWatcher(context.Background(), gcStateWatchConfig{initChannelCapacity: 1, liveChannelCapacity: 2}, false)
-	w.liveCh <- NewGCStateRemoved(7)
-	got, err := w.RecvBatch(1)
-	require.NoError(t, err)
-	removed, ok := got[0].RemovedKeyspaceID()
-	require.True(t, ok)
-	require.Equal(t, uint32(7), removed)
-
-	w.initCh <- []GCStateChange{NewGCStateUpsert(GCState{KeyspaceID: 7})}
-	close(w.initCh)
-	_, ok, err = w.receiveOne(false)
-	require.NoError(t, err)
-	require.False(t, ok)
-	require.True(t, w.initDone)
-}
-
 func TestGCStateWatcherDrainsBufferedInitBeforeReleasingDirtySet(t *testing.T) {
 	w := newGCStateWatcher(context.Background(), gcStateWatchConfig{initChannelCapacity: 1, liveChannelCapacity: 1}, false)
 	w.liveCh <- NewGCStateUpsert(GCState{KeyspaceID: 7})
@@ -276,14 +273,6 @@ func TestGCStateWatcherCancellationDiscardsBufferedWork(t *testing.T) {
 	got, err := w.RecvBatch(1)
 	require.ErrorIs(t, err, want)
 	require.Nil(t, got)
-}
-
-func TestGCStateWatcherFirstCancellationCauseWins(t *testing.T) {
-	w := newGCStateWatcher(context.Background(), gcStateWatchConfig{liveChannelCapacity: 1}, true)
-	first := errors.New("first")
-	w.cancel(first)
-	w.cancel(errors.New("second"))
-	require.ErrorIs(t, w.Err(), first)
 }
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchPublishesAdvanceGCSafePoint() {
@@ -544,9 +533,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchSlowConsumerIsolation() {
 }
 
 func TestGCStateWatcherBulkRemovalsKeepBackpressure(t *testing.T) {
-	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
-	defer clean()
-	defer cancel()
+	manager := newGCStateLeaderWithoutStorage(t)
 	slow, err := manager.registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: 2})
 	require.NoError(t, err)
 	defer slow.Close()
@@ -756,6 +743,7 @@ func TestGCStateWatcherDonePublishesFirstCause(t *testing.T) {
 		require.FailNow(t, "watcher termination was not notified")
 	}
 	require.ErrorIs(t, w.Err(), errs.ErrNotLeader)
+	w.cancel(errors.New("second terminal cause"))
 	w.Close()
 	require.ErrorIs(t, w.Err(), errs.ErrNotLeader)
 	require.Equal(t, done, w.Done())
@@ -970,39 +958,37 @@ func TestGCStateWatcherWaitReadyStopsOnCancelAndLeaderLoss(t *testing.T) {
 	defer clean()
 	defer cancel()
 
-	ctx, stop := context.WithCancel(context.Background())
-	result := make(chan error, 1)
-	go func() {
-		_, err := manager.WatchGCStates(ctx, false)
-		result <- err
-	}()
-	stop()
-	require.ErrorIs(t, <-result, context.Canceled)
-	require.Empty(t, registeredGCStateWatchers(manager))
-
 	waiting := make(chan struct{}, 1)
 	const waitHook = "github.com/tikv/pd/pkg/gc/watchGCStatesBeforeCacheReady"
 	require.NoError(t, failpoint.EnableCall(waitHook, func() { waiting <- struct{}{} }))
 	defer func() { require.NoError(t, failpoint.Disable(waitHook)) }()
-	result = make(chan error, 1)
-	go func() {
-		_, err := manager.WatchGCStates(context.Background(), false)
-		result <- err
-	}()
-	select {
-	case <-waiting:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watcher did not begin waiting for cache readiness")
+	for _, endWatch := range []string{"client cancel", "leader change"} {
+		t.Run(endWatch, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			result := make(chan error, 1)
+			go func() {
+				_, err := manager.WatchGCStates(ctx, false)
+				result <- err
+			}()
+			gcWarmupWait(t, waiting)
+			want := context.Canceled
+			if endWatch == "leader change" {
+				stopTerm := manager.OnNodeBecomesLeader()
+				defer stopTerm()
+				want = errs.ErrNotLeader
+			} else {
+				stop()
+			}
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, want)
+			case <-time.After(5 * time.Second):
+				t.Fatal("watcher did not exit before metadata became ready")
+			}
+			require.Empty(t, registeredGCStateWatchers(manager))
+		})
 	}
-	stopTerm := manager.OnNodeBecomesLeader()
-	defer stopTerm()
-	select {
-	case err := <-result:
-		require.ErrorIs(t, err, errs.ErrNotLeader)
-	case <-time.After(5 * time.Second):
-		t.Fatal("watcher did not exit on leader change")
-	}
-	require.Empty(t, registeredGCStateWatchers(manager))
 }
 
 func TestGCStateWatcherIndexedInitialMergesConcurrentGCWrite(t *testing.T) {
@@ -1076,4 +1062,116 @@ func TestGCStateWatcherIndexedPostRegistrationErrorCleansUp(t *testing.T) {
 	_, err = w.RecvBatch(1)
 	require.Error(t, err)
 	require.NotContains(t, registeredGCStateWatchers(manager), w.id)
+}
+
+func TestGCStateWatcherInitialLoadReportsRetiredGeneration(t *testing.T) {
+	probeStarted := make(chan struct{})
+	var blockProbe atomic.Bool
+	m := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if request, ok := req.(*etcdserverpb.RangeRequest); ok && blockProbe.Load() && string(request.Key) == keypath.KeyspaceMetaPrefix() {
+			close(probeStarted)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+	m.cfg.GCStateCacheWarmupConcurrency = 1
+	stop := m.OnNodeBecomesLeader()
+	defer stop()
+	generation := m.activeGeneration.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, generation.index.waitReady(ctx))
+	blockProbe.Store(true)
+	leaderLost := promtestutil.ToFloat64(gcStateWatcherTerminationLeaderLostCounter)
+	initError := promtestutil.ToFloat64(gcStateWatcherTerminationInitErrorCounter)
+	w, err := m.WatchGCStates(ctx, false)
+	require.NoError(t, err)
+	defer w.Close()
+	gcWarmupWait(t, probeStarted)
+
+	// Exercise the retirement phase before lifecycle cleanup acquires the
+	// manager lock. The initial loader can finish inside this window.
+	require.True(t, m.activeGeneration.CompareAndSwap(generation, nil))
+	generation.retire()
+	gcWarmupWait(t, w.Done())
+	require.ErrorIs(t, w.Err(), errs.ErrNotLeader)
+	require.Equal(t, leaderLost+1, promtestutil.ToFloat64(gcStateWatcherTerminationLeaderLostCounter))
+	require.Equal(t, initError, promtestutil.ToFloat64(gcStateWatcherTerminationInitErrorCounter))
+}
+
+func TestGCStateWatcherCancellationDoesNotCancelWarmup(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var reads atomic.Int32
+	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if txn := gcWarmupRead(req); txn != nil && string(txn.Success[0].GetRequestRange().Key) == keypath.TxnSafePointPath(constant.NullKeyspaceID) {
+			if reads.Add(1) == 1 {
+				close(entered)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+	seedGCStateSafePoints(t, m, constant.NullKeyspaceID)
+	live, err := m.WatchGCStates(context.Background(), true)
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	generation := m.activeGeneration.Load()
+	warmup := newGCStateWarmup(m, generation, nil, 4)
+	warmup.onInitialSnapshot(nil)
+	// Warmup holds the manager read lock across storage I/O. Registration and
+	// deferred stream cleanup must both make progress while that read is blocked.
+	runGCWarmupTest(t, warmup)
+	gcWarmupWait(t, entered)
+	joined := make(chan struct{})
+	var joinedOnce sync.Once
+	const onJoined = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
+	require.NoError(t, failpoint.EnableCall(onJoined, func(id uint32) {
+		if id == constant.NullKeyspaceID {
+			joinedOnce.Do(func() { close(joined) })
+		}
+	}))
+	defer func() { require.NoError(t, failpoint.Disable(onJoined)) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var w *GCStateWatcher
+	ready := make(chan struct{})
+	go func() {
+		w, err = m.WatchGCStates(ctx, false)
+		close(ready)
+	}()
+	gcWarmupWait(t, ready)
+	require.NoError(t, err)
+	t.Cleanup(w.Close)
+	gcWarmupWait(t, joined)
+	cancel()
+	_, err = w.RecvBatch(1)
+	require.ErrorIs(t, err, context.Canceled)
+	closed := make(chan struct{})
+	go func() {
+		w.Close()
+		close(closed)
+	}()
+	gcWarmupWait(t, closed)
+	registered := registeredGCStateWatchers(m)
+	require.NotContains(t, registered, w.id)
+	require.Contains(t, registered, live.id)
+	require.NoError(t, generation.ctx.Err())
+
+	unblock()
+	gcWarmupWait(t, warmup.done)
+	entry, ok := m.gcStateCache.load(constant.NullKeyspaceID)
+	require.True(t, ok)
+	require.Equal(t, uint64(90), entry.TxnSafePoint)
+	require.Equal(t, uint64(70), entry.GCSafePoint)
+	require.Equal(t, int32(1), reads.Load(), "initial watch and warmup must share one storage read")
+	require.Empty(t, live.liveCh, "warming the cache must not publish live updates")
 }

@@ -44,20 +44,87 @@ import (
 	"github.com/tikv/pd/server/config"
 )
 
-func newMetaServiceGroupGCFixture(t *testing.T) (*endpoint.StorageEndpoint, *GCStateManager, *clientv3.Client, func()) {
+func newRoutingTestBackend(t *testing.T) (*clientv3.Client, func()) {
 	t.Helper()
-	re := require.New(t)
-	servers, groupClient, cleanGroup := etcdutil.NewTestEtcdCluster(t, 1, nil)
-	t.Cleanup(cleanGroup)
-	opt := newGCStateManagerForTestOptions{metaServiceGroups: map[string]string{"group1": strings.Join(groupClient.Endpoints(), ",")}}
-	opt.generateKeyspacesByCount(2)
-	storage, _, manager, clean, cancel := newGCStateManagerForTest(t, opt)
+	servers, client, cleanup := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(cleanup)
+	return client, servers[0].Close
+}
+
+func newRoutingTestManager(t *testing.T, opt newGCStateManagerForTestOptions) (*endpoint.StorageEndpoint, endpoint.GCStateProvider, *GCStateManager) {
+	t.Helper()
+	storage, provider, manager, clean, cancel := newGCStateManagerForTest(t, opt)
 	t.Cleanup(clean)
 	t.Cleanup(cancel)
+	return storage, provider, manager
+}
+
+func newMetaServiceGroupGCFixture(t *testing.T) (*endpoint.StorageEndpoint, *GCStateManager, *clientv3.Client, func()) {
+	t.Helper()
+	groupClient, stopGroup := newRoutingTestBackend(t)
+	opt := newGCStateManagerForTestOptions{metaServiceGroups: map[string]string{"group1": strings.Join(groupClient.Endpoints(), ",")}}
+	opt.generateKeyspacesByCount(2)
+	storage, _, manager := newRoutingTestManager(t, opt)
 	meta, err := manager.keyspaceManager.LoadKeyspaceByID(t.Context(), 1)
-	re.NoError(err)
-	re.Equal("group1", meta.Config[keyspace.MetaServiceGroupIDKey])
-	return storage, manager, groupClient, servers[0].Close
+	require.NoError(t, err)
+	require.Equal(t, "group1", meta.Config[keyspace.MetaServiceGroupIDKey])
+	return storage, manager, groupClient, stopGroup
+}
+
+// advanceTestSafePoint adapts the two APIs so concurrent tests can assert their results after joining.
+func advanceTestSafePoint(ctx context.Context, manager *GCStateManager, id uint32, legacy bool, target uint64, now time.Time) (uint64, bool, error) {
+	if legacy {
+		minimum, updated, err := manager.CompatibleUpdateServiceGCSafePoint(ctx, id, keypath.GCWorkerServiceSafePointID, target, math.MaxInt64, now)
+		if err != nil {
+			return 0, updated, err
+		}
+		return minimum.SafePoint, updated, nil
+	}
+	result, err := manager.AdvanceTxnSafePoint(ctx, id, target, now)
+	return result.NewTxnSafePoint, result.OldTxnSafePoint != result.NewTxnSafePoint, err
+}
+
+const (
+	txnSafePointMetadataHook = "github.com/tikv/pd/pkg/gc/txnSafePointKeyspaceLoaded"
+	txnSafePointReportHook   = "github.com/tikv/pd/pkg/gc/txnSafePointMinStartTSLoaded"
+)
+
+func pauseFirstTxnSafePointReport(t *testing.T) (reached <-chan struct{}, release func()) {
+	t.Helper()
+	paused, resume := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	require.NoError(t, failpoint.EnableCall(txnSafePointReportHook, func() {
+		if first.CompareAndSwap(false, true) {
+			close(paused)
+			<-resume
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(txnSafePointReportHook)) })
+	return paused, sync.OnceFunc(func() { close(resume) })
+}
+
+// startPausedReportOperation releases the paused operation before joining during cleanup.
+func startPausedReportOperation(t *testing.T, release func(), run func()) <-chan struct{} {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		run()
+	}()
+	t.Cleanup(func() {
+		release()
+		<-done
+	})
+	return done
+}
+
+func waitForRoutingStep(t *testing.T, reached <-chan struct{}, message string) {
+	t.Helper()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal(message)
+	}
 }
 
 // advanceRoutingTestSafePoint advances keyspace 1 toward 200 through the selected API.
@@ -76,24 +143,50 @@ func advanceRoutingTestSafePoint(t *testing.T, manager *GCStateManager, legacy b
 	return result.NewTxnSafePoint, err
 }
 
+func putLeasedRoutingReport(t *testing.T, client *clientv3.Client, key string) clientv3.LeaseID {
+	t.Helper()
+	lease, err := client.Grant(t.Context(), 60)
+	require.NoError(t, err)
+	_, err = client.Put(t.Context(), key, "100", clientv3.WithLease(lease.ID))
+	require.NoError(t, err)
+	return lease.ID
+}
+
+func watchRoutingTestGCStates(t *testing.T, manager *GCStateManager) *GCStateWatcher {
+	t.Helper()
+	watcher, err := manager.WatchGCStates(t.Context(), true)
+	require.NoError(t, err)
+	t.Cleanup(watcher.Close)
+	return watcher
+}
+
+func requireNoRoutingPublication(t *testing.T, watcher *GCStateWatcher) {
+	t.Helper()
+	_, published, err := watcher.receiveOne(false)
+	require.NoError(t, err)
+	require.False(t, published, "a rejected advancement must not publish a GC state")
+}
+
+func requirePersistedRoutingSafePoint(t *testing.T, provider endpoint.GCStateProvider, id uint32, expected uint64) {
+	t.Helper()
+	safePoint, err := provider.LoadTxnSafePoint(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, expected, safePoint)
+}
+
 func TestMetaServiceGroupMinStartTS(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
 	storage, manager, groupClient, _ := newMetaServiceGroupGCFixture(t)
 	provider := storage.GetGCStateProvider()
 
-	lease, err := groupClient.Grant(ctx, 60)
-	re.NoError(err)
 	reportKey := keypath.CompatibleTiDBMinStartTSPrefix(1) + "tidb-group"
-	_, err = groupClient.Put(ctx, reportKey, "100", clientv3.WithLease(lease.ID))
-	re.NoError(err)
+	lease := putLeasedRoutingReport(t, groupClient, reportKey)
 	result, err := manager.AdvanceTxnSafePoint(ctx, 1, 200, time.Now())
 	re.NoError(err)
 	re.Equal(uint64(100), result.NewTxnSafePoint)
 	re.Contains(result.BlockerDescription, "tidb-group")
-	persisted, err := provider.LoadTxnSafePoint(ctx, 1)
-	re.NoError(err)
-	re.Equal(uint64(100), persisted)
+	requirePersistedRoutingSafePoint(t, provider, 1, 100)
 	revision, err := storage.Load(keypath.GCStateRevisionPath())
 	re.NoError(err)
 	re.NotEmpty(revision)
@@ -102,7 +195,7 @@ func TestMetaServiceGroupMinStartTS(t *testing.T) {
 		re.NoError(err)
 		re.Empty(response.Kvs)
 	}
-	_, err = groupClient.Revoke(ctx, lease.ID)
+	_, err = groupClient.Revoke(ctx, lease)
 	re.NoError(err)
 	response, err := groupClient.Get(ctx, reportKey)
 	re.NoError(err)
@@ -114,27 +207,18 @@ func TestMetaServiceGroupMinStartTS(t *testing.T) {
 
 func TestMetaServiceGroupMinStartTSWithTrailingComma(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-	_, groupClient, cleanGroup := etcdutil.NewTestEtcdCluster(t, 1, nil)
-	t.Cleanup(cleanGroup)
+	groupClient, _ := newRoutingTestBackend(t)
 	opt := newGCStateManagerForTestOptions{
 		metaServiceGroups: map[string]string{"group1": strings.Join(groupClient.Endpoints(), ",") + ","},
 	}
 	opt.generateKeyspacesByCount(1)
-	storage, provider, manager, clean, cancel := newGCStateManagerForTest(t, opt)
-	t.Cleanup(clean)
-	t.Cleanup(cancel)
-	lease, err := groupClient.Grant(ctx, 60)
-	re.NoError(err)
-	_, err = groupClient.Put(ctx, keypath.CompatibleTiDBMinStartTSPrefix(1)+"tidb-group", "100", clientv3.WithLease(lease.ID))
-	re.NoError(err)
+	storage, provider, manager := newRoutingTestManager(t, opt)
+	putLeasedRoutingReport(t, groupClient, keypath.CompatibleTiDBMinStartTSPrefix(1)+"tidb-group")
 	for _, legacy := range []bool{false, true} {
 		safePoint, err := advanceRoutingTestSafePoint(t, manager, legacy, time.Now())
 		re.NoError(err)
 		re.Equal(uint64(100), safePoint)
-		persisted, err := provider.LoadTxnSafePoint(ctx, 1)
-		re.NoError(err)
-		re.Equal(uint64(100), persisted)
+		requirePersistedRoutingSafePoint(t, provider, 1, 100)
 	}
 	// The initial file configuration remains usable without a persisted config key.
 	cfg, err := storage.Load(keypath.ConfigPath())
@@ -180,16 +264,13 @@ func TestMetaServiceGroupMinStartTSIsolation(t *testing.T) {
 	re.Equal("tidb_min_start_ts_tidb-group", minimum.ServiceID)
 
 	// Reading a changed report must not reuse a cached result or decrease an existing safe point.
-	_, err = groupClient.Put(ctx, reportKey, strconv.FormatUint(gcTestTS(50), 10))
-	re.NoError(err)
-	result, err = manager.AdvanceTxnSafePoint(ctx, 1, gcTestTS(200), now)
-	re.NoError(err)
-	re.Equal(gcTestTS(100), result.NewTxnSafePoint)
-	_, err = groupClient.Put(ctx, reportKey, strconv.FormatUint(gcTestTS(150), 10))
-	re.NoError(err)
-	result, err = manager.AdvanceTxnSafePoint(ctx, 1, gcTestTS(200), now)
-	re.NoError(err)
-	re.Equal(gcTestTS(150), result.NewTxnSafePoint)
+	for _, tc := range []struct{ report, safePoint int64 }{{50, 100}, {150, 150}} {
+		_, err := groupClient.Put(ctx, reportKey, strconv.FormatUint(gcTestTS(tc.report), 10))
+		re.NoError(err)
+		result, err := manager.AdvanceTxnSafePoint(ctx, 1, gcTestTS(200), now)
+		re.NoError(err)
+		re.Equal(gcTestTS(tc.safePoint), result.NewTxnSafePoint)
+	}
 }
 
 func TestMetaServiceGroupReportReadDoesNotBlockOtherScopes(t *testing.T) {
@@ -206,49 +287,17 @@ func TestMetaServiceGroupReportReadDoesNotBlockOtherScopes(t *testing.T) {
 			_, err := groupClient.Put(ctx, keypath.CompatibleTiDBMinStartTSPrefix(1)+"tidb-group", strconv.FormatUint(gcTestTS(160), 10))
 			re.NoError(err)
 			now := time.Now()
-			reached, resume := make(chan struct{}), make(chan struct{})
-			release := sync.OnceFunc(func() { close(resume) })
-			var paused atomic.Bool
-			hook := "github.com/tikv/pd/pkg/gc/txnSafePointMinStartTSLoaded"
-			re.NoError(failpoint.EnableCall(hook, func() {
-				if paused.CompareAndSwap(false, true) {
-					close(reached)
-					<-resume
-				}
-			}))
-			t.Cleanup(func() { re.NoError(failpoint.Disable(hook)) })
-			blockedDone := make(chan struct{})
+			reached, release := pauseFirstTxnSafePointReport(t)
 			var blockedSafePoint uint64
 			var blockedErr error
-			go func() {
-				defer close(blockedDone)
-				if legacy {
-					var minimum *endpoint.ServiceSafePoint
-					minimum, _, blockedErr = manager.CompatibleUpdateServiceGCSafePoint(ctx, 1, keypath.GCWorkerServiceSafePointID, gcTestTS(200), math.MaxInt64, now)
-					if blockedErr == nil {
-						blockedSafePoint = minimum.SafePoint
-					}
-				} else {
-					var result AdvanceTxnSafePointResult
-					result, blockedErr = manager.AdvanceTxnSafePoint(ctx, 1, gcTestTS(200), now)
-					blockedSafePoint = result.NewTxnSafePoint
-				}
-			}()
-			t.Cleanup(func() {
-				release()
-				<-blockedDone
+			blockedDone := startPausedReportOperation(t, release, func() {
+				blockedSafePoint, _, blockedErr = advanceTestSafePoint(ctx, manager, 1, legacy, gcTestTS(200), now)
 			})
-			select {
-			case <-reached:
-			case <-time.After(5 * time.Second):
-				t.Fatal("group report read did not reach the pause")
-			}
+			waitForRoutingStep(t, reached, "group report read did not reach the pause")
 
-			healthyDone := make(chan struct{})
 			var healthyResult AdvanceTxnSafePointResult
 			var healthyErr error
-			go func() {
-				defer close(healthyDone)
+			healthyDone := startPausedReportOperation(t, release, func() {
 				_, healthyErr = manager.SetGCBarrier(ctx, constant.NullKeyspaceID, "healthy-local", gcTestTS(120), time.Hour, now)
 				if healthyErr != nil {
 					return
@@ -258,18 +307,10 @@ func TestMetaServiceGroupReportReadDoesNotBlockOtherScopes(t *testing.T) {
 					return
 				}
 				healthyResult, healthyErr = manager.AdvanceTxnSafePoint(ctx, constant.NullKeyspaceID, gcTestTS(200), now)
-			}()
-			t.Cleanup(func() {
-				release()
-				<-healthyDone
 			})
-			select {
-			case <-healthyDone:
-				re.NoError(healthyErr)
-				re.Equal(gcTestTS(120), healthyResult.NewTxnSafePoint)
-			case <-time.After(5 * time.Second):
-				t.Fatal("group report read blocked unrelated GC barrier updates and advancement")
-			}
+			waitForRoutingStep(t, healthyDone, "group report read blocked unrelated GC barrier updates and advancement")
+			re.NoError(healthyErr)
+			re.Equal(gcTestTS(120), healthyResult.NewTxnSafePoint)
 			release()
 			<-blockedDone
 			re.NoError(blockedErr)
@@ -302,26 +343,22 @@ func TestLocalTxnSafePointSerializesReportReads(t *testing.T) {
 			}
 			var rejectPreparation atomic.Bool
 			opt := newGCStateManagerForTestOptions{
-				etcdClientCfgModifier: func(cfg *clientv3.Config) {
-					cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-						// Ordinary local GC reads remain available while the extra standalone
-						// revision read used for preparing external reports is unavailable.
-						if txn, ok := req.(*etcdserverpb.TxnRequest); ok && rejectPreparation.Load() && len(txn.Compare) == 0 && len(txn.Success) == 1 {
-							if read := txn.Success[0].GetRequestRange(); read != nil && string(read.Key) == keypath.TxnSafePointPath(scope) {
-								return errors.New("scope revision preparation unavailable")
-							}
+				etcdClientCfgModifier: withGCClientInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+					// Ordinary local GC reads remain available while the extra standalone
+					// revision read used for preparing external reports is unavailable.
+					if txn, ok := req.(*etcdserverpb.TxnRequest); ok && rejectPreparation.Load() && len(txn.Compare) == 0 && len(txn.Success) == 1 {
+						if read := txn.Success[0].GetRequestRange(); read != nil && string(read.Key) == keypath.TxnSafePointPath(scope) {
+							return errors.New("scope revision preparation unavailable")
 						}
-						return invoke(ctx, method, req, reply, cc, opts...)
-					}))
-				},
+					}
+					return invoke(ctx, method, req, reply, cc, opts...)
+				}),
 			}
 			opt.generateKeyspacesByCount(1)
 			if tc.unified {
 				opt.specifyInitialKeyspaces[0].Config[keyspace.GCManagementType] = keyspace.UnifiedGC
 			}
-			storage, provider, manager, clean, cancel := newGCStateManagerForTest(t, opt)
-			t.Cleanup(clean)
-			t.Cleanup(cancel)
+			storage, provider, manager := newRoutingTestManager(t, opt)
 			now := time.Now()
 			_, err := manager.AdvanceTxnSafePoint(t.Context(), scope, 50, now)
 			re.NoError(err)
@@ -330,76 +367,34 @@ func TestLocalTxnSafePointSerializesReportReads(t *testing.T) {
 			if tc.unified {
 				re.NoError(storage.Save(keypath.CompatibleTiDBMinStartTSPrefix(source)+"wrong-scope", "20"))
 			}
-			watcher, err := manager.WatchGCStates(context.Background(), true)
-			re.NoError(err)
-			t.Cleanup(watcher.Close)
+			watcher := watchRoutingTestGCStates(t, manager)
 
-			reached, queued, resume := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			release := sync.OnceFunc(func() { close(resume) })
-			var metadataReads, reportReads atomic.Int32
-			const metadataHook = "github.com/tikv/pd/pkg/gc/txnSafePointKeyspaceLoaded"
-			const reportHook = "github.com/tikv/pd/pkg/gc/txnSafePointMinStartTSLoaded"
-			re.NoError(failpoint.EnableCall(metadataHook, func() {
+			queued := make(chan struct{})
+			var metadataReads atomic.Int32
+			re.NoError(failpoint.EnableCall(txnSafePointMetadataHook, func() {
 				if metadataReads.Add(1) == 2 {
 					close(queued)
 				}
 			}))
-			re.NoError(failpoint.EnableCall(reportHook, func() {
-				if reportReads.Add(1) == 1 {
-					close(reached)
-					<-resume
-				}
-			}))
-			t.Cleanup(func() {
-				re.NoError(failpoint.Disable(metadataHook))
-				re.NoError(failpoint.Disable(reportHook))
-			})
-			advance := func(id uint32, legacy bool, target uint64) (uint64, error) {
-				if legacy {
-					minimum, _, err := manager.CompatibleUpdateServiceGCSafePoint(t.Context(), id, keypath.GCWorkerServiceSafePointID, target, math.MaxInt64, now)
-					if err != nil {
-						return 0, err
-					}
-					return minimum.SafePoint, nil
-				}
-				result, err := manager.AdvanceTxnSafePoint(t.Context(), id, target, now)
-				return result.NewTxnSafePoint, err
-			}
-			firstDone, secondDone := make(chan struct{}), make(chan struct{})
+			t.Cleanup(func() { re.NoError(failpoint.Disable(txnSafePointMetadataHook)) })
+			reached, release := pauseFirstTxnSafePointReport(t)
+
 			var first, second uint64
 			var firstErr, secondErr error
-			go func() {
-				defer close(firstDone)
-				first, firstErr = advance(source, tc.legacy, 200)
-			}()
-			t.Cleanup(func() {
-				release()
-				<-firstDone
+			firstDone := startPausedReportOperation(t, release, func() {
+				first, _, firstErr = advanceTestSafePoint(t.Context(), manager, source, tc.legacy, 200, now)
 			})
-			select {
-			case <-reached:
-			case <-time.After(5 * time.Second):
-				t.Fatal("first local report did not reach the pause")
-			}
+			waitForRoutingStep(t, reached, "first local report did not reach the pause")
 			rejectPreparation.Store(true)
 			secondTarget := uint64(200)
 			wantSecond := uint64(150)
 			if tc.noOp {
 				secondTarget, wantSecond = 100, 100
 			}
-			go func() {
-				defer close(secondDone)
-				second, secondErr = advance(scope, !tc.legacy, secondTarget)
-			}()
-			t.Cleanup(func() {
-				release()
-				<-secondDone
+			secondDone := startPausedReportOperation(t, release, func() {
+				second, _, secondErr = advanceTestSafePoint(t.Context(), manager, scope, !tc.legacy, secondTarget, now)
 			})
-			select {
-			case <-queued:
-			case <-time.After(5 * time.Second):
-				t.Fatal("overlapping local advancement did not load its routing")
-			}
+			waitForRoutingStep(t, queued, "overlapping local advancement did not load its routing")
 			// The queued request must read this report after the first advancement,
 			// and must not acquire an extra prepared-report revision dependency.
 			re.NoError(storage.Save(reportKey, "150"))
@@ -410,9 +405,7 @@ func TestLocalTxnSafePointSerializesReportReads(t *testing.T) {
 			re.NoError(secondErr)
 			re.Equal(uint64(100), first)
 			re.Equal(wantSecond, second)
-			persisted, err := provider.LoadTxnSafePoint(t.Context(), scope)
-			re.NoError(err)
-			re.Equal(wantSecond, persisted)
+			requirePersistedRoutingSafePoint(t, provider, scope, wantSecond)
 			for _, expected := range []uint64{100, wantSecond} {
 				change, published, err := watcher.receiveOne(false)
 				re.NoError(err)
@@ -422,7 +415,7 @@ func TestLocalTxnSafePointSerializesReportReads(t *testing.T) {
 				re.Equal(expected, state.TxnSafePoint)
 			}
 			if tc.unified {
-				persisted, err = provider.LoadTxnSafePoint(t.Context(), source)
+				persisted, err := provider.LoadTxnSafePoint(t.Context(), source)
 				re.NoError(err)
 				re.Zero(persisted, "the redirected request must only write unified GC state")
 			}
@@ -456,39 +449,13 @@ func TestTxnSafePointRejectsStalePreparedReport(t *testing.T) {
 			reportKey := keypath.CompatibleTiDBMinStartTSPrefix(scope) + "tidb-group"
 			_, err := groupClient.Put(ctx, reportKey, "200")
 			re.NoError(err)
-			watcher, err := manager.WatchGCStates(ctx, true)
-			re.NoError(err)
-			t.Cleanup(watcher.Close)
-			reached, resume := make(chan struct{}), make(chan struct{})
-			release := sync.OnceFunc(func() { close(resume) })
-			var paused atomic.Bool
-			hook := "github.com/tikv/pd/pkg/gc/txnSafePointMinStartTSLoaded"
-			re.NoError(failpoint.EnableCall(hook, func() {
-				if paused.CompareAndSwap(false, true) {
-					close(reached)
-					<-resume
-				}
-			}))
-			t.Cleanup(func() { re.NoError(failpoint.Disable(hook)) })
-			done := make(chan struct{})
+			watcher := watchRoutingTestGCStates(t, manager)
+			reached, release := pauseFirstTxnSafePointReport(t)
 			var staleErr error
-			go func() {
-				defer close(done)
-				if tc.legacy {
-					_, _, staleErr = manager.CompatibleUpdateServiceGCSafePoint(ctx, 1, keypath.GCWorkerServiceSafePointID, 200, math.MaxInt64, now)
-				} else {
-					_, staleErr = manager.AdvanceTxnSafePoint(ctx, 1, 200, now)
-				}
-			}()
-			t.Cleanup(func() {
-				release()
-				<-done
+			done := startPausedReportOperation(t, release, func() {
+				_, _, staleErr = advanceTestSafePoint(ctx, manager, scope, tc.legacy, 200, now)
 			})
-			select {
-			case <-reached:
-			case <-time.After(5 * time.Second):
-				t.Fatal("stale report read did not reach the pause")
-			}
+			waitForRoutingStep(t, reached, "stale report read did not reach the pause")
 
 			// A newer report and a successful advancement invalidate the pending report,
 			// even if the advancement writes the same txn safe point.
@@ -498,64 +465,27 @@ func TestTxnSafePointRejectsStalePreparedReport(t *testing.T) {
 			if tc.noOp {
 				current = tc.initial
 			}
-			competingDone := make(chan struct{})
 			var competingSafePoint uint64
 			var competingUpdated bool
 			var competingErr error
-			go func() {
-				defer close(competingDone)
-				if tc.legacy {
-					var result AdvanceTxnSafePointResult
-					result, competingErr = manager.AdvanceTxnSafePoint(ctx, scope, current, now)
-					competingSafePoint = result.NewTxnSafePoint
-					competingUpdated = result.OldTxnSafePoint != result.NewTxnSafePoint
-				} else {
-					var minimum *endpoint.ServiceSafePoint
-					minimum, competingUpdated, competingErr = manager.CompatibleUpdateServiceGCSafePoint(ctx, scope, keypath.GCWorkerServiceSafePointID, current, math.MaxInt64, now)
-					if competingErr == nil {
-						competingSafePoint = minimum.SafePoint
-					}
-				}
-			}()
-			t.Cleanup(func() {
-				release()
-				<-competingDone
+			competingDone := startPausedReportOperation(t, release, func() {
+				competingSafePoint, competingUpdated, competingErr = advanceTestSafePoint(ctx, manager, scope, !tc.legacy, current, now)
 			})
-			select {
-			case <-competingDone:
-			case <-time.After(5 * time.Second):
-				t.Fatal("pending report blocked the competing advancement")
-			}
+			waitForRoutingStep(t, competingDone, "pending report blocked the competing advancement")
 			re.NoError(competingErr)
 			re.Equal(current, competingSafePoint)
 			re.Equal(!tc.noOp, competingUpdated)
 			_, published, err := watcher.receiveOne(false)
 			re.NoError(err)
 			re.True(published, "the competing advancement must publish, including a successful no-op")
-			_, err = manager.SetGCBarrier(ctx, scope, "expired", 150, time.Second, now.Add(-time.Minute))
-			re.NoError(err)
-			barrierPath := keypath.GCBarrierPath(scope, "expired")
-			beforeBarrier, err := storage.Load(barrierPath)
-			re.NoError(err)
-			re.NotEmpty(beforeBarrier)
-			beforeRevision, err := storage.Load(keypath.GCStateRevisionPath())
-			re.NoError(err)
+			checkUnchanged := snapshotExpiredRoutingBarrier(t, storage, manager, scope, 150, now)
 
 			release()
 			<-done
 			re.True(pingcaperrors.ErrorEqual(staleErr, errs.ErrEtcdTxnConflict), "stale report must conflict, got %v", staleErr)
-			persisted, err := provider.LoadTxnSafePoint(ctx, scope)
-			re.NoError(err)
-			re.Equal(current, persisted)
-			afterBarrier, err := storage.Load(barrierPath)
-			re.NoError(err)
-			re.Equal(beforeBarrier, afterBarrier)
-			afterRevision, err := storage.Load(keypath.GCStateRevisionPath())
-			re.NoError(err)
-			re.Equal(beforeRevision, afterRevision)
-			_, published, err = watcher.receiveOne(false)
-			re.NoError(err)
-			re.False(published, "a stale report must not publish a GC state")
+			requirePersistedRoutingSafePoint(t, provider, scope, current)
+			checkUnchanged()
+			requireNoRoutingPublication(t, watcher)
 		})
 	}
 }
@@ -593,15 +523,7 @@ func TestMetaServiceGroupMinStartTSFailure(t *testing.T) {
 			now := time.Now()
 			_, err := manager.AdvanceTxnSafePoint(ctx, 1, 40, now)
 			re.NoError(err)
-			_, err = manager.SetGCBarrier(ctx, 1, "expired", 60, time.Second, now.Add(-time.Minute))
-			re.NoError(err)
-			// A report failure must leave expired barriers and the GC revision unchanged.
-			barrierPath := keypath.GCBarrierPath(1, "expired")
-			barrier, err := storage.Load(barrierPath)
-			re.NoError(err)
-			re.NotEmpty(barrier)
-			revision, err := storage.Load(keypath.GCStateRevisionPath())
-			re.NoError(err)
+			checkUnchanged := snapshotExpiredRoutingBarrier(t, storage, manager, 1, 60, now)
 			groupID := "group1"
 			addresses := strings.Join(groupClient.Endpoints(), ",")
 			var tlsLoader func() (*tls.Config, error)
@@ -634,31 +556,77 @@ func TestMetaServiceGroupMinStartTSFailure(t *testing.T) {
 			if failure == "missing-manager" {
 				manager.metaServiceGroupManager = nil
 			}
-			watcher, err := manager.WatchGCStates(ctx, true)
-			re.NoError(err)
-			t.Cleanup(watcher.Close)
+			watcher := watchRoutingTestGCStates(t, manager)
 			for _, legacy := range []bool{false, true} {
-				if legacy {
-					_, _, err = manager.CompatibleUpdateServiceGCSafePoint(ctx, 1, keypath.GCWorkerServiceSafePointID, 200, math.MaxInt64, now)
-				} else {
-					_, err = manager.AdvanceTxnSafePoint(ctx, 1, 200, now)
-				}
+				_, _, err = advanceTestSafePoint(ctx, manager, 1, legacy, 200, now)
 				re.Error(err)
-				persisted, err := storage.GetGCStateProvider().LoadTxnSafePoint(ctx, 1)
-				re.NoError(err)
-				re.Equal(uint64(40), persisted)
-				afterBarrier, err := storage.Load(barrierPath)
-				re.NoError(err)
-				re.Equal(barrier, afterBarrier)
-				afterRevision, err := storage.Load(keypath.GCStateRevisionPath())
-				re.NoError(err)
-				re.Equal(revision, afterRevision)
-				_, published, err := watcher.receiveOne(false)
-				re.NoError(err)
-				re.False(published, "a report failure must not publish a GC state")
+				requirePersistedRoutingSafePoint(t, storage.GetGCStateProvider(), 1, 40)
+				checkUnchanged()
+				requireNoRoutingPublication(t, watcher)
 			}
 		})
 	}
+}
+
+func snapshotExpiredRoutingBarrier(t *testing.T, storage *endpoint.StorageEndpoint, manager *GCStateManager, id uint32, ts uint64, now time.Time, extraPaths ...string) func() {
+	t.Helper()
+	re := require.New(t)
+	_, err := manager.SetGCBarrier(t.Context(), id, "expired", ts, time.Second, now.Add(-time.Minute))
+	re.NoError(err)
+	path := keypath.GCBarrierPath(id, "expired")
+	barrier, err := storage.Load(path)
+	re.NoError(err)
+	re.NotEmpty(barrier)
+	before := map[string]string{path: barrier}
+	for _, path := range append(extraPaths, keypath.GCStateRevisionPath()) {
+		value, err := storage.Load(path)
+		re.NoError(err)
+		before[path] = value
+	}
+	return func() {
+		t.Helper()
+		for path, expected := range before {
+			value, err := storage.Load(path)
+			re.NoError(err)
+			re.Equal(expected, value, path)
+		}
+	}
+}
+
+func checkRoutingConflictAndRetry(t *testing.T, storage *endpoint.StorageEndpoint, manager *GCStateManager, hook string, legacy bool, now time.Time, update, beforeRetry func()) {
+	t.Helper()
+	re := require.New(t)
+	checkUnchanged := snapshotExpiredRoutingBarrier(t, storage, manager, 1, 60, now,
+		keypath.TxnSafePointPath(1), keypath.GCBarrierPath(1, keypath.GCWorkerServiceSafePointID))
+	watcher := watchRoutingTestGCStates(t, manager)
+	mutated := false
+	re.NoError(failpoint.EnableCall(hook, func() {
+		mutated = true
+		update()
+	}))
+	disable := sync.OnceFunc(func() { re.NoError(failpoint.Disable(hook)) })
+	defer disable()
+
+	_, err := advanceRoutingTestSafePoint(t, manager, legacy, now)
+	re.True(mutated, "the routing mutation must run before commit")
+	re.True(pingcaperrors.ErrorEqual(err, errs.ErrEtcdTxnConflict), "stale routing must conflict, got %v", err)
+	disable()
+	requirePersistedRoutingSafePoint(t, storage.GetGCStateProvider(), 1, 50)
+	checkUnchanged()
+	requireNoRoutingPublication(t, watcher)
+
+	if beforeRetry != nil {
+		beforeRetry()
+	}
+	point, err := advanceRoutingTestSafePoint(t, manager, legacy, now)
+	re.NoError(err)
+	re.Equal(uint64(100), point)
+	change, published, err := watcher.receiveOne(false)
+	re.NoError(err)
+	re.True(published)
+	state, upsert := change.Upsert()
+	re.True(upsert)
+	re.Equal(uint64(100), state.TxnSafePoint)
 }
 
 func TestMetaServiceGroupRoutingRevision(t *testing.T) {
@@ -666,12 +634,12 @@ func TestMetaServiceGroupRoutingRevision(t *testing.T) {
 		name, hook, initialGroup, finalGroup string
 		legacy, restoreGroup                 bool
 	}{
-		{name: "after-metadata", hook: "txnSafePointKeyspaceLoaded", initialGroup: "group-a", finalGroup: "group-b"},
-		{name: "after-report", hook: "txnSafePointMinStartTSLoaded", initialGroup: "group-a", finalGroup: "group-b"},
-		{name: "legacy-after-report", hook: "txnSafePointMinStartTSLoaded", initialGroup: "group-a", finalGroup: "group-b", legacy: true},
-		{name: "ABA", hook: "txnSafePointMinStartTSLoaded", initialGroup: "group-a", finalGroup: "group-a", restoreGroup: true},
-		{name: "unassigned-to-assigned", hook: "txnSafePointKeyspaceLoaded", finalGroup: "group-b"},
-		{name: "assigned-to-unassigned", hook: "txnSafePointMinStartTSLoaded", initialGroup: "group-a"},
+		{name: "after-metadata", hook: txnSafePointMetadataHook, initialGroup: "group-a", finalGroup: "group-b"},
+		{name: "after-report", hook: txnSafePointReportHook, initialGroup: "group-a", finalGroup: "group-b"},
+		{name: "legacy-after-report", hook: txnSafePointReportHook, initialGroup: "group-a", finalGroup: "group-b", legacy: true},
+		{name: "ABA", hook: txnSafePointReportHook, initialGroup: "group-a", finalGroup: "group-a", restoreGroup: true},
+		{name: "unassigned-to-assigned", hook: txnSafePointMetadataHook, finalGroup: "group-b"},
+		{name: "assigned-to-unassigned", hook: txnSafePointReportHook, initialGroup: "group-a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
@@ -679,16 +647,13 @@ func TestMetaServiceGroupRoutingRevision(t *testing.T) {
 			groups := make(map[string]string)
 			clients := make(map[string]*clientv3.Client)
 			for _, group := range []string{"group-a", "group-b"} {
-				_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
-				t.Cleanup(clean)
+				client, _ := newRoutingTestBackend(t)
 				groups[group] = strings.Join(client.Endpoints(), ",")
 				clients[group] = client
 			}
 			opt := newGCStateManagerForTestOptions{metaServiceGroups: groups}
 			opt.generateKeyspacesByCount(1)
-			storage, provider, manager, clean, cancel := newGCStateManagerForTest(t, opt)
-			t.Cleanup(clean)
-			t.Cleanup(cancel)
+			storage, _, manager := newRoutingTestManager(t, opt)
 			assign := func(group string) {
 				_, err := manager.keyspaceManager.UpdateKeyspaceConfig("ks1", []*keyspace.Mutation{{Op: keyspace.OpPut, Key: keyspace.MetaServiceGroupIDKey, Value: group}})
 				re.NoError(err)
@@ -697,62 +662,18 @@ func TestMetaServiceGroupRoutingRevision(t *testing.T) {
 			now := time.Now()
 			_, err := manager.AdvanceTxnSafePoint(ctx, 1, 50, now)
 			re.NoError(err)
-			_, err = manager.SetGCBarrier(ctx, 1, "expired", 60, time.Second, now.Add(-time.Minute))
-			re.NoError(err)
-			barrierPath := keypath.GCBarrierPath(1, "expired")
-			beforeBarrier, err := storage.Load(barrierPath)
-			re.NoError(err)
-			re.NotEmpty(beforeBarrier)
-			beforeRevision, err := storage.Load(keypath.GCStateRevisionPath())
-			re.NoError(err)
 			reportKey := keypath.CompatibleTiDBMinStartTSPrefix(1) + "tidb-routing"
 			if tc.finalGroup == "" {
 				re.NoError(storage.Save(reportKey, "100"))
 			} else {
-				client := clients[tc.finalGroup]
-				lease, err := client.Grant(ctx, 60)
-				re.NoError(err)
-				_, err = client.Put(ctx, reportKey, "100", clientv3.WithLease(lease.ID))
-				re.NoError(err)
+				putLeasedRoutingReport(t, clients[tc.finalGroup], reportKey)
 			}
-			watcher, err := manager.WatchGCStates(ctx, true)
-			re.NoError(err)
-			defer watcher.Close()
-			hook := "github.com/tikv/pd/pkg/gc/" + tc.hook
-			mutated := false
-			re.NoError(failpoint.EnableCall(hook, func() {
-				mutated = true
+			checkRoutingConflictAndRetry(t, storage, manager, tc.hook, tc.legacy, now, func() {
 				if tc.restoreGroup {
 					assign("group-b")
 				}
 				assign(tc.finalGroup)
-			}))
-			defer func() { re.NoError(failpoint.Disable(hook)) }()
-			_, err = advanceRoutingTestSafePoint(t, manager, tc.legacy, now)
-			re.True(mutated, "the routing mutation must run before commit")
-			re.True(pingcaperrors.ErrorEqual(err, errs.ErrEtcdTxnConflict), "stale routing must conflict, got %v", err)
-			re.NoError(failpoint.Disable(hook))
-			persisted, err := provider.LoadTxnSafePoint(ctx, 1)
-			re.NoError(err)
-			re.Equal(uint64(50), persisted)
-			barrier, err := storage.Load(barrierPath)
-			re.NoError(err)
-			re.Equal(beforeBarrier, barrier)
-			revision, err := storage.Load(keypath.GCStateRevisionPath())
-			re.NoError(err)
-			re.Equal(beforeRevision, revision)
-			_, published, err := watcher.receiveOne(false)
-			re.NoError(err)
-			re.False(published, "a rejected advancement must not publish a GC state")
-			safePoint, err := advanceRoutingTestSafePoint(t, manager, tc.legacy, now)
-			re.NoError(err)
-			re.Equal(uint64(100), safePoint)
-			change, published, err := watcher.receiveOne(false)
-			re.NoError(err)
-			re.True(published)
-			state, upsert := change.Upsert()
-			re.True(upsert)
-			re.Equal(uint64(100), state.TxnSafePoint)
+			}, nil)
 		})
 	}
 }
@@ -771,8 +692,7 @@ func TestMetaServiceGroupConfigRevision(t *testing.T) {
 			re := require.New(t)
 			ctx := t.Context()
 			storage, manager, original, _ := newMetaServiceGroupGCFixture(t)
-			_, replacement, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
-			t.Cleanup(clean)
+			replacement, _ := newRoutingTestBackend(t)
 			cfg := &config.Config{Keyspace: config.KeyspaceConfig{MetaServiceGroups: manager.metaServiceGroupManager.GetGroups()}}
 			if !tc.initialAbsent {
 				re.NoError(storage.SaveConfig(cfg))
@@ -786,68 +706,29 @@ func TestMetaServiceGroupConfigRevision(t *testing.T) {
 					return wb.SetGCBarrier(1, endpoint.NewGCBarrier(keypath.GCWorkerServiceSafePointID, 50, nil))
 				}))
 			}
-			_, err = manager.SetGCBarrier(ctx, 1, "expired", 60, time.Second, now.Add(-time.Minute))
-			re.NoError(err)
-			paths := []string{keypath.TxnSafePointPath(1), keypath.GCBarrierPath(1, "expired"), keypath.GCStateRevisionPath(), keypath.GCBarrierPath(1, keypath.GCWorkerServiceSafePointID)}
-			before := make([]string, len(paths))
-			for i, path := range paths {
-				before[i], err = storage.Load(path)
-				re.NoError(err)
-			}
-			lease, err := replacement.Grant(ctx, 60)
-			re.NoError(err)
-			reportKey := keypath.CompatibleTiDBMinStartTSPrefix(1) + "active-tidb"
-			_, err = replacement.Put(ctx, reportKey, "100", clientv3.WithLease(lease.ID))
-			re.NoError(err)
-			watcher, err := manager.WatchGCStates(ctx, true)
-			re.NoError(err)
-			defer watcher.Close()
+			putLeasedRoutingReport(t, replacement, keypath.CompatibleTiDBMinStartTSPrefix(1)+"active-tidb")
 			update := func(client *clientv3.Client) {
 				cfg.Keyspace.MetaServiceGroups = map[string]string{"group1": strings.Join(client.Endpoints(), ",")}
 				re.NoError(manager.metaServiceGroupManager.UpdateGroupsSafely(ctx, cfg.Keyspace.MetaServiceGroups, nil, func() error {
 					return storage.SaveConfig(cfg)
 				}, nil))
 			}
-			const hook = "github.com/tikv/pd/pkg/gc/txnSafePointMinStartTSLoaded"
-			changed := false
-			re.NoError(failpoint.EnableCall(hook, func() {
-				changed = true
+			checkRoutingConflictAndRetry(t, storage, manager, txnSafePointReportHook, tc.legacy, now, func() {
 				update(replacement)
 				if tc.restore {
 					update(original)
 				}
-			}))
-			defer func() { re.NoError(failpoint.Disable(hook)) }()
-			_, err = advanceRoutingTestSafePoint(t, manager, tc.legacy, now)
-			re.True(changed)
-			re.True(pingcaperrors.ErrorEqual(err, errs.ErrEtcdTxnConflict), "config changed after report read: %v", err)
-			re.NoError(failpoint.Disable(hook))
-			for i, path := range paths {
-				after, err := storage.Load(path)
-				re.NoError(err)
-				re.Equal(before[i], after, path)
-			}
-			_, published, err := watcher.receiveOne(false)
-			re.NoError(err)
-			re.False(published)
-			if tc.restore {
-				update(replacement)
-			}
-			result, err := advanceRoutingTestSafePoint(t, manager, tc.legacy, now)
-			re.NoError(err)
-			re.Equal(uint64(100), result)
+			}, func() {
+				if tc.restore {
+					update(replacement)
+				}
+			})
 			if tc.legacy {
 				worker, err := storage.GetGCStateProvider().LoadGCBarrier(ctx, 1, keypath.GCWorkerServiceSafePointID)
 				re.NoError(err)
 				re.NotNil(worker)
 				re.Equal(uint64(100), worker.BarrierTS)
 			}
-			change, published, err := watcher.receiveOne(false)
-			re.NoError(err)
-			re.True(published)
-			state, upsert := change.Upsert()
-			re.True(upsert)
-			re.Equal(uint64(100), state.TxnSafePoint)
 		})
 	}
 }
@@ -858,12 +739,8 @@ func TestMetaServiceGroupPersistedRouting(t *testing.T) {
 			re := require.New(t)
 			ctx := t.Context()
 			storage, manager, _, _ := newMetaServiceGroupGCFixture(t)
-			_, replacement, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
-			t.Cleanup(clean)
-			lease, err := replacement.Grant(ctx, 60)
-			re.NoError(err)
-			_, err = replacement.Put(ctx, keypath.CompatibleTiDBMinStartTSPrefix(1)+"active-tidb", "100", clientv3.WithLease(lease.ID))
-			re.NoError(err)
+			replacement, _ := newRoutingTestBackend(t)
+			putLeasedRoutingReport(t, replacement, keypath.CompatibleTiDBMinStartTSPrefix(1)+"active-tidb")
 			groups := map[string]string{"group1": strings.Join(replacement.Endpoints(), ",")}
 			cfg := &config.Config{Keyspace: config.KeyspaceConfig{MetaServiceGroups: groups}}
 			switch invalid {
@@ -881,15 +758,9 @@ func TestMetaServiceGroupPersistedRouting(t *testing.T) {
 				re.NoError(storage.SaveConfig(cfg))
 			}
 			for _, legacy := range []bool{false, true} {
-				if legacy {
-					_, _, err = manager.CompatibleUpdateServiceGCSafePoint(ctx, 1, keypath.GCWorkerServiceSafePointID, 200, math.MaxInt64, time.Now())
-				} else {
-					_, err = manager.AdvanceTxnSafePoint(ctx, 1, 200, time.Now())
-				}
+				_, _, err := advanceTestSafePoint(ctx, manager, 1, legacy, 200, time.Now())
 				re.Error(err)
-				safePoint, err := storage.GetGCStateProvider().LoadTxnSafePoint(ctx, 1)
-				re.NoError(err)
-				re.Zero(safePoint)
+				requirePersistedRoutingSafePoint(t, storage.GetGCStateProvider(), 1, 0)
 			}
 			// Applying the persisted route resolves a stale cache; unchanged config is usable.
 			cfg.Keyspace.MetaServiceGroups = groups
@@ -904,8 +775,7 @@ func TestMetaServiceGroupPersistedRouting(t *testing.T) {
 func TestTxnSafePointRoutingRevisionScopes(t *testing.T) {
 	t.Run("direct-null-without-keyspace-manager", func(t *testing.T) {
 		re := require.New(t)
-		_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
-		defer clean()
+		client, _ := newRoutingTestBackend(t)
 		storage := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
 		manager := NewGCStateManager(storage.GetGCStateProvider(), config.PDServerConfig{}, nil, nil, nil, 0)
 		defer manager.CloseBarrierMetrics()
@@ -924,9 +794,7 @@ func TestTxnSafePointRoutingRevisionScopes(t *testing.T) {
 		opt := newGCStateManagerForTestOptions{}
 		opt.generateKeyspacesByCount(1)
 		opt.specifyInitialKeyspaces[0].Config[keyspace.GCManagementType] = keyspace.UnifiedGC
-		storage, provider, manager, clean, cancel := newGCStateManagerForTest(t, opt)
-		defer clean()
-		defer cancel()
+		storage, provider, manager := newRoutingTestManager(t, opt)
 		now := time.Now()
 		_, err := manager.AdvanceTxnSafePoint(t.Context(), constant.NullKeyspaceID, 50, now)
 		re.NoError(err)
@@ -934,22 +802,19 @@ func TestTxnSafePointRoutingRevisionScopes(t *testing.T) {
 		re.NoError(storage.Save(keypath.CompatibleTiDBMinStartTSPrefix(1)+"wrong-scope", "20"))
 		beforeRevision, err := storage.Load(keypath.GCStateRevisionPath())
 		re.NoError(err)
-		hook := "github.com/tikv/pd/pkg/gc/txnSafePointMinStartTSLoaded"
 		mutated := false
-		re.NoError(failpoint.EnableCall(hook, func() {
+		re.NoError(failpoint.EnableCall(txnSafePointReportHook, func() {
 			mutated = true
 			_, err := manager.keyspaceManager.UpdateKeyspaceConfig("ks1", []*keyspace.Mutation{{Op: keyspace.OpPut, Key: "unrelated", Value: "updated"}})
 			re.NoError(err)
 		}))
-		defer func() { re.NoError(failpoint.Disable(hook)) }()
+		defer func() { re.NoError(failpoint.Disable(txnSafePointReportHook)) }()
 		_, updated, err := manager.CompatibleUpdateServiceGCSafePoint(t.Context(), 1, keypath.GCWorkerServiceSafePointID, 200, math.MaxInt64, now)
 		re.True(mutated)
 		re.False(updated)
 		re.True(pingcaperrors.ErrorEqual(err, errs.ErrEtcdTxnConflict), "%v", err)
-		re.NoError(failpoint.Disable(hook))
-		safePoint, err := provider.LoadTxnSafePoint(t.Context(), constant.NullKeyspaceID)
-		re.NoError(err)
-		re.Equal(uint64(50), safePoint)
+		re.NoError(failpoint.Disable(txnSafePointReportHook))
+		requirePersistedRoutingSafePoint(t, provider, constant.NullKeyspaceID, 50)
 		revision, err := storage.Load(keypath.GCStateRevisionPath())
 		re.NoError(err)
 		re.Equal(beforeRevision, revision)
@@ -957,7 +822,7 @@ func TestTxnSafePointRoutingRevisionScopes(t *testing.T) {
 		re.NoError(err)
 		re.True(updated)
 		re.Equal(uint64(100), minimum.SafePoint)
-		safePoint, err = provider.LoadTxnSafePoint(t.Context(), 1)
+		safePoint, err := provider.LoadTxnSafePoint(t.Context(), 1)
 		re.NoError(err)
 		re.Zero(safePoint, "the redirected request must only write unified GC state")
 	})

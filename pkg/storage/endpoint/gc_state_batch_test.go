@@ -30,29 +30,17 @@ import (
 
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
-	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
 func newGCBatchTestStorage(t *testing.T, interceptor grpc.UnaryClientInterceptor) *StorageEndpoint {
-	client := newTestEtcdClientWithInterceptor(t, interceptor)
-	return NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
-}
-
-func newTestEtcdClientWithInterceptor(t *testing.T, interceptor grpc.UnaryClientInterceptor) *clientv3.Client {
 	t.Helper()
-	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, &etcdutil.TestEtcdClusterOptions{
-		ClientCfgModifier: func(config *clientv3.Config) {
-			config.DialOptions = append(config.DialOptions, grpc.WithChainUnaryInterceptor(interceptor))
-		},
-	})
-	t.Cleanup(clean)
-	return client
+	store, _ := newEtcdStorageEndpoint(t, interceptor)
+	return store
 }
 
 func TestLoadGCSafePointPairs(t *testing.T) {
-	se, clean := newEtcdStorageEndpoint(t)
-	defer clean()
+	se, _ := newEtcdStorageEndpoint(t)
 	re := require.New(t)
 	provider := se.GetGCStateProvider()
 	fixtures := []struct {

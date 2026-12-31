@@ -31,21 +31,40 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
-	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/server/config"
 )
+
+func putMigrationValue(t *testing.T, ctx context.Context, client *clientv3.Client, key, value string) int64 {
+	t.Helper()
+	resp, err := client.Put(ctx, key, value)
+	require.NoError(t, err)
+	return resp.Header.Revision
+}
+
+func onMigrationSourceLoaded(t *testing.T, callback func(uint32)) {
+	t.Helper()
+	const hook = "github.com/tikv/pd/pkg/gc/gcMigrationSourceLoaded"
+	require.NoError(t, failpoint.EnableCall(hook, callback))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+}
+
+func requireGCStateTxnSafePoint(t *testing.T, ctx context.Context, m *GCStateManager, keyspaceID uint32, want uint64) {
+	t.Helper()
+	state, err := m.GetGCState(ctx, keyspaceID, true)
+	require.NoError(t, err)
+	require.Equal(t, want, state.TxnSafePoint)
+}
 
 func readLocalTxnSafePoint(t *testing.T, m *GCStateManager, id uint32) (uint64, int64) {
 	t.Helper()
@@ -55,22 +74,78 @@ func readLocalTxnSafePoint(t *testing.T, m *GCStateManager, id uint32) (uint64, 
 	return rows[0].TxnSafePoint, rows[0].TxnSafePointRevision
 }
 
+// Start without warmup so each API can be the very first consumer of a legacy T.
+func newDefaultGCMigrationFixture(t *testing.T, count int) (manager *GCStateManager, destination, source *clientv3.Client, cutoff int64) {
+	t.Helper()
+	return newGCMigrationFixture(t, count, nil, nil)
+}
+
+func newGCMigrationFixture(t *testing.T, count int, beforeCutoff func(destination, source *clientv3.Client), clientConfig etcdutil.CreateEtcdClientOpt) (manager *GCStateManager, destination, source *clientv3.Client, cutoff int64) {
+	t.Helper()
+	ctx := context.Background()
+	_, source, closeSource := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(closeSource)
+	opt := newGCStateManagerForTestOptions{
+		useNextGenGC:          true,
+		etcdClientCfgModifier: clientConfig,
+		metaServiceGroups:     map[string]string{"group1": strings.Join(source.Endpoints(), ",")},
+		beforeLeader: func(cli *clientv3.Client) {
+			destination = cli
+			for i := 1; i <= count; i++ {
+				key := keypath.TxnSafePointPath(uint32(i))
+				putMigrationValue(t, ctx, cli, key, "10")
+				putMigrationValue(t, ctx, source, key, strconv.Itoa(100+i))
+			}
+			if beforeCutoff != nil {
+				beforeCutoff(cli, source)
+			}
+			cutoff = putMigrationValue(t, ctx, cli, keypath.GCMigrationCutoffPath(), "1")
+		},
+	}
+	opt.generateKeyspacesByCount(count)
+	_, _, manager, clean, cancel := newGCStateManagerForTest(t, opt)
+	t.Cleanup(clean)
+	t.Cleanup(cancel)
+	return manager, destination, source, cutoff
+}
+
+// Start a new generation with one worker after the foreground-only setup.
+func startSingleWorkerWarmup(m *GCStateManager) func() {
+	m.stopGCStateGeneration(m.activeGeneration.Load())
+	m.cfg.GCStateCacheWarmupConcurrency = 1
+	return m.OnNodeBecomesLeader()
+}
+
+func startIndexedGCMigrationWatch(t *testing.T, m *GCStateManager) func() {
+	t.Helper()
+	// Let the watch read cold safe points while the index still loads metadata.
+	const schedule = "github.com/tikv/pd/pkg/gc/beforeGCStateWarmupSchedule"
+	release := make(chan struct{})
+	require.NoError(t, failpoint.EnableCall(schedule, func() { <-release }))
+	stop := startSingleWorkerWarmup(m)
+	stopWatch := sync.OnceFunc(func() {
+		close(release)
+		stop()
+		require.NoError(t, failpoint.Disable(schedule))
+	})
+	t.Cleanup(stopWatch)
+	return stopWatch
+}
+
 func TestGCMigrationNativeReadCosts(t *testing.T) {
 	var cutoffReads, pairReads atomic.Int64
 	opt := newGCStateManagerForTestOptions{
 		useNextGenGC:      true,
 		warmupConcurrency: 4,
-		etcdClientCfgModifier: func(cfg *clientv3.Config) {
-			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-				if r, ok := req.(*etcdserverpb.RangeRequest); ok && string(r.Key) == keypath.GCMigrationCutoffPath() {
-					cutoffReads.Add(1)
-				}
-				if gcWarmupRead(req) != nil {
-					pairReads.Add(1)
-				}
-				return invoke(ctx, method, req, reply, cc, opts...)
-			}))
-		},
+		etcdClientCfgModifier: withGCClientInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			if r, ok := req.(*etcdserverpb.RangeRequest); ok && string(r.Key) == keypath.GCMigrationCutoffPath() {
+				cutoffReads.Add(1)
+			}
+			if gcWarmupRead(req) != nil {
+				pairReads.Add(1)
+			}
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}),
 	}
 	opt.generateKeyspacesByCount(1)
 	_, _, manager, clean, cancel := newGCStateManagerForTest(t, opt)
@@ -104,13 +179,11 @@ func TestGCMigrationStartup(t *testing.T) {
 	_, err := LoadMigrationCutoff(canceled, client)
 	require.Error(t, err)
 	key := keypath.GCMigrationCutoffPath()
-	_, err = client.Put(ctx, key, "unknown")
-	require.NoError(t, err)
+	putMigrationValue(t, ctx, client, key, "unknown")
 	_, err = LoadMigrationCutoff(ctx, client)
 	require.ErrorContains(t, err, "invalid GC migration cutoff")
 	// Rewriting the cutoff key violates its create-once contract even with a valid value.
-	_, err = client.Put(ctx, key, "1")
-	require.NoError(t, err)
+	putMigrationValue(t, ctx, client, key, "1")
 	_, err = LoadMigrationCutoff(ctx, client)
 	require.ErrorContains(t, err, "invalid GC migration cutoff")
 	_, err = client.Delete(ctx, key)
@@ -124,24 +197,20 @@ func TestGCMigrationStartup(t *testing.T) {
 	_, err = client.Delete(ctx, key)
 	require.NoError(t, err)
 
-	_, err = client.Put(ctx, keypath.TxnSafePointPath(2), "42")
-	require.NoError(t, err)
-	put, err := client.Put(ctx, key, "1")
-	require.NoError(t, err)
+	putMigrationValue(t, ctx, client, keypath.TxnSafePointPath(2), "42")
+	cutoffRevision := putMigrationValue(t, ctx, client, key, "1")
 	cutoff, err := LoadMigrationCutoff(ctx, client)
 	require.NoError(t, err)
-	require.Equal(t, put.Header.Revision, cutoff)
+	require.Equal(t, cutoffRevision, cutoff)
 	upgraded := NewGCStateManager(provider, *native.getConfig(), native.keyspaceManager, native.metaServiceGroupManager, client, cutoff)
 	defer upgraded.CloseBarrierMetrics()
 	_, err = upgraded.GetGCState(ctx, 2, true)
 	require.ErrorIs(t, err, errs.ErrNotLeader)
 	stop := upgraded.OnNodeBecomesLeader()
 	defer stop()
-	state, err := upgraded.GetGCState(ctx, 2, true)
-	require.NoError(t, err)
-	require.EqualValues(t, 42, state.TxnSafePoint)
+	requireGCStateTxnSafePoint(t, ctx, upgraded, 2, 42)
 	_, revision := readLocalTxnSafePoint(t, upgraded, 2)
-	require.Greater(t, revision, put.Header.Revision)
+	require.Greater(t, revision, cutoffRevision)
 	stop()
 	_, err = upgraded.GetGCState(ctx, 2, true)
 	require.ErrorIs(t, err, errs.ErrNotLeader)
@@ -177,40 +246,40 @@ func TestGCMigrationSourceValues(t *testing.T) {
 			id := uint32(i + 1)
 			key := keypath.TxnSafePointPath(id)
 			for client, value := range map[*clientv3.Client]string{source: tc.source, dest: tc.destination} {
-				var err error
 				if value == missing {
-					_, err = client.Delete(ctx, key)
+					_, err := client.Delete(ctx, key)
+					require.NoError(t, err)
 				} else {
-					_, err = client.Put(ctx, key, value)
+					putMigrationValue(t, ctx, client, key, value)
 				}
-				require.NoError(t, err)
 			}
-			_, err := dest.Put(ctx, keypath.GCSafePointPath(id), fmt.Sprintf(`{"safe_point":%d}`, tc.gc))
-			require.NoError(t, err)
+			putMigrationValue(t, ctx, dest, keypath.GCSafePointPath(id), fmt.Sprintf(`{"safe_point":%d}`, tc.gc))
 		}
 	}, nil)
-	generation := manager.activeGeneration.Load()
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			id := uint32(i + 1)
-			err := manager.ensureMigratedTxnSafePoint(ctx, generation, id)
+			state, err := manager.GetGCState(ctx, id, true)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 			} else {
 				require.NoError(t, err)
+				require.Equal(t, tc.want, strconv.FormatUint(state.TxnSafePoint, 10))
 			}
 			resp, err := dest.Get(ctx, keypath.TxnSafePointPath(id))
 			require.NoError(t, err)
-			if tc.wantError == "" {
-				require.Len(t, resp.Kvs, 1)
-				require.Equal(t, tc.want, string(resp.Kvs[0].Value))
-				require.Greater(t, resp.Kvs[0].ModRevision, cutoff)
-			} else if tc.destination == missing {
+			if tc.wantError != "" && tc.destination == missing {
 				require.Empty(t, resp.Kvs)
+				return
+			}
+			require.Len(t, resp.Kvs, 1)
+			row := resp.Kvs[0]
+			if tc.wantError == "" {
+				require.Equal(t, tc.want, string(row.Value))
+				require.Greater(t, row.ModRevision, cutoff)
 			} else {
-				require.Len(t, resp.Kvs, 1)
-				require.Equal(t, tc.destination, string(resp.Kvs[0].Value))
-				require.LessOrEqual(t, resp.Kvs[0].ModRevision, cutoff)
+				require.Equal(t, tc.destination, string(row.Value))
+				require.LessOrEqual(t, row.ModRevision, cutoff)
 			}
 		})
 	}
@@ -220,17 +289,15 @@ func TestGCMigrationConcurrentTakeover(t *testing.T) {
 	ctx := context.Background()
 	manager, _, _, _ := newDefaultGCMigrationFixture(t, 2)
 	generation := manager.activeGeneration.Load()
-	const hook = "github.com/tikv/pd/pkg/gc/gcMigrationSourceLoaded"
 	reached, resume := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int64
 	release := sync.OnceFunc(func() { close(resume) })
-	require.NoError(t, failpoint.EnableCall(hook, func(id uint32) {
+	onMigrationSourceLoaded(t, func(id uint32) {
 		if id == 1 && calls.Add(1) == 1 {
 			close(reached)
 			<-resume
 		}
-	}))
-	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	})
 	defer release()
 
 	start := func(ctx context.Context, id uint32) <-chan error {
@@ -293,21 +360,19 @@ func TestGCMigrationBarrierReadCancellation(t *testing.T) {
 			entered := make(chan struct{})
 			release := make(chan struct{})
 			defer close(release)
-			m, _, _, _ := newGCMigrationFixture(t, 1, nil, func(cfg *clientv3.Config) {
-				cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-					if tc.matches(req) && armed.CompareAndSwap(true, false) {
-						storageCtx = ctx
-						close(entered)
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case <-release:
-							return errors.New("test finished")
-						}
+			m, _, _, _ := newGCMigrationFixture(t, 1, nil, withGCClientInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if tc.matches(req) && armed.CompareAndSwap(true, false) {
+					storageCtx = ctx
+					close(entered)
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-release:
+						return errors.New("test finished")
 					}
-					return invoke(ctx, method, req, reply, cc, opts...)
-				}))
-			})
+				}
+				return invoke(ctx, method, req, reply, cc, opts...)
+			}))
 			armed.Store(true)
 			read := func(ctx context.Context, scope uint32) <-chan error {
 				done := make(chan error, 1)
@@ -348,28 +413,22 @@ func TestGCMigrationFullBatchAmbiguousFinalCommit(t *testing.T) {
 	ctx := t.Context()
 	var loseReply atomic.Bool
 	manager, dest, _, cutoff := newGCMigrationFixture(t, count, func(dest, _ *clientv3.Client) {
-		_, err := dest.Put(ctx, keypath.TxnSafePointPath(1), "120")
-		require.NoError(t, err)
-	}, func(cfg *clientv3.Config) {
-		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-			err := invoke(ctx, method, req, reply, cc, opts...)
-			txn, ok := req.(*etcdserverpb.TxnRequest)
-			response, _ := reply.(*etcdserverpb.TxnResponse)
-			if err == nil && ok && response.GetSucceeded() && len(txn.Compare) > 0 && len(txn.Success) > 0 {
-				if put := txn.Success[0].GetRequestPut(); put != nil && string(put.Key) == keypath.TxnSafePointPath(1) && loseReply.CompareAndSwap(true, false) {
-					return errors.New("lost migration commit response")
-				}
+		putMigrationValue(t, ctx, dest, keypath.TxnSafePointPath(1), "120")
+	}, withGCClientInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		err := invoke(ctx, method, req, reply, cc, opts...)
+		txn, ok := req.(*etcdserverpb.TxnRequest)
+		response, _ := reply.(*etcdserverpb.TxnResponse)
+		if err == nil && ok && response.GetSucceeded() && len(txn.Compare) > 0 && len(txn.Success) > 0 {
+			if put := txn.Success[0].GetRequestPut(); put != nil && string(put.Key) == keypath.TxnSafePointPath(1) && loseReply.CompareAndSwap(true, false) {
+				return errors.New("lost migration commit response")
 			}
-			return err
-		}))
-	})
-	core, logs := observer.New(zap.ErrorLevel)
-	restore := log.ReplaceGlobals(zap.New(core), nil)
-	defer restore()
+		}
+		return err
+	}))
+	logs := observeGCErrors(t)
 
 	attempts := 0
-	const hook = "github.com/tikv/pd/pkg/gc/gcMigrationSourceLoaded"
-	require.NoError(t, failpoint.EnableCall(hook, func(firstID uint32) {
+	onMigrationSourceLoaded(t, func(firstID uint32) {
 		if firstID != 1 {
 			return
 		}
@@ -378,14 +437,10 @@ func TestGCMigrationFullBatchAmbiguousFinalCommit(t *testing.T) {
 			// Force the first two comparisons to fail without advancing T.
 			setKeyspaceConfigField(t, dest, 1, keyspace.MetaServiceGroupIDKey, "group1")
 		}
-	}))
-	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	})
 
 	loseReply.Store(true)
-	ids := make([]uint32, count)
-	for i := range ids {
-		ids[i] = uint32(i + 1)
-	}
+	ids := enabledKeyspaceTestIDs(count + 1)[1:]
 	result, err := manager.loadGCStateBatch(ctx, manager.activeGeneration.Load(), gcStateLoadCandidates(ids...))
 	require.NoError(t, err)
 	require.Empty(t, result.failed)
@@ -430,21 +485,16 @@ func TestGCMigrationRetriesRemainingBatch(t *testing.T) {
 
 	var competed bool
 	var winnerRevision int64
-	const hook = "github.com/tikv/pd/pkg/gc/gcMigrationSourceLoaded"
-	require.NoError(t, failpoint.EnableCall(hook, func(firstID uint32) {
+	onMigrationSourceLoaded(t, func(firstID uint32) {
 		if firstID == 1 && !competed {
 			// The single-keyspace migration fires the same hook.
 			competed = true
 			require.NoError(t, manager.ensureMigratedTxnSafePoint(ctx, generation, 1))
 			_, winnerRevision = readLocalTxnSafePoint(t, manager, 1)
 		}
-	}))
-	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	})
 
-	ids := make([]uint32, count)
-	for i := range ids {
-		ids[i] = uint32(i + 1)
-	}
+	ids := enabledKeyspaceTestIDs(count + 1)[1:]
 	result, err := manager.loadGCStateBatch(ctx, generation, gcStateLoadCandidates(ids...))
 	require.NoError(t, err)
 	require.Empty(t, result.failed)
@@ -471,23 +521,18 @@ func TestGCMigrationBatchWithChangingRoute(t *testing.T) {
 	ctx := t.Context()
 	m, dest, _, cutoff := newGCMigrationFixture(t, 2, func(dest, _ *clientv3.Client) {
 		for _, id := range []uint32{1, 2} {
-			_, err := dest.Put(ctx, keypath.TxnSafePointPath(id), "120")
-			require.NoError(t, err)
+			putMigrationValue(t, ctx, dest, keypath.TxnSafePointPath(id), "120")
 		}
 	}, nil)
-	core, logs := observer.New(zap.ErrorLevel)
-	restore := log.ReplaceGlobals(zap.New(core), nil)
-	defer restore()
-	const hook = "github.com/tikv/pd/pkg/gc/gcMigrationSourceLoaded"
+	logs := observeGCErrors(t)
 	routeChanges := 0
-	require.NoError(t, failpoint.EnableCall(hook, func(firstID uint32) {
+	onMigrationSourceLoaded(t, func(firstID uint32) {
 		if firstID == 1 && routeChanges < 3 {
 			routeChanges++
 			// Change the route revision after each source read until the batch gives up.
 			setKeyspaceConfigField(t, dest, 1, keyspace.MetaServiceGroupIDKey, "group1")
 		}
-	}))
-	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	})
 
 	result, err := m.loadGCStateBatch(t.Context(), m.activeGeneration.Load(), gcStateLoadCandidates(1, 2))
 	require.NoError(t, err)
@@ -524,18 +569,11 @@ func TestGCMigrationSameBackend(t *testing.T) {
 		setKeyspaceConfigField(t, dest, 2, keyspace.MetaServiceGroupIDKey, "")
 	}, nil)
 	groups := map[string]string{"group1": strings.Join(dest.Endpoints(), ",")}
-	cfg, err := json.Marshal(&config.Config{Keyspace: config.KeyspaceConfig{MetaServiceGroups: groups}})
-	require.NoError(t, err)
-	require.NoError(t, manager.metaServiceGroupManager.UpdateGroupsSafely(ctx, groups, nil, func() error {
-		_, err := dest.Put(ctx, keypath.ConfigPath(), string(cfg))
-		return err
-	}, nil))
+	updateMigrationSourceGroups(t, ctx, manager, dest, groups)
 
 	readRevision := func(id uint32) int64 {
 		t.Helper()
-		state, err := manager.GetGCState(ctx, id, true)
-		require.NoError(t, err)
-		require.EqualValues(t, 10, state.TxnSafePoint)
+		requireGCStateTxnSafePoint(t, ctx, manager, id, 10)
 		_, revision := readLocalTxnSafePoint(t, manager, id)
 		return revision
 	}
@@ -562,15 +600,13 @@ func TestGCMigrationGroupConfigChangedBeforeCommit(t *testing.T) {
 
 	// Pause after borrowing a group client and reading its frozen T, before
 	// the migration has a chance to commit with that configuration revision.
-	const hook = "github.com/tikv/pd/pkg/gc/gcMigrationSourceLoaded"
 	reached, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	pause := sync.OnceFunc(func() {
 		close(reached)
 		<-resume
 	})
-	require.NoError(t, failpoint.EnableCall(hook, func(uint32) { pause() }))
-	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	onMigrationSourceLoaded(t, func(uint32) { pause() })
 	defer release()
 	done := make(chan error, 1)
 	go func() {
@@ -585,8 +621,7 @@ func TestGCMigrationGroupConfigChangedBeforeCommit(t *testing.T) {
 	require.NotEqual(t, manager.metaServiceGroupManager.GetGroups()["group1"], aliases["group1"])
 	cfg, err := json.Marshal(&config.Config{Keyspace: config.KeyspaceConfig{MetaServiceGroups: aliases}})
 	require.NoError(t, err)
-	_, err = dest.Put(ctx, keypath.ConfigPath(), string(cfg))
-	require.NoError(t, err)
+	putMigrationValue(t, ctx, dest, keypath.ConfigPath(), string(cfg))
 	release()
 	require.ErrorIs(t, <-done, errs.ErrEtcdTxnConflict)
 	value, revision := readLocalTxnSafePoint(t, manager, 1)
@@ -599,18 +634,14 @@ func TestGCMigrationGroupConfigChangedBeforeCommit(t *testing.T) {
 	require.False(t, published)
 
 	require.NoError(t, manager.metaServiceGroupManager.UpdateGroupsSafely(ctx, aliases, nil, func() error { return nil }, nil))
-	state, err := manager.GetGCState(ctx, 1, true)
-	require.NoError(t, err)
-	require.EqualValues(t, 101, state.TxnSafePoint)
+	requireGCStateTxnSafePoint(t, ctx, manager, 1, 101)
 	_, revision = readLocalTxnSafePoint(t, manager, 1)
 	require.Greater(t, revision, cutoff)
 
 	// A confirmed scope also survives a cache miss with its source offline.
 	require.NoError(t, manager.metaServiceGroupManager.Close())
 	for range 2 {
-		state, err = manager.GetGCState(ctx, 1, true)
-		require.NoError(t, err)
-		require.EqualValues(t, 101, state.TxnSafePoint)
+		requireGCStateTxnSafePoint(t, ctx, manager, 1, 101)
 		manager.gcStateCache.remove(1)
 	}
 }
@@ -665,8 +696,7 @@ func updateStoredKeyspaceConfig(t *testing.T, dest *clientv3.Client, id uint32, 
 	update(meta.Config)
 	data, err := proto.Marshal(&meta)
 	require.NoError(t, err)
-	_, err = dest.Put(t.Context(), key, string(data))
-	require.NoError(t, err)
+	putMigrationValue(t, t.Context(), dest, key, string(data))
 }
 
 // Observe the actual KV RPCs issued by a group's etcd client.
@@ -690,16 +720,21 @@ func (c *recordingTxnKV) Txn(ctx context.Context, req *etcdserverpb.TxnRequest, 
 	return c.KVClient.Txn(ctx, req, opts...)
 }
 
-func recordMigrationSourceGroups(t *testing.T, m *GCStateManager, dest, source *clientv3.Client) (group1, group2 *recordingTxnKV) {
+func updateMigrationSourceGroups(t *testing.T, ctx context.Context, m *GCStateManager, dest *clientv3.Client, groups map[string]string) {
 	t.Helper()
-	ctx := t.Context()
-	groups := map[string]string{"group1": source.Endpoints()[0], "group2": dest.Endpoints()[0]}
 	cfg, err := json.Marshal(&config.Config{Keyspace: config.KeyspaceConfig{MetaServiceGroups: groups}})
 	require.NoError(t, err)
 	require.NoError(t, m.metaServiceGroupManager.UpdateGroupsSafely(ctx, groups, nil, func() error {
 		_, err := dest.Put(ctx, keypath.ConfigPath(), string(cfg))
 		return err
 	}, nil))
+}
+
+func recordMigrationSourceGroups(t *testing.T, m *GCStateManager, dest, source *clientv3.Client) (group1, group2 *recordingTxnKV) {
+	t.Helper()
+	ctx := t.Context()
+	groups := map[string]string{"group1": source.Endpoints()[0], "group2": dest.Endpoints()[0]}
+	updateMigrationSourceGroups(t, ctx, m, dest, groups)
 	record := func(group string) *recordingTxnKV {
 		client, _, err := m.metaServiceGroupManager.GetEtcdClientWithConfigRevision(ctx, group)
 		require.NoError(t, err)
@@ -749,26 +784,23 @@ func TestGCMigrationMixedLoadBatch(t *testing.T) {
 		setKeyspaceConfigField(t, dest, 1, keyspace.MetaServiceGroupIDKey, "group2")
 		setKeyspaceConfigField(t, dest, 2, keyspace.MetaServiceGroupIDKey, "group2")
 		deleteKeyspaceConfigField(t, dest, 7, keyspace.MetaServiceGroupIDKey)
-		_, err := source.Put(ctx, keypath.TxnSafePointPath(5), "invalid")
-		require.NoError(t, err)
-	}, func(cfg *clientv3.Config) {
-		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-			// The initial read starts at keyspace 1. Record subsequent snapshot reads for the healthy group.
-			if txn, ok := req.(*etcdserverpb.TxnRequest); ok && len(txn.Compare) == 0 && len(txn.Success) > 0 {
-				first := string(txn.Success[0].GetRequestRange().GetKey())
-				if first == keypath.TxnSafePointPath(3) || first == keypath.TxnSafePointPath(4) {
-					keys := make([]string, 0, len(txn.Success))
-					for _, op := range txn.Success {
-						keys = append(keys, string(op.GetRequestRange().GetKey()))
-					}
-					readsMu.Lock()
-					localReads = append(localReads, keys)
-					readsMu.Unlock()
+		putMigrationValue(t, ctx, source, keypath.TxnSafePointPath(5), "invalid")
+	}, withGCClientInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		// The initial read starts at keyspace 1. Record subsequent snapshot reads for the healthy group.
+		if txn, ok := req.(*etcdserverpb.TxnRequest); ok && len(txn.Compare) == 0 && len(txn.Success) > 0 {
+			first := string(txn.Success[0].GetRequestRange().GetKey())
+			if first == keypath.TxnSafePointPath(3) || first == keypath.TxnSafePointPath(4) {
+				keys := make([]string, 0, len(txn.Success))
+				for _, op := range txn.Success {
+					keys = append(keys, string(op.GetRequestRange().GetKey()))
 				}
+				readsMu.Lock()
+				localReads = append(localReads, keys)
+				readsMu.Unlock()
 			}
-			return invoke(ctx, method, req, reply, cc, opts...)
-		}))
-	})
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	}))
 	healthy, unavailable := recordMigrationSourceGroups(t, m, dest, source)
 	// Advance G after the initial local snapshot, while the group read is in flight.
 	healthy.beforeRead = func() error {
@@ -779,8 +811,7 @@ func TestGCMigrationMixedLoadBatch(t *testing.T) {
 		})
 	}
 	unavailable.beforeRead = func() error { return errors.New("group2 unavailable") }
-	_, err := dest.Put(ctx, keypath.TxnSafePointPath(6), "106") // confirmed before this load
-	require.NoError(t, err)
+	putMigrationValue(t, ctx, dest, keypath.TxnSafePointPath(6), "106") // confirmed before this load
 	result, err := m.loadGCStateBatch(ctx, m.activeGeneration.Load(), gcStateLoadCandidates(1, 2, 3, 4, 5, 6, 7, 8))
 	require.NoError(t, err)
 	readsMu.Lock()

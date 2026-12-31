@@ -187,240 +187,66 @@ func (suite *rateLimitConfigTestSuite) checkUpdateRateLimitConfig(cluster *tests
 	re := suite.Require()
 
 	leader := cluster.GetLeaderServer()
-	urlPrefix := leader.GetAddr() + "/pd/api/v1"
-
-	url := fmt.Sprintf("%s/service-middleware/config/rate-limit", urlPrefix)
-
-	// test empty type
-	input := make(map[string]any)
-	input["type"] = 123
-	jsonBody, err := json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.Status(re, http.StatusBadRequest), testutil.StringEqual(re, "The type is empty."))
-	re.NoError(err)
-	// test invalid type
-	input = make(map[string]any)
-	input["type"] = "url"
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.Status(re, http.StatusBadRequest), testutil.StringEqual(re, "The type is invalid."))
-	re.NoError(err)
-
-	// test empty label
-	input = make(map[string]any)
-	input["type"] = "label"
-	input["label"] = ""
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.Status(re, http.StatusBadRequest), testutil.StringEqual(re, "The label is empty."))
-	re.NoError(err)
-	// test no label matched
-	input = make(map[string]any)
-	input["type"] = "label"
-	input["label"] = "TestLabel"
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.Status(re, http.StatusBadRequest), testutil.StringEqual(re, "There is no label matched."))
-	re.NoError(err)
-
-	// test empty path
-	input = make(map[string]any)
-	input["type"] = "path"
-	input["path"] = ""
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.Status(re, http.StatusBadRequest), testutil.StringEqual(re, "The path is empty."))
-	re.NoError(err)
-
-	// test path but no label matched
-	input = make(map[string]any)
-	input["type"] = "path"
-	input["path"] = "/pd/api/v1/test"
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.Status(re, http.StatusBadRequest), testutil.StringEqual(re, "There is no label matched."))
-	re.NoError(err)
-
-	// no change
-	input = make(map[string]any)
-	input["type"] = "label"
-	input["label"] = "GetHealthStatus"
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringEqual(re, "Rate limiter is not changed."))
-	re.NoError(err)
-
-	// change concurrency
-	input = make(map[string]any)
-	input["type"] = "path"
-	input["path"] = "/pd/api/v1/health"
-	input["method"] = http.MethodGet
-	input["concurrency"] = 100
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "Rate limiter is updated"))
-	re.NoError(err)
-	input["concurrency"] = 0
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "Rate limiter is deleted"))
-	re.NoError(err)
-
-	// change qps
-	input = make(map[string]any)
-	input["type"] = "path"
-	input["path"] = "/pd/api/v1/health"
-	input["method"] = http.MethodGet
-	input["qps"] = 100
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "Rate limiter is updated."))
-	re.NoError(err)
-
-	input = make(map[string]any)
-	input["type"] = "path"
-	input["path"] = "/pd/api/v1/health"
-	input["method"] = http.MethodGet
-	input["qps"] = 0.3
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "Rate limiter is updated."))
-	re.NoError(err)
+	url := leader.GetAddr() + "/pd/api/v1/service-middleware/config/rate-limit"
+	post := func(body string, checks ...func([]byte, int, http.Header)) {
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, []byte(body), checks...))
+	}
+	for _, tc := range []struct{ body, message string }{
+		{`{"type":123}`, "The type is empty."},
+		{`{"type":"url"}`, "The type is invalid."},
+		{`{"type":"label","label":""}`, "The label is empty."},
+		{`{"type":"label","label":"TestLabel"}`, "There is no label matched."},
+		{`{"type":"path","path":""}`, "The path is empty."},
+		{`{"type":"path","path":"/pd/api/v1/test"}`, "There is no label matched."},
+	} {
+		post(tc.body, testutil.Status(re, http.StatusBadRequest), testutil.StringEqual(re, tc.message))
+	}
+	post(`{"type":"label","label":"GetHealthStatus"}`, testutil.StatusOK(re), testutil.StringEqual(re, "Rate limiter is not changed."))
+	for _, tc := range []struct{ field, message string }{
+		{`"concurrency":100`, "Rate limiter is updated"},
+		{`"concurrency":0`, "Rate limiter is deleted"},
+		{`"qps":100`, "Rate limiter is updated."},
+		{`"qps":0.3`, "Rate limiter is updated."},
+	} {
+		post(`{"type":"path","path":"/pd/api/v1/health","method":"GET",`+tc.field+`}`,
+			testutil.StatusOK(re), testutil.StringContain(re, tc.message))
+	}
 	re.Equal(1, leader.GetServer().GetRateLimitConfig().LimiterConfig["GetHealthStatus"].QPSBurst)
-
-	input["qps"] = -1
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
+	post(`{"type":"path","path":"/pd/api/v1/health","method":"GET","qps":-1}`,
 		testutil.StatusOK(re), testutil.StringContain(re, "Rate limiter is deleted."))
-	re.NoError(err)
-
-	// change both
-	input = make(map[string]any)
-	input["type"] = "path"
-	input["path"] = "/pd/api/v1/debug/pprof/profile"
-	input["qps"] = 100
-	input["concurrency"] = 100
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
+	post(`{"type":"path","path":"/pd/api/v1/debug/pprof/profile","qps":100,"concurrency":100}`,
 		testutil.StatusOK(re), testutil.StringContain(re, "Rate limiter is updated."))
-	re.NoError(err)
 
-	limiter := leader.GetServer().GetServiceRateLimiter()
-	limiter.Update("SetRateLimitConfig", ratelimit.AddLabelAllowList())
-
-	// Allow list
-	input = make(map[string]any)
-	input["type"] = "label"
-	input["label"] = "SetRateLimitConfig"
-	input["qps"] = 100
-	input["concurrency"] = 100
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
+	leader.GetServer().GetServiceRateLimiter().Update("SetRateLimitConfig", ratelimit.AddLabelAllowList())
+	post(`{"type":"label","label":"SetRateLimitConfig","qps":100,"concurrency":100}`,
 		testutil.StatusNotOK(re), testutil.StringEqual(re, "This service is in allow list whose config can not be changed."))
-	re.NoError(err)
 }
 
 func (suite *rateLimitConfigTestSuite) checkUpdateGRPCRateLimitConfig(cluster *tests.TestCluster) {
 	re := suite.Require()
-
 	leader := cluster.GetLeaderServer()
-	urlPrefix := leader.GetAddr() + "/pd/api/v1"
-	url := fmt.Sprintf("%s/service-middleware/config/grpc-rate-limit", urlPrefix)
-
-	// test empty label
-	input := make(map[string]any)
-	input["label"] = ""
-	jsonBody, err := json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.Status(re, http.StatusBadRequest), testutil.StringEqual(re, "The label is empty."))
-	re.NoError(err)
-	// test no label matched
-	input = make(map[string]any)
-	input["label"] = "TestLabel"
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.Status(re, http.StatusBadRequest), testutil.StringEqual(re, "There is no label matched."))
-	re.NoError(err)
-
-	// no change
-	input = make(map[string]any)
-	input["label"] = "StoreHeartbeat"
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringEqual(re, "gRPC limiter is not changed."))
-	re.NoError(err)
-
-	// change concurrency
-	input = make(map[string]any)
-	input["label"] = "StoreHeartbeat"
-	input["concurrency"] = 100
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is updated."))
-	re.NoError(err)
-	input["concurrency"] = 0
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is deleted."))
-	re.NoError(err)
-
-	// change qps
-	input = make(map[string]any)
-	input["label"] = "StoreHeartbeat"
-	input["qps"] = 100
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is updated."))
-	re.NoError(err)
-
-	input = make(map[string]any)
-	input["label"] = "StoreHeartbeat"
-	input["qps"] = 0.3
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is updated."))
-	re.NoError(err)
+	url := leader.GetAddr() + "/pd/api/v1/service-middleware/config/grpc-rate-limit"
+	post := func(body string, checks ...func([]byte, int, http.Header)) {
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, []byte(body), checks...))
+	}
+	for _, tc := range []struct{ label, message string }{
+		{"", "The label is empty."},
+		{"TestLabel", "There is no label matched."},
+	} {
+		post(fmt.Sprintf(`{"label":%q}`, tc.label), testutil.Status(re, http.StatusBadRequest), testutil.StringEqual(re, tc.message))
+	}
+	post(`{"label":"StoreHeartbeat"}`, testutil.StatusOK(re), testutil.StringEqual(re, "gRPC limiter is not changed."))
+	for _, tc := range []struct{ field, message string }{
+		{`"concurrency":100`, "gRPC limiter is updated."},
+		{`"concurrency":0`, "gRPC limiter is deleted."},
+		{`"qps":100`, "gRPC limiter is updated."},
+		{`"qps":0.3`, "gRPC limiter is updated."},
+	} {
+		post(`{"label":"StoreHeartbeat",`+tc.field+`}`, testutil.StatusOK(re), testutil.StringContain(re, tc.message))
+	}
 	re.Equal(1, leader.GetServer().GetGRPCRateLimitConfig().LimiterConfig["StoreHeartbeat"].QPSBurst)
-
-	input["qps"] = -1
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is deleted."))
-	re.NoError(err)
-
-	// change both
-	input = make(map[string]any)
-	input["label"] = "GetStore"
-	input["qps"] = 100
-	input["concurrency"] = 100
-	jsonBody, err = json.Marshal(input)
-	re.NoError(err)
-	err = testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
-		testutil.StatusOK(re),
-	)
-	re.NoError(err)
+	post(`{"label":"StoreHeartbeat","qps":-1}`, testutil.StatusOK(re), testutil.StringContain(re, "gRPC limiter is deleted."))
+	post(`{"label":"GetStore","qps":100,"concurrency":100}`, testutil.StatusOK(re))
 }
 
 func (suite *rateLimitConfigTestSuite) checkConfigRateLimitSwitch(cluster *tests.TestCluster) {

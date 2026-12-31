@@ -390,6 +390,19 @@ type watchGCStatesTransportServer struct {
 	blockedSendExited  chan struct{}
 }
 
+func newWatchGCStatesTransportServer(count int) *watchGCStatesTransportServer {
+	service := &watchGCStatesTransportServer{
+		cancelReceiver: make(chan context.CancelCauseFunc, 1), handlerResult: make(chan error, 1),
+		blockedSendStarted: make(chan struct{}), blockedSendExited: make(chan struct{}),
+	}
+	for i := range count {
+		service.changes = append(service.changes, gc.NewGCStateUpsert(gc.GCState{
+			KeyspaceID: uint32(i), IsKeyspaceLevel: true, TxnSafePoint: math.MaxUint64, GCSafePoint: math.MaxUint64 - 1,
+		}))
+	}
+	return service
+}
+
 func (s *watchGCStatesTransportServer) WatchGCStates(_ *pdpb.WatchGCStatesRequest, stream pdpb.PD_WatchGCStatesServer) error {
 	ctx, cancel := context.WithCancelCause(stream.Context())
 	defer cancel(context.Canceled)
@@ -414,28 +427,8 @@ func TestWatchGCStatesTransportCancellationUnblocksSend(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setWatchGCStatesSendTimeout(t, time.Second)
-			service := &watchGCStatesTransportServer{
-				cancelReceiver: make(chan context.CancelCauseFunc, 1), handlerResult: make(chan error, 1),
-				blockedSendStarted: make(chan struct{}), blockedSendExited: make(chan struct{}),
-			}
-			for i := range 16 * 1024 {
-				service.changes = append(service.changes, gc.NewGCStateUpsert(gc.GCState{
-					KeyspaceID: uint32(i), IsKeyspaceLevel: true, TxnSafePoint: math.MaxUint64, GCSafePoint: math.MaxUint64 - 1,
-				}))
-			}
-			listener := bufconn.Listen(1 << 20)
-			transport := grpc.NewServer()
-			pdpb.RegisterPDServer(transport, service)
-			serveErr := make(chan error, 1)
-			go func() { serveErr <- transport.Serve(listener) }()
-			t.Cleanup(func() { transport.Stop(); require.NoError(t, <-serveErr) })
-			conn, err := grpc.NewClient("passthrough:///bufnet",
-				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }),
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-				grpc.WithStaticStreamWindowSize(64<<10), grpc.WithStaticConnWindowSize(64<<10),
-			)
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, conn.Close()) })
+			service := newWatchGCStatesTransportServer(16 * 1024)
+			conn := newWatchGCStatesTestConn(t, service)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			t.Cleanup(cancel)
 			stream, err := pdpb.NewPDClient(conn).WatchGCStates(ctx, &pdpb.WatchGCStatesRequest{})
@@ -508,16 +501,8 @@ func TestWatchGCStatesTransportProgressingInitial(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const sendTimeout = time.Second
 		setWatchGCStatesSendTimeout(t, sendTimeout)
-		service := &watchGCStatesTransportServer{
-			cancelReceiver: make(chan context.CancelCauseFunc, 1), handlerResult: make(chan error, 1),
-			blockedSendStarted: make(chan struct{}), blockedSendExited: make(chan struct{}),
-		}
 		const count = 16 * 1024
-		for i := range count {
-			service.changes = append(service.changes, gc.NewGCStateUpsert(gc.GCState{
-				KeyspaceID: uint32(i), IsKeyspaceLevel: true, TxnSafePoint: math.MaxUint64, GCSafePoint: math.MaxUint64 - 1,
-			}))
-		}
+		service := newWatchGCStatesTransportServer(count)
 		conn := newWatchGCStatesTestConn(t, service)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		t.Cleanup(cancel)
@@ -743,11 +728,7 @@ func TestForwardWatchGCStatesBlockedTransportCleanup(t *testing.T) {
 			setWatchGCStatesForwardSendTimeout(t, time.Second)
 			proxyCtx, stopProxy := context.WithCancel(ctx)
 			t.Cleanup(stopProxy)
-			queueFull := make(chan struct{})
-			var fullOnce sync.Once
-			const fullPoint = "github.com/tikv/pd/server/watchGCStatesForwardQueueFull"
-			require.NoError(t, failpoint.EnableCall(fullPoint, func() { fullOnce.Do(func() { close(queueFull) }) }))
-			t.Cleanup(func() { require.NoError(t, failpoint.Disable(fullPoint)) })
+			queueFull := watchGCStatesForwardQueueFull(t)
 			finishUpstream := make(chan struct{})
 			upstreamExited := make(chan struct{})
 			// Three 128 KiB responses exhaust the downstream's static receive
@@ -839,11 +820,7 @@ func TestForwardWatchGCStatesSlowInitialConsumer(t *testing.T) {
 		const batchCount, batchSize = 256, 1024
 		const sendTimeout = 2 * time.Second
 		setWatchGCStatesForwardSendTimeout(t, sendTimeout)
-		queueFull := make(chan struct{})
-		var fullOnce sync.Once
-		const fullPoint = "github.com/tikv/pd/server/watchGCStatesForwardQueueFull"
-		require.NoError(t, failpoint.EnableCall(fullPoint, func() { fullOnce.Do(func() { close(queueFull) }) }))
-		t.Cleanup(func() { require.NoError(t, failpoint.Disable(fullPoint)) })
+		queueFull := watchGCStatesForwardQueueFull(t)
 		upstream := newWatchGCStatesTestConn(t, &watchGCStatesRPCServer{watch: func(_ *pdpb.WatchGCStatesRequest, stream pdpb.PD_WatchGCStatesServer) error {
 			for batch := range batchCount {
 				response := &pdpb.WatchGCStatesResponse{Changes: make([]*pdpb.GCStateChange, batchSize)}
@@ -888,6 +865,16 @@ func TestForwardWatchGCStatesSlowInitialConsumer(t *testing.T) {
 		_, err = stream.Recv()
 		require.ErrorIs(t, err, io.EOF)
 	})
+}
+
+func watchGCStatesForwardQueueFull(t *testing.T) <-chan struct{} {
+	t.Helper()
+	queueFull := make(chan struct{})
+	var fullOnce sync.Once
+	const fullPoint = "github.com/tikv/pd/server/watchGCStatesForwardQueueFull"
+	require.NoError(t, failpoint.EnableCall(fullPoint, func() { fullOnce.Do(func() { close(queueFull) }) }))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(fullPoint)) })
+	return queueFull
 }
 
 func setWatchGCStatesForwardSendTimeout(t *testing.T, timeout time.Duration) {

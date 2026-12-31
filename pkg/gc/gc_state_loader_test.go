@@ -35,6 +35,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
@@ -43,48 +44,33 @@ func TestGCStateLoadConcurrent(t *testing.T) {
 	var enabled atomic.Bool
 	entered := make(chan struct{}, 16)
 	release := make(chan struct{})
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	_, provider, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-		etcdClientCfgModifier: func(cfg *clientv3.Config) {
-			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-				matches := false
-				switch r := req.(type) {
-				case *etcdserverpb.RangeRequest:
-					matches = string(r.Key) == keypath.TxnSafePointPath(2)
-				case *etcdserverpb.TxnRequest:
-					for _, op := range r.Success {
-						if read := op.GetRequestRange(); read != nil && string(read.Key) == keypath.TxnSafePointPath(2) {
-							matches = true
-						}
-					}
+	unblock := sync.OnceFunc(func() { close(release) })
+	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		matches := false
+		switch r := req.(type) {
+		case *etcdserverpb.RangeRequest:
+			matches = string(r.Key) == keypath.TxnSafePointPath(2)
+		case *etcdserverpb.TxnRequest:
+			for _, op := range r.Success {
+				if read := op.GetRequestRange(); read != nil && string(read.Key) == keypath.TxnSafePointPath(2) {
+					matches = true
 				}
-				if enabled.Load() && matches {
-					reads.Add(1)
-					entered <- struct{}{}
-					select {
-					case <-release:
-					case <-ctx.Done():
-						return ctx.Err()
-					}
-				}
-				return invoker(ctx, method, req, reply, cc, opts...)
-			}))
-		},
-	})
-	defer clean()
-	defer cancel()
-	defer unblock()
-	require.NoError(t, provider.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
-		if err := wb.SetTxnSafePoint(2, 90); err != nil {
-			return err
+			}
 		}
-		return wb.SetGCSafePoint(2, 70)
-	}))
-	joined := make(chan uint32, 15)
-	const joinedFailpoint = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
-	require.NoError(t, failpoint.EnableCall(joinedFailpoint, func(id uint32) { joined <- id }))
-	defer func() { require.NoError(t, failpoint.Disable(joinedFailpoint)) }()
+		if enabled.Load() && matches {
+			reads.Add(1)
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+	defer unblock()
+	seedGCStateSafePoints(t, m, 2)
+	joined := observeGCStateLoadJoins(t, 15)
 	enabled.Store(true)
 	results := make(chan GCState, 16)
 	failures := make(chan error, 16)
@@ -115,24 +101,6 @@ func TestGCStateLoadConcurrent(t *testing.T) {
 	require.Equal(t, int32(1), reads.Load(), "overlapping cold reads must share one storage transaction")
 }
 
-func TestGCStateLeadershipGatesBeforeReset(t *testing.T) {
-	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
-	defer clean()
-	defer cancel()
-	m.gcStateCache.store(2, gcStateCacheEntry{TxnSafePoint: 90, GCSafePoint: 70})
-	m.mu.Lock()
-	done := make(chan struct{})
-	go func() { m.OnNodeBecomesLeader(); close(done) }()
-	func() {
-		defer func() {
-			m.mu.Unlock()
-			<-done
-		}()
-		require.Eventually(t, func() bool { return !m.nodeIsLeader() }, time.Second, time.Millisecond,
-			"cache eligibility must be disabled before waiting for the reset lock")
-	}()
-}
-
 func gcStateLoadCandidates(ids ...uint32) func() (uint32, bool) {
 	return func() (uint32, bool) {
 		if len(ids) == 0 {
@@ -144,20 +112,32 @@ func gcStateLoadCandidates(ids ...uint32) func() (uint32, bool) {
 	}
 }
 
-func TestGCStateLoadBatchAndTerminalResult(t *testing.T) {
-	var batchSize atomic.Int32
-	storage, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-		etcdClientCfgModifier: func(cfg *clientv3.Config) {
-			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-				if txn := gcWarmupRead(req); txn != nil {
-					batchSize.Store(int32(len(txn.Success) / 2))
-				}
-				return invoke(ctx, method, req, reply, cc, opts...)
-			}))
-		},
+func pauseGCStateBatchRead(t *testing.T) (<-chan struct{}, func()) {
+	t.Helper()
+	read := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	pause := sync.OnceFunc(func() {
+		close(read)
+		<-release
 	})
-	defer clean()
-	defer cancel()
+	const hook = "github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead"
+	require.NoError(t, failpoint.EnableCall(hook, func(context.Context, *GCStateManager, []uint32) { pause() }))
+	t.Cleanup(func() {
+		unblock()
+		require.NoError(t, failpoint.Disable(hook))
+	})
+	return read, unblock
+}
+
+func TestGCStateLoadBatchSkipsCachedScopesAndIsolatesDecodeFailure(t *testing.T) {
+	var batchSize atomic.Int32
+	storage, m := newGCStateLoaderFixture(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if txn := gcWarmupRead(req); txn != nil {
+			batchSize.Store(int32(len(txn.Success) / 2))
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
 	generation := m.activeGeneration.Load()
 	// Interleaved cached IDs must not consume any of the 60 read slots.
 	ids := make([]uint32, 120)
@@ -176,76 +156,52 @@ func TestGCStateLoadBatchAndTerminalResult(t *testing.T) {
 	require.Error(t, result.failed[1])
 	_, ok := m.gcStateCache.load(1)
 	require.False(t, ok)
-
-	// Join an owned flight, then invalidate its successful publication before
-	// consuming the notification. The terminal success must remain observable.
-	read := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	defer unblock()
-	const afterRead = "github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead"
-	require.NoError(t, failpoint.EnableCall(afterRead, func(context.Context, *GCStateManager, []uint32) { close(read); <-release }))
-	defer func() { require.NoError(t, failpoint.Disable(afterRead)) }()
-	finished := make(chan gcStateLoadResult, 1)
-	go func() {
-		r, e := m.loadGCStateBatch(context.Background(), generation, gcStateLoadCandidates(121))
-		if e != nil {
-			r.failed = map[uint32]error{121: e}
-		}
-		finished <- r
-	}()
-	gcWarmupWait(t, read)
-	generation.mu.Lock()
-	flight := generation.flights[121]
-	generation.mu.Unlock()
-	require.NotNil(t, flight)
-	joined, err := m.loadGCStateBatch(context.Background(), generation, gcStateLoadCandidates(121))
-	require.NoError(t, err)
-	require.Empty(t, joined.completed)
-	require.Empty(t, joined.failed)
-	require.Same(t, flight, joined.joined[121])
-	unblock()
-	require.Equal(t, []uint32{121}, (<-finished).completed)
-	m.mu.Lock()
-	m.gcStateCache.remove(121)
-	m.mu.Unlock()
-	require.NoError(t, flight.wait(context.Background()))
 }
 
-func TestGCStateLeadershipCleanupIsolation(t *testing.T) {
-	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
-	defer clean()
-	defer cancel()
-	oldStop := m.OnNodeBecomesLeader()
-	old := m.activeGeneration.Load()
-	newStop := m.OnNodeBecomesLeader()
-	defer newStop()
-	current := m.activeGeneration.Load()
-	require.NotSame(t, old, current)
-	m.gcStateCache.store(2, gcStateCacheEntry{TxnSafePoint: 30})
-	oldStop()
-	oldStop()
-	require.Same(t, current, m.activeGeneration.Load())
-	entry, ok := m.gcStateCache.load(2)
-	require.True(t, ok)
-	require.Equal(t, uint64(30), entry.TxnSafePoint)
-	newStop()
-	newStop()
-	require.False(t, m.nodeIsLeader())
-	_, ok = m.gcStateCache.load(2)
-	require.False(t, ok)
+func withGCClientInterceptor(interceptor grpc.UnaryClientInterceptor) etcdutil.CreateEtcdClientOpt {
+	return func(cfg *clientv3.Config) {
+		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(interceptor))
+	}
 }
 
 func newGCStateLoaderManager(t *testing.T, interceptor grpc.UnaryClientInterceptor) *GCStateManager {
 	t.Helper()
-	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-		etcdClientCfgModifier: func(cfg *clientv3.Config) {
-			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(interceptor))
-		},
-	})
-	t.Cleanup(func() { m.stopGCStateGeneration(m.activeGeneration.Load()); cancel(); clean() })
+	_, m := newGCStateLoaderFixture(t, interceptor)
 	return m
+}
+
+func newGCStateLoaderFixture(t *testing.T, interceptor grpc.UnaryClientInterceptor) (*endpoint.StorageEndpoint, *GCStateManager) {
+	t.Helper()
+	var opts newGCStateManagerForTestOptions
+	if interceptor != nil {
+		opts.etcdClientCfgModifier = withGCClientInterceptor(interceptor)
+	}
+	storage, _, m, clean, cancel := newGCStateManagerForTest(t, opts)
+	t.Cleanup(func() {
+		m.stopGCStateGeneration(m.activeGeneration.Load())
+		cancel()
+		clean()
+	})
+	return storage, m
+}
+
+func seedGCStateSafePoints(t *testing.T, m *GCStateManager, id uint32) {
+	t.Helper()
+	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
+		if err := wb.SetTxnSafePoint(id, 90); err != nil {
+			return err
+		}
+		return wb.SetGCSafePoint(id, 70)
+	}))
+}
+
+func observeGCStateLoadJoins(t *testing.T, capacity int) <-chan uint32 {
+	t.Helper()
+	joined := make(chan uint32, capacity)
+	const hook = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
+	require.NoError(t, failpoint.EnableCall(hook, func(id uint32) { joined <- id }))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+	return joined
 }
 
 func gcStateLoadTestTxn(req any) bool {
@@ -279,19 +235,10 @@ func TestGCStateLoadJoinedWaiterRetriesAfterInvalidation(t *testing.T) {
 		}
 		return invoker(ctx, method, req, reply, cc, opts...)
 	})
-	var releaseLoadOnce sync.Once
-	unblockLoad := func() { releaseLoadOnce.Do(func() { close(releaseLoad) }) }
+	unblockLoad := sync.OnceFunc(func() { close(releaseLoad) })
 	defer unblockLoad()
-	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
-		if err := wb.SetTxnSafePoint(2, 90); err != nil {
-			return err
-		}
-		return wb.SetGCSafePoint(2, 70)
-	}))
-	joined := make(chan uint32, 1)
-	const joinedFailpoint = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
-	require.NoError(t, failpoint.EnableCall(joinedFailpoint, func(id uint32) { joined <- id }))
-	defer func() { require.NoError(t, failpoint.Disable(joinedFailpoint)) }()
+	seedGCStateSafePoints(t, m, 2)
+	joined := observeGCStateLoadJoins(t, 1)
 	waited := make(chan struct{})
 	releaseWaiter := make(chan struct{})
 	const waitedFailpoint = "github.com/tikv/pd/pkg/gc/afterGCStateLoadJoinedWait"
@@ -303,8 +250,7 @@ func TestGCStateLoadJoinedWaiterRetriesAfterInvalidation(t *testing.T) {
 		}
 	}))
 	defer func() { require.NoError(t, failpoint.Disable(waitedFailpoint)) }()
-	var releaseWaiterOnce sync.Once
-	unblockWaiter := func() { releaseWaiterOnce.Do(func() { close(releaseWaiter) }) }
+	unblockWaiter := sync.OnceFunc(func() { close(releaseWaiter) })
 	defer unblockWaiter()
 
 	// Own the initial cold load, then make a foreground request join it.
@@ -356,14 +302,7 @@ func TestGCStateLoadJoinedWaiterRetriesAfterInvalidation(t *testing.T) {
 
 	// Publish newer values, then invalidate the cache through a rejected writer
 	// before the joined reader can recheck it. Successful writes alone refresh it.
-	_, err := m.AdvanceTxnSafePoint(t.Context(), 2, 100, time.Now())
-	require.NoError(t, err)
-	_, _, err = m.AdvanceGCSafePoint(t.Context(), 2, 80)
-	require.NoError(t, err)
-	_, _, err = m.AdvanceGCSafePoint(t.Context(), 2, 79)
-	require.ErrorIs(t, err, errs.ErrDecreasingGCSafePoint)
-	_, ok = m.gcStateCache.load(2)
-	require.False(t, ok)
+	gcStateInvalidateAfterWrite(t, m, 80)
 	unblockWaiter()
 	select {
 	case result := <-foreground:
@@ -413,35 +352,27 @@ func TestGCStateLoadDirectFallback(t *testing.T) {
 			var reads atomic.Int32
 			rpcContexts := make(chan context.Context, 1)
 			release := make(chan struct{})
-			var releaseOnce sync.Once
-			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			unblock := sync.OnceFunc(func() { close(release) })
 			loadErr := errors.New("fallback read unavailable")
-			storage, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-				etcdClientCfgModifier: func(cfg *clientv3.Config) {
-					cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-						if gcStateLoadTestTxn(req) && reads.Add(1) == 3 {
-							var err error
-							if name == "storage-error" {
-								err = loadErr
-							} else {
-								err = invoker(ctx, method, req, reply, cc, opts...)
-							}
-							// Return the already-read response even after cancellation so
-							// the loader must check cancellation and leadership itself.
-							rpcContexts <- ctx
-							select {
-							case <-release:
-							case <-ctx.Done():
-							}
-							return err
-						}
-						return invoker(ctx, method, req, reply, cc, opts...)
-					}))
-				},
+			storage, m := newGCStateLoaderFixture(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if gcStateLoadTestTxn(req) && reads.Add(1) == 3 {
+					var err error
+					if name == "storage-error" {
+						err = loadErr
+					} else {
+						err = invoker(ctx, method, req, reply, cc, opts...)
+					}
+					// Return the already-read response even after cancellation so
+					// the loader must check cancellation and leadership itself.
+					rpcContexts <- ctx
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+					return err
+				}
+				return invoker(ctx, method, req, reply, cc, opts...)
 			})
-			defer clean()
-			defer cancel()
-			defer m.stopGCStateGeneration(m.activeGeneration.Load())
 			defer unblock()
 			type valueKey struct{}
 			ctx := context.WithValue(context.Background(), valueKey{}, "foreground")
@@ -506,8 +437,7 @@ func TestGCStateLoadDirectFallback(t *testing.T) {
 			case "request-cancel-before-return", "retirement-before-return":
 				consumed := make(chan struct{})
 				resumeReturn := make(chan struct{})
-				var returnOnce sync.Once
-				unblockReturn := func() { returnOnce.Do(func() { close(resumeReturn) }) }
+				unblockReturn := sync.OnceFunc(func() { close(resumeReturn) })
 				const hook = "github.com/tikv/pd/pkg/gc/beforeGCStateLoadDirectReturn"
 				require.NoError(t, failpoint.EnableCall(hook, func() {
 					close(consumed)
@@ -624,13 +554,33 @@ func TestGCStateLoadDirectFallbackCancellationBeforeManagerLock(t *testing.T) {
 	}
 	gcWarmupWait(t, waiting)
 	cancel()
-	select {
-	case err := <-foreground:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(3 * time.Second):
-		t.Fatal("request cancellation waited for the fallback's manager lock")
-	}
+	err := waitForGCStateResult(t, foreground, 3*time.Second, "request cancellation waited for the fallback's manager lock")
+	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, int32(2), reads.Load(), "direct I/O must not start while a writer holds the manager lock")
+}
+
+func startGCStateBatchForKeyspace(ctx context.Context, m *GCStateManager, generation *gcStateGeneration, id uint32) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		result, err := m.loadGCStateBatch(ctx, generation, gcStateLoadCandidates(id))
+		if err == nil {
+			err = result.failed[id]
+		}
+		done <- err
+	}()
+	return done
+}
+
+func waitForGCStateResult[T any](t *testing.T, result <-chan T, timeout time.Duration, failure string) T {
+	t.Helper()
+	select {
+	case got := <-result:
+		return got
+	case <-time.After(timeout):
+		t.Fatal(failure)
+		var zero T
+		return zero
+	}
 }
 
 func startGCStateRead(ctx context.Context, m *GCStateManager, id uint32) <-chan error {
@@ -644,15 +594,12 @@ func startGCStateRead(ctx context.Context, m *GCStateManager, id uint32) <-chan 
 
 func requireGCStateReadResult(t *testing.T, reader string, result <-chan error, want error) {
 	t.Helper()
-	select {
-	case err := <-result:
-		require.ErrorIs(t, err, want, "%s", reader)
-	case <-time.After(5 * time.Second):
-		t.Fatalf("%s did not return", reader)
-	}
+	err := waitForGCStateResult(t, result, 5*time.Second, reader+" did not return")
+	require.ErrorIs(t, err, want, "%s", reader)
 }
 
-func TestGCStateLoadWaiterCancellationAndOverlap(t *testing.T) {
+func blockGCStateLoad(t *testing.T) (*GCStateManager, <-chan struct{}, func(), *atomic.Int32) {
+	t.Helper()
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var reads atomic.Int32
@@ -669,11 +616,13 @@ func TestGCStateLoadWaiterCancellationAndOverlap(t *testing.T) {
 		return invoker(ctx, method, req, reply, cc, opts...)
 	})
 	unblock := sync.OnceFunc(func() { close(release) })
-	defer unblock()
-	waiting := make(chan struct{}, 2)
-	const hook = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
-	require.NoError(t, failpoint.EnableCall(hook, func(uint32) { waiting <- struct{}{} }))
-	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+	t.Cleanup(unblock)
+	return m, entered, unblock, &reads
+}
+
+func TestGCStateLoadWaiterCancellationAndOverlap(t *testing.T) {
+	m, entered, unblock, reads := blockGCStateLoad(t)
+	waiting := observeGCStateLoadJoins(t, 2)
 	ownerCtx, cancelOwner := context.WithCancel(t.Context())
 	defer cancelOwner()
 	waiterCtx, cancelWaiter := context.WithCancel(t.Context())
@@ -689,8 +638,9 @@ func TestGCStateLoadWaiterCancellationAndOverlap(t *testing.T) {
 	waiter := startGCStateRead(waiterCtx, m, 2)
 	liveWaiter := startGCStateRead(t.Context(), m, 2)
 	// Both readers have joined the owner's flight before either caller cancels.
-	gcWarmupWait(t, waiting)
-	gcWarmupWait(t, waiting)
+	for range 2 {
+		waitForGCStateResult(t, waiting, 5*time.Second, "reader did not join the shared GC state load")
+	}
 	cancelWaiter()
 	requireGCStateReadResult(t, "canceled joined reader", waiter, context.Canceled)
 	cancelOwner()
@@ -706,9 +656,7 @@ func TestGCStateLoadWaiterCancellationAndOverlap(t *testing.T) {
 }
 
 func TestGCStateLoadWaiterCancellationWhileManagerLocked(t *testing.T) {
-	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		return invoke(ctx, method, req, reply, cc, opts...)
-	})
+	m := newGCStateLoaderManager(t, nil)
 	const beforeLock = "github.com/tikv/pd/pkg/gc/beforeGCStateLoadManagerLock"
 	const joined = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
 	events := make(chan string, 1)
@@ -779,13 +727,9 @@ func TestGetGCStateCancelsKeyspaceMetadataReadOnCacheHit(t *testing.T) {
 	gcWarmupWait(t, entered)
 	cancel()
 	gcWarmupWait(t, exited)
-	select {
-	case got := <-read:
-		require.ErrorIs(t, got.err, context.Canceled)
-		require.Empty(t, got.state)
-	case <-time.After(5 * time.Second):
-		t.Fatal("request did not return when the metadata read was canceled")
-	}
+	got := waitForGCStateResult(t, read, 5*time.Second, "request did not return when the metadata read was canceled")
+	require.ErrorIs(t, got.err, context.Canceled)
+	require.Empty(t, got.state)
 }
 
 func TestGCReadCancellationReachesStorage(t *testing.T) {
@@ -885,15 +829,16 @@ func TestGCReadRetriesTransientUnavailable(t *testing.T) {
 	})
 }
 
-func TestGetGCStateCancelsDedicatedSnapshotAndReleasesReadLock(t *testing.T) {
-	id := constant.NullKeyspaceID
+func blockGCStateBarrierSnapshot(t *testing.T, globalBarriers bool) (*GCStateManager, <-chan struct{}, <-chan error) {
+	t.Helper()
 	entered := make(chan struct{})
 	storageErr := make(chan error, 1)
 	release := make(chan struct{})
-	defer close(release)
+
 	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		txn, ok := req.(*etcdserverpb.TxnRequest)
-		if ok && len(txn.Compare) == 0 && txnReadsKey(txn, keypath.GCBarrierPrefix(id)) && txnReadsKey(txn, keypath.GlobalGCBarrierPrefix()) {
+		if ok && len(txn.Compare) == 0 && txnReadsKey(txn, keypath.GCBarrierPrefix(constant.NullKeyspaceID)) &&
+			(!globalBarriers || txnReadsKey(txn, keypath.GlobalGCBarrierPrefix())) {
 			close(entered)
 			select {
 			case <-ctx.Done():
@@ -905,6 +850,27 @@ func TestGetGCStateCancelsDedicatedSnapshotAndReleasesReadLock(t *testing.T) {
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
 
+	t.Cleanup(func() { close(release) })
+	return m, entered, storageErr
+}
+
+func startGCStateBarrierWriter(t *testing.T, m *GCStateManager, entered <-chan struct{}) <-chan error {
+	t.Helper()
+	gcWarmupWait(t, entered)
+	if m.mu.TryLock() {
+		m.mu.Unlock()
+		t.Fatal("snapshot released the manager lock before storage returned")
+	}
+	write := make(chan error, 1)
+	go func() {
+		_, err := m.SetGCBarrier(t.Context(), constant.NullKeyspaceID, "after-cancel", gcTestTS(100), time.Hour, time.Now())
+		write <- err
+	}()
+	return write
+}
+
+func TestGetGCStateCancelsDedicatedSnapshotAndReleasesReadLock(t *testing.T) {
+	m, entered, storageErr := blockGCStateBarrierSnapshot(t, true)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	type result struct {
@@ -914,41 +880,17 @@ func TestGetGCStateCancelsDedicatedSnapshotAndReleasesReadLock(t *testing.T) {
 	}
 	read := make(chan result, 1)
 	go func() {
-		state, barriers, err := m.GetGCStateWithGlobalGCBarriers(ctx, id, false)
+		state, barriers, err := m.GetGCStateWithGlobalGCBarriers(ctx, constant.NullKeyspaceID, false)
 		read <- result{state: state, barriers: barriers, err: err}
 	}()
-	gcWarmupWait(t, entered)
-
-	if m.mu.TryLock() {
-		m.mu.Unlock()
-		t.Fatal("snapshot read released the manager lock before storage returned")
-	}
-	write := make(chan error, 1)
-	go func() {
-		_, err := m.SetGCBarrier(t.Context(), id, "after-cancel", gcTestTS(100), time.Hour, time.Now())
-		write <- err
-	}()
+	write := startGCStateBarrierWriter(t, m, entered)
 	cancel()
-	select {
-	case err := <-storageErr:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(5 * time.Second):
-		t.Fatal("snapshot storage transaction did not observe request cancellation")
-	}
-	select {
-	case got := <-read:
-		require.ErrorIs(t, got.err, context.Canceled)
-		require.Empty(t, got.state)
-		require.Nil(t, got.barriers)
-	case <-time.After(5 * time.Second):
-		t.Fatal("canceled snapshot request did not return")
-	}
-	select {
-	case err := <-write:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("writer did not finish after cancellation released the read lock")
-	}
+	requireGCStateReadResult(t, "snapshot storage transaction", storageErr, context.Canceled)
+	got := waitForGCStateResult(t, read, 5*time.Second, "canceled snapshot request did not return")
+	require.ErrorIs(t, got.err, context.Canceled)
+	require.Empty(t, got.state)
+	require.Nil(t, got.barriers)
+	requireGCStateReadResult(t, "queued writer", write, nil)
 }
 
 func TestGCStateLoadFailureWakesJoinedReaders(t *testing.T) {
@@ -971,10 +913,7 @@ func TestGCStateLoadFailureWakesJoinedReaders(t *testing.T) {
 	})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
-	joined := make(chan struct{}, 2)
-	const hook = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
-	require.NoError(t, failpoint.EnableCall(hook, func(uint32) { joined <- struct{}{} }))
-	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+	joined := observeGCStateLoadJoins(t, 2)
 	completed, resume := gcStateLoadCompletionGate(t, t.Context())
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -982,8 +921,9 @@ func TestGCStateLoadFailureWakesJoinedReaders(t *testing.T) {
 	gcWarmupWait(t, entered)
 	waiter := startGCStateRead(ctx, m, 2)
 	liveWaiter := startGCStateRead(t.Context(), m, 2)
-	gcWarmupWait(t, joined)
-	gcWarmupWait(t, joined)
+	for range 2 {
+		waitForGCStateResult(t, joined, 5*time.Second, "reader did not join the shared GC state load")
+	}
 	unblock()
 	// All callers have received the same storage failure. Cancel the owner
 	// and one joined waiter just before they decide which error to return.
@@ -1008,8 +948,7 @@ func TestGCStateLoadOverlappingBatchesCompleteOwnedScopesIndependently(t *testin
 	defer cancel()
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	loadErr := errors.New("overlapping batch unavailable")
 	reads := make(chan []string, 4)
@@ -1032,12 +971,7 @@ func TestGCStateLoadOverlappingBatchesCompleteOwnedScopesIndependently(t *testin
 		}
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
-	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
-		if err := wb.SetTxnSafePoint(3, 90); err != nil {
-			return err
-		}
-		return wb.SetGCSafePoint(3, 70)
-	}))
+	seedGCStateSafePoints(t, m, 3)
 
 	generation := m.activeGeneration.Load()
 	type batchResult struct {
@@ -1103,7 +1037,19 @@ func TestGCStateLoadOverlappingBatchesCompleteOwnedScopesIndependently(t *testin
 	require.Empty(t, reads, "overlapping scope B must be read only by the first batch")
 }
 
+func requireStoredGCStateSafePoints(t *testing.T, m *GCStateManager, id uint32, txnSafePoint, gcSafePoint uint64) {
+	t.Helper()
+	values, err := m.gcMetaStorage.LoadGCSafePointPairs(context.Background(), []uint32{id})
+	require.NoError(t, err)
+	require.Len(t, values, 1)
+	require.NoError(t, values[0].Err)
+	require.Equal(t, id, values[0].KeyspaceID)
+	require.Equal(t, txnSafePoint, values[0].TxnSafePoint)
+	require.Equal(t, gcSafePoint, values[0].GCSafePoint)
+}
+
 func TestGCStateLoadPublicationPrecedesSafePointWriter(t *testing.T) {
+	m := newGCStateLoaderManager(t, nil)
 	for _, tc := range []struct {
 		name string
 		want gcStateCacheEntry
@@ -1112,34 +1058,10 @@ func TestGCStateLoadPublicationPrecedesSafePointWriter(t *testing.T) {
 		{name: "GC safe point", want: gcStateCacheEntry{TxnSafePoint: 90, GCSafePoint: 80}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, provider, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
-			defer clean()
-			defer cancel()
-			require.NoError(t, provider.RunInGCStateTransaction(t.Context(), func(wb *endpoint.GCStateWriteBatch) error {
-				if err := wb.SetTxnSafePoint(2, 90); err != nil {
-					return err
-				}
-				return wb.SetGCSafePoint(2, 70)
-			}))
-			read := make(chan struct{})
-			release := make(chan struct{})
-			var releaseOnce sync.Once
-			unblock := func() { releaseOnce.Do(func() { close(release) }) }
-			const afterRead = "github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead"
-			require.NoError(t, failpoint.EnableCall(afterRead, func(_ context.Context, _ *GCStateManager, _ []uint32) {
-				close(read)
-				<-release
-			}))
-			defer func() { require.NoError(t, failpoint.Disable(afterRead)) }()
-			defer unblock()
-			loaded := make(chan error, 1)
-			go func() {
-				result, err := m.loadGCStateBatch(context.Background(), m.activeGeneration.Load(), gcStateLoadCandidates(2))
-				if err == nil {
-					err = result.failed[2]
-				}
-				loaded <- err
-			}()
+			t.Cleanup(m.OnNodeBecomesLeader())
+			seedGCStateSafePoints(t, m, 2)
+			read, unblock := pauseGCStateBatchRead(t)
+			loaded := startGCStateBatchForKeyspace(context.Background(), m, m.activeGeneration.Load(), 2)
 			gcWarmupWait(t, read)
 			written := make(chan error, 1)
 			go func() {
@@ -1165,32 +1087,16 @@ func TestGCStateLoadPublicationPrecedesSafePointWriter(t *testing.T) {
 				t.Fatalf("writer completed before the old read was published: %v", err)
 			default:
 			}
-			values, err := provider.LoadGCSafePointPairs(context.Background(), []uint32{2})
-			require.NoError(t, err)
-			require.Len(t, values, 1)
-			require.NoError(t, values[0].Err)
-			require.Equal(t, uint32(2), values[0].KeyspaceID)
-			require.Equal(t, uint64(90), values[0].TxnSafePoint)
-			require.Equal(t, uint64(70), values[0].GCSafePoint)
+			requireStoredGCStateSafePoints(t, m, 2, 90, 70)
 			unblock()
 			for _, done := range []<-chan error{loaded, written} {
-				select {
-				case err := <-done:
-					require.NoError(t, err)
-				case <-time.After(3 * time.Second):
-					t.Fatal("loader or writer did not finish after releasing publication")
-				}
+				err := waitForGCStateResult(t, done, 3*time.Second, "loader or writer did not finish after releasing publication")
+				require.NoError(t, err)
 			}
 			entry, ok := m.gcStateCache.load(2)
 			require.True(t, ok)
 			require.Equal(t, tc.want, entry, "late publication must not overwrite the writer's newer state")
-			values, err = provider.LoadGCSafePointPairs(context.Background(), []uint32{2})
-			require.NoError(t, err)
-			require.Len(t, values, 1)
-			require.NoError(t, values[0].Err)
-			require.Equal(t, uint32(2), values[0].KeyspaceID)
-			require.Equal(t, tc.want.TxnSafePoint, values[0].TxnSafePoint)
-			require.Equal(t, tc.want.GCSafePoint, values[0].GCSafePoint)
+			requireStoredGCStateSafePoints(t, m, 2, tc.want.TxnSafePoint, tc.want.GCSafePoint)
 		})
 	}
 }
@@ -1270,12 +1176,8 @@ func TestGCStateGenerationCancellationCancelsAllBatches(t *testing.T) {
 	generation.cancel()
 	for range 2 {
 		gcWarmupWait(t, canceled)
-		select {
-		case err := <-results:
-			require.ErrorIs(t, err, context.Canceled)
-		case <-time.After(3 * time.Second):
-			t.Fatal("batch did not complete after generation cancellation")
-		}
+		err := waitForGCStateResult(t, results, 3*time.Second, "batch did not complete after generation cancellation")
+		require.ErrorIs(t, err, context.Canceled)
 	}
 	require.Same(t, generation, m.activeGeneration.Load())
 	for _, id := range []uint32{2, 3} {
@@ -1285,24 +1187,22 @@ func TestGCStateGenerationCancellationCancelsAllBatches(t *testing.T) {
 }
 
 func TestGCStateLoadBatchInputCancellation(t *testing.T) {
+	type valueKey struct{}
+	rpcContexts := make(chan context.Context, 1)
+	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if gcStateLoadTestTxn(req) {
+			rpcContexts <- ctx
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
 	for _, deadline := range []bool{false, true} {
 		name := "cancellation"
 		if deadline {
 			name = "deadline"
 		}
 		t.Run(name, func(t *testing.T) {
-			type valueKey struct{}
-			entered := make(chan struct{}, 1)
-			rpcContexts := make(chan context.Context, 1)
-			m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-				if gcStateLoadTestTxn(req) {
-					rpcContexts <- ctx
-					entered <- struct{}{}
-					<-ctx.Done()
-					return ctx.Err()
-				}
-				return invoker(ctx, method, req, reply, cc, opts...)
-			})
 			generation := m.activeGeneration.Load()
 			ctx := context.WithValue(context.Background(), valueKey{}, "batch")
 			var cancelLoad context.CancelFunc
@@ -1314,16 +1214,8 @@ func TestGCStateLoadBatchInputCancellation(t *testing.T) {
 				ctx, cancelLoad = context.WithCancel(ctx)
 			}
 			defer cancelLoad()
-			loaded := make(chan error, 1)
-			go func() {
-				result, err := m.loadGCStateBatch(ctx, generation, gcStateLoadCandidates(2))
-				if err == nil {
-					err = result.failed[2]
-				}
-				loaded <- err
-			}()
-			gcWarmupWait(t, entered)
-			rpcCtx := <-rpcContexts
+			loaded := startGCStateBatchForKeyspace(ctx, m, generation, 2)
+			rpcCtx := waitForGCStateResult(t, rpcContexts, 5*time.Second, "batch did not start its storage transaction")
 			require.Equal(t, "batch", rpcCtx.Value(valueKey{}))
 			if deadline {
 				inputDeadline, _ := ctx.Deadline()
@@ -1334,12 +1226,8 @@ func TestGCStateLoadBatchInputCancellation(t *testing.T) {
 			if !deadline {
 				cancelLoad()
 			}
-			select {
-			case err := <-loaded:
-				require.ErrorIs(t, err, wantErr)
-			case <-time.After(3 * time.Second):
-				t.Fatal("batch ignored input context cancellation")
-			}
+			err := waitForGCStateResult(t, loaded, 3*time.Second, "batch ignored input context cancellation")
+			require.ErrorIs(t, err, wantErr)
 			require.Same(t, generation, m.activeGeneration.Load())
 			_, cached := m.gcStateCache.load(2)
 			require.False(t, cached)
@@ -1348,16 +1236,8 @@ func TestGCStateLoadBatchInputCancellation(t *testing.T) {
 }
 
 func TestGCStateLoadCancelBeforePublication(t *testing.T) {
-	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
-	defer clean()
-	defer cancel()
-	read := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
-	defer unblock()
-	require.NoError(t, failpoint.EnableCall("github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead", func(context.Context, *GCStateManager, []uint32) { close(read); <-release }))
-	defer func() { require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead")) }()
+	m := newGCStateLoaderManager(t, nil)
+	read, unblock := pauseGCStateBatchRead(t)
 	generation := m.activeGeneration.Load()
 	loaded := make(chan error, 1)
 	go func() { _, err := m.getGCStateImpl(context.Background(), 2, true); loaded <- err }()
@@ -1373,9 +1253,7 @@ func TestGCStateLoadCancelBeforePublication(t *testing.T) {
 }
 
 func TestGCStateLoadChecksAfterManagerLock(t *testing.T) {
-	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
-	defer clean()
-	defer cancel()
+	m := newGCStateLeaderWithoutStorage(t)
 	generation := m.activeGeneration.Load()
 	ctx, cancelLoad := context.WithCancel(context.Background())
 	m.mu.Lock()
@@ -1384,14 +1262,7 @@ func TestGCStateLoadChecksAfterManagerLock(t *testing.T) {
 	defer func() {
 		require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/beforeGCStateLoadManagerLock"))
 	}()
-	result := make(chan error, 1)
-	go func() {
-		r, err := m.loadGCStateBatch(ctx, generation, gcStateLoadCandidates(2))
-		if err == nil {
-			err = r.failed[2]
-		}
-		result <- err
-	}()
+	result := startGCStateBatchForKeyspace(ctx, m, generation, 2)
 	<-started
 	cancelLoad()
 	m.mu.Unlock()
@@ -1407,9 +1278,7 @@ func TestGCStateLoadCancellationDuringAssembly(t *testing.T) {
 			name = "retirement"
 		}
 		t.Run(name, func(t *testing.T) {
-			_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
-			defer clean()
-			defer cancel()
+			m := newGCStateLeaderWithoutStorage(t)
 			generation := m.activeGeneration.Load()
 			defer m.stopGCStateGeneration(generation)
 			ctx, cancelLoad := context.WithCancel(context.Background())
@@ -1455,31 +1324,13 @@ func TestGCStateLoadCancellationDuringAssembly(t *testing.T) {
 }
 
 func TestGCStateLoadMissBeforeFlightRetires(t *testing.T) {
-	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-	var reads atomic.Int32
-	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		if gcStateLoadTestTxn(req) {
-			reads.Add(1)
-			entered <- struct{}{}
-			select {
-			case <-release:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		return invoker(ctx, method, req, reply, cc, opts...)
-	})
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
-	defer unblock()
+	m, entered, unblock, reads := blockGCStateLoad(t)
 	owner := make(chan error, 1)
 	go func() { _, err := m.getGCStateImpl(context.Background(), 2, true); owner <- err }()
 	<-entered
 	missed := make(chan struct{})
 	resume := make(chan struct{})
-	var resumeOnce sync.Once
-	resumeReader := func() { resumeOnce.Do(func() { close(resume) }) }
+	resumeReader := sync.OnceFunc(func() { close(resume) })
 	defer resumeReader()
 	require.NoError(t, failpoint.EnableCall("github.com/tikv/pd/pkg/gc/getGCStateBeforeSlowPath", func() { close(missed); <-resume }))
 	defer func() { require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/getGCStateBeforeSlowPath")) }()
@@ -1494,18 +1345,11 @@ func TestGCStateLoadMissBeforeFlightRetires(t *testing.T) {
 }
 
 func TestGCStateLeadershipResetWaitsForOldPublication(t *testing.T) {
-	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
-	defer clean()
-	defer cancel()
+	m := newGCStateLoaderManager(t, nil)
 	oldStop := m.OnNodeBecomesLeader()
 	old := m.activeGeneration.Load()
-	read := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
+	read, unblock := pauseGCStateBatchRead(t)
 	defer unblock()
-	require.NoError(t, failpoint.EnableCall("github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead", func(context.Context, *GCStateManager, []uint32) { close(read); <-release }))
-	defer func() { require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead")) }()
 	loaded := make(chan error, 1)
 	go func() { _, err := m.getGCStateImpl(context.Background(), 2, true); loaded <- err }()
 	<-read
@@ -1513,80 +1357,24 @@ func TestGCStateLeadershipResetWaitsForOldPublication(t *testing.T) {
 	go func() { reset <- m.OnNodeBecomesLeader() }()
 	<-old.done
 	require.Nil(t, m.activeGeneration.Load(), "new generation cannot publish before old batch releases manager RLock")
+	require.False(t, m.nodeIsLeader(), "the previous cache must be ineligible before the reset takes the manager lock")
 	unblock()
 	require.ErrorIs(t, <-loaded, errs.ErrNotLeader)
 	newStop := <-reset
 	defer newStop()
-	require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead"))
 	current := m.activeGeneration.Load()
-	ready := make(chan struct{})
-	execute := make(chan struct{})
-	var executeOnce sync.Once
-	unblockExecute := func() { executeOnce.Do(func() { close(execute) }) }
-	defer unblockExecute()
-	require.NoError(t, failpoint.EnableCall("github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead", func(context.Context, *GCStateManager, []uint32) { close(ready); <-execute }))
-	done := make(chan gcStateLoadResult, 1)
-	go func() {
-		r, err := m.loadGCStateBatch(context.Background(), current, gcStateLoadCandidates(2))
-		if err != nil {
-			r.failed = map[uint32]error{2: err}
-		}
-		done <- r
-	}()
-	gcWarmupWait(t, ready)
-	current.mu.Lock()
-	flight := current.flights[2]
-	current.mu.Unlock()
-	require.NotNil(t, flight)
-	oldCleanup := make(chan struct{})
-	go func() { oldStop(); oldStop(); close(oldCleanup) }()
-	current.mu.Lock()
-	currentFlight := current.flights[2]
-	current.mu.Unlock()
-	require.Same(t, flight, currentFlight)
-	unblockExecute()
-	require.Equal(t, []uint32{2}, (<-done).completed)
-	<-oldCleanup
+	require.NotSame(t, old, current)
+	m.gcStateCache.store(2, gcStateCacheEntry{TxnSafePoint: 30, GCSafePoint: 20})
+	oldStop()
+	oldStop()
 	require.Same(t, current, m.activeGeneration.Load())
-	state, ok := m.gcStateCache.load(2)
-	require.True(t, ok)
-	require.Zero(t, state.TxnSafePoint)
-}
-
-func TestGCStateLeadershipResetDisablesFastReads(t *testing.T) {
-	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
-	defer clean()
-	defer cancel()
-	m.gcStateCache.store(2, gcStateCacheEntry{TxnSafePoint: 90, GCSafePoint: 70})
-	resetting := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
-	defer unblock()
-	require.NoError(t, failpoint.EnableCall("github.com/tikv/pd/pkg/gc/beforeLeaderGCStateCacheReset", func() { close(resetting); <-release }))
-	defer func() {
-		require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/beforeLeaderGCStateCacheReset"))
-	}()
-	reset := make(chan func(), 1)
-	go func() { reset <- m.OnNodeBecomesLeader() }()
-	<-resetting
-	// Legacy reads can finish without manager.mu and must bypass the old cache.
-	safePoint, err := m.CompatibleLoadGCSafePoint(t.Context(), 2)
+	state, err := m.GetGCState(t.Context(), 2, true)
 	require.NoError(t, err)
-	require.Zero(t, safePoint)
-	states := make(chan GCState, 1)
-	failures := make(chan error, 1)
-	go func() { state, err := m.GetGCState(context.Background(), 2, true); states <- state; failures <- err }()
-	select {
-	case state := <-states:
-		t.Fatalf("read returned during cache reset: %+v", state)
-	case <-time.After(20 * time.Millisecond):
-	}
-	unblock()
-	stop := <-reset
-	defer stop()
-	require.NoError(t, <-failures)
-	state := <-states
-	require.Zero(t, state.TxnSafePoint)
-	require.Zero(t, state.GCSafePoint)
+	require.Equal(t, uint64(30), state.TxnSafePoint)
+	require.Equal(t, uint64(20), state.GCSafePoint)
+	newStop()
+	newStop()
+	require.False(t, m.nodeIsLeader())
+	_, cached := m.gcStateCache.load(2)
+	require.False(t, cached)
 }

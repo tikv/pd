@@ -24,10 +24,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -41,6 +43,7 @@ import (
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/server/config"
@@ -83,9 +86,7 @@ func gcWarmupWait(t *testing.T, ch <-chan struct{}) {
 }
 
 func TestGCStateWarmupBookkeepingWhileLoaderWaitsForManager(t *testing.T) {
-	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		return invoke(ctx, method, req, reply, cc, opts...)
-	})
+	m := newGCStateLoaderManager(t, nil)
 	started := make(chan struct{})
 	var startedOnce sync.Once
 	const beforeLock = "github.com/tikv/pd/pkg/gc/beforeGCStateLoadManagerLock"
@@ -247,9 +248,7 @@ func TestGCStateWarmupAcrossPages(t *testing.T) {
 // Batch assembly consumes delivered pages without reconciling the full snapshot
 // under the generation lock. The worker loop later repairs missing page hints.
 func TestGCStateWarmupDefersSnapshotReconciliation(t *testing.T) {
-	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		return invoke(ctx, method, req, reply, cc, opts...)
-	})
+	m := newGCStateLoaderManager(t, nil)
 	m.gcStateCache.store(constant.NullKeyspaceID, gcStateCacheEntry{})
 	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
 	entries := gcWarmupEntries(100, 8)
@@ -381,9 +380,7 @@ func TestGCStateWarmupConcurrencyAndForeground(t *testing.T) {
 
 // Dropped bounded page hints must be reconciled from the initial snapshot.
 func TestGCStateWarmupQueueReconciliation(t *testing.T) {
-	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		return invoke(ctx, method, req, reply, cc, opts...)
-	})
+	m := newGCStateLoaderManager(t, nil)
 	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
 	entries := gcWarmupEntries(100, 1000)
 	hintsDone := make(chan struct{})
@@ -403,35 +400,241 @@ func TestGCStateWarmupQueueReconciliation(t *testing.T) {
 	}
 }
 
-// A transport failure retries the batch. A malformed member can be skipped
-// once the read succeeds and the error can be attributed to that scope.
+// Serve the same transactions as etcd without real I/O so synctest can
+// control the worker timers while exercising the production batch loader.
+type gcWarmupTxnRPC struct {
+	etcdserverpb.KVClient
+	read func(*etcdserverpb.TxnRequest) (*etcdserverpb.TxnResponse, error)
+}
+
+func (rpc *gcWarmupTxnRPC) Txn(_ context.Context, req *etcdserverpb.TxnRequest, _ ...grpc.CallOption) (*etcdserverpb.TxnResponse, error) {
+	return rpc.read(req)
+}
+
+func newGCWarmupClockTest(t *testing.T, read func(*etcdserverpb.TxnRequest) (*etcdserverpb.TxnResponse, error)) *GCStateManager {
+	t.Helper()
+	client := clientv3.NewCtxClient(t.Context())
+	t.Cleanup(func() { require.ErrorIs(t, client.Close(), context.Canceled) })
+	client.KV = clientv3.NewKVFromKVClient(&gcWarmupTxnRPC{read: read}, client)
+	m := newGCStateLeaderWithoutStorage(t)
+	m.gcMetaStorage = endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()
+	return m
+}
+
+func gcWarmupReadResponse(req *etcdserverpb.TxnRequest, badKey string) *etcdserverpb.TxnResponse {
+	resp := &etcdserverpb.TxnResponse{Succeeded: true}
+	for _, op := range req.Success {
+		result := &etcdserverpb.RangeResponse{}
+		if string(op.GetRequestRange().GetKey()) == badKey {
+			result.Kvs = []*mvccpb.KeyValue{{Key: []byte(badKey), Value: []byte("broken"), ModRevision: 1}}
+		}
+		resp.Responses = append(resp.Responses, &etcdserverpb.ResponseOp{
+			Response: &etcdserverpb.ResponseOp_ResponseRange{ResponseRange: result},
+		})
+	}
+	return resp
+}
+
 func TestGCStateWarmupRetriesFailures(t *testing.T) {
-	var reads atomic.Int32
-	storage, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-		etcdClientCfgModifier: func(cfg *clientv3.Config) {
-			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-				if txn := gcWarmupRead(req); txn != nil && string(txn.Success[0].GetRequestRange().Key) != keypath.TxnSafePointPath(constant.NullKeyspaceID) {
-					if reads.Add(1) == 1 {
-						return errors.New("injected transport failure")
+	synctest.Test(t, func(t *testing.T) {
+		// The null scope keeps retrying even when the live index has no
+		// matching entry. A later batch must make progress before that retry.
+		entries := gcWarmupEntries(100, 60)
+		var nullReads, batchReads atomic.Int32
+		badKey := keypath.TxnSafePointPath(101)
+		m := newGCWarmupClockTest(t, func(req *etcdserverpb.TxnRequest) (*etcdserverpb.TxnResponse, error) {
+			if string(req.Success[0].GetRequestRange().GetKey()) == keypath.TxnSafePointPath(constant.NullKeyspaceID) {
+				if nullReads.Add(1) < 8 {
+					return nil, errors.New("null scope unavailable")
+				}
+			} else if batchReads.Add(1) == 1 {
+				return nil, errors.New("injected transport failure")
+			}
+			return gcWarmupReadResponse(req, badKey), nil
+		})
+		members := make(map[uint32]enabledKeyspace, len(entries))
+		for _, entry := range entries {
+			members[entry.id] = entry
+		}
+		index := newEnabledKeyspaceIndex(nil, "")
+		index.publish(t.Context(), members, 1)
+		w := newGCStateWarmup(m, m.activeGeneration.Load(), index, 2)
+		var turns atomic.Int32
+		const schedule = "github.com/tikv/pd/pkg/gc/beforeGCStateWarmupSchedule"
+		require.NoError(t, failpoint.EnableCall(schedule, func() { turns.Add(1) }))
+		t.Cleanup(func() { require.NoError(t, failpoint.Disable(schedule)) })
+		runGCWarmupTest(t, w)
+		synctest.Wait()
+		require.EqualValues(t, 1, nullReads.Load())
+		require.NotZero(t, turns.Load())
+
+		for i, delay := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second} {
+			before := turns.Load()
+			if i == 5 {
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.Equal(t, before, turns.Load(), "backoff should leave idle workers asleep")
+				w.onPage(entries)
+				w.onInitialSnapshot(entries)
+				synctest.Wait()
+				require.EqualValues(t, 1, batchReads.Load())
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.EqualValues(t, 2, batchReads.Load(), "a new, earlier retry must beat the null scope's deadline")
+				delay -= 2 * time.Second
+			}
+			time.Sleep(delay - time.Nanosecond)
+			synctest.Wait()
+			require.EqualValues(t, i+1, nullReads.Load())
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			require.EqualValues(t, i+2, nullReads.Load())
+		}
+		gcWarmupWait(t, w.done)
+		for _, e := range entries {
+			_, ok := m.gcStateCache.load(e.id)
+			require.Equal(t, e.id != 101, ok)
+		}
+		_, ok := m.gcStateCache.load(constant.NullKeyspaceID)
+		require.True(t, ok)
+	})
+}
+
+func TestGCStateWarmupDiscardsStalePageWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// One obsolete scope already failed, and one is still reading
+		// when the complete snapshot excludes both. Keep an actual target
+		// retrying across that deadline to detect stale work resurfacing.
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		var queued, blocked, target atomic.Int32
+		m := newGCWarmupClockTest(t, func(req *etcdserverpb.TxnRequest) (*etcdserverpb.TxnResponse, error) {
+			success := true
+			for _, op := range req.Success {
+				switch string(op.GetRequestRange().GetKey()) {
+				case keypath.TxnSafePointPath(100):
+					queued.Add(1)
+					success = false
+				case keypath.TxnSafePointPath(101):
+					blocked.Add(1)
+					<-release
+					success = false
+				case keypath.TxnSafePointPath(102):
+					if target.Add(1) == 1 {
+						success = false
 					}
 				}
-				return invoke(ctx, method, req, reply, cc, opts...)
-			}))
-		},
+			}
+			if success {
+				return gcWarmupReadResponse(req, ""), nil
+			}
+			return nil, errors.New("safe points unavailable")
+		})
+		m.gcStateCache.store(constant.NullKeyspaceID, gcStateCacheEntry{})
+		w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 2)
+		runGCWarmupTest(t, w)
+		w.onPage(gcWarmupEntries(100, 1))
+		synctest.Wait()
+		require.EqualValues(t, 1, queued.Load())
+		w.onPage(gcWarmupEntries(101, 1))
+		synctest.Wait()
+		require.EqualValues(t, 1, blocked.Load())
+		w.onInitialSnapshot(gcWarmupEntries(102, 1))
+		synctest.Wait()
+		require.EqualValues(t, 1, target.Load())
+		unblock()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		gcWarmupWait(t, w.done)
+		require.EqualValues(t, 1, queued.Load())
+		require.EqualValues(t, 1, blocked.Load())
+		require.EqualValues(t, 2, target.Load())
+		_, cached := m.gcStateCache.load(102)
+		require.True(t, cached)
 	})
-	t.Cleanup(func() { m.stopGCStateGeneration(m.activeGeneration.Load()); cancel(); clean() })
-	require.NoError(t, storage.Save(keypath.TxnSafePointPath(101), "broken"))
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
-	w.onPage(gcWarmupEntries(100, 60))
-	w.onInitialSnapshot(gcWarmupEntries(100, 60))
-	started := time.Now()
-	runGCWarmupTest(t, w)
-	gcWarmupWait(t, w.done)
-	require.GreaterOrEqual(t, time.Since(started), time.Second, "failures must back off")
-	require.Equal(t, int32(2), reads.Load())
-	for _, e := range gcWarmupEntries(100, 60) {
-		_, ok := m.gcStateCache.load(e.id)
-		require.Equal(t, e.id != 101, ok)
+}
+
+func TestGCStateWarmupInputBeforeWorkerWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newGCStateLeaderWithoutStorage(t)
+		m.gcStateCache.store(constant.NullKeyspaceID, gcStateCacheEntry{})
+		m.gcStateCache.store(100, gcStateCacheEntry{})
+		w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
+		paused := make(chan struct{}, w.concurrency)
+		resume := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(resume) })
+		defer unblock()
+		const beforeWait = "github.com/tikv/pd/pkg/gc/beforeGCStateWarmupWait"
+		require.NoError(t, failpoint.EnableCall(beforeWait, func() {
+			select {
+			case <-resume:
+				return
+			default:
+			}
+			paused <- struct{}{}
+			<-resume
+		}))
+		t.Cleanup(func() { require.NoError(t, failpoint.Disable(beforeWait)) })
+		runGCWarmupTest(t, w)
+		for range w.concurrency {
+			gcWarmupWait(t, paused)
+		}
+		for drained := false; !drained; {
+			select {
+			case <-w.wake:
+			default:
+				drained = true
+			}
+		}
+		start := time.Now()
+		// Every worker computed its wait before the callback offered this work.
+		w.onPage(gcWarmupEntries(100, 1))
+		w.onInitialSnapshot(gcWarmupEntries(100, 1))
+		unblock()
+		synctest.Wait()
+		gcWarmupWait(t, w.done)
+		require.Equal(t, start, time.Now(), "incoming work must not wait for a timer to repair a lost wakeup")
+	})
+}
+
+func TestGCStateWarmupIdleCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		deadline bool
+		retire   bool
+	}{
+		{"cancel without retry", false, false},
+		{"cancel with retry", true, false},
+		{"retire without retry", false, true},
+		{"retire with retry", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newGCWarmupClockTest(t, func(*etcdserverpb.TxnRequest) (*etcdserverpb.TxnResponse, error) {
+					return nil, errors.New("safe points unavailable")
+				})
+				if !tc.deadline {
+					m.gcStateCache.store(constant.NullKeyspaceID, gcStateCacheEntry{})
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				generation := m.activeGeneration.Load()
+				w := newGCStateWarmup(m, generation, nil, 4)
+				start := time.Now()
+				go w.run(ctx)
+				synctest.Wait()
+				if tc.retire {
+					m.stopGCStateGeneration(generation)
+				} else {
+					cancel()
+				}
+				synctest.Wait()
+				gcWarmupWait(t, w.done)
+				require.Equal(t, start, time.Now(), "idle workers must exit without waiting for a retry")
+			})
+		})
 	}
 }
 
@@ -509,9 +712,7 @@ func TestGCStateWarmupJoinedSuccessSurvivesInvalidation(t *testing.T) {
 // A successful hint remains completed even if invalidated before the complete
 // initial snapshot; later live membership cannot add work to this campaign.
 func TestGCStateWarmupInitialTargetsOnly(t *testing.T) {
-	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		return invoke(ctx, method, req, reply, cc, opts...)
-	})
+	m := newGCStateLoaderManager(t, nil)
 	index := newEnabledKeyspaceIndex(nil, "")
 	w := newGCStateWarmup(m, m.activeGeneration.Load(), index, 4)
 	runGCWarmupTest(t, w)
@@ -539,10 +740,8 @@ func TestGCStateWarmupInitialTargetsOnly(t *testing.T) {
 func newGCWarmupRuntimeTest(t *testing.T, intercept grpc.UnaryClientInterceptor) *GCStateManager {
 	t.Helper()
 	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-		useNextGenGC: true,
-		etcdClientCfgModifier: func(cfg *clientv3.Config) {
-			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(intercept))
-		},
+		useNextGenGC:          true,
+		etcdClientCfgModifier: withGCClientInterceptor(intercept),
 	})
 	m.stopGCStateGeneration(m.activeGeneration.Load())
 	t.Cleanup(func() {
@@ -864,9 +1063,7 @@ func TestGCStateWarmupBeforeMetadataFinalPage(t *testing.T) {
 		}
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
-	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		return invoke(ctx, method, req, reply, cc, opts...)
-	})
+	m := newGCStateLoaderManager(t, nil)
 	index := newEnabledKeyspaceIndex(intercepted, enabledKeyspaceTestPrefix)
 	w := newGCStateWarmup(m, m.activeGeneration.Load(), index, 4)
 	runGCWarmupTest(t, w)
@@ -917,4 +1114,40 @@ func TestGCStateWarmupRetiresObsoleteTarget(t *testing.T) {
 	require.Equal(t, int32(1), reads.Load())
 	_, ok := m.gcStateCache.load(100)
 	require.False(t, ok)
+}
+
+func TestGCStateWarmupBoundsDueRetriesAndSharedFlightDrop(t *testing.T) {
+	// 1. Bounded due-retry promotion per scheduling turn under stateMu.
+	w := newGCStateWarmup(newGCStateLeaderWithoutStorage(t), &gcStateGeneration{}, nil, 2)
+	now := time.Now()
+	for id := uint32(1); id <= uint32(endpoint.MaxGCSafePointBatchSize*2+5); id++ {
+		w.add(id)
+		_, ok := w.next()
+		require.True(t, ok)
+		w.recordBatchResult(gcStateLoadResult{failed: map[uint32]error{id: errors.New("unavailable")}}, now)
+	}
+	w.refresh(now.Add(time.Second))
+	require.Len(t, w.candidates, endpoint.MaxGCSafePointBatchSize)
+
+	// 2. Dropping an obsolete target waiting on a shared inflight load must not
+	// decrement remaining targets again when the shared load completes.
+	sharedFlight := &gcStateLoadFlight{done: make(chan struct{})}
+	w2 := newGCStateWarmup(newGCStateLeaderWithoutStorage(t), &gcStateGeneration{}, nil, 2)
+	for _, id := range []uint32{100, 101} {
+		w2.add(id)
+		_, ok := w2.next()
+		require.True(t, ok)
+	}
+	w2.recordBatchResult(gcStateLoadResult{
+		completed: []uint32{constant.NullKeyspaceID},
+		joined:    map[uint32]*gcStateLoadFlight{100: sharedFlight},
+		failed:    map[uint32]error{101: errors.New("retry later")},
+	}, now)
+	w2.onInitialSnapshot(gcWarmupEntries(101, 1))
+	w2.reconcileInitialSnapshot()
+	require.Empty(t, w2.joined)
+	close(sharedFlight.done)
+	w2.refresh(now.Add(200 * time.Millisecond))
+	require.Equal(t, 1, w2.remaining)
+	require.False(t, w2.tryFinish())
 }
