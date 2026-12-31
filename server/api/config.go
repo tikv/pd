@@ -351,7 +351,8 @@ func (h *confHandler) updateReplicationModeConfig(config *config.Config, key []s
 		return err
 	}
 
-	if !found {
+	// MergeJSONObject looks only for the first part of the key.
+	if !found || (!updated && reflectutil.FindFieldByJSONTag(reflect.TypeOf(config.ReplicationMode), key) == nil) {
 		return errors.Errorf("config item %s not found", key)
 	}
 

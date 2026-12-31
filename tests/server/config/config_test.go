@@ -339,6 +339,21 @@ func (suite *configTestSuite) checkConfigAll(cluster *tests.TestCluster) {
 	re.NoError(err)
 }
 
+func (suite *configTestSuite) TestUnknownDRAutoSyncItem() {
+	suite.env.RunTest(suite.checkUnknownDRAutoSyncItem)
+}
+
+func (suite *configTestSuite) checkUnknownDRAutoSyncItem(cluster *tests.TestCluster) {
+	re := suite.Require()
+	addr := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1/config"
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, []byte(`{"replication-mode.dr-auto-sync.wait-sync-timeout":"1m"}`),
+		testutil.StatusNotOK(re), testutil.StringContain(re, "not found")))
+	// The second request keeps the value and is still accepted.
+	for range 2 {
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, []byte(`{"replication-mode.dr-auto-sync.label-key":"zone"}`), testutil.StatusOK(re)))
+	}
+}
+
 func (suite *configTestSuite) TestConfigSchedule() {
 	suite.env.RunTest(suite.checkConfigSchedule)
 }
