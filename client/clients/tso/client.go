@@ -420,13 +420,18 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 	start := time.Now()
 	timer := time.NewTimer(constants.RetryInterval)
 	defer timer.Stop()
+	_, standalone := c.svcDiscovery.(sd.TSOServiceDiscovery)
 	// Retry several times before falling back to the follower when the network problem happens
 	for range constants.MaxRetryTimes {
 		attempts++
 		// The next attempt starts one interval after this one starts, or earlier if the leader
 		// switches, so a slow attempt does not add a full interval on top of itself.
 		timer.Reset(constants.RetryInterval)
-		c.svcDiscovery.ScheduleCheckMemberChanged()
+		// Standalone discovery already confirmed the primary. Refresh it
+		// again only if connecting fails, not on every successful switch.
+		if !standalone {
+			c.svcDiscovery.ScheduleCheckMemberChanged()
+		}
 		leaderSwitched := c.leaderSwitched()
 		cc, leaderURL, dialErr := c.getTSOLeaderClientConn()
 		url = leaderURL
@@ -486,6 +491,9 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			cancel()
 		} else {
 			retryableErrNum++
+		}
+		if standalone {
+			c.svcDiscovery.ScheduleCheckMemberChanged()
 		}
 		select {
 		case <-ctx.Done():

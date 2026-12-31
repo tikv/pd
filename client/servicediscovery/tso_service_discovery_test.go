@@ -38,6 +38,7 @@ func TestKeyspaceGroupSvcDiscoveryUpdateKeepsPrimary(t *testing.T) {
 
 	oldPrimaryURL, primarySwitched, metaChanged := k.update(
 		newGroup,
+		"http://primary-1",
 		"http://primary-2",
 		[]string{"http://secondary-2"},
 		[]string{"http://primary-2", "http://secondary-2"},
@@ -67,6 +68,7 @@ func TestKeyspaceGroupSvcDiscoveryUpdateUpdatesAllFieldsOnFreshRevision(t *testi
 
 	oldPrimaryURL, primarySwitched, metaChanged := k.update(
 		newGroup,
+		"http://primary-1",
 		"http://primary-2",
 		[]string{"http://secondary-2"},
 		[]string{"http://primary-2", "http://secondary-2"},
@@ -81,4 +83,13 @@ func TestKeyspaceGroupSvcDiscoveryUpdateUpdatesAllFieldsOnFreshRevision(t *testi
 	re.Equal([]string{"http://primary-2", "http://secondary-2"}, k.urls)
 	re.Same(newGroup, k.group)
 	re.Equal(uint64(11), k.getModRevision())
+
+	// A concurrent lookup from before the switch can report the old
+	// primary at the same group revision.
+	_, primarySwitched, metaChanged = k.update(
+		newGroup, "http://primary-1", "http://primary-1", nil, nil, 11)
+	re.False(primarySwitched)
+	re.False(metaChanged)
+	re.Equal("http://primary-2", k.primaryURL)
+	re.Equal([]string{"http://secondary-2"}, k.secondaryURLs)
 }

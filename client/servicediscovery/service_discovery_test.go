@@ -43,6 +43,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/kvproto/pkg/tsopb"
 
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
@@ -580,6 +581,7 @@ func newDiscoveryTestConn(t *testing.T, interceptor grpc.UnaryServerInterceptor)
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer(grpc.UnaryInterceptor(interceptor))
 	pdpb.RegisterPDServer(server, &pdpb.UnimplementedPDServer{})
+	tsopb.RegisterTSOServer(server, &tsopb.UnimplementedTSOServer{})
 	healthpb.RegisterHealthServer(server, health.NewServer())
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener) }()
@@ -811,5 +813,151 @@ func TestExecWithBackoffLimitsCalls(t *testing.T) {
 		})
 		re.Error(err)
 		re.Equal(max(maxRetryTimes, 1), calls)
+	}
+}
+
+func TestTSOPrimaryLookupBeforePD(t *testing.T) {
+	const (
+		old   = "http://old:3379"
+		peer  = "http://peer:3379"
+		fresh = "http://fresh:3379"
+	)
+	for _, tc := range []struct {
+		name        string
+		wantPrimary string
+		wantCalls   []string
+	}{
+		{"ready", peer, []string{"peer"}},
+		{"election", peer, []string{"peer", "peer"}},
+		{"concurrent", peer, []string{"peer"}},
+		{"periodic refresh in flight", peer, []string{"cluster", "peer"}},
+		{"unreachable", fresh, []string{"peer", "members", "cluster", "fresh"}},
+		{"old primary", fresh, []string{"peer", "members", "cluster", "fresh"}},
+		{"stale revision", fresh, []string{"peer", "members", "cluster", "fresh"}},
+		{"different group", fresh, []string{"peer", "members", "cluster", "fresh"}},
+		{"no primary", fresh, []string{"peer", "peer", "members", "cluster", "fresh"}},
+		{"no peer", fresh, []string{"members", "cluster", "fresh"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				pd := NewDefaultServiceDiscovery(ctx, cancel, []string{discoveryTestEndpoint}, nil).(*serviceDiscovery)
+				c := NewTSOServiceDiscovery(ctx, nil, pd, 7, nil, nil, opt.NewOption()).(*tsoServiceDiscovery)
+				calls := make(chan string, 64)
+				release := make(chan struct{})
+				conn := newDiscoveryTestConn(t, func(ctx context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+					switch info.FullMethod {
+					case "/pdpb.PD/GetMembers":
+						calls <- "members"
+						m := &pdpb.Member{MemberId: 1, ClientUrls: []string{discoveryTestEndpoint}}
+						return &pdpb.GetMembersResponse{Members: []*pdpb.Member{m}, Leader: m}, nil
+					case "/pdpb.PD/GetClusterInfo":
+						calls <- "cluster"
+						if tc.name == "periodic refresh in flight" {
+							select {
+							case <-release:
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
+						}
+						return &pdpb.GetClusterInfoResponse{TsoUrls: []string{fresh}}, nil
+					}
+					return nil, fmt.Errorf("unexpected method %s", info.FullMethod)
+				})
+				pd.clientConns.Store(discoveryTestEndpoint, conn)
+				pd.leader.Store(newPDServiceClient(discoveryTestEndpoint, discoveryTestEndpoint, conn, true))
+
+				response := func(primary string) *tsopb.FindGroupByKeyspaceIDResponse {
+					return &tsopb.FindGroupByKeyspaceIDResponse{
+						ModRevision: 5, KeyspaceGroup: &tsopb.KeyspaceGroup{Id: 2, Members: []*tsopb.KeyspaceGroupMember{
+							{Address: primary, IsPrimary: true},
+						}},
+					}
+				}
+				c.clientConns.Store(fresh, newDiscoveryTestConn(t, func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
+					calls <- "fresh"
+					return response(fresh), nil
+				}))
+				var probes atomic.Int32
+				c.clientConns.Store(peer, newDiscoveryTestConn(t, func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+					calls <- "peer"
+					r := req.(*tsopb.FindGroupByKeyspaceIDRequest)
+					if r.GetKeyspaceId() != 7 || r.GetModRevision() != 5 {
+						return nil, fmt.Errorf("unexpected request: %v", r)
+					}
+					res := response(peer)
+					switch tc.name {
+					case "concurrent":
+						<-release
+					case "unreachable":
+						<-ctx.Done()
+						return nil, ctx.Err()
+					case "old primary":
+						return response(old), nil
+					case "different group":
+						res.KeyspaceGroup.Id++
+					case "stale revision":
+						res.ModRevision--
+					case "election", "no primary":
+						if probes.Add(1) == 1 || tc.name == "no primary" {
+							res.KeyspaceGroup.Members[0].IsPrimary = false
+						}
+					}
+					return res, nil
+				}))
+				c.keyspaceGroupSD.primaryURL = old
+				c.keyspaceGroupSD.group = response(old).KeyspaceGroup
+				c.keyspaceGroupSD.modRevision.Store(5)
+				if tc.name != "no peer" {
+					c.keyspaceGroupSD.secondaryURLs = []string{peer}
+				}
+				var switches []string
+				c.tsoLeaderUpdatedCb = func(url string) error {
+					switches = append(switches, url)
+					return nil
+				}
+				if tc.name == "concurrent" || tc.name == "periodic refresh in flight" {
+					c.wg.Add(1)
+					go c.startCheckMemberLoop()
+					defer func() {
+						c.Cancel()
+						c.wg.Wait()
+					}()
+					synctest.Wait()
+				}
+				if tc.name == "periodic refresh in flight" {
+					synctest.Sleep(MemberUpdateInterval)
+					synctest.Wait()
+				}
+				start := time.Now()
+				if tc.name == "concurrent" {
+					c.ScheduleCheckMemberChanged()
+					synctest.Wait()
+					done := make(chan error, 1)
+					go func() { done <- c.CheckMemberChanged() }()
+					synctest.Wait()
+					close(release)
+					require.NoError(t, <-done)
+				} else {
+					require.NoError(t, c.CheckMemberChanged())
+					close(release)
+				}
+				synctest.Wait()
+				if tc.name == "periodic refresh in flight" {
+					// The older refresh can update registered servers, but
+					// must not supersede the peer's election result.
+					require.Equal(t, []string{fresh}, c.GetURLs())
+				}
+				require.Equal(t, tc.wantPrimary, c.GetServingURL())
+				require.Equal(t, []string{tc.wantPrimary}, switches)
+				require.LessOrEqual(t, time.Since(start), cachedMemberTimeout)
+				var got []string
+				for len(calls) > 0 {
+					got = append(got, <-calls)
+				}
+				require.Equal(t, tc.wantCalls, got)
+			})
+		})
 	}
 }
