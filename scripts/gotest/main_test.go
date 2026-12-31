@@ -71,7 +71,8 @@ func TestWrapper(t *testing.T) {
 	t.Setenv("GOWORK", "off")
 	t.Setenv("GOENV", "off")
 	t.Setenv("GOFLAGS", "")
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	fixtureCommand(t, root, "git", "init", "-q")
 	wrapper := fixtureWrapper(t, root)
 	const mod = "module example.com/fixture\n\ngo 1.27.3\n"
@@ -101,6 +102,9 @@ func TestLinkedWorktreeInterrupt(t *testing.T) {
 	fixtureCommand(t, repo, "git", "init", "-q")
 	fixtureCommand(t, repo, "git", "-c", "user.name=PD", "-c", "user.email=pd@example.com", "commit", "-qm", "fixture", "--allow-empty", "--no-gpg-sign")
 	fixtureCommand(t, repo, "git", "worktree", "add", "-q", "--detach", root)
+	var err error
+	root, err = filepath.EvalSymlinks(root)
+	require.NoError(t, err)
 	fixtureFile(t, filepath.Join(root, ".gitignore"), "tmpfp/\n", 0o600)
 
 	imports := filepath.Join(root, "imports with\na newline")
@@ -145,6 +149,13 @@ fi
 case $FIXTURE_TEST_MODE in
 pass)
     [[ -z $FIXTURE_DELETE_IGNORED ]] || rm -rf "$FIXTURE_IGNORED_IMPORTS"
+    if [[ -n $FIXTURE_RENAME_TO ]]; then
+        mv "$FIXTURE_RAW_IMPORTS" "$FIXTURE_RENAME_TO"
+    fi
+    if [[ -n $FIXTURE_SYMLINK_EXTERNAL ]]; then
+        rm -rf "$FIXTURE_IGNORED_IMPORTS"
+        ln -s "$FIXTURE_SYMLINK_EXTERNAL" "$FIXTURE_IGNORED_IMPORTS"
+    fi
     printf 'ok\tfixture\t0.01s\n'; exit ;;
 pipe)
     for i in $(seq 1 200); do
@@ -168,6 +179,10 @@ for dir in "${@:2}"; do
         touch "$artifact"
         ;;
     disable)
+        if [[ $dir == "$FIXTURE_SOFT_DISABLE_FAIL_DIR" ]]; then
+            printf 'Restore error: mock soft failure on %s\n' "$dir"
+            continue
+        fi
         printf '# Restoring %s\n' "$dir"
         rm -f "$artifact"
         ;;
@@ -183,8 +198,10 @@ done
 		for _, dir := range enabled {
 			want.WriteString("enable\x00" + dir + "\x00")
 		}
-		for _, dir := range allDirs {
+		for _, dir := range enabled {
 			want.WriteString("disable\x00" + dir + "\x00")
+		}
+		for _, dir := range allDirs {
 			require.NoFileExists(t, filepath.Join(dir, "a.go__failpoint_stash__"))
 		}
 		path := filepath.Join(root, "rewrites")
@@ -302,6 +319,40 @@ done
 		require.NoError(t, err)
 		require.Equal(t, want.String(), string(data))
 		require.NoError(t, os.Remove(path))
+	})
+
+	t.Run("renamed and symlink-swapped failpoint directories", func(t *testing.T) {
+		renamed := filepath.Join(root, "renamed imports")
+		external, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		externalStash := filepath.Join(external, "a.go__failpoint_stash__")
+		fixtureFile(t, externalStash, "external", 0o600)
+		t.Setenv("FIXTURE_RENAME_TO", renamed)
+		t.Setenv("FIXTURE_SYMLINK_EXTERNAL", external)
+		t.Cleanup(func() {
+			t.Setenv("FIXTURE_RENAME_TO", "")
+			t.Setenv("FIXTURE_SYMLINK_EXTERNAL", "")
+			_ = os.RemoveAll(renamed)
+			_ = os.Remove(ignoredImports)
+			fixtureFile(t, filepath.Join(rawImports, "a.go"), "package fixture\nimport `"+"github.com/pingcap/"+"failpoint"+"`\n", 0o600)
+			fixtureFile(t, filepath.Join(ignoredImports, "a.go"), quotedSrc, 0o600)
+		})
+		require.NoError(t, run(root, nil, io.Discard, io.Discard, nil))
+		require.NoFileExists(t, filepath.Join(renamed, "a.go__failpoint_stash__"))
+		require.FileExists(t, externalStash)
+		require.NoError(t, os.Remove(filepath.Join(root, "rewrites")))
+	})
+
+	t.Run("soft disable failure surfaces output", func(t *testing.T) {
+		t.Setenv("FIXTURE_SOFT_DISABLE_FAIL_DIR", imports)
+		t.Cleanup(func() {
+			t.Setenv("FIXTURE_SOFT_DISABLE_FAIL_DIR", "")
+			_ = os.Remove(filepath.Join(imports, "a.go__failpoint_stash__"))
+			_ = os.Remove(filepath.Join(root, "rewrites"))
+		})
+		err := run(root, nil, io.Discard, io.Discard, nil)
+		require.ErrorContains(t, err, "failpoint residue")
+		require.ErrorContains(t, err, "Restore error: mock soft failure on "+imports)
 	})
 
 	t.Run("source archive", func(t *testing.T) {

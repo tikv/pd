@@ -296,8 +296,8 @@ basic-test: install-tools
 	go test $(BASIC_TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 
-# gotest runs a targeted go test with failpoints automatically enabled/disabled.
-# Usage: make gotest GOTEST_ARGS='./pkg/gctuner -run TestInitGCTuner -count=1'
+# gotest runs a targeted go test with automatic failpoint cleanup.
+# GOTEST_ARGS is passed raw to bash; single-quote $-anchors (e.g. GOTEST_ARGS="./pkg/gctuner -run '^TestInitGCTuner$' -count=1").
 GOTEST_ARGS ?= ./...
 .PHONY: gotest
 gotest:
