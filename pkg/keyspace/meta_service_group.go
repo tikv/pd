@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"strings"
 	"sync"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -73,8 +72,8 @@ func NewMetaServiceGroupManager(
 	return &MetaServiceGroupManager{
 		store:                    store,
 		tlsConfigLoader:          tlsConfigLoader,
-		metaServiceGroups:        cloneMetaServiceGroups(metaServiceGroups),
-		initialMetaServiceGroups: cloneMetaServiceGroups(metaServiceGroups),
+		metaServiceGroups:        maps.Clone(metaServiceGroups),
+		initialMetaServiceGroups: maps.Clone(metaServiceGroups),
 	}
 }
 
@@ -389,18 +388,6 @@ func (m *MetaServiceGroupManager) checkNewGroupsHealth(ctx context.Context, meta
 	return nil
 }
 
-func splitMetaServiceGroupEndpoints(addresses string) []string {
-	rawEndpoints := strings.Split(addresses, ",")
-	endpoints := make([]string, 0, len(rawEndpoints))
-	for _, endpoint := range rawEndpoints {
-		endpoint = strings.TrimSpace(endpoint)
-		if endpoint != "" {
-			endpoints = append(endpoints, endpoint)
-		}
-	}
-	return endpoints
-}
-
 // persistGroupsLocked performs the delete-guard check and persists the new
 // groups while holding the write lock, which blocks concurrent keyspace
 // assignment (AssignToGroup/PickGroup/reassign all take the read lock).
@@ -426,8 +413,7 @@ func (m *MetaServiceGroupManager) persistGroupsLocked(
 	if err := persist(); err != nil {
 		return err
 	}
-	m.reconcileEtcdClientsLocked(metaServiceGroups)
-	m.metaServiceGroups = cloneMetaServiceGroups(metaServiceGroups)
+	m.updateGroupsLocked(metaServiceGroups)
 	// Clear the persisted status for deleted groups so re-adding a group with
 	// the same ID does not inherit a stale assignment count or enabled state,
 	// which would skew list output and PickGroup balancing. Best-effort: the
@@ -485,15 +471,5 @@ func (m *MetaServiceGroupManager) assignedKeyspaceCounts(ctx context.Context, gr
 func (m *MetaServiceGroupManager) updateGroups(metaServiceGroups map[string]string) {
 	m.Lock()
 	defer m.Unlock()
-	m.reconcileEtcdClientsLocked(metaServiceGroups)
-	m.metaServiceGroups = cloneMetaServiceGroups(metaServiceGroups)
-}
-
-func cloneMetaServiceGroups(metaServiceGroups map[string]string) map[string]string {
-	if metaServiceGroups == nil {
-		return nil
-	}
-	cloned := make(map[string]string, len(metaServiceGroups))
-	maps.Copy(cloned, metaServiceGroups)
-	return cloned
+	m.updateGroupsLocked(metaServiceGroups)
 }

@@ -121,35 +121,29 @@ func (m *GCStateManager) migrateTxnSafePointBatch(ctx context.Context, generatio
 	}
 
 	for groupID, items := range groups {
-		m.migrateSourceGroupBatch(ctx, generation, groupID, items, attempt)
+		configRevision, err := m.loadSourceTxnSafePoints(ctx, groupID, items)
+		ready := make([]*migrationItem, 0, len(items))
+		for _, item := range items {
+			if err != nil {
+				item.err = err
+			} else if item.err == nil {
+				ready = append(ready, item)
+			}
+		}
+		if err := m.commitTxnSafePointMigration(ctx, generation, ready, groupID, configRevision); err != nil {
+			// A failed CAS invalidates data conflicts observed before the commit too.
+			for _, item := range ready {
+				item.err = err
+			}
+		}
+		// Even the last commit can succeed without a reply. Refresh local
+		// revisions before deciding whether to resolve routes and retry.
+		if retry := m.reloadRetryableItems(ctx, items); attempt < 2 && len(retry) > 0 {
+			m.migrateTxnSafePointBatch(ctx, generation, retry, attempt+1, nil)
+		}
 		if finish != nil {
 			finish(items)
 		}
-	}
-}
-
-// Each source group is a subset of the bounded loader batch. Retry its pending
-// items together after refreshing local revisions and resolving their routes.
-func (m *GCStateManager) migrateSourceGroupBatch(ctx context.Context, generation *gcStateGeneration, groupID string, items []*migrationItem, attempt int) {
-	configRevision, err := m.loadSourceTxnSafePoints(ctx, groupID, items)
-	ready := make([]*migrationItem, 0, len(items))
-	for _, item := range items {
-		if err != nil {
-			item.err = err
-		} else if item.err == nil {
-			ready = append(ready, item)
-		}
-	}
-	if err := m.commitTxnSafePointMigration(ctx, generation, ready, groupID, configRevision); err != nil {
-		// A failed CAS invalidates data conflicts observed before the commit too.
-		for _, item := range ready {
-			item.err = err
-		}
-	}
-	// The last commit can also succeed without a reply. Recheck its revision
-	// even when there are no more write attempts.
-	if retry := m.reloadRetryableItems(ctx, items); attempt < 2 && len(retry) > 0 {
-		m.migrateTxnSafePointBatch(ctx, generation, retry, attempt+1, nil)
 	}
 }
 

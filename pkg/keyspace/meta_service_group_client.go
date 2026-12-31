@@ -19,6 +19,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"strings"
 
@@ -31,15 +32,6 @@ import (
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/server/config"
 )
-
-// getEtcdClient returns the shared client for a meta-service group, including disabled groups.
-// The manager owns the client; callers must not close it or change its endpoints.
-// Configuration changes may close a borrowed client; callers must handle the resulting errors.
-func (m *MetaServiceGroupManager) getEtcdClient(groupID string) (*clientv3.Client, error) {
-	m.Lock()
-	defer m.Unlock()
-	return m.getEtcdClientLocked(groupID)
-}
 
 // GetEtcdClientWithConfigRevision returns a client whose endpoints match a persisted config snapshot.
 // The manager owns the client; callers must not close it or change its endpoints.
@@ -121,11 +113,12 @@ func (m *MetaServiceGroupManager) newEtcdClient(endpoints []string) (*clientv3.C
 }
 
 func parseMetaServiceGroupEndpoints(addresses string) ([]string, error) {
-	endpoints := splitMetaServiceGroupEndpoints(addresses)
-	if len(endpoints) == 0 {
-		return nil, errors.New("etcd endpoints cannot be empty")
-	}
-	for _, address := range endpoints {
+	var endpoints []string
+	for address := range strings.SplitSeq(addresses, ",") {
+		address = strings.TrimSpace(address)
+		if address == "" {
+			continue
+		}
 		value := address
 		if !strings.Contains(value, "://") {
 			value = "http://" + value
@@ -136,12 +129,16 @@ func parseMetaServiceGroupEndpoints(addresses string) ([]string, error) {
 			u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 			return nil, fmt.Errorf("invalid etcd endpoint %q", address)
 		}
+		endpoints = append(endpoints, address)
+	}
+	if len(endpoints) == 0 {
+		return nil, errors.New("etcd endpoints cannot be empty")
 	}
 	return endpoints, nil
 }
 
-// reconcileEtcdClientsLocked applies configuration to borrowed clients under the manager lock.
-func (m *MetaServiceGroupManager) reconcileEtcdClientsLocked(groups map[string]string) {
+// updateGroupsLocked replaces the configured routes and closes superseded clients under the manager lock.
+func (m *MetaServiceGroupManager) updateGroupsLocked(groups map[string]string) {
 	for groupID, client := range m.etcdClients {
 		addresses, exists := groups[groupID]
 		if exists && addresses == m.metaServiceGroups[groupID] {
@@ -155,6 +152,7 @@ func (m *MetaServiceGroupManager) reconcileEtcdClientsLocked(groups map[string]s
 		}
 		delete(m.etcdClients, groupID)
 	}
+	m.metaServiceGroups = maps.Clone(groups)
 }
 
 // Close closes all owned clients and prevents further client creation. It is idempotent.

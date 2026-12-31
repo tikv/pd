@@ -44,7 +44,6 @@ const (
 type gcStateWarmupScope struct {
 	completed  bool
 	queued     bool
-	running    bool
 	joined     *gcStateLoadFlight
 	retryDelay time.Duration
 }
@@ -70,7 +69,7 @@ type gcStateWarmup struct {
 
 	stateMu syncutil.Mutex
 	scopes  map[uint32]*gcStateWarmupScope
-	// A pending scope is queued, running, joined, or in retries, exclusively.
+	// A pending scope is queued, joined, or in retries.
 	// Only joined flights need periodic inspection, shared by all workers.
 	joined                    map[uint32]*gcStateWarmupScope
 	nextJoinedCheck           time.Time
@@ -199,7 +198,6 @@ func (w *gcStateWarmup) work(ctx context.Context) {
 				// Reserve the first background slot for an independent null
 				// singleton, even when metadata pages are already available.
 				w.nullPending = false
-				w.scopes[constant.NullKeyspaceID].running = true
 				pending := true
 				next = func() (uint32, bool) {
 					if !pending {
@@ -333,7 +331,6 @@ func (w *gcStateWarmup) next() (uint32, bool) {
 			continue
 		}
 		scope.queued = false
-		scope.running = true
 		return id, true
 	}
 }
@@ -405,7 +402,6 @@ func (w *gcStateWarmup) recordBatchResult(result gcStateLoadResult, now time.Tim
 			if len(w.joined) == 0 {
 				w.nextJoinedCheck = now.Add(gcStateWarmupPollInterval)
 			}
-			scope.running = false
 			scope.joined = flight
 			w.joined[id] = scope
 		}
@@ -413,7 +409,6 @@ func (w *gcStateWarmup) recordBatchResult(result gcStateLoadResult, now time.Tim
 }
 
 func (w *gcStateWarmup) recordScopeResult(id uint32, scope *gcStateWarmupScope, err error, now time.Time) {
-	scope.running = false
 	if scope.completed {
 		return
 	}
@@ -444,4 +439,32 @@ func (w *gcStateWarmup) tryFinish() bool {
 	}
 	close(w.finished)
 	return true
+}
+
+type gcStateWarmupRetry struct {
+	id      uint32
+	retryAt time.Time
+}
+
+// gcStateWarmupRetries orders pending retries by their next eligible time.
+// A task leaves the heap before its scope is queued again, so a scope has at
+// most one task. Snapshot reconciliation filters obsolete tasks eagerly.
+type gcStateWarmupRetries []gcStateWarmupRetry
+
+func (h *gcStateWarmupRetries) Len() int { return len(*h) }
+
+func (h *gcStateWarmupRetries) Less(i, j int) bool { return (*h)[i].retryAt.Before((*h)[j].retryAt) }
+
+func (h *gcStateWarmupRetries) Swap(i, j int) { (*h)[i], (*h)[j] = (*h)[j], (*h)[i] }
+
+// Push appends a retry for container/heap to order.
+func (h *gcStateWarmupRetries) Push(value any) { *h = append(*h, value.(gcStateWarmupRetry)) }
+
+// Pop removes the last retry after container/heap moves the minimum there.
+func (h *gcStateWarmupRetries) Pop() any {
+	last := len(*h) - 1
+	retry := (*h)[last]
+	(*h)[last] = gcStateWarmupRetry{}
+	*h = (*h)[:last]
+	return retry
 }

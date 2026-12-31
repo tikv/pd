@@ -15,9 +15,11 @@
 package gc
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -112,7 +114,9 @@ func (i *enabledKeyspaceIndex) run(ctx context.Context, hooks enabledKeyspaceLoa
 		if err == nil {
 			if i.publish(ctx, entries, revision) {
 				if hooks.onInitialSnapshot != nil {
-					hooks.onInitialSnapshot(sortedEnabledKeyspaces(entries))
+					snapshot := slices.AppendSeq(make([]enabledKeyspace, 0, len(entries)), maps.Values(entries))
+					sortEnabledKeyspaces(snapshot)
+					hooks.onInitialSnapshot(snapshot)
 				}
 				hooks = enabledKeyspaceLoadHooks{}
 			}
@@ -204,10 +208,7 @@ func (i *enabledKeyspaceIndex) snapshotAtLeast(ctx context.Context, revision int
 			return nil, 0, err
 		}
 		if i.ready && i.revision >= revision {
-			result := make([]enabledKeyspace, 0, len(i.entries))
-			for _, entry := range i.entries {
-				result = append(result, entry)
-			}
+			result := slices.AppendSeq(make([]enabledKeyspace, 0, len(i.entries)), maps.Values(i.entries))
 			applied := i.revision
 			i.mu.Unlock()
 			sortEnabledKeyspaces(result)
@@ -350,10 +351,11 @@ func (i *enabledKeyspaceIndex) watch(ctx context.Context, nextRevision int64) er
 
 func (i *enabledKeyspaceIndex) parseKeyspaceID(rawKey []byte) (uint32, error) {
 	key := string(rawKey)
-	if !strings.HasPrefix(key, i.prefix) {
+	suffix, ok := strings.CutPrefix(key, i.prefix)
+	if !ok {
 		return 0, fmt.Errorf("keyspace metadata key %q is outside prefix", key)
 	}
-	id64, err := strconv.ParseUint(strings.TrimPrefix(key, i.prefix), 10, 32)
+	id64, err := strconv.ParseUint(suffix, 10, 32)
 	if err != nil {
 		return 0, fmt.Errorf("invalid keyspace metadata key %q: %w", key, err)
 	}
@@ -375,24 +377,6 @@ func (i *enabledKeyspaceIndex) decodeKeyspaceMeta(rawKey, rawValue []byte) (*key
 	return meta, nil
 }
 
-func sortedEnabledKeyspaces(entries map[uint32]enabledKeyspace) []enabledKeyspace {
-	result := make([]enabledKeyspace, 0, len(entries))
-	for _, entry := range entries {
-		result = append(result, entry)
-	}
-	sortEnabledKeyspaces(result)
-	return result
-}
-
 func sortEnabledKeyspaces(entries []enabledKeyspace) {
-	slices.SortFunc(entries, func(a, b enabledKeyspace) int {
-		switch {
-		case a.id < b.id:
-			return -1
-		case a.id > b.id:
-			return 1
-		default:
-			return 0
-		}
-	})
+	slices.SortFunc(entries, func(a, b enabledKeyspace) int { return cmp.Compare(a.id, b.id) })
 }
