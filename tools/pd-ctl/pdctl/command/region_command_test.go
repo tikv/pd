@@ -17,6 +17,7 @@ package command
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/url"
@@ -206,6 +207,55 @@ func TestRegionKeyspaceIDWrongTableIDLiteral(t *testing.T) {
 
 	re.NoError(cmd.Execute())
 	re.Contains(out.String(), "the second argument should be table-id")
+}
+
+// The PD server decodes the query only once, so the decoded values must be the original keys.
+func TestRegionsByKeysEscapeKeysOnce(t *testing.T) {
+	re := require.New(t)
+	rt := &captureRegionRoundTripper{body: `{"ok":true}`}
+	oldClient := dialClient
+	dialClient = &http.Client{Transport: rt}
+	defer func() { dialClient = oldClient }()
+
+	hexStartKey, hexEndKey := "7480000000000000FF0400000000000000F8", "7480000000000000FF8A"
+	startKey, err := hex.DecodeString(hexStartKey)
+	re.NoError(err)
+	endKey, err := hex.DecodeString(hexEndKey)
+	re.NoError(err)
+
+	testCases := []struct {
+		args     []string
+		startKey string
+		endKey   string
+	}{
+		{
+			args:     []string{"--format=hex", hexStartKey, hexEndKey, "3"},
+			startKey: string(startKey),
+			endKey:   string(endKey),
+		},
+		{
+			args:     []string{"--format=raw", "a b", "a%c+d&e", "3"},
+			startKey: "a b",
+			endKey:   "a%c+d&e",
+		},
+	}
+	for _, testCase := range testCases {
+		cmd := NewRegionsByKeysCommand()
+		cmd.PersistentFlags().String("pd", "http://mock-pd:2379", "")
+		cmd.SetArgs(testCase.args)
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+
+		re.NoError(cmd.Execute())
+		re.Equal("/pd/api/v1/regions/key", rt.path)
+		query, err := url.ParseQuery(rt.rawQuery)
+		re.NoError(err)
+		re.Equal(testCase.startKey, query.Get("key"))
+		re.Equal(testCase.endKey, query.Get("end_key"))
+		re.Equal("3", query.Get("limit"))
+		re.Contains(out.String(), `{"ok":true}`)
+	}
 }
 
 func expectedTableRangeInKeyspace(keyspaceID uint32, tableID int64) (startKey, endKey []byte) {
