@@ -581,6 +581,13 @@ func TestGCStateWarmupInputBeforeWorkerWait(t *testing.T) {
 		for range w.concurrency {
 			gcWarmupWait(t, paused)
 		}
+		for drained := false; !drained; {
+			select {
+			case <-w.wake:
+			default:
+				drained = true
+			}
+		}
 		start := time.Now()
 		// Every worker computed its wait before the callback offered this work.
 		w.onPage(gcWarmupEntries(100, 1))
