@@ -595,7 +595,6 @@ func (r *RegionScatterer) scatterRegions(regions map[uint64]*core.RegionInfo, fa
 				continue
 			}
 			delete(regions, region.GetID())
-			opsCount++
 			if op != nil {
 				if ok := r.opController.AddOperator(op); !ok {
 					// If there existed any operator failed to be added into Operator Controller, add its regions into unProcessedRegions
@@ -607,6 +606,7 @@ func (r *RegionScatterer) scatterRegions(regions map[uint64]*core.RegionInfo, fa
 					r.opController.RemoveOperator(op, operator.AdminStop)
 				})
 			}
+			opsCount++
 			delete(failures, region.GetID())
 		}
 		// all regions have been relocated, break the loop.

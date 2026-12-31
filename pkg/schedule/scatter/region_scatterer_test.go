@@ -2070,6 +2070,24 @@ func TestScatterNegativeRetryLimit(t *testing.T) {
 	re.Positive(count)
 }
 
+func TestScatterRejectedOperatorNotCounted(t *testing.T) {
+	re := require.New(t)
+	sc, tc, _ := newPlacementTestScatter(t, false, []string{"A", "B", "C", "D", "E", "F"})
+	tc.AddLeaderRegionWithRange(200, "a", "b", 1, 2, 3)
+	for id := uint64(1); id <= 3; id++ {
+		sc.ordinaryEngine.selectedPeer.Put(id, "rejected")
+	}
+	scheduleCfg := tc.GetScheduleConfig().Clone()
+	scheduleCfg.SchedulerMaxWaitingOperator = 0
+	tc.SetScheduleConfig(scheduleCfg)
+
+	count, failures, err := sc.ScatterRegionsByID([]uint64{200}, "rejected", 0, true)
+	re.NoError(err)
+	re.Zero(count)
+	re.Len(failures, 1)
+	re.ErrorContains(failures[200], "failed to add operator")
+}
+
 // newScatterTopologyFixture uses complete hierarchy paths and keeps original voters
 // on stores 1..peerCount. Only store 1 is biased toward moving in the tests.
 func newScatterTopologyFixture(t *testing.T, rules bool, labels []string, paths [][]string, peerCount int) (*RegionScatterer, *mockcluster.Cluster, *core.RegionInfo) {
