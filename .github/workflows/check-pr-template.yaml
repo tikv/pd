@@ -109,7 +109,7 @@ jobs:
                                     prose, re.MULTILINE | re.DOTALL)
               tests = None
               if checklist:
-                  tests = re.search(r"^Tests(?:[ \t]*|[ \t]+<!--(?:(?!-->)[^\n])*-->[ \t]*)$\n(.*?)(?=^[^\s-]|\Z)",
+                  tests = re.search(r"^Tests(?:[ \t]*|[ \t]+<!--(?:(?!-->)[^\n])*-->[ \t]*)$\n(.*?)(?=^(?:[^\s-]|[ \t]+(?:Code changes|Side effects|Related changes)\b)|\Z)",
                                     checklist[1], re.MULTILINE | re.DOTALL)
               test_bullet = (r"^[ \t]*-[ \t]+(?:\[[xX]\][ \t]+)?"
                              r"(?:(?:Unit|Integration|Manual) tests?|No code|No need to test)\b.*")
