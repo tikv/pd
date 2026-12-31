@@ -897,6 +897,16 @@ dashboard-address = "foo"
 	}
 }
 
+func TestPDServerConfigRejectsNaN(t *testing.T) {
+	re := require.New(t)
+	for _, item := range []string{"server-memory-limit", "server-memory-limit-gc-trigger", "gc-tuner-threshold"} {
+		cfg := NewConfig()
+		meta, err := toml.Decode("[pd-server]\n"+item+" = nan", &cfg)
+		re.NoError(err)
+		re.ErrorContains(cfg.Adjust(&meta, false), item+" should between")
+	}
+}
+
 func TestGCConcurrencyConfig(t *testing.T) {
 	const name = "gc-state-cache-warmup-concurrency"
 	cfg := NewConfig()
