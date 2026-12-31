@@ -255,6 +255,7 @@ func (handler *scatterRangeHandler) updateConfig(w http.ResponseWriter, r *http.
 	err = handler.config.persist()
 	if err != nil {
 		handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	handler.rd.JSON(w, http.StatusOK, nil)
 }

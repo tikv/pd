@@ -15,12 +15,17 @@
 package schedulers
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
@@ -141,4 +146,22 @@ func checkScatterRangeBalance(re *require.Assertions, enablePlacementRules bool)
 		regionCount = tc.GetStoreRegionCount(uint64(i))
 		re.LessOrEqual(regionCount, 32)
 	}
+}
+
+func TestScatterRangeUpdateConfigPersistFail(t *testing.T) {
+	re := require.New(t)
+	conf := &scatterRangeSchedulerConfig{schedulerConfig: &baseSchedulerConfig{}, RangeName: "test"}
+	conf.init("test", storage.NewStorageWithMemoryBackend(), conf)
+	persistFail := "github.com/tikv/pd/pkg/schedule/schedulers/persistFail"
+	re.NoError(failpoint.Enable(persistFail, "return(true)"))
+	defer func() {
+		re.NoError(failpoint.Disable(persistFail))
+	}()
+	resp := httptest.NewRecorder()
+	newScatterRangeHandler(conf).ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config",
+		strings.NewReader(`{"start-key":"a","end-key":"b"}`)))
+	re.Equal(http.StatusInternalServerError, resp.Code)
+	var msg string
+	re.NoError(json.Unmarshal(resp.Body.Bytes(), &msg), resp.Body.String())
+	re.Equal("fail to persist", msg)
 }

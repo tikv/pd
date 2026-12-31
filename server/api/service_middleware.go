@@ -85,6 +85,7 @@ func (h *serviceMiddlewareHandler) SetServiceMiddlewareConfig(w http.ResponseWri
 
 	if len(conf) == 0 {
 		h.rd.Text(w, http.StatusOK, "The input is empty.")
+		return
 	}
 
 	for k, v := range conf {

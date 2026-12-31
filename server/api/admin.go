@@ -320,6 +320,7 @@ func (h *adminHandler) recoverAllocID(w http.ResponseWriter, r *http.Request) {
 	}
 	if err = h.svr.RecoverAllocID(r.Context(), newID); err != nil {
 		h.rd.Text(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 
 	h.rd.Text(w, http.StatusOK, "")
