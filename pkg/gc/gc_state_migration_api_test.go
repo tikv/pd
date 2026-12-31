@@ -402,7 +402,14 @@ func TestGCMigrationWatchAndWarmupSkipUnavailableSource(t *testing.T) {
 
 	// Start the leader with a cold cache while only the external source is down.
 	t.Cleanup(startSingleWorkerWarmup(m))
-	gcWarmupWait(t, m.activeGeneration.Load().warmup.finished)
+	// Warmup can also migrate the system keyspace through several local etcd
+	// requests. Check the source request count directly to rule out retries.
+	select {
+	case <-m.activeGeneration.Load().warmup.finished:
+	case <-time.After(2 * etcdutil.DefaultRequestTimeout):
+		t.Fatal("GC state warmup did not finish with an unavailable source")
+	}
+	re.Equal([][]string{{keypath.TxnSafePointPath(pending)}}, group.requests)
 	_, ok := m.gcStateCache.load(pending)
 	re.False(ok)
 	cached, ok := m.gcStateCache.load(migrated)
