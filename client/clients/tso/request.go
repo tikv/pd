@@ -126,13 +126,6 @@ func clientContextError(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// waitTimeout waits for the TSO result for limited time. Currently only for test purposes.
-func (req *Request) waitTimeout(timeout time.Duration) (physical int64, logical int64, err error) {
-	ctx, cancel := context.WithTimeout(req.requestCtx, timeout)
-	defer cancel()
-	return req.waitCtx(ctx)
-}
-
 type tsoRequestFastFail struct {
 	err error
 }

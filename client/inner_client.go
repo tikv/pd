@@ -494,37 +494,6 @@ func (c *innerClient) getOrCreateGRPCConn() (*grpc.ClientConn, error) {
 	return cc, err
 }
 
-func (c *innerClient) dispatchTSORequestWithRetry(ctx context.Context) tso.TSFuture {
-	var (
-		retryable bool
-		err       error
-		req       *tso.Request
-	)
-	for i := range dispatchRetryCount {
-		// Do not delay for the first time.
-		if i > 0 {
-			time.Sleep(dispatchRetryDelay)
-		}
-		// Get the tsoClient each time, as it may be initialized or switched during the process.
-		tsoClient := c.getTSOClient()
-		if tsoClient == nil {
-			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil")
-			continue
-		}
-		req, retryable, err = dispatchTSOAttempt(ctx, tsoClient, req)
-		if !retryable {
-			break
-		}
-	}
-	if err != nil {
-		if req == nil {
-			return tso.NewRequestFastFail(err)
-		}
-		req.TryDone(err)
-	}
-	return req
-}
-
 func dispatchTSOAttempt(ctx context.Context, cli *tso.Cli, req *tso.Request) (*tso.Request, bool, error) {
 	if !req.IsFrom(cli.GetRequestPool()) {
 		req = cli.GetTSORequest(ctx)

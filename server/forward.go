@@ -196,10 +196,24 @@ func (s *GrpcServer) handleTSOForwarding(
 	}
 
 	// Forward the TSO request with the deadline.
-	tsopbResp, err := s.forwardTSORequestWithDeadLine(forwarder, request, tsDeadlineCh)
+	done := make(chan struct{})
+	select {
+	case tsDeadlineCh <- tsoutil.NewTSDeadline(tsoutil.DefaultTSOProxyTimeout, done, forwarder.canceller):
+	case <-forwarder.ctx.Done():
+		return errors.WithStack(forwarder.ctx.Err()), nil
+	}
+
+	start := time.Now()
+	tsopbResp, err := forwarder.forwardTSORequest(request)
+	close(done)
 	if err != nil {
+		if errs.IsLeaderChanged(err) {
+			s.tsoPrimaryWatcher.ForceLoad()
+		}
 		return errors.WithStack(err), nil
 	}
+	tsoProxyBatchSize.Observe(float64(request.GetCount()))
+	tsoProxyHandleDuration.Observe(time.Since(start).Seconds())
 
 	// The error types defined for tsopb and pdpb are different, so we need to convert them.
 	var pdpbErr *pdpb.Error
@@ -229,37 +243,6 @@ func (s *GrpcServer) handleTSOForwarding(
 	})
 
 	return nil, errors.WithStack(sendErr)
-}
-
-func (s *GrpcServer) forwardTSORequestWithDeadLine(
-	forwarder *tsoForwarder,
-	request *pdpb.TsoRequest,
-	tsDeadlineCh chan<- *tsoutil.TSDeadline,
-) (*tsopb.TsoResponse, error) {
-	var (
-		forwardCtx    = forwarder.ctx
-		forwardCancel = forwarder.canceller
-		done          = make(chan struct{})
-		dl            = tsoutil.NewTSDeadline(tsoutil.DefaultTSOProxyTimeout, done, forwardCancel)
-	)
-	select {
-	case tsDeadlineCh <- dl:
-	case <-forwardCtx.Done():
-		return nil, forwardCtx.Err()
-	}
-
-	start := time.Now()
-	resp, err := forwarder.forwardTSORequest(request)
-	close(done)
-	if err != nil {
-		if errs.IsLeaderChanged(err) {
-			s.tsoPrimaryWatcher.ForceLoad()
-		}
-		return nil, err
-	}
-	tsoProxyBatchSize.Observe(float64(request.GetCount()))
-	tsoProxyHandleDuration.Observe(time.Since(start).Seconds())
-	return resp, nil
 }
 
 func createTSOForwardStream(ctx context.Context, client *grpc.ClientConn) (tsopb.TSO_TsoClient, context.Context, context.CancelFunc, error) {

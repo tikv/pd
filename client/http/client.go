@@ -114,13 +114,13 @@ func (ci *clientInner) execDuration(name string, duration time.Duration) {
 	ci.executionDuration.WithLabelValues(name).Observe(duration.Seconds())
 }
 
-// requestWithRetry will first try to send the request to the PD leader, if it fails, it will try to send
-// the request to the other PD followers to gain a better availability.
-func (ci *clientInner) requestWithRetry(
-	ctx context.Context,
-	reqInfo *requestInfo,
-	headerOpts ...HeaderOption,
-) error {
+// request tries the PD leader first, then the followers if the request can be retried.
+func (c *client) request(ctx context.Context, reqInfo *requestInfo, headerOpts ...HeaderOption) error {
+	ci := c.inner
+	reqInfo.WithCallerID(c.callerID).
+		WithRespHandler(c.respHandler).
+		WithBackoffer(c.bo).
+		WithTargetURL(c.targetURL)
 	var (
 		serverURL  string
 		isLeader   bool
@@ -400,13 +400,4 @@ func WithAllowFollowerHandle() HeaderOption {
 	return func(header http.Header) {
 		header.Set(pdAllowFollowerHandleKey, "true")
 	}
-}
-
-func (c *client) request(ctx context.Context, reqInfo *requestInfo, headerOpts ...HeaderOption) error {
-	return c.inner.requestWithRetry(ctx, reqInfo.
-		WithCallerID(c.callerID).
-		WithRespHandler(c.respHandler).
-		WithBackoffer(c.bo).
-		WithTargetURL(c.targetURL),
-		headerOpts...)
 }

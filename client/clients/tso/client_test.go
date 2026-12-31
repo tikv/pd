@@ -673,3 +673,15 @@ func TestTryConnectToTSODialFailure(t *testing.T) {
 		})
 	}
 }
+
+func (td *tsoDispatcher) closeContext(url string) {
+	cctx := td.provider.getConnectionCtxMgr()
+	cc := cctx.GetConnectionCtx(url)
+	cc.Cancel()
+}
+
+func (req *Request) waitTimeout(timeout time.Duration) (physical int64, logical int64, err error) {
+	ctx, cancel := context.WithTimeout(req.requestCtx, timeout)
+	defer cancel()
+	return req.waitCtx(ctx)
+}
