@@ -18,7 +18,7 @@ export PATH="$ROOT/.tools/bin:$PATH" GOTEST_CALLER_PWD="$PWD"
 
 BINDIR="$ROOT/.tools/bin"
 BIN="$BINDIR/pd-gotest"
-if ! mkdir -p "$BINDIR" 2>/dev/null || [[ ! -w "$BINDIR" ]]; then
+if ! mkdir -p "$BINDIR" 2>/dev/null || [[ ! -d "$BINDIR" || ! -w "$BINDIR" ]]; then
     BINDIR="${TMPDIR:-/tmp}"
     read -r ROOT_SUM ROOT_LEN _ < <(printf '%s' "$ROOT" | cksum)
     BIN="$BINDIR/pd-gotest-$UID-$ROOT_SUM-$ROOT_LEN"
