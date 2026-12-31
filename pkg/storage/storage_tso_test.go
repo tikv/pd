@@ -125,9 +125,9 @@ func TestSaveTimestampWithLeaderCheck(t *testing.T) {
 	re.NoError(err)
 	re.Equal(globalTS, ts)
 
-	// testLeaderKey -> testLeaderValue
-	err = storage.Save(leadership.GetLeaderKey(), testLeaderValue)
-	re.NoError(err)
+	// Restore the leader value with a new leadership lease.
+	leadership.Reset()
+	re.NoError(leadership.Campaign(60, testLeaderValue))
 	globalTS = globalTS.Add(time.Second)
 	err = storage.SaveTimestamp(defaultContext, testGroupID, globalTS, leadership)
 	re.NoError(err)
