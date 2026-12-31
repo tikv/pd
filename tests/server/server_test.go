@@ -497,6 +497,9 @@ func TestCheckClusterID(t *testing.T) {
 
 	etcdCfg, err := svr.GetConfig().GenEmbedEtcdConfig()
 	re.NoError(err)
+	// Only B is contacted. Let the OS choose new ports for A since StopAll released its listeners.
+	etcdCfg.ListenPeerUrls[0].Host = "127.0.0.1:0"
+	etcdCfg.ListenClientUrls[0].Host = "127.0.0.1:0"
 	etcd, err := embed.StartEtcd(etcdCfg)
 	re.NoError(err)
 	defer etcd.Close()
