@@ -16,6 +16,7 @@ package server
 
 import (
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -39,6 +40,16 @@ const (
 	keyspaceNameLabel         = "keyspace_name"
 	fillRateLabel             = "fill_rate"
 	burstLimitLabel           = "burst_limit"
+	slotEventLabel            = "event"
+	slotCreatedEventLabel     = "created"
+	slotDeletedEventLabel     = "deleted"
+	slotExpiredEventLabel     = "expired"
+	kindLabel                 = "kind"
+	causeLabel                = "cause"
+	throttleKindLabel         = "throttling"
+	trickleKindLabel          = "trickle"
+	serviceLimitCauseLabel    = "service_limit"
+	groupCauseLabel           = "group_fill_rate_or_burst"
 
 	// Labels for the config.
 	ruPerSecLabel   = "ru_per_sec"
@@ -216,6 +227,57 @@ var (
 			Help:      "The duration of pushing RU metrics to Prometheus.",
 			Buckets:   prometheus.DefBuckets,
 		})
+
+	grantedTokensHistogram = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: namespace,
+			Subsystem: serverSubsystem,
+			Name:      "granted_tokens",
+			Help:      "Histogram of tokens granted per request.",
+			Buckets:   []float64{0, 10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000, 500000},
+		}, []string{newResourceGroupNameLabel, keyspaceNameLabel})
+	activeSlotCountGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: namespace,
+			Subsystem: serverSubsystem,
+			Name:      "active_slot_count",
+			Help:      "Number of active token slots per resource group.",
+		}, []string{newResourceGroupNameLabel, keyspaceNameLabel})
+	slotEventsCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: serverSubsystem,
+			Name:      "slot_events_total",
+			Help:      "Counter of slot lifecycle events (created, deleted, expired).",
+		}, []string{newResourceGroupNameLabel, keyspaceNameLabel, slotEventLabel})
+	tokenLoanGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: namespace,
+			Subsystem: serverSubsystem,
+			Name:      "token_loan",
+			Help:      "Current total token loan amount across active slots per resource group.",
+		}, []string{newResourceGroupNameLabel, keyspaceNameLabel})
+	trickleDurationHistogram = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: namespace,
+			Subsystem: serverSubsystem,
+			Name:      "trickle_duration_ms",
+			Help:      "Histogram of trickle duration in milliseconds per request.",
+			Buckets:   []float64{0, 100, 500, 1000, 2000, 3000, 4000, 5000, 10000},
+		}, []string{newResourceGroupNameLabel, keyspaceNameLabel})
+	// The cause names the limit in effect when the request was served. It does
+	// not say whether the request would have been constrained without that limit:
+	// an override can equal the group's own settings, and the balance can still
+	// carry the effect of an earlier override. One request can have both causes.
+	requestCauseCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: serverSubsystem,
+			Name:      "request_cause_total",
+			Help: "Counter of positive RU token requests granted less than requested (throttling) or with a trickle duration (trickle), by the limit in effect. " +
+				"service_limit: the keyspace service limiter cut or paced the grant, or the group ran on a service-limit override. " +
+				"group_fill_rate_or_burst: the group ran on its own settings.",
+		}, []string{newResourceGroupNameLabel, keyspaceNameLabel, kindLabel, causeLabel})
 )
 
 type metrics struct {
@@ -227,6 +289,12 @@ type metrics struct {
 	counterMetricsMap map[metricsKey]*counterMetrics
 	// cached gauge metrics for each keyspace, resource group and RU type.
 	gaugeMetricsMap map[metricsKey]*gaugeMetrics
+	// allocationEnabled is written only by the flusher and read by token requests.
+	allocationEnabled atomic.Bool
+	// Per-label token allocation series, owned exclusively by the flusher.
+	allocationMetricsMap map[groupMetricsKey]*allocationMetrics
+	// Keyspaces whose groups all updated their slot series in the current tick.
+	slotsFlushed map[uint32]struct{}
 }
 
 type consumptionRecordKey struct {
@@ -244,6 +312,11 @@ type metricsKey struct {
 type trackerKey struct {
 	keyspaceID uint32
 	groupName  string
+}
+
+type groupMetricsKey struct {
+	keyspaceName string
+	groupName    string
 }
 
 func init() {
@@ -269,6 +342,8 @@ func init() {
 	prometheus.MustRegister(overrideSettings)
 	prometheus.MustRegister(serviceLimit)
 	prometheus.MustRegister(pushRUMetricsDuration)
+	prometheus.MustRegister(grantedTokensHistogram, trickleDurationHistogram, requestCauseCounter,
+		activeSlotCountGauge, tokenLoanGauge, slotEventsCounter)
 }
 
 func newMetrics() *metrics {
@@ -277,6 +352,8 @@ func newMetrics() *metrics {
 		maxPerSecTrackerMap:  make(map[trackerKey]*maxPerSecCostTracker),
 		counterMetricsMap:    make(map[metricsKey]*counterMetrics),
 		gaugeMetricsMap:      make(map[metricsKey]*gaugeMetrics),
+		allocationMetricsMap: make(map[groupMetricsKey]*allocationMetrics),
+		slotsFlushed:         make(map[uint32]struct{}),
 	}
 }
 
@@ -615,4 +692,146 @@ func (t *maxPerSecCostTracker) flushMetrics() {
 		t.maxPerSecRRU = 0
 		t.maxPerSecWRU = 0
 	}
+}
+
+type requestMetricsObservation struct {
+	grantedTokens   float64
+	trickleTimeMs   int64
+	serviceLimited  bool
+	groupLimited    bool
+	serviceTrickled bool
+	groupTrickled   bool
+}
+
+var requestCauses = [...]struct{ kind, cause string }{
+	{throttleKindLabel, serviceLimitCauseLabel},
+	{throttleKindLabel, groupCauseLabel},
+	{trickleKindLabel, serviceLimitCauseLabel},
+	{trickleKindLabel, groupCauseLabel},
+}
+
+var slotEvents = [...]string{slotCreatedEventLabel, slotDeletedEventLabel, slotExpiredEventLabel}
+
+// allocationMetrics caches one group's token allocation series by label values.
+// Request and slot series have separate lifetimes, independent of RU consumption,
+// and cached handles avoid locking the metric vectors on steady-state updates.
+type allocationMetrics struct {
+	requestKeyspaceID uint32
+	lastObserved      time.Time
+	granted, trickle  prometheus.Observer
+	causes            [len(requestCauses)]prometheus.Counter
+
+	slotKeyspaceID                 uint32
+	lastSlotScan, lastSlotActivity time.Time
+	activeSlots, loan              prometheus.Gauge
+	events                         [len(slotEvents)]prometheus.Counter
+}
+
+func (m *metrics) getAllocationMetrics(key groupMetricsKey) *allocationMetrics {
+	if m.allocationMetricsMap == nil {
+		m.allocationMetricsMap = make(map[groupMetricsKey]*allocationMetrics)
+	}
+	a := m.allocationMetricsMap[key]
+	if a == nil {
+		a = &allocationMetrics{}
+		m.allocationMetricsMap[key] = a
+	}
+	return a
+}
+
+func (m *metrics) observeRequest(keyspaceID uint32, keyspaceName, groupName string, obs requestMetricsObservation, now time.Time) {
+	key := groupMetricsKey{keyspaceName, groupName}
+	a := m.getAllocationMetrics(key)
+	a.requestKeyspaceID = keyspaceID
+	if a.granted == nil {
+		a.granted = grantedTokensHistogram.WithLabelValues(key.groupName, key.keyspaceName)
+		a.trickle = trickleDurationHistogram.WithLabelValues(key.groupName, key.keyspaceName)
+	}
+	a.lastObserved = now
+	a.granted.Observe(obs.grantedTokens)
+	a.trickle.Observe(float64(obs.trickleTimeMs))
+	for i, hit := range [...]bool{obs.serviceLimited, obs.groupLimited, obs.serviceTrickled, obs.groupTrickled} {
+		if !hit {
+			continue
+		}
+		if a.causes[i] == nil {
+			label := requestCauses[i]
+			a.causes[i] = requestCauseCounter.WithLabelValues(key.groupName, key.keyspaceName, label.kind, label.cause)
+		}
+		a.causes[i].Inc()
+	}
+}
+
+func (m *metrics) setSlots(keyspaceID uint32, keyspaceName string, group *ResourceGroup, now time.Time) {
+	snapshot := group.getSlotMetrics(now)
+	key := groupMetricsKey{keyspaceName, group.Name}
+	a := m.allocationMetricsMap[key]
+	if snapshot.HasEvents || snapshot.SlotCount > 0 {
+		a = m.getAllocationMetrics(key)
+		a.slotKeyspaceID = keyspaceID
+		if a.activeSlots == nil {
+			a.activeSlots = activeSlotCountGauge.WithLabelValues(key.groupName, key.keyspaceName)
+			a.loan = tokenLoanGauge.WithLabelValues(key.groupName, key.keyspaceName)
+			for i, event := range slotEvents {
+				a.events[i] = slotEventsCounter.WithLabelValues(key.groupName, key.keyspaceName, event)
+			}
+		}
+	} else if a == nil || a.activeSlots == nil || a.slotKeyspaceID != keyspaceID {
+		return
+	}
+	a.lastSlotScan = now
+	a.activeSlots.Set(float64(snapshot.SlotCount))
+	a.loan.Set(snapshot.TokenLoan)
+	if snapshot.LastActivity.After(a.lastSlotActivity) {
+		a.lastSlotActivity = snapshot.LastActivity
+	}
+	if snapshot.HasEvents {
+		created, deleted, expired := group.drainSlotEvents()
+		for i, n := range [...]uint64{created, deleted, expired} {
+			a.events[i].Add(float64(n))
+		}
+		if now.After(a.lastSlotActivity) {
+			a.lastSlotActivity = now
+		}
+	}
+}
+
+func (a *allocationMetrics) dropRequests(key groupMetricsKey) {
+	if a.granted == nil {
+		return
+	}
+	grantedTokensHistogram.DeleteLabelValues(key.groupName, key.keyspaceName)
+	trickleDurationHistogram.DeleteLabelValues(key.groupName, key.keyspaceName)
+	a.granted, a.trickle = nil, nil
+	for i, c := range a.causes {
+		if c != nil {
+			label := requestCauses[i]
+			requestCauseCounter.DeleteLabelValues(key.groupName, key.keyspaceName, label.kind, label.cause)
+			a.causes[i] = nil
+		}
+	}
+}
+
+func (a *allocationMetrics) dropSlots(key groupMetricsKey) {
+	if a.activeSlots == nil {
+		return
+	}
+	activeSlotCountGauge.DeleteLabelValues(key.groupName, key.keyspaceName)
+	tokenLoanGauge.DeleteLabelValues(key.groupName, key.keyspaceName)
+	a.activeSlots, a.loan = nil, nil
+	a.lastSlotActivity = time.Time{}
+	for i, event := range slotEvents {
+		slotEventsCounter.DeleteLabelValues(key.groupName, key.keyspaceName, event)
+		a.events[i] = nil
+	}
+}
+
+func (m *metrics) resetAllocationMetrics() {
+	m.allocationEnabled.Store(false)
+	for key, a := range m.allocationMetricsMap {
+		a.dropRequests(key)
+		a.dropSlots(key)
+	}
+	clear(m.allocationMetricsMap)
+	clear(m.slotsFlushed)
 }
