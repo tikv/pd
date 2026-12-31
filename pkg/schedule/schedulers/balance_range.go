@@ -209,7 +209,7 @@ func (conf *balanceRangeSchedulerConfig) deleteJob(jobID uint64) error {
 	for _, job := range conf.jobs {
 		if job.JobID == jobID {
 			if job.isComplete() {
-				return errs.ErrInvalidArgument.FastGenByArgs(fmt.Sprintf(
+				return errs.ErrInvalidArgument.FastGenByArgs("job-id", fmt.Sprintf(
 					"The job:%d has been completed and cannot be cancelled.", jobID))
 			}
 			return conf.persistLocked(func() {

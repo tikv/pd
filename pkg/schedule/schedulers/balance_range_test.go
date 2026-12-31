@@ -664,3 +664,18 @@ func TestDeleteUnknownBalanceRangeJob(t *testing.T) {
 	re.NoError(json.Unmarshal(resp.Body.Bytes(), &msg), resp.Body.String())
 	re.Equal(errs.ErrScheduleConfigNotExist.FastGenByArgs().Error(), msg)
 }
+
+func TestDeleteCompletedBalanceRangeJob(t *testing.T) {
+	re := require.New(t)
+	conf := &balanceRangeSchedulerConfig{
+		schedulerConfig: &baseSchedulerConfig{},
+		jobs:            []*balanceRangeSchedulerJob{{JobID: 7, Status: finished}},
+	}
+	conf.init("test", storage.NewStorageWithMemoryBackend(), conf)
+	resp := httptest.NewRecorder()
+	newBalanceRangeHandler(conf).ServeHTTP(resp, httptest.NewRequest(http.MethodDelete, "/job?job-id=7", http.NoBody))
+	re.Equal(http.StatusInternalServerError, resp.Code)
+	var msg string
+	re.NoError(json.Unmarshal(resp.Body.Bytes(), &msg), resp.Body.String())
+	re.Contains(msg, "invalid argument for job-id: The job:7 has been completed")
+}
