@@ -397,10 +397,10 @@ func (suite *keyspaceGroupTestSuite) TestCreateKeyspaceRejectsConcurrentReassign
 			group, err := groups.GetKeyspaceGroupByID(source)
 			re.NoError(err)
 			if group == nil {
-				re.NoError(groups.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{
+				re.NoError(groups.CreateKeyspaceGroups(ctx, []*endpoint.KeyspaceGroup{{
 					ID: source, UserKind: standard,
 					Members: make([]endpoint.KeyspaceGroupMember, mcs.DefaultKeyspaceGroupReplicaCount),
-				}}))
+				}}, nil))
 			}
 			if name == "group-split" {
 				handlersutil.MustCreateKeyspaceByID(re, suite.server, &handlers.CreateKeyspaceByIDParams{
@@ -512,10 +512,18 @@ func (suite *keyspaceGroupTestSuite) TestCreateKeyspaceRepairsLegacyAssignment()
 	defer cleanupSecond()
 	members := []endpoint.KeyspaceGroupMember{{Address: node.GetAddr()}, {Address: secondNode.GetAddr()}}
 	groups := srv.GetKeyspaceGroupManager()
-	re.NoError(groups.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+	re.NoError(groups.CreateKeyspaceGroups(ctx, []*endpoint.KeyspaceGroup{
+		{ID: splitSource, UserKind: standard, Members: members},
+	}, nil))
+	for _, id := range []uint32{100, 130} {
+		meta := handlersutil.MustCreateKeyspaceByID(re, suite.server, &handlers.CreateKeyspaceByIDParams{
+			ID: &id, Name: fmt.Sprintf("split-source-%d", id), Config: map[string]string{keyspace.UserKindKey: standard},
+		})
+		re.Equal("2", meta.GetConfig()[keyspace.TSOKeyspaceGroupIDKey])
+	}
+	re.NoError(groups.CreateKeyspaceGroups(ctx, []*endpoint.KeyspaceGroup{
 		{ID: groupID, UserKind: standard, Members: members},
-		{ID: splitSource, UserKind: standard, Keyspaces: []uint32{100, 130}, Members: members},
-	}))
+	}, nil))
 	store := srv.GetStorage()
 	seedOrphan := func(keyspaceID uint32) string {
 		name := fmt.Sprintf("legacy-orphan-%d", keyspaceID)

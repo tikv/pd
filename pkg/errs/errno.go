@@ -226,6 +226,10 @@ var (
 	ErrKeyspaceExists = errors.Normalize("keyspace already exists", errors.RFCCodeText("PD:keyspace:ErrKeyspaceExists"))
 	// ErrKeyspaceGroupExists indicates target keyspace group already exists.
 	ErrKeyspaceGroupExists = errors.Normalize("keyspace group already exists", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupExists"))
+	// ErrCreateNonEmptyKeyspaceGroup indicates group creation cannot assign keyspaces.
+	ErrCreateNonEmptyKeyspaceGroup = errors.Normalize("create an empty keyspace group or use split to move existing keyspaces", errors.RFCCodeText("PD:keyspace:ErrCreateNonEmptyKeyspaceGroup"))
+	// ErrReadOnlyTSOGroupConfig indicates an attempt to mutate a TSO group assignment field.
+	ErrReadOnlyTSOGroupConfig = errors.Normalize("keyspace config %s is read-only (use split or merge to move existing keyspaces)", errors.RFCCodeText("PD:keyspace:ErrReadOnlyTSOGroupConfig"))
 	// ErrKeyspaceNotInKeyspaceGroup is used to indicate target keyspace is not in this keyspace group.
 	ErrKeyspaceNotInKeyspaceGroup = errors.Normalize("keyspace is not in this keyspace group", errors.RFCCodeText("PD:keyspace:ErrKeyspaceNotInKeyspaceGroup"))
 	// ErrKeyspaceNotInAnyKeyspaceGroup is used to indicate target keyspace is not in any keyspace group.
@@ -270,11 +274,14 @@ var (
 	ErrKeyspaceGroupNotInSplit = errors.Normalize("keyspace group %v is not in split state", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupNotInSplit"))
 	// ErrKeyspaceGroupInMerging is used to indicate target keyspace group is in merging state.
 	ErrKeyspaceGroupInMerging = errors.Normalize("keyspace group %v is in merging state", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupInMerging"))
+	// ErrKeyspaceGroupNotEmpty indicates that a keyspace group still contains keyspaces.
+	ErrKeyspaceGroupNotEmpty = errors.Normalize("keyspace group %v still contains keyspaces", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupNotEmpty"))
 	// ErrKeyspaceGroupNotInMerging is used to indicate target keyspace group is not in merging state.
 	ErrKeyspaceGroupNotInMerging = errors.Normalize("keyspace group %v is not in merging state", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupNotInMerging"))
-	// errKeyspaceGroupNotInMerging is used to indicate target keyspace group is not in merging state.
-	ErrKeyspaceGroupModRevisionStale = errors.Normalize("keyspace group mod revision is stale", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupModRevisionStale"))
 	// ErrKeyspaceGroupModRevisionStale is used to indicate target keyspace group mod revision is stale.
+	ErrKeyspaceGroupModRevisionStale = errors.Normalize("keyspace group mod revision is stale", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupModRevisionStale"))
+	// ErrInvalidKeyspaceGroupMergeList indicates that the merge list repeats a source or includes the target.
+	ErrInvalidKeyspaceGroupMergeList = errors.Normalize("invalid keyspace group merge list: %s", errors.RFCCodeText("PD:keyspace:ErrInvalidKeyspaceGroupMergeList"))
 	// ErrUnknownMetaServiceGroup indicates that the specified meta-service group does not exist.
 	ErrUnknownMetaServiceGroup = errors.Normalize("unknown meta-service group", errors.RFCCodeText("PD:keyspace:ErrUnknownMetaServiceGroup"))
 	// ErrInvalidAssignmentCount indicates that an assignment count is negative.

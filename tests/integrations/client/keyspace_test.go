@@ -287,7 +287,7 @@ func TestProtectedKeyspace(t *testing.T) {
 			// Test split keyspace
 			kgm := leaderServer.GetServer().GetKeyspaceGroupManager()
 			re.NotNil(kgm)
-			err = kgm.SplitKeyspaceGroupByID(0, 1, []uint32{c.protectedKeyspaceID})
+			err = kgm.SplitKeyspaceGroupByID(ctx, 0, 1, []uint32{c.protectedKeyspaceID}, nil)
 			re.Error(err)
 			re.Contains(err.Error(), "cannot modify")
 
