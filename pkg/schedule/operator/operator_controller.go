@@ -166,7 +166,7 @@ func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpS
 		switch op.Status() {
 		case STARTED:
 			operatorCounter.WithLabelValues(op.Desc(), "check").Inc()
-			if source == DispatchFromHeartBeat && oc.checkStaleOperator(op, step, region) {
+			if oc.checkStaleOperator(op, step, region) {
 				return
 			}
 			oc.SendScheduleCommand(region, step, source)
@@ -235,10 +235,10 @@ func (oc *Controller) checkStaleOperator(op *Operator, step OpStep, region *core
 			return true
 		}
 	}
-	// When the "source" is heartbeat, the region may have a newer
-	// confver than the region that the operator holds. In this case,
-	// the operator is stale, and will not be executed even we would
-	// have sent it to TiKV servers. Here, we just cancel it.
+	// The region may have a newer confver than the region that the operator
+	// holds. In this case, the operator is stale. The command carries the
+	// latest epoch of the region, so TiKV may not reject it, no matter whether
+	// a heartbeat or the notifier queue dispatches it. Here, we just cancel it.
 	origin := op.RegionEpoch()
 	latest := region.GetRegionEpoch()
 	changes := latest.GetConfVer() - origin.GetConfVer()
