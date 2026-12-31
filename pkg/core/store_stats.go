@@ -29,8 +29,9 @@ type DFSStats struct {
 }
 
 type storeStats struct {
-	mu       syncutil.RWMutex
-	rawStats *pdpb.StoreStats
+	mu          syncutil.RWMutex
+	rawStats    *pdpb.StoreStats
+	hasRawStats bool
 
 	// avgAvailable is used to make available smooth, aka no sudden changes.
 	avgAvailable *movingaverage.HMA
@@ -47,10 +48,20 @@ func (ss *storeStats) updateRawStats(rawStats *pdpb.StoreStats) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	ss.rawStats = rawStats
+	if rawStats != nil {
+		ss.hasRawStats = true
+	}
 
 	if ss.avgAvailable != nil {
 		ss.avgAvailable.Add(float64(rawStats.GetAvailable()))
 	}
+}
+
+// HasStoreStats reports whether the store has received non-nil statistics.
+func (ss *storeStats) HasStoreStats() bool {
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
+	return ss.hasRawStats
 }
 
 // GetStoreStats returns the statistics information of the store.

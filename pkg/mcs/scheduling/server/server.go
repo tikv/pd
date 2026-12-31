@@ -521,6 +521,15 @@ func (s *Server) startServer() (err error) {
 func (s *Server) startCluster(ctx context.Context) error {
 	basicCluster := core.NewBasicCluster()
 	storage := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	term, ok := s.participant.GetLeadership().CaptureTerm()
+	if !ok {
+		return errs.ErrNotLeader
+	}
+	clusterStorage := &schedulingStorage{
+		StorageEndpoint: storage,
+		etcd:            endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(s.GetClient()), nil),
+		term:            term,
+	}
 
 	var (
 		hbStreams       *hbstream.HeartbeatStreams
@@ -576,7 +585,7 @@ func (s *Server) startCluster(ctx context.Context) error {
 		return err
 	}
 	hbStreams = hbstream.NewHeartbeatStreams(ctx, constant.SchedulingServiceName, basicCluster)
-	cluster, err = NewCluster(ctx, s.persistConfig, storage, basicCluster, hbStreams, s.checkMembershipCh, s.GetHTTPClient(), s.GetBackendEndpoints())
+	cluster, err = NewCluster(ctx, s.persistConfig, clusterStorage, basicCluster, hbStreams, s.checkMembershipCh, s.GetHTTPClient(), s.GetBackendEndpoints())
 	storage = nil
 	hbStreams = nil
 	if err != nil {
@@ -585,7 +594,7 @@ func (s *Server) startCluster(ctx context.Context) error {
 
 	am := cluster.GetAffinityManager()
 	configWatcher.SetSchedulersController(cluster.GetCoordinator().GetSchedulersController())
-	ruleWatcher, err = rule.NewWatcher(ctx, s.GetClient(), cluster.GetStorage(),
+	ruleWatcher, err = rule.NewWatcher(ctx, s.GetClient(), clusterStorage.StorageEndpoint,
 		cluster.GetCoordinator().GetCheckerController(), cluster.GetRuleManager(), cluster.GetRegionLabeler(), am)
 	if err != nil {
 		return err

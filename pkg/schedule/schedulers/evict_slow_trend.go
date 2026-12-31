@@ -16,6 +16,7 @@ package schedulers
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -29,11 +30,11 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/core/constant"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
@@ -66,10 +67,17 @@ type evictSlowTrendSchedulerConfig struct {
 	evictSlowTrendSchedulerParam
 
 	cluster *core.BasicCluster
+	evictionConfigState
 	// Candidate for eviction in current tick.
 	evictCandidate slowCandidate
 	// Last chosen candidate for eviction.
 	lastEvictCandidate slowCandidate
+}
+
+func (conf *evictSlowTrendSchedulerConfig) evictionFields() map[string]any {
+	return map[string]any{
+		"evict-by-trend-stores": conf.EvictedStores,
+	}
 }
 
 func initEvictSlowTrendSchedulerConfig() *evictSlowTrendSchedulerConfig {
@@ -77,14 +85,22 @@ func initEvictSlowTrendSchedulerConfig() *evictSlowTrendSchedulerConfig {
 		schedulerConfig:    &baseSchedulerConfig{},
 		evictCandidate:     slowCandidate{},
 		lastEvictCandidate: slowCandidate{},
-		RecoverySec:        defaultRecoverySec,
-		EvictedStores:      make([]uint64, 0),
+		evictSlowTrendSchedulerParam: evictSlowTrendSchedulerParam{
+			RecoverySec:   defaultRecoverySec,
+			EvictedStores: make([]uint64, 0),
+		},
 	}
 }
 
 func (conf *evictSlowTrendSchedulerConfig) clone() *evictSlowTrendSchedulerParam {
 	conf.RLock()
 	defer conf.RUnlock()
+	if conf.handlerOnly {
+		stored := evictSlowTrendSchedulerParam{RecoverySec: defaultRecoverySec, EvictedStores: []uint64{}}
+		if err := conf.load(&stored); err == nil {
+			return &stored
+		}
+	}
 	return &evictSlowTrendSchedulerParam{
 		RecoverySec: conf.RecoverySec,
 	}
@@ -116,6 +132,10 @@ func (conf *evictSlowTrendSchedulerConfig) hasEvictedStores() bool {
 func (conf *evictSlowTrendSchedulerConfig) evictedStore() uint64 {
 	conf.RLock()
 	defer conf.RUnlock()
+	return conf.evictedStoreLocked()
+}
+
+func (conf *evictSlowTrendSchedulerConfig) evictedStoreLocked() uint64 {
 	if len(conf.EvictedStores) == 0 {
 		return 0
 	}
@@ -143,14 +163,14 @@ func (conf *evictSlowTrendSchedulerConfig) candidateCapturedSecs() uint64 {
 	return DurationSinceAsSecs(conf.evictCandidate.captureTS)
 }
 
-func (conf *evictSlowTrendSchedulerConfig) lastCapturedCandidate() *slowCandidate {
+func (conf *evictSlowTrendSchedulerConfig) lastCapturedCandidate() slowCandidate {
 	conf.RLock()
 	defer conf.RUnlock()
-	return &conf.lastEvictCandidate
+	return conf.lastEvictCandidate
 }
 
-func (conf *evictSlowTrendSchedulerConfig) lastCandidateCapturedSecs() uint64 {
-	return DurationSinceAsSecs(conf.lastEvictCandidate.captureTS)
+func (conf *evictSlowTrendSchedulerConfig) resetRecoveryTimerLocked(storeID uint64, now time.Time) {
+	conf.lastEvictCandidate = slowCandidate{storeID: storeID, captureTS: now, recoverTS: now}
 }
 
 // readyForRecovery checks whether the last captured candidate is ready for recovery.
@@ -161,7 +181,7 @@ func (conf *evictSlowTrendSchedulerConfig) readyForRecovery() bool {
 	failpoint.Inject("transientRecoveryGap", func() {
 		recoverySec = 0
 	})
-	return conf.lastCandidateCapturedSecs() >= recoverySec
+	return DurationSinceAsSecs(conf.lastEvictCandidate.captureTS) >= recoverySec
 }
 
 func (conf *evictSlowTrendSchedulerConfig) captureCandidate(id uint64) {
@@ -180,6 +200,10 @@ func (conf *evictSlowTrendSchedulerConfig) captureCandidate(id uint64) {
 func (conf *evictSlowTrendSchedulerConfig) popCandidate(updLast bool) uint64 {
 	conf.Lock()
 	defer conf.Unlock()
+	return conf.popCandidateLocked(updLast)
+}
+
+func (conf *evictSlowTrendSchedulerConfig) popCandidateLocked(updLast bool) uint64 {
 	id := conf.evictCandidate.storeID
 	if updLast {
 		conf.lastEvictCandidate = conf.evictCandidate
@@ -188,39 +212,20 @@ func (conf *evictSlowTrendSchedulerConfig) popCandidate(updLast bool) uint64 {
 	return id
 }
 
-func (conf *evictSlowTrendSchedulerConfig) markCandidateRecovered() {
-	conf.Lock()
-	defer conf.Unlock()
+func (conf *evictSlowTrendSchedulerConfig) markCandidateRecoveredLocked() {
 	if conf.lastEvictCandidate != (slowCandidate{}) {
 		conf.lastEvictCandidate.recoverTS = time.Now()
 	}
 }
 
-func (conf *evictSlowTrendSchedulerConfig) setStoreAndPersist(id uint64) error {
-	conf.Lock()
-	defer conf.Unlock()
-	oldStores := conf.EvictedStores
-	conf.EvictedStores = []uint64{id}
+func (conf *evictSlowTrendSchedulerConfig) persistEvictedStoresLocked(ids []uint64) error {
+	old := slices.Clone(conf.EvictedStores)
+	conf.EvictedStores = ids
 	if err := conf.save(); err != nil {
-		conf.EvictedStores = oldStores
+		conf.EvictedStores = old
 		return err
 	}
 	return nil
-}
-
-func (conf *evictSlowTrendSchedulerConfig) clearAndPersist(final bool) (uint64, error) {
-	conf.Lock()
-	defer conf.Unlock()
-	if len(conf.EvictedStores) == 0 || conf.EvictedStores[0] == 0 {
-		return 0, nil
-	}
-	oldStores := conf.EvictedStores
-	conf.EvictedStores = []uint64{}
-	err := conf.save()
-	if err != nil && !final {
-		conf.EvictedStores = oldStores
-	}
-	return oldStores[0], err
 }
 
 type evictSlowTrendHandler struct {
@@ -253,12 +258,11 @@ func (handler *evictSlowTrendHandler) updateConfig(w http.ResponseWriter, r *htt
 	defer handler.config.Unlock()
 	prevRecoverySec := handler.config.RecoverySec
 	recoverySec := uint64(recoveryDurationGapFloat)
-	handler.config.RecoverySec = recoverySec
-	if err := handler.config.save(); err != nil {
+	if err := handler.config.patchConfig(map[string]any{"recovery-duration": recoverySec}); err != nil {
 		handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
-		handler.config.RecoverySec = prevRecoverySec
 		return
 	}
+	handler.config.RecoverySec = recoverySec
 	log.Info("evict-slow-trend-scheduler update 'recovery-duration' - unit: s", zap.Uint64("prev", prevRecoverySec), zap.Uint64("cur", recoverySec))
 	handler.rd.JSON(w, http.StatusOK, "Config updated.")
 }
@@ -295,89 +299,138 @@ func (s *evictSlowTrendScheduler) EncodeConfig() ([]byte, error) {
 
 // ReloadConfig implements the Scheduler interface.
 func (s *evictSlowTrendScheduler) ReloadConfig() error {
+	return s.reloadConfigWithLoader(func(conf any) (bool, error) {
+		return true, s.conf.load(conf)
+	})
+}
+
+func (s *evictSlowTrendScheduler) reloadWatchedConfig(data []byte, revision endpoint.SchedulerConfigRevision) error {
+	return s.reloadConfigWithLoader(func(conf any) (bool, error) {
+		return s.conf.loadWatched(data, revision, conf)
+	})
+}
+
+func (s *evictSlowTrendScheduler) reloadConfigWithLoader(load func(any) (bool, error)) error {
 	s.conf.Lock()
 	defer s.conf.Unlock()
-	newCfg := &evictSlowTrendSchedulerConfig{}
-	if err := s.conf.load(newCfg); err != nil {
+	if s.conf.closing {
+		return nil
+	}
+	newCfg := initEvictSlowTrendSchedulerConfig()
+	applyEvictions, err := load(newCfg)
+	if err != nil {
 		return err
 	}
 
-	old := make(map[uint64]struct{})
-	for _, id := range s.conf.EvictedStores {
-		old[id] = struct{}{}
-	}
-	new := make(map[uint64]struct{})
-	for _, id := range newCfg.EvictedStores {
-		new[id] = struct{}{}
-	}
-	pauseAndResumeLeaderTransfer(s.conf.cluster, constant.In, old, new)
 	s.conf.RecoverySec = newCfg.RecoverySec
+	if !applyEvictions {
+		return nil
+	}
+	prevEvicted := s.conf.evictedStoreLocked()
+	if cluster := s.conf.cluster; cluster != nil {
+		newCfg.EvictedStores = reloadEvictedStores(s.conf.EvictedStores, newCfg.EvictedStores,
+			func(id uint64) { releaseSlowTrendStore(cluster, id) }, cluster.SlowTrendEvicted)
+		if len(newCfg.EvictedStores) > 0 {
+			setSlowTrendEvictionStatus(cluster, newCfg.EvictedStores[0], 1)
+		}
+	}
 	s.conf.EvictedStores = newCfg.EvictedStores
+	if nextEvicted := s.conf.evictedStoreLocked(); nextEvicted != prevEvicted {
+		if nextEvicted != 0 {
+			s.conf.resetRecoveryTimerLocked(nextEvicted, time.Now())
+		} else {
+			s.conf.lastEvictCandidate = slowCandidate{}
+		}
+	}
 	return nil
 }
 
 // PrepareConfig implements the Scheduler interface.
 func (s *evictSlowTrendScheduler) PrepareConfig(cluster sche.SchedulerCluster) error {
-	evictedStoreID := s.conf.evictedStore()
-	if evictedStoreID == 0 {
-		return nil
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	s.conf.cluster = cluster.GetBasicCluster()
+	if err := restoreEvictedStores(cluster, &s.conf.EvictedStores, cluster.SlowTrendEvicted, s.conf.save); err != nil {
+		return err
 	}
-	return cluster.SlowTrendEvicted(evictedStoreID)
+	ids := s.conf.EvictedStores
+	if len(ids) > 0 {
+		setSlowTrendEvictionStatus(cluster, ids[0], 1)
+		s.conf.resetRecoveryTimerLocked(ids[0], time.Now())
+	}
+	return nil
 }
 
 // CleanConfig implements the Scheduler interface.
 func (s *evictSlowTrendScheduler) CleanConfig(cluster sche.SchedulerCluster) {
-	s.cleanupEvictLeader(cluster, true)
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	if !s.conf.startCleanup() {
+		return
+	}
+	for _, id := range s.conf.EvictedStores {
+		cluster.SlowTrendRecovered(id)
+		storeSlowTrendEvictedStatusGauge.DeletePartialMatch(prometheus.Labels{"store": strconv.FormatUint(id, 10)})
+	}
+	s.conf.EvictedStores = nil
+	s.conf.lastEvictCandidate = slowCandidate{}
 }
 
 func (s *evictSlowTrendScheduler) prepareEvictLeader(cluster sche.SchedulerCluster, storeID uint64) error {
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	if s.conf.closing {
+		return errSchedulerShuttingDown
+	}
+	if len(s.conf.EvictedStores) != 0 {
+		return nil // ReloadConfig already set the evicted stores.
+	}
+	s.conf.popCandidateLocked(true)
 	if err := cluster.SlowTrendEvicted(storeID); err != nil {
 		return err
 	}
-	if err := s.conf.setStoreAndPersist(storeID); err != nil {
+	if err := s.conf.persistEvictedStoresLocked([]uint64{storeID}); err != nil {
+		log.Info("evict-slow-trend-scheduler persist config failed", zap.Uint64("store-id", storeID))
 		cluster.SlowTrendRecovered(storeID)
 		return err
 	}
 	return nil
 }
 
-func (s *evictSlowTrendScheduler) cleanupEvictLeader(cluster sche.SchedulerCluster, final bool) {
-	evictedStoreID, err := s.conf.clearAndPersist(final)
-	if err != nil {
-		log.Info("evict-slow-trend-scheduler persist config failed", zap.Uint64("store-id", evictedStoreID), zap.Error(err))
-		if !final {
-			return
-		}
-	}
-	if evictedStoreID == 0 {
+func (s *evictSlowTrendScheduler) cleanupEvictLeader(cluster sche.SchedulerCluster, storeID uint64) {
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	ids := s.conf.EvictedStores
+	if len(ids) == 0 || ids[0] != storeID {
 		return
 	}
-	s.conf.markCandidateRecovered()
-	cluster.SlowTrendRecovered(evictedStoreID)
-	storeIDStr := strconv.FormatUint(evictedStoreID, 10)
+	next := ids[1:]
+	if err := s.conf.persistEvictedStoresLocked(next); err != nil {
+		log.Info("evict-slow-trend-scheduler persist config failed", zap.Uint64("store-id", storeID), zap.Error(err))
+		return
+	}
+	if len(next) > 0 {
+		setSlowTrendEvictionStatus(cluster, next[0], 1)
+		s.conf.resetRecoveryTimerLocked(next[0], time.Now())
+	} else {
+		s.conf.markCandidateRecoveredLocked()
+	}
+	releaseSlowTrendStore(cluster, storeID)
+}
+
+func releaseSlowTrendStore(cluster sche.BasicCluster, storeID uint64) {
+	cluster.SlowTrendRecovered(storeID)
+	storeIDStr := strconv.FormatUint(storeID, 10)
 	// The store's address may have changed since we reported its eviction.
 	storeSlowTrendEvictedStatusGauge.DeletePartialMatch(prometheus.Labels{"store": storeIDStr})
-	if store := cluster.GetStore(evictedStoreID); store != nil && !store.IsRemoved() {
-		address := store.GetAddress()
-		storeSlowTrendEvictedStatusGauge.WithLabelValues(address, storeIDStr).Set(0)
-		// Burial may have cleared the metrics after we read the live snapshot.
-		if current := cluster.GetStore(evictedStoreID); current == nil || current.IsRemoved() {
-			storeSlowTrendEvictedStatusGauge.DeleteLabelValues(address, storeIDStr)
-		}
-	}
+	setSlowTrendEvictionStatus(cluster, storeID, 0)
 }
 
 func (s *evictSlowTrendScheduler) scheduleEvictLeader(cluster sche.SchedulerCluster) []*operator.Operator {
-	storeID := s.conf.evictedStore()
-	store := cluster.GetStore(storeID)
-	if store == nil || store.IsRemoved() {
-		return nil
-	}
-	address, storeIDStr := store.GetAddress(), strconv.FormatUint(storeID, 10)
-	storeSlowTrendEvictedStatusGauge.WithLabelValues(address, storeIDStr).Set(1)
-	// Burial may have cleared the metrics after we read the live snapshot.
-	if current := cluster.GetStore(storeID); current == nil || current.IsRemoved() {
-		storeSlowTrendEvictedStatusGauge.DeleteLabelValues(address, storeIDStr)
+	s.conf.RLock()
+	evicted := setSlowTrendEvictionStatus(cluster, s.conf.evictedStoreLocked(), 1)
+	s.conf.RUnlock()
+	if !evicted {
 		return nil
 	}
 	if s.OpController.OperatorCount(operator.OpLeader) >= evictLeaderScheduleLimit(cluster) {
@@ -385,6 +438,21 @@ func (s *evictSlowTrendScheduler) scheduleEvictLeader(cluster sche.SchedulerClus
 		return nil
 	}
 	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf, maxScheduleRetries)
+}
+
+func setSlowTrendEvictionStatus(cluster core.StoreSetInformer, storeID uint64, status float64) bool {
+	store := cluster.GetStore(storeID)
+	if store == nil || store.IsRemoved() {
+		return false
+	}
+	address, storeIDStr := store.GetAddress(), strconv.FormatUint(storeID, 10)
+	storeSlowTrendEvictedStatusGauge.WithLabelValues(address, storeIDStr).Set(status)
+	// Burial may have cleared the metrics after we read the live snapshot.
+	if current := cluster.GetStore(storeID); current == nil || current.IsRemoved() {
+		storeSlowTrendEvictedStatusGauge.DeleteLabelValues(address, storeIDStr)
+		return false
+	}
+	return true
 }
 
 // IsScheduleAllowed implements the Scheduler interface.
@@ -412,7 +480,7 @@ func (s *evictSlowTrendScheduler) Schedule(cluster sche.SchedulerCluster, _ bool
 			storeSlowTrendActionStatusGauge.WithLabelValues("evict", "continue").Inc()
 			return s.scheduleEvictLeader(cluster), nil
 		}
-		s.cleanupEvictLeader(cluster, false)
+		s.cleanupEvictLeader(cluster, evictedStoreID)
 		return ops, nil
 	}
 
@@ -458,7 +526,7 @@ func (s *evictSlowTrendScheduler) Schedule(cluster sche.SchedulerCluster, _ bool
 		zap.Uint64("store-id", slowStoreID),
 		zap.Uint64("candidate-captured-secs", candCapturedSecs))
 	storeSlowTrendMiscGauge.WithLabelValues("candidate", "captured_secs").Set(float64(candCapturedSecs))
-	if err := s.prepareEvictLeader(cluster, s.conf.popCandidate(true)); err != nil {
+	if err := s.prepareEvictLeader(cluster, slowStoreID); err != nil {
 		log.Info("prepare for evicting leader by slow trend failed", zap.Error(err), zap.Uint64("store-id", slowStoreID))
 		storeSlowTrendActionStatusGauge.WithLabelValues("evict", "prepare_err").Inc()
 		return ops, nil
@@ -477,7 +545,7 @@ func newEvictSlowTrendScheduler(opController *operator.Controller, conf *evictSl
 	return sche
 }
 
-func chooseEvictCandidate(cluster sche.SchedulerCluster, lastEvictCandidate *slowCandidate) (slowStore *core.StoreInfo) {
+func chooseEvictCandidate(cluster sche.SchedulerCluster, lastEvictCandidate slowCandidate) (slowStore *core.StoreInfo) {
 	isRaftKV2 := cluster.GetStoreConfig().IsRaftKV2()
 	failpoint.Inject("mockRaftKV2", func() {
 		isRaftKV2 = true
@@ -520,7 +588,7 @@ func chooseEvictCandidate(cluster sche.SchedulerCluster, lastEvictCandidate *slo
 				// and consequently, it should be re-designated as slow once more.
 				// Prerequisite: `raft-kv2` engine has the ability to percept the slow trend on network io jitters.
 				// TODO: maybe make it compatible to `raft-kv` later.
-				if lastEvictCandidate != nil && lastEvictCandidate.storeID == store.GetID() && DurationSinceAsSecs(lastEvictCandidate.recoverTS) <= minReCheckDurationGap {
+				if lastEvictCandidate.storeID == store.GetID() && DurationSinceAsSecs(lastEvictCandidate.recoverTS) <= minReCheckDurationGap {
 					candidates = append(candidates, store)
 					storeSlowTrendActionStatusGauge.WithLabelValues("candidate", "add").Inc()
 					log.Info("evict-slow-trend-scheduler pre-captured candidate in raft-kv2 cluster",

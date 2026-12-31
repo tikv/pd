@@ -15,10 +15,13 @@
 package schedulers
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"slices"
 	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/pingcap/log"
 
@@ -109,6 +112,29 @@ func (*BaseScheduler) PrepareConfig(sche.SchedulerCluster) error { return nil }
 // CleanConfig does some cleanup work about config.
 func (*BaseScheduler) CleanConfig(sche.SchedulerCluster) {}
 
+func (s *BaseScheduler) initEvictionConfig(ctx context.Context, source evictionConfigSource) error {
+	s.conf.(lockedEvictionConfig).evictionState().handlerOnly = source == evictionConfigHandler
+	return s.conf.initFromStorage(ctx, source == evictionConfigScheduleList)
+}
+
+func (s *BaseScheduler) removeConfig(remove func() error) error {
+	if conf, ok := s.conf.(lockedEvictionConfig); ok {
+		conf.Lock()
+		defer conf.Unlock()
+		if err := remove(); err != nil {
+			return err
+		}
+		conf.evictionState().closing = true
+		return nil
+	}
+
+	// Independent config deletion supersedes the best-effort disable.
+	if err := s.SetDisable(true); err != nil {
+		log.Warn("can not update scheduler status", zap.String("scheduler-name", s.GetName()), errs.ZapError(err))
+	}
+	return remove()
+}
+
 // GetName returns the name of the scheduler
 func (s *BaseScheduler) GetName() string {
 	if len(s.name) == 0 {
@@ -132,6 +158,9 @@ func (s *BaseScheduler) IsDisable() bool {
 
 // SetDisable implements the Scheduler interface.
 func (s *BaseScheduler) SetDisable(disable bool) error {
+	if s.tp.IsAutomaticEviction() {
+		return errs.ErrSchedulerConfig.FastGenByArgs("automatic eviction enablement is stored in the schedule list")
+	}
 	if conf, ok := s.conf.(defaultSchedulerConfig); ok {
 		return conf.setDisable(disable)
 	}

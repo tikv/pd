@@ -208,8 +208,8 @@ func (c *Coordinator) driveSlowNodeScheduler() {
 					s, err := schedulers.CreateScheduler(typ, c.opController, c.cluster.GetStorage(), schedulers.ConfigSliceDecoder(typ, args), c.schedulers.RemoveScheduler)
 					if err != nil {
 						log.Warn("initializing evict-slow-trend scheduler failed", errs.ZapError(err))
-					} else if err = c.schedulers.AddScheduler(s, args...); err != nil {
-						log.Error("can not add scheduler", zap.String("scheduler-name", s.GetName()), zap.Strings("scheduler-args", args), errs.ZapError(err))
+					} else if err = c.schedulers.AddSchedulerFromConfig(s, args...); err != nil && !errors.ErrorEqual(err, errs.ErrSchedulerNotFound.FastGenByArgs()) {
+						log.Warn("can not add scheduler", zap.String("scheduler-name", s.GetName()), zap.Strings("scheduler-args", args), errs.ZapError(err))
 					}
 				}
 			}
@@ -311,6 +311,10 @@ func (c *Coordinator) InitSchedulers(needRun bool) {
 		}
 		data := configs[i]
 		typ := schedulers.FindSchedulerTypeByName(name)
+		if typ.IsAutomaticEviction() {
+			// The registration path restores these from the latest stored config.
+			continue
+		}
 		var cfg sc.SchedulerConfig
 		for _, c := range scheduleCfg.Schedulers {
 			if c.Type == types.SchedulerTypeCompatibleMap[typ] {
@@ -377,26 +381,27 @@ func (c *Coordinator) InitSchedulers(needRun bool) {
 		if needRun {
 			log.Info("create scheduler", zap.String("scheduler-name", s.GetName()),
 				zap.Strings("scheduler-args", schedulerCfg.Args))
-			if err = c.schedulers.AddScheduler(s, schedulerCfg.Args...); err != nil &&
-				!errors.ErrorEqual(err, errs.ErrSchedulerExisted.FastGenByArgs()) {
-				log.Error("can not add scheduler", zap.String("scheduler-name",
-					s.GetName()), zap.Strings("scheduler-args", schedulerCfg.Args), errs.ZapError(err))
-			} else {
-				// Only records the valid scheduler config.
-				scheduleCfg.Schedulers[k] = schedulerCfg
-				k++
-			}
+			err = c.schedulers.AddSchedulerFromConfig(s, schedulerCfg.Args...)
 		} else {
 			log.Info("create scheduler handler", zap.String("scheduler-name", s.GetName()), zap.Strings("scheduler-args", schedulerCfg.Args))
-			if err = c.schedulers.AddSchedulerHandler(s, schedulerCfg.Args...); err != nil && !errors.ErrorEqual(err, errs.ErrSchedulerExisted.FastGenByArgs()) {
-				log.Error("can not add scheduler handler", zap.String("scheduler-name", s.GetName()), zap.Strings("scheduler-args", schedulerCfg.Args), errs.ZapError(err))
-			} else {
+			err = c.schedulers.AddSchedulerHandler(s, schedulerCfg.Args...)
+		}
+		if err == nil || errors.ErrorEqual(err, errs.ErrSchedulerExisted.FastGenByArgs()) {
+			scheduleCfg.Schedulers[k] = schedulerCfg
+			k++
+		} else {
+			log.Warn("can not register scheduler", zap.String("scheduler-name", s.GetName()), errs.ZapError(err))
+			if tp.IsAutomaticEviction() {
+				// Preserve the desired scheduler when restoring its config fails.
 				scheduleCfg.Schedulers[k] = schedulerCfg
 				k++
 			}
 		}
 	}
 
+	if c.ctx.Err() != nil {
+		return
+	}
 	// Removes the invalid scheduler config and persist.
 	scheduleCfg.Schedulers = scheduleCfg.Schedulers[:k]
 	validSchedulers := slices.Clone(scheduleCfg.Schedulers)
@@ -471,6 +476,7 @@ func (c *Coordinator) waitPluginUnload(pluginPath, schedulerName string, ch chan
 // Stop stops the coordinator.
 func (c *Coordinator) Stop() {
 	c.cancel()
+	c.schedulers.CleanSchedulerHandlers()
 }
 
 // GetHotRegionsByType gets hot regions' statistics by RWType.

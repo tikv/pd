@@ -68,6 +68,7 @@ type evictLeaderSchedulerConfig struct {
 	Batch             int `json:"batch"`
 	cluster           *core.BasicCluster
 	removeSchedulerCb func(string) error
+	evictionConfigState
 }
 
 func (conf *evictLeaderSchedulerConfig) getStores() []uint64 {
@@ -130,6 +131,9 @@ func (conf *evictLeaderSchedulerConfig) resetStoreLocked(id uint64, keyRange []k
 func (conf *evictLeaderSchedulerConfig) resetStore(id uint64, keyRange []keyutil.KeyRange) {
 	conf.Lock()
 	defer conf.Unlock()
+	if _, exists := conf.StoreIDWithRanges[id]; conf.closing || exists {
+		return
+	}
 	conf.resetStoreLocked(id, keyRange)
 }
 
@@ -151,6 +155,9 @@ func (conf *evictLeaderSchedulerConfig) encodeConfig() ([]byte, error) {
 func (conf *evictLeaderSchedulerConfig) reloadConfig() error {
 	conf.Lock()
 	defer conf.Unlock()
+	if conf.closing {
+		return nil
+	}
 	newCfg := &evictLeaderSchedulerConfig{}
 	if err := conf.load(newCfg); err != nil {
 		return err
@@ -165,8 +172,11 @@ func (conf *evictLeaderSchedulerConfig) reloadConfig() error {
 }
 
 func (conf *evictLeaderSchedulerConfig) pauseLeaderTransfer(cluster sche.SchedulerCluster) error {
-	conf.RLock()
-	defer conf.RUnlock()
+	conf.Lock()
+	defer conf.Unlock()
+	if conf.closing {
+		return errs.ErrSchedulerNotFound.FastGenByArgs()
+	}
 	var res error
 	for id := range conf.StoreIDWithRanges {
 		if err := cluster.PauseLeaderTransfer(id, constant.In); err != nil {
@@ -177,8 +187,11 @@ func (conf *evictLeaderSchedulerConfig) pauseLeaderTransfer(cluster sche.Schedul
 }
 
 func (conf *evictLeaderSchedulerConfig) resumeLeaderTransfer(cluster sche.SchedulerCluster) {
-	conf.RLock()
-	defer conf.RUnlock()
+	conf.Lock()
+	defer conf.Unlock()
+	if !conf.startCleanup() {
+		return
+	}
 	for id := range conf.StoreIDWithRanges {
 		cluster.ResumeLeaderTransfer(id, constant.In)
 	}
@@ -197,6 +210,9 @@ func (conf *evictLeaderSchedulerConfig) resumeLeaderTransfer(cluster sche.Schedu
 func (conf *evictLeaderSchedulerConfig) applyStoreIDs(ids []uint64, explicitRanges []keyutil.KeyRange, hasExplicitRanges bool, batch int) error {
 	conf.Lock()
 	defer conf.Unlock()
+	if conf.closing {
+		return errs.ErrSchedulerNotFound.FastGenByArgs()
+	}
 
 	prevBatch := conf.Batch
 	prevRanges := make(map[uint64][]keyutil.KeyRange)
@@ -249,6 +265,10 @@ func (conf *evictLeaderSchedulerConfig) applyStoreIDs(ids []uint64, explicitRang
 
 func (conf *evictLeaderSchedulerConfig) delete(id uint64) (any, error) {
 	conf.Lock()
+	if conf.closing {
+		conf.Unlock()
+		return nil, errs.ErrSchedulerNotFound.FastGenByArgs()
+	}
 	var resp any
 	keyRanges := conf.StoreIDWithRanges[id]
 	last, err := conf.removeStoreLocked(id)
@@ -505,6 +525,10 @@ func (handler *evictLeaderHandler) updateConfig(w http.ResponseWriter, r *http.R
 			handler.rd.JSON(w, http.StatusBadRequest, fmt.Sprintf("invalid argument for 'ranges': expected an array of strings, got %T", rawRanges))
 			return
 		}
+		if len(strs)%2 != 0 {
+			handler.rd.JSON(w, http.StatusBadRequest, "expected start and end key pairs for 'ranges'")
+			return
+		}
 		// An empty "ranges" array carries no range pairs to apply; treat it
 		// the same as an omitted field instead of letting getKeyRanges
 		// default it to the whole key space and overwrite existing stores'
@@ -521,7 +545,11 @@ func (handler *evictLeaderHandler) updateConfig(w http.ResponseWriter, r *http.R
 	}
 
 	if err := handler.config.applyStoreIDs(ids, explicitRanges, hasRanges, batch); err != nil {
-		handler.rd.JSON(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.ErrorEqual(err, errs.ErrSchedulerNotFound.FastGenByArgs()) {
+			status = http.StatusNotFound
+		}
+		handler.rd.JSON(w, status, err.Error())
 		return
 	}
 	handler.rd.JSON(w, http.StatusOK, "The scheduler has been applied to the store.")

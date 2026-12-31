@@ -38,6 +38,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
@@ -183,7 +184,16 @@ func (cw *Watcher) initializeConfigWatcher() error {
 		keypath.ConfigPath(),
 		func([]*clientv3.Event) error { return nil },
 		putFn, deleteFn,
-		func([]*clientv3.Event) error { return nil },
+		func(events []*clientv3.Event) error {
+			// A full reload can skip the disabled interval and restore an
+			// unchanged list after the independent key triggered retirement.
+			if len(events) == 0 {
+				if controller := cw.getSchedulersController(); controller != nil {
+					controller.NotifySchedulerAdditions()
+				}
+			}
+			return nil
+		},
 		false, /* withPrefix */
 	)
 	cw.configWatcher.SetReloadOnCompaction()
@@ -256,7 +266,10 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 		}
 		// Ensure the scheduler config could be updated as soon as possible.
 		if sc := cw.getSchedulersController(); sc != nil {
-			err1 := sc.ReloadSchedulerConfig(name)
+			err1 := sc.ReloadSchedulerConfigFromWatch(name, kv.Value, endpoint.SchedulerConfigRevision{
+				CreateRevision: kv.CreateRevision,
+				ModRevision:    kv.ModRevision,
+			})
 			if errors.Is(err1, errs.ErrSchedulerNotFound) {
 				// Mostly it is caused by the coordinator doesn't start running.
 				// But to prevent the scheduler is truly not found, we still add a debug log here.

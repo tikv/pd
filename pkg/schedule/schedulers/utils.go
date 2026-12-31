@@ -16,6 +16,7 @@ package schedulers
 
 import (
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -329,6 +330,57 @@ func (q *retryQuota) gc(keepStores []*core.StoreInfo) {
 			delete(q.limits, id)
 		}
 	}
+}
+
+func pruneUnavailableStores(cluster core.StoreSetInformer, ids []uint64) []uint64 {
+	kept := slices.Clone(ids)[:0]
+	for _, id := range ids {
+		if store := cluster.GetStore(id); store != nil && !store.IsRemoved() && !slices.Contains(kept, id) {
+			kept = append(kept, id)
+		}
+	}
+	return kept
+}
+
+// restoreEvictedStores keeps only stores the scheduler actually marked.
+func restoreEvictedStores(cluster core.StoreSetInformer, ids *[]uint64, mark func(uint64) error, save func() error) error {
+	kept := pruneUnavailableStores(cluster, *ids)
+	if len(kept) != len(*ids) {
+		*ids = kept
+		if err := save(); err != nil {
+			log.Warn("failed to persist pruned scheduler evictions", zap.Error(err))
+		}
+	}
+	for i, id := range kept {
+		if err := mark(id); err != nil {
+			*ids = kept[:i]
+			return err
+		}
+	}
+	return nil
+}
+
+// reloadEvictedStores applies the difference and returns the IDs with marks.
+func reloadEvictedStores(old, loaded []uint64, recoverStore func(uint64), evictStore func(uint64) error) []uint64 {
+	for _, id := range old {
+		if !slices.Contains(loaded, id) {
+			recoverStore(id)
+		}
+	}
+	applied := loaded[:0]
+	for _, id := range loaded {
+		if slices.Contains(applied, id) {
+			continue
+		}
+		if slices.Contains(old, id) {
+			applied = append(applied, id)
+		} else if err := evictStore(id); err != nil {
+			log.Warn("failed to mark store on scheduler config reload", zap.Uint64("store-id", id), zap.Error(err))
+		} else {
+			applied = append(applied, id)
+		}
+	}
+	return applied
 }
 
 // pauseAndResumeLeaderTransfer checks the old and new store IDs, and pause or resume the leader transfer in or out.
