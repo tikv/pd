@@ -434,6 +434,297 @@ func TestReconfiguredChWakesMultipleWaiters(t *testing.T) {
 	})
 }
 
+func TestWaitReservationsEarlyWakeupOnReconfigure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		nc := make(chan notifyMsg, 1)
+		now := time.Now()
+		// Start with a low transient trickle rate (34 RU/s) and 0 tokens.
+		lim := NewLimiter(now, 34, 10000, 0, nc)
+
+		// Reserve 4 large requests + 1 small commit request; their original
+		// schedules span ~96s to ~387s.
+		costs := []float64{3287, 3287, 3287, 3287, 2}
+		reservations := make([]*Reservation, len(costs))
+		for i, cost := range costs {
+			r := lim.Reserve(t.Context(), time.Hour, now, cost)
+			re.True(r.Reserved())
+			re.Greater(r.DelayFrom(now), 90*time.Second)
+			reservations[i] = r
+		}
+
+		type waitResult struct {
+			delay time.Duration
+			err   error
+		}
+		results := make(chan waitResult, len(reservations))
+		var wg sync.WaitGroup
+		for _, r := range reservations {
+			wg.Go(func() {
+				d, err := WaitReservations(t.Context(), now, []*Reservation{r})
+				results <- waitResult{delay: d, err: err}
+			})
+		}
+
+		synctest.Sleep(time.Second)
+		// Replenish tokens enough to clear the entire negative balance.
+		lim.Reconfigure(time.Now(), tokenBucketReconfigureArgs{
+			newTokens:   20000,
+			newFillRate: 0,
+			newBurst:    10000,
+		})
+		wg.Wait()
+
+		for range reservations {
+			res := <-results
+			re.NoError(res.err)
+			re.Equal(time.Second, res.delay)
+		}
+	})
+}
+
+func TestWaitReservationsTightenOnHigherFillRate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		nc := make(chan notifyMsg, 1)
+		now := time.Now()
+		lim := NewLimiter(now, 10, 0, 0, nc)
+
+		r := lim.Reserve(t.Context(), time.Hour, now, 1000)
+		re.True(r.Reserved())
+		re.Equal(100*time.Second, r.DelayFrom(now))
+
+		done := make(chan time.Duration, 1)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			d, err := WaitReservations(t.Context(), now, []*Reservation{r})
+			assert.NoError(t, err)
+			done <- d
+		})
+
+		synctest.Sleep(time.Second)
+		// Partial deficit remains (-990), but fillRate jumps from 10 to 1000 RU/s,
+		// tightening remaining delay from 99s down to 990ms.
+		lim.Reconfigure(time.Now(), tokenBucketReconfigureArgs{
+			newTokens:   0,
+			newFillRate: 1000,
+			newBurst:    0,
+		})
+		wg.Wait()
+
+		re.Equal(1990*time.Millisecond, <-done)
+	})
+}
+
+func TestWaitReservationsNeverExtendsOnLowerOrZeroFillRate(t *testing.T) {
+	cases := []struct {
+		name        string
+		newFillRate float64
+	}{
+		{name: "zero-fill-rate", newFillRate: 0},
+		{name: "lower-fill-rate", newFillRate: 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				nc := make(chan notifyMsg, 1)
+				now := time.Now()
+				lim := NewLimiter(now, 100, 0, 0, nc)
+
+				r := lim.Reserve(t.Context(), time.Hour, now, 500)
+				re.True(r.Reserved())
+				re.Equal(5*time.Second, r.DelayFrom(now))
+
+				done := make(chan time.Duration, 1)
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					d, err := WaitReservations(t.Context(), now, []*Reservation{r})
+					assert.NoError(t, err)
+					done <- d
+				})
+
+				synctest.Sleep(time.Second)
+				lim.Reconfigure(time.Now(), tokenBucketReconfigureArgs{
+					newTokens:   0,
+					newFillRate: tc.newFillRate,
+					newBurst:    0,
+				})
+				wg.Wait()
+
+				re.Equal(5*time.Second, <-done)
+			})
+		})
+	}
+}
+
+func TestWaitReservationsUnlimitedReconfigureWakesImmediately(t *testing.T) {
+	cases := []struct {
+		name string
+		args tokenBucketReconfigureArgs
+	}{
+		{name: "burstable", args: tokenBucketReconfigureArgs{newBurst: -1, newTokens: -1}},
+		{name: "inf-fill-rate", args: tokenBucketReconfigureArgs{newFillRate: float64(Inf)}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				nc := make(chan notifyMsg, 1)
+				now := time.Now()
+				lim := NewLimiter(now, 10, 1000, 0, nc)
+
+				r := lim.Reserve(t.Context(), time.Hour, now, 1000)
+				re.True(r.Reserved())
+
+				done := make(chan time.Duration, 1)
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					d, err := WaitReservations(t.Context(), now, []*Reservation{r})
+					assert.NoError(t, err)
+					done <- d
+				})
+
+				synctest.Sleep(500 * time.Millisecond)
+				lim.Reconfigure(time.Now(), tc.args)
+				wg.Wait()
+
+				re.Equal(500*time.Millisecond, <-done)
+			})
+		})
+	}
+}
+
+func TestWaitReservationsReconfigureBeforeWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		nc := make(chan notifyMsg, 1)
+		now := time.Now()
+		lim := NewLimiter(now, 10, 10000, 0, nc)
+
+		r := lim.Reserve(t.Context(), time.Hour, now, 1000)
+		re.True(r.Reserved())
+		re.Equal(100*time.Second, r.DelayFrom(now))
+
+		// Reconfigure completes before WaitReservations is called.
+		lim.Reconfigure(now, tokenBucketReconfigureArgs{
+			newTokens:   5000,
+			newFillRate: 0,
+			newBurst:    10000,
+		})
+
+		waited, err := WaitReservations(t.Context(), now, []*Reservation{r})
+		re.NoError(err)
+		re.Zero(waited)
+	})
+}
+
+func TestWaitReservationsMultiLimiterEarlyWakeup(t *testing.T) {
+	t.Run("non-bottleneck-reconfigured-first", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			re := require.New(t)
+			now := time.Now()
+			lim1 := NewLimiter(now, 10, 0, 0, make(chan notifyMsg, 1))
+			lim2 := NewLimiter(now, 20, 0, 0, make(chan notifyMsg, 1))
+
+			// lim1 schedules 10s (bottleneck), lim2 schedules 5s.
+			r1 := lim1.Reserve(t.Context(), time.Hour, now, 100)
+			r2 := lim2.Reserve(t.Context(), time.Hour, now, 100)
+			re.True(r1.Reserved())
+			re.True(r2.Reserved())
+
+			done := make(chan time.Duration, 1)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				d, err := WaitReservations(t.Context(), now, []*Reservation{r1, r2})
+				assert.NoError(t, err)
+				done <- d
+			})
+
+			// Reconfigure non-bottleneck lim2 first, then bottleneck lim1 at 1s.
+			synctest.Sleep(500 * time.Millisecond)
+			lim2.Reconfigure(time.Now(), tokenBucketReconfigureArgs{newTokens: 1000})
+			synctest.Sleep(500 * time.Millisecond)
+			lim1.Reconfigure(time.Now(), tokenBucketReconfigureArgs{newTokens: 1000})
+			wg.Wait()
+
+			re.Equal(time.Second, <-done)
+		})
+	})
+
+	t.Run("bottleneck-switches-to-second-limiter", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			re := require.New(t)
+			now := time.Now()
+			lim1 := NewLimiter(now, 10, 0, 0, make(chan notifyMsg, 1))
+			lim2 := NewLimiter(now, 20, 0, 0, make(chan notifyMsg, 1))
+
+			// lim1 schedules 10s (initial bottleneck), lim2 schedules 5s.
+			r1 := lim1.Reserve(t.Context(), time.Hour, now, 100)
+			r2 := lim2.Reserve(t.Context(), time.Hour, now, 100)
+			re.True(r1.Reserved())
+			re.True(r2.Reserved())
+
+			done := make(chan time.Duration, 1)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				d, err := WaitReservations(t.Context(), now, []*Reservation{r1, r2})
+				assert.NoError(t, err)
+				done <- d
+			})
+
+			// Replenish lim1 at 1s: waiter must switch bottleneck to lim2 and keep waiting.
+			synctest.Sleep(time.Second)
+			lim1.Reconfigure(time.Now(), tokenBucketReconfigureArgs{newTokens: 1000})
+			synctest.Wait()
+			select {
+			case d := <-done:
+				t.Fatalf("exited early at %v while lim2 still owed 4s", d)
+			default:
+			}
+
+			// Replenish lim2 at 2s: waiter must wake immediately via re-subscribed channel.
+			synctest.Sleep(time.Second)
+			lim2.Reconfigure(time.Now(), tokenBucketReconfigureArgs{newTokens: 1000})
+			wg.Wait()
+
+			re.Equal(2*time.Second, <-done)
+		})
+	})
+}
+
+func TestWaitReservationsCancelAfterTighten(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		now := time.Now()
+		lim := NewLimiter(now, 10, 0, 0, make(chan notifyMsg, 1))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		r := lim.Reserve(ctx, time.Hour, now, 1000)
+		re.True(r.Reserved())
+
+		errCh := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_, err := WaitReservations(ctx, now, []*Reservation{r})
+			errCh <- err
+		})
+
+		// Tighten from 100s to ~10s, then cancel at 2s.
+		synctest.Sleep(time.Second)
+		lim.Reconfigure(time.Now(), tokenBucketReconfigureArgs{newTokens: 0, newFillRate: 100})
+		synctest.Sleep(time.Second)
+		cancel()
+		wg.Wait()
+
+		re.ErrorIs(<-errCh, context.Canceled)
+		// Initial 0 + 1s*10 + 1s*100 = 110 tokens once the 1000-RU reservation is refunded.
+		re.InDelta(110.0, lim.AvailableTokens(time.Now()), 1e-6)
+	})
+}
+
 const testCaseRunTime = 4 * time.Second
 
 func testQPSCase(concurrency int, reserveN int64, limit int64) (qps float64, ru float64, needWait time.Duration) {

@@ -89,7 +89,7 @@ type Limiter struct {
 	name                 string
 
 	// reconfiguredCh is closed on every Reconfigure() call to wake up
-	// goroutines waiting in acquireTokens() retry loops.
+	// goroutines waiting in acquireTokens() retry loops or WaitReservations().
 	reconfiguredCh chan struct{}
 
 	// metrics
@@ -152,6 +152,7 @@ type Reservation struct {
 	// This is the fillRate at reservation time, it can change later.
 	fillRate        fillRate
 	remainingTokens float64
+	reconfiguredCh  <-chan struct{}
 	err             error
 }
 
@@ -394,7 +395,7 @@ func (lim *Limiter) Reconfigure(now time.Time,
 		opt(lim)
 	}
 	lim.maybeNotify()
-	// Wake up all goroutines waiting in acquireTokens retry loops.
+	// Wake up all goroutines waiting in acquireTokens retry loops or WaitReservations.
 	if lim.reconfiguredCh != nil {
 		close(lim.reconfiguredCh)
 	}
@@ -463,6 +464,7 @@ func (lim *Limiter) reserveN(now time.Time, n float64, maxFutureReserve time.Dur
 	if reserved {
 		r.tokens = n
 		r.timeToAct = now.Add(waitDuration)
+		r.reconfiguredCh = lim.reconfiguredCh
 	}
 	// Update state
 	if reserved {
@@ -548,6 +550,34 @@ func (f fillRate) tokensFromDuration(d time.Duration) float64 {
 	return d.Seconds() * float64(f)
 }
 
+// tightenedDelay computes the remaining wait duration for a reservation whose
+// current schedule is timeToAct, tightening (never extending) it if the
+// limiter's current state after a Reconfigure allows proceeding sooner.
+// It also returns the limiter's current reconfiguredCh for subsequent updates.
+func (lim *Limiter) tightenedDelay(now, timeToAct time.Time) (time.Duration, <-chan struct{}) {
+	lim.mu.RLock()
+	defer lim.mu.RUnlock()
+
+	ch := lim.reconfiguredCh
+	originalDelay := timeToAct.Sub(now)
+	if originalDelay <= 0 {
+		return 0, ch
+	}
+	if lim.burst < 0 || lim.fillRate == Inf {
+		return 0, ch
+	}
+	_, tokens := lim.getTokens(now)
+	if tokens >= 0 {
+		return 0, ch
+	}
+	if lim.fillRate > 0 {
+		if recomputed := lim.fillRate.durationFromTokens(-tokens); recomputed < originalDelay {
+			return recomputed, ch
+		}
+	}
+	return originalDelay, ch
+}
+
 // WaitReservations is used to process a series of reservations
 // so that all limiter tokens are returned if one reservation fails
 func WaitReservations(ctx context.Context, now time.Time, reservations []*Reservation) (time.Duration, error) {
@@ -559,7 +589,9 @@ func WaitReservations(ctx context.Context, now time.Time, reservations []*Reserv
 			res.CancelAt(now)
 		}
 	}
+
 	longestDelayDuration := time.Duration(0)
+	var reconfigCh <-chan struct{}
 	for _, res := range reservations {
 		if res == nil {
 			continue
@@ -574,23 +606,69 @@ func WaitReservations(ctx context.Context, now time.Time, reservations []*Reserv
 		delay := res.DelayFrom(now)
 		if delay > longestDelayDuration {
 			longestDelayDuration = delay
+			reconfigCh = res.reconfiguredCh
 		}
 	}
 	if longestDelayDuration <= 0 {
 		return 0, nil
 	}
 	failpoint.InjectCall("waitReservationsBeforeSelect")
+	startWall := time.Now()
+	deadline := now.Add(longestDelayDuration)
+	tightened := false
 	t := time.NewTimer(longestDelayDuration)
 	defer t.Stop()
 
-	select {
-	case <-t.C:
-		// We can proceed.
-		return longestDelayDuration, nil
-	case <-ctx.Done():
-		// Context was canceled before we could proceed.  Cancel the
-		// reservation, which may permit other events to proceed sooner.
-		cancel()
-		return 0, ctx.Err()
+	for {
+		select {
+		case <-t.C:
+			// We can proceed.
+			if tightened {
+				return time.Since(startWall), nil
+			}
+			return longestDelayDuration, nil
+		case <-reconfigCh:
+			curNow := now.Add(time.Since(startWall))
+			maxDelay := time.Duration(0)
+			var nextCh <-chan struct{}
+			for _, res := range reservations {
+				if res == nil {
+					continue
+				}
+				capDeadline := res.timeToAct
+				if deadline.Before(capDeadline) {
+					capDeadline = deadline
+				}
+				delay, ch := res.lim.tightenedDelay(curNow, capDeadline)
+				if delay > maxDelay {
+					maxDelay = delay
+					nextCh = ch
+				}
+			}
+			if maxDelay <= 0 {
+				return time.Since(startWall), nil
+			}
+			reconfigCh = nextCh
+			if nextDeadline := curNow.Add(maxDelay); nextDeadline.Before(deadline) {
+				deadline = nextDeadline
+				tightened = true
+				remaining := deadline.Sub(now.Add(time.Since(startWall)))
+				if remaining <= 0 {
+					return time.Since(startWall), nil
+				}
+				if !t.Stop() {
+					select {
+					case <-t.C:
+					default:
+					}
+				}
+				t.Reset(remaining)
+			}
+		case <-ctx.Done():
+			// Context was canceled before we could proceed.  Cancel the
+			// reservation, which may permit other events to proceed sooner.
+			cancel()
+			return 0, ctx.Err()
+		}
 	}
 }

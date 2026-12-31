@@ -2106,3 +2106,66 @@ func TestFailedWaitWarnLogSuppressesContextCanceled(t *testing.T) {
 		})
 	})
 }
+
+func TestAcquireTokensEarlyWakeupOnTokenResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		gc := createTestGroupCostController(re, t.Name())
+		gc.mainCfg.LTBMaxWaitDuration = time.Hour
+		gc.mainCfg.WaitRetryTimes = 1
+		gc.run.now = time.Now()
+
+		// Simulate a low-rate 5s trickle response (~34 RU/s).
+		gc.handleTokenBucketResponse(&rmpb.TokenBucketResponse{
+			ResourceGroupName: gc.name,
+			GrantedRUTokens: []*rmpb.GrantedRUTokenBucket{
+				{
+					GrantedTokens: &rmpb.TokenBucket{
+						Settings: &rmpb.TokenLimitSettings{BurstLimit: 10000},
+						Tokens:   170,
+					},
+					TrickleTimeMs: 5000,
+				},
+			},
+		})
+		defer initCounterNotify(gc.run.requestUnitTokens)
+
+		type result struct {
+			d    time.Duration
+			wait time.Duration
+			err  error
+		}
+		resCh := make(chan result, 1)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			var wd time.Duration
+			d, err := gc.acquireTokens(t.Context(), &rmpb.Consumption{WRU: 3287}, &wd, false)
+			resCh <- result{d: d, wait: wd, err: err}
+		})
+
+		// Let the reservation park in WaitReservations (fixture starts with 1000 RU,
+		// so initial schedule is ~(3287 - 1000) / 34 ≈ 67.3s).
+		synctest.Sleep(time.Second)
+
+		// Subsequent token response replenishes enough tokens to cover the reservation.
+		gc.run.now = time.Now()
+		gc.handleTokenBucketResponse(&rmpb.TokenBucketResponse{
+			ResourceGroupName: gc.name,
+			GrantedRUTokens: []*rmpb.GrantedRUTokenBucket{
+				{
+					GrantedTokens: &rmpb.TokenBucket{
+						Settings: &rmpb.TokenLimitSettings{BurstLimit: 10000},
+						Tokens:   10000,
+					},
+					TrickleTimeMs: 0,
+				},
+			},
+		})
+		wg.Wait()
+
+		res := <-resCh
+		re.NoError(res.err)
+		re.Equal(time.Second, res.d)
+		re.Zero(res.wait)
+	})
+}
