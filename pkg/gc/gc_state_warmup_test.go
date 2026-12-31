@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -536,7 +537,7 @@ func TestGCStateWarmupInitialTargetsOnly(t *testing.T) {
 	require.Nil(t, w.scopes, "temporary completion state must be released")
 }
 
-func newGCWarmupRuntimeTest(t *testing.T, intercept grpc.UnaryClientInterceptor) *GCStateManager {
+func newGCWarmupRuntimeTest(t *testing.T, intercept grpc.UnaryClientInterceptor) (*GCStateManager, election.LeadershipTerm) {
 	t.Helper()
 	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
 		useNextGenGC: true,
@@ -544,13 +545,14 @@ func newGCWarmupRuntimeTest(t *testing.T, intercept grpc.UnaryClientInterceptor)
 			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(intercept))
 		},
 	})
-	m.stopGCStateGeneration(m.activeGeneration.Load())
+	generation := m.activeGeneration.Load()
+	m.stopGCStateGeneration(generation)
 	t.Cleanup(func() {
 		m.stopGCStateGeneration(m.activeGeneration.Load())
 		cancel()
 		clean()
 	})
-	return m
+	return m, generation.term
 }
 
 func TestGCStateWarmupRuntime(t *testing.T) {
@@ -559,7 +561,7 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 	releaseMetadata := make(chan struct{})
 	releaseNull := make(chan struct{})
 	var enabled atomic.Bool
-	m := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	m, term := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if enabled.Load() {
 			if txn, ok := req.(*etcdserverpb.TxnRequest); ok && len(txn.Success) > 0 {
 				if first := txn.Success[0].GetRequestRange(); first != nil {
@@ -590,7 +592,7 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 	options.SetPDServerConfig(next)
 	m.SetConfigGetter(options.GetPDServerConfig)
 	enabled.Store(true)
-	stop := m.OnNodeBecomesLeader()
+	stop := m.OnNodeBecomesLeader(term)
 	generation := m.activeGeneration.Load()
 	gcWarmupWait(t, metadataEntered)
 	gcWarmupWait(t, nullEntered)
@@ -618,7 +620,7 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 	gcWarmupWait(t, generation.workDone)
 	enabled.Store(false)
 
-	stopWithoutWarmup := m.OnNodeBecomesLeader()
+	stopWithoutWarmup := m.OnNodeBecomesLeader(term)
 	defer stopWithoutWarmup()
 	withoutWarmup := m.activeGeneration.Load()
 	require.Nil(t, withoutWarmup.warmup)
@@ -632,7 +634,7 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 	require.Nil(t, withoutWarmup.index)
 	stopWithoutWarmup()
 
-	newStop := m.OnNodeBecomesLeader()
+	newStop := m.OnNodeBecomesLeader(term)
 	defer newStop()
 	current := m.activeGeneration.Load()
 	gcWarmupWait(t, current.warmup.done)
@@ -646,7 +648,7 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 
 func TestGCStateWarmupDisabled(t *testing.T) {
 	var metadataReads, safePointReads atomic.Int64
-	m := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	m, term := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if gcWarmupRead(req) != nil {
 			safePointReads.Add(1)
 		}
@@ -670,7 +672,7 @@ func TestGCStateWarmupDisabled(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	stop := m.OnNodeBecomesLeader()
+	stop := m.OnNodeBecomesLeader(term)
 	defer stop()
 	generation := m.activeGeneration.Load()
 	require.Nil(t, generation.warmup)
@@ -711,7 +713,7 @@ func TestGCStateWarmupDisabled(t *testing.T) {
 func TestGCStateWarmupCancellationWithWriterAndFullQueue(t *testing.T) {
 	entered := make(chan struct{}, 4)
 	var enabled atomic.Bool
-	m := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	m, term := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if enabled.Load() {
 			if txn := gcWarmupRead(req); txn != nil {
 				entered <- struct{}{}
@@ -729,7 +731,7 @@ func TestGCStateWarmupCancellationWithWriterAndFullQueue(t *testing.T) {
 	})
 	m.cfg.GCStateCacheWarmupConcurrency = 4
 	enabled.Store(true)
-	stop := m.OnNodeBecomesLeader()
+	stop := m.OnNodeBecomesLeader(term)
 	generation := m.activeGeneration.Load()
 	generation.warmup.onPage(gcWarmupEntries(100, 256))
 	for range 4 {

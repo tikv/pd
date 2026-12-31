@@ -76,8 +76,9 @@ func TestGCMigrationNativeReadCosts(t *testing.T) {
 	_, _, manager, clean, cancel := newGCStateManagerForTest(t, opt)
 	t.Cleanup(clean)
 	t.Cleanup(cancel)
+	term := manager.activeGeneration.Load().term
 	for range 2 {
-		stop := manager.OnNodeBecomesLeader()
+		stop := manager.OnNodeBecomesLeader(term)
 		t.Cleanup(stop)
 		gcWarmupWait(t, manager.activeGeneration.Load().warmup.done)
 		reads := pairReads.Load()
@@ -98,7 +99,8 @@ func TestGCMigrationStartup(t *testing.T) {
 	defer clean()
 	defer cancel()
 	ctx, client := t.Context(), native.etcdClient
-	native.stopGCStateGeneration(native.activeGeneration.Load())
+	generation := native.activeGeneration.Load()
+	native.stopGCStateGeneration(generation)
 	canceled, cancelRead := context.WithCancel(ctx)
 	cancelRead()
 	_, err := LoadMigrationCutoff(canceled, client)
@@ -135,7 +137,7 @@ func TestGCMigrationStartup(t *testing.T) {
 	defer upgraded.CloseBarrierMetrics()
 	_, err = upgraded.GetGCState(ctx, 2, true)
 	require.ErrorIs(t, err, errs.ErrNotLeader)
-	stop := upgraded.OnNodeBecomesLeader()
+	stop := upgraded.OnNodeBecomesLeader(generation.term)
 	defer stop()
 	state, err := upgraded.GetGCState(ctx, 2, true)
 	require.NoError(t, err)
@@ -547,7 +549,7 @@ func TestGCMigrationSameBackend(t *testing.T) {
 
 	// The next leader must serve the values without contacting the group or writing T again.
 	require.NoError(t, manager.metaServiceGroupManager.Close())
-	t.Cleanup(manager.OnNodeBecomesLeader())
+	t.Cleanup(manager.OnNodeBecomesLeader(manager.activeGeneration.Load().term))
 	for id, revision := range first {
 		require.Equal(t, revision, readRevision(id))
 	}
@@ -708,6 +710,100 @@ func recordMigrationSourceGroups(t *testing.T, m *GCStateManager, dest, source *
 		return rpc
 	}
 	return record("group1"), record("group2")
+}
+
+func TestGCMigrationLeaseLossStopsSharedBatch(t *testing.T) {
+	ctx := t.Context()
+	m, dest, source, cutoff := newGCMigrationFixture(t, 2, func(dest, _ *clientv3.Client) {
+		setKeyspaceConfigField(t, dest, 2, keyspace.MetaServiceGroupIDKey, "group2")
+	}, nil)
+	old := m.NewRequest()
+	group1, group2 := recordMigrationSourceGroups(t, m, dest, source)
+	entered, resume := make(chan struct{}, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	blockRead := func() error {
+		entered <- struct{}{}
+		<-resume
+		return nil
+	}
+	group1.beforeRead, group2.beforeRead = blockRead, blockRead
+
+	// Both flights are registered before the first source read. Join them from
+	// warmup and a second loader while the first group is still in progress.
+	done := make(chan gcStateLoadResult, 1)
+	go func() {
+		result, err := m.loadGCStateBatch(ctx, old.generation, gcStateLoadCandidates(1, 2))
+		if err != nil {
+			result.failed = map[uint32]error{1: err, 2: err}
+		}
+		done <- result
+	}()
+	gcWarmupWait(t, entered)
+	joined, err := m.loadGCStateBatch(ctx, old.generation, gcStateLoadCandidates(1, 2))
+	require.NoError(t, err)
+	require.Len(t, joined.joined, 2)
+	w := newGCStateWarmup(m, old.generation, nil, 1)
+	runGCWarmupTest(t, w)
+	w.onInitialSnapshot(gcWarmupEntries(1, 2))
+	require.Eventually(t, func() bool {
+		w.stateMu.Lock()
+		defer w.stateMu.Unlock()
+		return len(w.joined) == 2
+	}, 3*time.Second, time.Millisecond)
+
+	_, err = dest.Delete(ctx, old.generation.term.LeaderKey())
+	require.NoError(t, err)
+	term, resign := campaignGCLeader(t, dest)
+	defer resign()
+	require.NotEqual(t, term.LeaseID(), old.generation.term.LeaseID())
+	require.True(t, old.current())
+	unblock()
+	gcWarmupWait(t, old.generation.done)
+	gcWarmupWait(t, w.done)
+	select {
+	case <-w.finished:
+		t.Fatal("retiring the generation must cancel warmup without reporting completion")
+	default:
+	}
+	var result gcStateLoadResult
+	select {
+	case result = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("migration did not return after lease loss")
+	}
+	require.Equal(t, 1, len(group1.requests)+len(group2.requests), "no retry or second source read after lease loss")
+	for id, flight := range joined.joined {
+		gcWarmupWait(t, flight.done)
+		require.ErrorIs(t, flight.err, errs.ErrNotLeader)
+		require.ErrorIs(t, result.failed[id], errs.ErrNotLeader)
+		_, cached := m.gcStateCache.load(id)
+		require.False(t, cached)
+	}
+
+	group1.beforeRead, group2.beforeRead = nil, nil
+	stop := m.OnNodeBecomesLeader(term)
+	defer stop()
+	// A request accepted before re-election cannot start a migration in this term.
+	_, err = old.GetGCState(ctx, 1, true)
+	require.ErrorIs(t, err, errs.ErrNotLeader)
+	_, err = old.SetGCBarrier(ctx, 1, "backup", 200, time.Hour, time.Now())
+	require.ErrorIs(t, err, errs.ErrNotLeader)
+	_, _, err = old.CompatibleUpdateServiceGCSafePoint(ctx, 1, "backup", 200, 60, time.Now())
+	require.ErrorIs(t, err, errs.ErrNotLeader)
+	_, err = old.WatchGCStates(ctx, false)
+	require.ErrorIs(t, err, errs.ErrNotLeader)
+	_, err = old.GetAllKeyspacesGCStates(ctx, true)
+	require.ErrorIs(t, err, errs.ErrNotLeader)
+	for id, want := range map[uint32]uint64{1: 101, 2: 10} {
+		_, revision := readLocalTxnSafePoint(t, m, id)
+		require.LessOrEqual(t, revision, cutoff)
+		state, err := m.GetGCState(ctx, id, true)
+		require.NoError(t, err)
+		require.Equal(t, want, state.TxnSafePoint)
+		_, revision = readLocalTxnSafePoint(t, m, id)
+		require.Greater(t, revision, cutoff)
+	}
 }
 
 func TestGCMigrationWarmupGroupConcurrency(t *testing.T) {

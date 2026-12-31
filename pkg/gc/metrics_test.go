@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -116,6 +117,7 @@ type gcStateTestTxn struct {
 	kv.RawTxn
 	store     *gcStateTestKV
 	hasWrites bool
+	elseOps   []kv.RawTxnOp
 }
 
 func (t *gcStateTestTxn) If(conditions ...kv.RawTxnCondition) kv.RawTxn {
@@ -129,11 +131,22 @@ func (t *gcStateTestTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
 	t.RawTxn = t.RawTxn.Then(ops...)
 	return t
 }
+func (t *gcStateTestTxn) Else(ops ...kv.RawTxnOp) kv.RawTxn {
+	t.elseOps = ops
+	t.RawTxn = t.RawTxn.Else(ops...)
+	return t
+}
 func (t *gcStateTestTxn) Commit() (kv.RawTxnResponse, error) {
 	if t.store.beforeCommit != nil {
 		t.store.beforeCommit()
 	}
 	if (t.hasWrites && t.store.failWrites) || (!t.hasWrites && t.store.failReads) {
+		if len(t.elseOps) > 0 {
+			// Simulate a data conflict with the actual election key and lease.
+			resp, err := t.store.Base.(kv.RawTxnCapable).CreateRawTxn().Then(t.elseOps...).Commit()
+			resp.Succeeded = false
+			return resp, err
+		}
 		return kv.RawTxnResponse{Succeeded: false}, nil
 	}
 	response, err := t.RawTxn.Commit()
@@ -168,7 +181,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsKVLeaderColdRead() {
 	re.NoError(err)
 	re.Equal(expected, state)
 
-	s.manager.OnNodeBecomesLeader()
+	s.manager.OnNodeBecomesLeader(s.term)
 	wrapped.failReads = true
 	_, err = s.manager.GetGCState(context.Background(), 2, true)
 	re.ErrorContains(err, "invalid GC safe point batch response")
@@ -351,11 +364,11 @@ func TestBarrierMetricsRegistrationAndLeadership(t *testing.T) {
 	observe := func(m *GCStateManager, id uint32) []barrierWarning {
 		return m.barrierMetrics.observeMetrics(m.barrierMetrics.generation(), id, "tenant", barriers, nil, now)
 	}
-	stopFirst := first.OnNodeBecomesLeader()
+	stopFirst := first.OnNodeBecomesLeader(election.LeadershipTerm{})
 	require.Len(t, observe(first, 42), 1)
 	require.Contains(t, gatherBarrierMetrics(t, prometheus.DefaultGatherer), "keyspace/42/old")
 	generation := first.barrierMetrics.generation()
-	stopReplacement := first.OnNodeBecomesLeader()
+	stopReplacement := first.OnNodeBecomesLeader(election.LeadershipTerm{})
 	defer stopReplacement()
 	require.Empty(t, gatherBarrierMetrics(t, prometheus.DefaultGatherer))
 	require.Empty(t, first.barrierMetrics.observeMetrics(generation, 42, "tenant-a", barriers, nil, now))
@@ -365,7 +378,7 @@ func TestBarrierMetricsRegistrationAndLeadership(t *testing.T) {
 	require.Len(t, observe(first, 42), 1)
 	stopFirst() // Repeated old cleanup must preserve the new generation's samples.
 	require.Contains(t, gatherBarrierMetrics(t, prometheus.DefaultGatherer), "keyspace/42/old")
-	stopSecond := second.OnNodeBecomesLeader()
+	stopSecond := second.OnNodeBecomesLeader(election.LeadershipTerm{})
 	require.Len(t, observe(second, 43), 1)
 	first.CloseBarrierMetrics()
 	require.Equal(t, map[string]float64{"keyspace/43/old": 1_999_712_000}, gatherBarrierMetrics(t, prometheus.DefaultGatherer), "old owner cleanup must preserve replacement")
@@ -611,7 +624,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsDisabledKeyspace() {
 	re.Len(logs.FilterMessage("GC barrier timestamp is too old").All(), 2)
 	counted.afterCommit = nil
 	// Compatibility gc_worker advancement must discover the same disabled scope.
-	m.OnNodeBecomesLeader()
+	m.OnNodeBecomesLeader(s.term)
 	_, _, err = m.CompatibleUpdateServiceGCSafePoint(ctx, 2, "gc_worker", ts, math.MaxInt64, now)
 	re.NoError(err)
 	re.Equal(expected, gatherBarrierMetrics(s.T(), registry))
@@ -785,7 +798,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsStateUpdatesPreserveObservat
 			re := require.New(t)
 			_, err := m.keyspaceManager.UpdateKeyspaceStateByID(2, keyspacepb.KeyspaceState_ENABLED, now.Unix())
 			re.NoError(err)
-			m.OnNodeBecomesLeader()
+			m.OnNodeBecomesLeader(s.term)
 			core, logs := observer.New(zapcore.WarnLevel)
 			restore := log.ReplaceGlobals(zap.New(core), nil)
 			defer restore()
@@ -886,7 +899,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRemovalFencesInflightPublica
 	re := s.Require()
 	now := time.Unix(2_000_000_000, 0)
 	m := s.manager
-	stop := m.OnNodeBecomesLeader()
+	stop := m.OnNodeBecomesLeader(s.term)
 	m.barrierMetrics.now = func() time.Time { return now }
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(m.barrierMetrics)
@@ -907,7 +920,7 @@ func (s *gcStateManagerTestSuite) TestBarrierMetricsRemovalFencesInflightPublica
 	}
 	stop()
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
-	m.OnNodeBecomesLeader()
+	m.OnNodeBecomesLeader(s.term)
 	re.Empty(gatherBarrierMetrics(s.T(), registry))
 	advance()
 	groupManager := keyspace.NewKeyspaceGroupManager(context.Background(), s.storage, nil)

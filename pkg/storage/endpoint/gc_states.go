@@ -26,6 +26,7 @@ import (
 
 	"github.com/pingcap/errors"
 
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
@@ -269,8 +270,7 @@ func newGCStateProvider(storage *StorageEndpoint) GCStateProvider {
 	return GCStateProvider{storage: storage}
 }
 
-// GCStateWriteBatch is the batch of write operations within a GCStateTransaction, which can be started by calling
-// GCStateProvider.RunInGCStateTransaction.
+// GCStateWriteBatch stages operations for a GC state or safe point transaction.
 type GCStateWriteBatch struct {
 	ops        []kv.RawTxnOp
 	conditions []kv.RawTxnCondition
@@ -468,6 +468,20 @@ func (p GCStateProvider) CompatibleLoadTiDBMinStartTS(ctx context.Context, keysp
 // cancellation aborts the batch. Once Commit starts, preserve its result even
 // if ctx expires. ErrEtcdTxnInternal means the writes may have taken effect.
 func (p GCStateProvider) RunInGCStateTransaction(ctx context.Context, f func(wb *GCStateWriteBatch) error) error {
+	return p.runGCStateTransaction(ctx, nil, f)
+}
+
+// RunInSafePointTransaction runs a GC state transaction under the leadership
+// term captured when the request was accepted. Even an empty batch must check
+// the term because its caller can publish the observed safe points on success.
+func (p GCStateProvider) RunInSafePointTransaction(ctx context.Context, term election.LeadershipTerm, f func(wb *GCStateWriteBatch) error) error {
+	if !term.Valid() {
+		return errs.ErrNotLeader
+	}
+	return p.runGCStateTransaction(ctx, &term, f)
+}
+
+func (p GCStateProvider) runGCStateTransaction(ctx context.Context, term *election.LeadershipTerm, f func(wb *GCStateWriteBatch) error) error {
 	revisionKey := keypath.GCStateRevisionPath()
 	currentRevision, err := p.storage.loadWithContext(ctx, revisionKey)
 	if err != nil {
@@ -506,7 +520,7 @@ func (p GCStateProvider) RunInGCStateTransaction(ctx context.Context, f func(wb 
 		// etcd treats a Compare-only transaction as serializable and may check
 		// the revision on a stale follower. A non-serializable Get makes etcd
 		// linearize the whole transaction before evaluating the comparison,
-		// including when it takes the empty Else branch. It does not write or
+		// including when it takes the Else branch. It does not write or
 		// advance the revision; its response is counted along with the ops below.
 		ops = append(ops, kv.RawTxnOp{
 			Key:    revisionKey,
@@ -521,12 +535,27 @@ func (p GCStateProvider) RunInGCStateTransaction(ctx context.Context, f func(wb 
 	if err != nil {
 		return errors.AddStack(err)
 	}
-	wb.conditions = append(wb.conditions, condition)
-	result, err := txn.If(wb.conditions...).Then(ops...).Commit()
+	if term == nil {
+		wb.conditions = append(wb.conditions, condition)
+	} else {
+		// A re-elected member can have the same value but a different lease.
+		wb.conditions = append(wb.conditions, condition,
+			kv.RawTxnCondition{Key: term.LeaderKey(), CmpType: kv.RawTxnCmpEqual, Value: term.LeaderValue()},
+			kv.RawTxnCondition{Key: term.LeaderKey(), CmpType: kv.RawTxnCmpLeaseEqual, LeaseID: term.LeaseID()})
+	}
+	txn = txn.If(wb.conditions...).Then(ops...)
+	if term != nil {
+		// A separate read could observe a later election and misclassify the conflict.
+		txn = txn.Else(kv.RawTxnOp{Key: term.LeaderKey(), OpType: kv.RawTxnOpGet})
+	}
+	result, err := txn.Commit()
 	if err != nil {
 		return errs.ErrEtcdTxnInternal.Wrap(err).GenWithStackByArgs()
 	}
 	if !result.Succeeded {
+		if term != nil {
+			return safePointConflict(*term, result.Responses)
+		}
 		return errs.ErrEtcdTxnConflict.GenWithStackByArgs()
 	}
 
@@ -535,6 +564,24 @@ func (p GCStateProvider) RunInGCStateTransaction(ctx context.Context, f func(wb 
 		return errs.ErrEtcdTxnInternal.Wrap(err).GenWithStackByArgs()
 	}
 	return nil
+}
+
+func safePointConflict(term election.LeadershipTerm, responses []kv.RawTxnResponseItem) error {
+	if len(responses) != 1 {
+		err := errors.Errorf("expected one leader response, got %d", len(responses))
+		return errs.ErrEtcdTxnInternal.Wrap(err).GenWithStackByArgs()
+	}
+	leaders := responses[0].KeyValuePairs
+	if len(leaders) == 0 {
+		return errs.ErrNotLeader
+	}
+	if len(leaders) != 1 || leaders[0].Key != term.LeaderKey() {
+		return errs.ErrEtcdTxnInternal.Wrap(errors.New("unexpected leader key response")).GenWithStackByArgs()
+	}
+	if leaders[0].Value != term.LeaderValue() || leaders[0].LeaseID != term.LeaseID() {
+		return errs.ErrNotLeader
+	}
+	return errs.ErrEtcdTxnConflict.GenWithStackByArgs()
 }
 
 // CompatibleLoadAllServiceGCSafePoints returns all services GC safe points with their etcd key.

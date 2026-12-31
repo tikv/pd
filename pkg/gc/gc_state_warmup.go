@@ -425,6 +425,10 @@ func (w *gcStateWarmup) recordScopeResult(id uint32, scope *gcStateWarmupScope, 
 		scope.completed = true
 		return
 	}
+	// Retirement can wake both the owner and the callers that joined its load.
+	if w.generation.ctx.Err() != nil {
+		return
+	}
 	if scope.retryDelay == 0 {
 		scope.retryDelay = gcStateWarmupRetryDelay
 	} else {

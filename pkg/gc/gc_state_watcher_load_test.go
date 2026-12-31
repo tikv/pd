@@ -37,7 +37,7 @@ import (
 func TestGCStateWatcherInitialLoadReportsRetiredGeneration(t *testing.T) {
 	probeStarted := make(chan struct{})
 	var blockProbe atomic.Bool
-	m := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	m, term := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if request, ok := req.(*etcdserverpb.RangeRequest); ok && blockProbe.Load() && string(request.Key) == keypath.KeyspaceMetaPrefix() {
 			close(probeStarted)
 			<-ctx.Done()
@@ -46,7 +46,7 @@ func TestGCStateWatcherInitialLoadReportsRetiredGeneration(t *testing.T) {
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
 	m.cfg.GCStateCacheWarmupConcurrency = 1
-	stop := m.OnNodeBecomesLeader()
+	stop := m.OnNodeBecomesLeader(term)
 	defer stop()
 	generation := m.activeGeneration.Load()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

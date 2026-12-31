@@ -121,7 +121,15 @@ func (m *GCStateManager) migrateTxnSafePointBatch(ctx context.Context, generatio
 	}
 
 	for groupID, items := range groups {
-		m.migrateSourceGroupBatch(ctx, generation, groupID, items, attempt)
+		if m.activeGeneration.Load() != generation {
+			// An earlier group may have lost its lease. Complete the remaining
+			// flights without starting any more source reads or transactions.
+			for _, item := range items {
+				item.err = errs.ErrNotLeader
+			}
+		} else {
+			m.migrateSourceGroupBatch(ctx, generation, groupID, items, attempt)
+		}
 		if finish != nil {
 			finish(items)
 		}
@@ -299,9 +307,6 @@ func (m *GCStateManager) commitTxnSafePointMigration(ctx context.Context, genera
 		return err
 	}
 	defer m.mu.Unlock()
-	if m.activeGeneration.Load() != generation {
-		return errs.ErrNotLeader
-	}
 	// Retain the exact G used by each fallback. Only a successful CAS confirms
 	// that those observations still describe the committed route and values.
 	type migrationConflict struct {
@@ -309,10 +314,9 @@ func (m *GCStateManager) commitTxnSafePointMigration(ctx context.Context, genera
 		gcSafePoint uint64
 	}
 	var conflicts []migrationConflict
-	// The source T stays frozen during migration. If this generation retires
-	// before etcd commits, a successful CAS still installs a valid migration
-	// result. A competing write to T changes its revision and rejects this CAS.
-	err := m.gcMetaStorage.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
+	// The source T stays frozen. Check the local revision for competing writes
+	// and the loader's original term for a transfer during the source read.
+	err := m.runInSafePointTransactionLocked(ctx, generation, func(wb *endpoint.GCStateWriteBatch) error {
 		if groupID != "" {
 			if err := wb.ExpectConfigRevision(configRevision); err != nil {
 				return err

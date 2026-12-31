@@ -307,23 +307,29 @@ func (w *GCStateWatcher) CloseForSlowConsumer() {
 }
 
 // WatchGCStates registers a watcher in the current local leadership generation.
+// RPC handlers should use [StateRequest.WatchGCStates] instead.
 func (m *GCStateManager) WatchGCStates(ctx context.Context, skipLoadingInitial bool) (*GCStateWatcher, error) {
-	return m.registerGCStateWatcher(ctx, skipLoadingInitial, gcStateWatchConfig{
+	return m.NewRequest().WatchGCStates(ctx, skipLoadingInitial)
+}
+
+// WatchGCStates registers a watcher only in the captured generation.
+func (r StateRequest) WatchGCStates(ctx context.Context, skipLoadingInitial bool) (*GCStateWatcher, error) {
+	return r.registerGCStateWatcher(ctx, skipLoadingInitial, gcStateWatchConfig{
 		initialBatchSize:    defaultGCStateWatchInitialBatchSize,
 		initChannelCapacity: defaultGCStateWatchInitChannelCapacity,
 		liveChannelCapacity: defaultGCStateWatchLiveChannelCapacity,
 	})
 }
 
-func (m *GCStateManager) registerGCStateWatcher(
+func (r StateRequest) registerGCStateWatcher(
 	ctx context.Context,
 	skipLoadingInitial bool,
 	cfg gcStateWatchConfig,
 ) (*GCStateWatcher, error) {
-	generation := m.activeGeneration.Load()
-	if generation == nil {
+	if !r.current() {
 		return nil, errs.ErrNotLeader
 	}
+	m, generation := r.manager, r.generation
 	if !skipLoadingInitial && m.etcdClient != nil && generation.index == nil {
 		return nil, errs.ErrGCStateInitialLoadDisabled
 	}
@@ -409,8 +415,8 @@ func (m *GCStateManager) loadInitialGCStates(watcher *GCStateWatcher, batchSize 
 		}
 	}
 	var err error
-	if index := watcher.generation.index; index != nil {
-		err = m.iterateEnabledKeyspacesGCStates(ctx, index, addState)
+	if watcher.generation.index != nil {
+		err = m.iterateEnabledKeyspacesGCStates(ctx, watcher.generation, addState)
 	} else {
 		err = m.iterateAllKeyspacesGCStates(ctx, watcher.generation, true, nil, addState)
 	}
@@ -430,9 +436,10 @@ func (m *GCStateManager) loadInitialGCStates(watcher *GCStateWatcher, batchSize 
 
 func (m *GCStateManager) iterateEnabledKeyspacesGCStates(
 	ctx context.Context,
-	index *enabledKeyspaceIndex,
+	generation *gcStateGeneration,
 	cb func(GCState),
 ) error {
+	index := generation.index
 	// The default Get is linearizable. This exact key supplies only the global
 	// revision; metadata membership comes from the shared index.
 	probeCtx, cancel := context.WithTimeout(ctx, enabledKeyspaceRequestTimeout)
@@ -449,7 +456,7 @@ func (m *GCStateManager) iterateEnabledKeyspacesGCStates(
 		return fmt.Errorf("wait for keyspace metadata revision %d: %w", resp.Header.Revision, err)
 	}
 
-	nullState, err := m.getGCStateImpl(ctx, constant.NullKeyspaceID, true)
+	nullState, err := m.getGCStateForScan(ctx, generation, constant.NullKeyspaceID, true)
 	if err != nil {
 		return err
 	}
@@ -462,7 +469,7 @@ func (m *GCStateManager) iterateEnabledKeyspacesGCStates(
 			cb(GCState{KeyspaceID: entry.id, IsKeyspaceLevel: false})
 			continue
 		}
-		state, err := m.getGCStateImpl(ctx, entry.id, true)
+		state, err := m.getGCStateForScan(ctx, generation, entry.id, true)
 		if err == nil {
 			cb(state)
 			continue

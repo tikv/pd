@@ -30,6 +30,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -95,7 +96,7 @@ func TestGCScanWaiterCancellation(t *testing.T) {
 		pages := &gcScanPageStorage{store, make(chan context.Context), make(chan struct{})}
 		ks := keyspace.NewKeyspaceManager(t.Context(), pages, nil, nil, nil, nil, nil)
 		m := NewGCStateManager(store.GetGCStateProvider(), config.PDServerConfig{}, ks, nil, nil, 0)
-		t.Cleanup(m.OnNodeBecomesLeader())
+		t.Cleanup(m.OnNodeBecomesLeader(election.LeadershipTerm{}))
 		m.gcStateCache.store(constant.NullKeyspaceID, gcStateCacheEntry{TxnSafePoint: 100})
 		want := map[uint32]GCState{constant.NullKeyspaceID: {KeyspaceID: constant.NullKeyspaceID, TxnSafePoint: 100}}
 		scan := m.activeGeneration.Load().scanWithoutBarriers
@@ -140,7 +141,7 @@ func TestGCScanLeadershipChange(t *testing.T) {
 		requireGCScanResult(t, startGCScan(ctx, m, true), context.Canceled)
 		requireGCScanResult(t, startGCScan(t.Context(), m, true), errs.ErrNotLeader)
 
-		t.Cleanup(m.OnNodeBecomesLeader())
+		t.Cleanup(m.OnNodeBecomesLeader(election.LeadershipTerm{}))
 		old := m.activeGeneration.Load()
 		m.gcStateCache.store(constant.NullKeyspaceID, gcStateCacheEntry{})
 		m.gcStateCache.store(2, gcStateCacheEntry{})
@@ -155,7 +156,7 @@ func TestGCScanLeadershipChange(t *testing.T) {
 		queued := startGCScan(t.Context(), m, true)
 		synctest.Wait()
 
-		t.Cleanup(m.OnNodeBecomesLeader())
+		t.Cleanup(m.OnNodeBecomesLeader(election.LeadershipTerm{}))
 		requireGCScanResult(t, first, errs.ErrNotLeader)
 		requireGCScanResult(t, queued, errs.ErrNotLeader)
 		m.gcStateCache.store(constant.NullKeyspaceID, gcStateCacheEntry{TxnSafePoint: 100})

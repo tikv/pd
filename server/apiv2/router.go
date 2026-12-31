@@ -55,11 +55,12 @@ func NewV2Handler(_ context.Context, svr *server.Server) (http.Handler, apiutil.
 	root := router.Group(apiV2Prefix)
 	// add ready check handler before Redirector to avoid redirecting it to the leader
 	handlers.RegisterReadyCheck(root)
+	// Safe point reads bind their GC generation before their own Redirector.
+	handlers.RegisterSafePoint(root)
 	root.Use(middlewares.Redirector())
 	handlers.RegisterKeyspace(root)
 	handlers.RegisterTSOKeyspaceGroup(root)
 	handlers.RegisterMetaServiceGroup(root)
-	handlers.RegisterSafePoint(root)
 	handlers.RegisterMicroservice(root)
 	handlers.RegisterMaintenance(root)
 	handlers.RegisterAffinity(root)

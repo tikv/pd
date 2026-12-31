@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
@@ -33,6 +34,7 @@ import (
 // Its context owns the cancellation domain for shared loads and runtime workers;
 // retirement closes done and cancels that work before waiting for the manager lock.
 type gcStateGeneration struct {
+	term    election.LeadershipTerm
 	mu      syncutil.Mutex
 	done    chan struct{}
 	flights map[uint32]*gcStateLoadFlight
@@ -91,9 +93,9 @@ func LoadMigrationCutoff(ctx context.Context, client *clientv3.Client) (int64, e
 	return entry.CreateRevision, nil
 }
 
-// OnNodeBecomesLeader starts a unique leadership generation and returns its
-// idempotent cleanup. A delayed cleanup only affects the generation it owns.
-func (m *GCStateManager) OnNodeBecomesLeader() func() {
+// OnNodeBecomesLeader binds a new generation to the election term captured at
+// cluster startup. Its idempotent cleanup only affects the generation it owns.
+func (m *GCStateManager) OnNodeBecomesLeader(term election.LeadershipTerm) func() {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	if previous := m.activeGeneration.Swap(nil); previous != nil {
@@ -107,6 +109,7 @@ func (m *GCStateManager) OnNodeBecomesLeader() func() {
 	m.terminateAllGCStateWatchersLocked(errs.ErrNotLeader, watcherTerminationLeaderLost)
 	ctx, cancel := context.WithCancel(context.Background())
 	generation := &gcStateGeneration{
+		term:                term,
 		done:                make(chan struct{}),
 		flights:             make(map[uint32]*gcStateLoadFlight),
 		scanWithBarriers:    syncutil.NewOrderedSingleFlight[map[uint32]GCState](),
@@ -151,12 +154,18 @@ func (g *gcStateGeneration) waitRuntime() {
 	}
 }
 
+// Retire without waiting for runtime workers. A worker may itself discover
+// leadership loss during a migration while it holds the manager lock.
+func (m *GCStateManager) retireGCStateGeneration(generation *gcStateGeneration) {
+	m.activeGeneration.CompareAndSwap(generation, nil)
+	generation.retire()
+}
+
 func (m *GCStateManager) stopGCStateGeneration(generation *gcStateGeneration) {
 	if generation == nil {
 		return
 	}
-	m.activeGeneration.CompareAndSwap(generation, nil)
-	generation.retire()
+	m.retireGCStateGeneration(generation)
 	m.lifecycleMu.Lock()
 	m.mu.Lock()
 	if m.generation == generation {

@@ -499,10 +499,10 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchDoesNotPublishBarrierOnlyChang
 func (s *gcStateManagerTestSuite) TestGCStateWatchSlowConsumerIsolation() {
 	re := s.Require()
 	const keyspaceID = uint32(2)
-	watcherA, err := s.manager.registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: 1})
+	watcherA, err := s.manager.NewRequest().registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: 1})
 	re.NoError(err)
 	defer watcherA.Close()
-	watcherB, err := s.manager.registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: 4})
+	watcherB, err := s.manager.NewRequest().registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: 4})
 	re.NoError(err)
 	defer watcherB.Close()
 
@@ -547,11 +547,11 @@ func TestGCStateWatcherBulkRemovalsKeepBackpressure(t *testing.T) {
 	_, _, manager, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
 	defer clean()
 	defer cancel()
-	slow, err := manager.registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: 2})
+	slow, err := manager.NewRequest().registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: 2})
 	require.NoError(t, err)
 	defer slow.Close()
 	const count = 128
-	healthy, err := manager.registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: count})
+	healthy, err := manager.NewRequest().registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: count})
 	require.NoError(t, err)
 	defer healthy.Close()
 	index := newEnabledKeyspaceIndex(nil, "")
@@ -596,7 +596,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherMetrics() {
 		re.Equal(initErrorBefore+initError, promtestutil.ToFloat64(gcStateWatcherTerminationInitErrorCounter))
 	}
 
-	stop := s.manager.OnNodeBecomesLeader()
+	stop := s.manager.OnNodeBecomesLeader(s.term)
 	w, err := s.manager.WatchGCStates(context.Background(), true)
 	re.NoError(err)
 	re.Equal(activeBefore+1, promtestutil.ToFloat64(gcStateWatcherGauge))
@@ -608,7 +608,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherMetrics() {
 	w.Close()
 	assertTerminationDeltas(0, 1, 0, 0)
 
-	stopRemainingCases := s.manager.OnNodeBecomesLeader()
+	stopRemainingCases := s.manager.OnNodeBecomesLeader(s.term)
 	defer stopRemainingCases()
 
 	clientCanceled, err := s.manager.WatchGCStates(context.Background(), true)
@@ -619,7 +619,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherMetrics() {
 	re.Equal(activeBefore, promtestutil.ToFloat64(gcStateWatcherGauge))
 	assertTerminationDeltas(1, 1, 0, 0)
 
-	slowConsumer, err := s.manager.registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: 1})
+	slowConsumer, err := s.manager.NewRequest().registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{liveChannelCapacity: 1})
 	re.NoError(err)
 	re.Equal(activeBefore+1, promtestutil.ToFloat64(gcStateWatcherGauge))
 	_, err = s.manager.AdvanceTxnSafePoint(s.T().Context(), 2, 10, time.Now())
@@ -659,7 +659,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherSendTimeoutPreservesFirstCau
 	} {
 		s.Run(tc.name, func() {
 			re := s.Require()
-			stop := s.manager.OnNodeBecomesLeader()
+			stop := s.manager.OnNodeBecomesLeader(s.term)
 			defer stop()
 			activeBefore := promtestutil.ToFloat64(gcStateWatcherGauge)
 			clientBefore := promtestutil.ToFloat64(gcStateWatcherTerminationClientCancelCounter)
@@ -695,7 +695,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherSendTimeoutPreservesFirstCau
 
 func (s *gcStateManagerTestSuite) TestGCStateWatcherSendTimeoutStopsInitialLoader() {
 	re := s.Require()
-	stop := s.manager.OnNodeBecomesLeader()
+	stop := s.manager.OnNodeBecomesLeader(s.term)
 	defer stop()
 	loaded := make(chan struct{}, 1)
 	const hook = "github.com/tikv/pd/pkg/gc/watchGCStatesInitialStateLoaded"
@@ -708,7 +708,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatcherSendTimeoutStopsInitialLoade
 	defer func() { re.NoError(failpoint.Disable(hook)) }()
 	// Start the loader explicitly so its exit can be observed. An unbuffered
 	// initial channel prevents it from progressing without a receiving worker.
-	w, err := s.manager.registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{})
+	w, err := s.manager.NewRequest().registerGCStateWatcher(context.Background(), true, gcStateWatchConfig{})
 	re.NoError(err)
 	defer w.Close()
 	exited := make(chan struct{})
@@ -828,7 +828,7 @@ func TestGCStateWatcherIgnoresOldRemovalCallback(t *testing.T) {
 	defer cancel()
 	oldCallback := manager.generation.index.onRemoved
 	require.NotNil(t, oldCallback)
-	stop := manager.OnNodeBecomesLeader()
+	stop := manager.OnNodeBecomesLeader(manager.activeGeneration.Load().term)
 	defer stop()
 	w, err := manager.WatchGCStates(context.Background(), true)
 	require.NoError(t, err)
@@ -994,7 +994,7 @@ func TestGCStateWatcherWaitReadyStopsOnCancelAndLeaderLoss(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("watcher did not begin waiting for cache readiness")
 	}
-	stopTerm := manager.OnNodeBecomesLeader()
+	stopTerm := manager.OnNodeBecomesLeader(manager.activeGeneration.Load().term)
 	defer stopTerm()
 	select {
 	case err := <-result:

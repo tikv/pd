@@ -82,9 +82,10 @@ func newGCMigrationFixture(t *testing.T, count int, beforeCutoff func(destinatio
 
 // Start a new generation with one worker after the foreground-only setup.
 func startSingleWorkerWarmup(m *GCStateManager) func() {
-	m.stopGCStateGeneration(m.activeGeneration.Load())
+	generation := m.activeGeneration.Load()
+	m.stopGCStateGeneration(generation)
 	m.cfg.GCStateCacheWarmupConcurrency = 1
-	return m.OnNodeBecomesLeader()
+	return m.OnNodeBecomesLeader(generation.term)
 }
 
 func startIndexedGCMigrationWatch(t *testing.T, m *GCStateManager) func() {
@@ -139,7 +140,7 @@ func TestGCMigrationFirstGCOperation(t *testing.T) {
 	key := keypath.TxnSafePointPath(1)
 	_, err = source.Put(ctx, key, "invalid")
 	re.NoError(err)
-	t.Cleanup(manager.OnNodeBecomesLeader())
+	t.Cleanup(manager.OnNodeBecomesLeader(manager.activeGeneration.Load().term))
 	state, err = manager.GetGCState(ctx, 1, true)
 	re.NoError(err)
 	re.Equal(uint64(101), state.TxnSafePoint)
@@ -368,8 +369,9 @@ func TestGCMigrationWatchAndWarmupKeepUnifiedScopeErrors(t *testing.T) {
 	_, err = watcher.RecvBatch(1)
 	re.ErrorContains(err, "invalid syntax")
 
+	term := m.activeGeneration.Load().term
 	stopWatch()
-	t.Cleanup(startSingleWorkerWarmup(m))
+	t.Cleanup(m.OnNodeBecomesLeader(term))
 	// One worker visits the unified scope first. Once tenant 1 is cached the
 	// first read of the malformed unified record has already failed.
 	re.Eventually(func() bool {
@@ -454,8 +456,9 @@ func TestGCMigrationWatchAndWarmupSkipKeyspacesWithInvalidGroupConfig(t *testing
 	requireMigratedGCWatchUpdates(t, m, migrated, pending)
 
 	// A new generation clears the cache. Only the migrated tenant can reload locally.
+	term := m.activeGeneration.Load().term
 	stopWatch()
-	t.Cleanup(startSingleWorkerWarmup(m))
+	t.Cleanup(m.OnNodeBecomesLeader(term))
 	gcWarmupWait(t, m.activeGeneration.Load().warmup.done)
 	_, ok := m.gcStateCache.load(pending)
 	re.False(ok)

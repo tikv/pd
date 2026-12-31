@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -778,6 +779,32 @@ func TestRawTxnModRevision(t *testing.T) {
 			re.False(commit("routing"))
 			mustHaveKeys(re, base, "safe-point", KeyValuePair{Key: "safe-point", Value: "50"})
 			mustHaveKeys(re, base, "barrier", KeyValuePair{Key: "barrier", Value: "100"})
+		})
+	}
+}
+
+func TestSlowLogTxnElse(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	const currentLeader = "pd1"
+	_, err := client.Put(t.Context(), "leader", currentLeader)
+	require.NoError(t, err)
+
+	// Both branches complete a successful etcd RPC and must release its context.
+	for _, leader := range []string{currentLeader, "pd2"} {
+		t.Run(leader, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			txn := &SlowLogTxn{Txn: client.Txn(ctx), cancel: cancel}
+			before := promtestutil.ToFloat64(txnSuccessCounter)
+			resp, err := txn.If(clientv3.Compare(clientv3.Value("leader"), "=", leader)).
+				Then(clientv3.OpPut("key", "value")).
+				Else(clientv3.OpGet("leader")).
+				Commit()
+			require.NoError(t, err)
+			require.Equal(t, leader == currentLeader, resp.Succeeded)
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			require.Equal(t, before+1, promtestutil.ToFloat64(txnSuccessCounter))
 		})
 	}
 }

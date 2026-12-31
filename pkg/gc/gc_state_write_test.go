@@ -39,6 +39,160 @@ import (
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
+func TestGCWriteLeadershipLostBeforeCommit(t *testing.T) {
+	const id = constant.NullKeyspaceID
+	ctx, now := t.Context(), time.Now()
+	storage, provider, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useNextGenGC: true})
+	defer clean()
+	defer cancel()
+	_, err := m.AdvanceTxnSafePoint(ctx, id, 100, now)
+	require.NoError(t, err)
+	_, _, err = m.AdvanceGCSafePoint(ctx, id, 50)
+	require.NoError(t, err)
+	_, err = m.SetGCBarrier(ctx, id, "expired", 110, time.Minute, now)
+	require.NoError(t, err)
+	revision, err := storage.Load(keypath.GCStateRevisionPath())
+	require.NoError(t, err)
+	later := now.Add(time.Hour)
+	stale := m.NewRequest()
+	term := stale.generation.term
+	next, err := m.etcdClient.Grant(ctx, 60)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name  string
+		write func(StateRequest) error
+	}{
+		{"txn", func(r StateRequest) error { _, err := r.AdvanceTxnSafePoint(ctx, id, 200, later); return err }},
+		{"gc", func(r StateRequest) error { _, _, err := r.AdvanceGCSafePoint(ctx, id, 90); return err }},
+		{"legacy-empty", func(r StateRequest) error { _, _, err := r.CompatibleUpdateGCSafePoint(ctx, id, 0); return err }},
+		{"gc-worker-v1", func(r StateRequest) error {
+			_, _, err := r.UpdateServiceSafePointV1(ctx, keypath.GCWorkerServiceSafePointID, 200, math.MaxInt64, later)
+			return err
+		}},
+		{"gc-worker-v2", func(r StateRequest) error {
+			_, _, err := r.CompatibleUpdateServiceGCSafePoint(ctx, id, keypath.GCWorkerServiceSafePointID, 200, math.MaxInt64, later)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			_, err := m.etcdClient.Put(ctx, term.LeaderKey(), term.LeaderValue(), clientv3.WithLease(term.LeaseID()))
+			re.NoError(err)
+			stop := m.OnNodeBecomesLeader(term)
+			defer stop()
+			w, err := m.WatchGCStates(ctx, true)
+			re.NoError(err)
+			defer w.Close()
+			re.ErrorIs(tc.write(StateRequest{}), errs.ErrNotLeader)
+			re.ErrorIs(tc.write(stale), errs.ErrNotLeader, "an old request must not borrow the active generation")
+			wrapper := &gcStateTestKV{Base: storage.Base, beforeCommit: func() {
+				// Only the etcd lease changes. Local checks still consider the term active.
+				_, err := m.etcdClient.Put(ctx, term.LeaderKey(), term.LeaderValue(), clientv3.WithLease(next.ID))
+				re.NoError(err)
+				re.True(m.nodeIsLeader())
+			}}
+			m.gcMetaStorage = endpoint.NewStorageEndpoint(wrapper, nil).GetGCStateProvider()
+			defer func() { m.gcMetaStorage = provider }()
+			re.ErrorIs(tc.write(m.NewRequest()), errs.ErrNotLeader)
+			re.False(m.nodeIsLeader())
+			re.ErrorIs(w.Err(), errs.ErrNotLeader, "idle watches must end before cluster cleanup")
+			re.Empty(w.liveCh)
+			_, cached := m.gcStateCache.load(id)
+			re.False(cached)
+			after, err := storage.Load(keypath.GCStateRevisionPath())
+			re.NoError(err)
+			re.Equal(revision, after)
+			barrier, err := provider.LoadGCBarrier(ctx, id, "expired")
+			re.NoError(err)
+			re.NotNil(barrier)
+		})
+	}
+}
+
+func TestGCWriteLeadershipLostAfterCommit(t *testing.T) {
+	const id = constant.NullKeyspaceID
+	ctx := t.Context()
+	storage, provider, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{useNextGenGC: true})
+	defer clean()
+	defer cancel()
+	next := NewGCStateManager(provider, m.cfg, nil, nil, nil, 0)
+	defer next.CloseBarrierMetrics()
+	wrapper := &gcStateTestKV{Base: storage.Base, afterCommit: func() {
+		// Let another leader serve its first read before the old leader replies.
+		old := m.activeGeneration.Load()
+		_, err := m.etcdClient.Delete(ctx, old.term.LeaderKey())
+		require.NoError(t, err)
+		m.retireGCStateGeneration(old)
+		term, resign := campaignGCLeader(t, m.etcdClient)
+		defer resign()
+		stop := next.OnNodeBecomesLeader(term)
+		defer stop()
+		state, err := next.GetGCState(ctx, id, true)
+		require.NoError(t, err)
+		require.EqualValues(t, 200, state.TxnSafePoint)
+	}}
+	m.gcMetaStorage = endpoint.NewStorageEndpoint(wrapper, nil).GetGCStateProvider()
+	result, err := m.AdvanceTxnSafePoint(ctx, id, 200, time.Now())
+	require.NoError(t, err)
+	require.EqualValues(t, 200, result.NewTxnSafePoint)
+	require.False(t, m.nodeIsLeader())
+}
+
+func TestGCWriteRechecksGenerationAfterLock(t *testing.T) {
+	const id = constant.NullKeyspaceID
+	ctx := t.Context()
+	re := require.New(t)
+	storage, provider, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
+	defer clean()
+	defer cancel()
+	_, err := m.AdvanceTxnSafePoint(ctx, id, 100, time.Now())
+	re.NoError(err)
+	revision, err := storage.Load(keypath.GCStateRevisionPath())
+	re.NoError(err)
+	term := m.activeGeneration.Load().term
+
+	const hook = "github.com/tikv/pd/pkg/gc/beforeGCStateLock"
+	queued, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	re.NoError(failpoint.EnableCall(hook, sync.OnceFunc(func() {
+		close(queued)
+		<-resume
+	})))
+	defer func() { re.NoError(failpoint.Disable(hook)) }()
+	defer unblock()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := m.AdvanceGCSafePoint(ctx, id, 80)
+		done <- err
+	}()
+	gcWarmupWait(t, queued)
+
+	// Keep the etcd lease valid so only the post-lock generation check can
+	// stop the old request from writing into the replacement generation.
+	stop := m.OnNodeBecomesLeader(term)
+	defer stop()
+	w, err := m.WatchGCStates(ctx, true)
+	re.NoError(err)
+	defer w.Close()
+	unblock()
+	requireGCStateReadResult(t, "queued GC safe point write", done, errs.ErrNotLeader)
+	after, err := storage.Load(keypath.GCStateRevisionPath())
+	re.NoError(err)
+	re.Equal(revision, after)
+	g, err := provider.LoadGCSafePoint(ctx, id)
+	re.NoError(err)
+	re.Zero(g)
+	_, cached := m.gcStateCache.load(id)
+	re.False(cached)
+	re.Empty(w.liveCh)
+
+	_, g, err = m.AdvanceGCSafePoint(ctx, id, 90)
+	re.NoError(err)
+	re.EqualValues(90, g)
+	re.Len(w.liveCh, 1)
+	re.Equal(g, mustUpsert(t, <-w.liveCh).GCSafePoint)
+}
+
 func TestGCWriteCanceledWhileQueued(t *testing.T) {
 	const id = constant.NullKeyspaceID
 	var revisions atomic.Int32

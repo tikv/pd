@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/id"
 	"github.com/tikv/pd/pkg/keyspace"
@@ -70,6 +71,7 @@ type gcStateManagerTestSuite struct {
 	storage  *endpoint.StorageEndpoint
 	provider endpoint.GCStateProvider
 	manager  *GCStateManager
+	term     election.LeadershipTerm
 	clean    func()
 	cancel   context.CancelFunc
 
@@ -124,6 +126,21 @@ func (opt *newGCStateManagerForTestOptions) generateKeyspacesByCount(count int) 
 	}
 }
 
+func campaignGCLeader(t testing.TB, client *clientv3.Client) (term election.LeadershipTerm, resign func()) {
+	t.Helper()
+	// The allocator also checks this member value.
+	leader := election.NewLeadership(client, keypath.ElectionPath(nil), "gc", "member1")
+	defer func() {
+		if resign == nil {
+			leader.Reset()
+		}
+	}()
+	require.NoError(t, leader.Campaign(600, "member1"))
+	term, ok := leader.CaptureTerm()
+	require.True(t, ok)
+	return term, leader.Reset
+}
+
 func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions) (storage *endpoint.StorageEndpoint, provider endpoint.GCStateProvider, gcStateManager *GCStateManager, clean func(), cancel context.CancelFunc) {
 	cfg := config.NewConfig()
 	re := require.New(t)
@@ -139,18 +156,19 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 	}
 	_, client, closeEtcd := etcdutil.NewTestEtcdCluster(t, numNodes, &etcdClusterOpt)
 	ctx, cancel := context.WithCancel(context.Background())
+	var resign func()
 	defer func() {
 		// The caller only takes ownership after setup succeeds.
 		if clean == nil {
 			cancel()
+			if resign != nil {
+				resign()
+			}
 			closeEtcd()
 		}
 	}()
+	term, resign := campaignGCLeader(t, client)
 	kvBase := kv.NewEtcdKVBase(client)
-
-	// Simulate a member which id.Allocator may need to check.
-	err := kvBase.Save(keypath.ElectionPath(nil), "member1")
-	re.NoError(err)
 
 	s := endpoint.NewStorageEndpoint(kvBase, nil)
 	allocator := id.NewAllocator(&id.AllocatorParams{
@@ -170,7 +188,7 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 		}
 	}
 	keyspaceManager := keyspace.NewKeyspaceManager(ctx, s, mockcluster.NewCluster(ctx, config.NewPersistOptions(cfg)), allocator, &config.KeyspaceConfig{}, kgm, mgm)
-	err = kgm.Bootstrap(ctx)
+	err := kgm.Bootstrap(ctx)
 	re.NoError(err)
 	err = keyspaceManager.Bootstrap()
 	re.NoError(err)
@@ -236,9 +254,10 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 	cfg.PDServerCfg.GCStateCacheWarmupConcurrency = opt.warmupConcurrency
 	gcStateManager = NewGCStateManager(s.GetGCStateProvider(), cfg.PDServerCfg, keyspaceManager, mgm, gcClient, cutoff)
 	t.Cleanup(gcStateManager.CloseBarrierMetrics)
-	stopGCStateManager := gcStateManager.OnNodeBecomesLeader()
+	stopGCStateManager := gcStateManager.OnNodeBecomesLeader(term)
 	clean = func() {
 		stopGCStateManager()
+		resign()
 		closeEtcd()
 	}
 
@@ -407,6 +426,7 @@ func TestGCNormalizationRejectsStaleMetadataRevision(t *testing.T) {
 
 func (s *gcStateManagerTestSuite) SetupTest() {
 	s.storage, s.provider, s.manager, s.clean, s.cancel = newGCStateManagerForTest(s.T(), newGCStateManagerForTestOptions{})
+	s.term = s.manager.activeGeneration.Load().term
 	setTestTSOWindow(s.T(), s.storage, 1)
 
 	bootstrapKeyspaceID := keyspace.GetBootstrapKeyspaceID()
@@ -450,7 +470,7 @@ type gcStateCacheAccessCounterSnapshot struct {
 
 func (s *gcStateManagerTestSuite) ensureMarkedLeader() {
 	if !s.manager.nodeIsLeader() {
-		stopGCStateManager := s.manager.OnNodeBecomesLeader()
+		stopGCStateManager := s.manager.OnNodeBecomesLeader(s.term)
 		s.T().Cleanup(stopGCStateManager)
 	}
 }
@@ -463,11 +483,11 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchRequiresActiveLeadership() {
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchLeadershipGeneration() {
 	re := s.Require()
-	stopFirst := s.manager.OnNodeBecomesLeader()
+	stopFirst := s.manager.OnNodeBecomesLeader(s.term)
 	first, err := s.manager.WatchGCStates(context.Background(), true)
 	re.NoError(err)
 
-	stopSecond := s.manager.OnNodeBecomesLeader()
+	stopSecond := s.manager.OnNodeBecomesLeader(s.term)
 	re.ErrorIs(first.Err(), errs.ErrNotLeader)
 	second, err := s.manager.WatchGCStates(context.Background(), true)
 	re.NoError(err)
@@ -507,8 +527,10 @@ func TestGCStateLeadershipClearsCacheBeforeEnablingReads(t *testing.T) {
 			provider := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()
 			manager := NewGCStateManager(provider, config.PDServerConfig{}, nil, nil, nil, 0)
 			defer manager.CloseBarrierMetrics()
+			term, resign := campaignGCLeader(t, client)
+			defer resign()
 			if replacingLeader {
-				stop := manager.OnNodeBecomesLeader()
+				stop := manager.OnNodeBecomesLeader(term)
 				defer stop()
 			}
 
@@ -518,10 +540,11 @@ func TestGCStateLeadershipClearsCacheBeforeEnablingReads(t *testing.T) {
 				}))
 			}
 			writeSafePoint(100)
-			// Reads can populate the cache even while this manager is a follower.
+			// Retain a stale entry even for the follower, whose reads bypass the cache.
 			state, err := manager.GetGCState(context.Background(), constant.NullKeyspaceID, true)
 			re.NoError(err)
 			re.Equal(uint64(100), state.GCSafePoint)
+			manager.gcStateCache.store(constant.NullKeyspaceID, gcStateCacheEntry{GCSafePoint: 100})
 			// Another leader advances storage after the cached read.
 			writeSafePoint(200)
 
@@ -537,7 +560,7 @@ func TestGCStateLeadershipClearsCacheBeforeEnablingReads(t *testing.T) {
 			leaderReady := make(chan struct{})
 			var stopLeader func()
 			go func() {
-				stopLeader = manager.OnNodeBecomesLeader()
+				stopLeader = manager.OnNodeBecomesLeader(term)
 				close(leaderReady)
 			}()
 			defer func() {
@@ -575,7 +598,7 @@ func TestGCStateLeadershipClearsCacheBeforeEnablingReads(t *testing.T) {
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchLoadsInitialStatesIncrementally() {
 	re := s.Require()
-	w, err := s.manager.registerGCStateWatcher(context.Background(), false, gcStateWatchConfig{
+	w, err := s.manager.NewRequest().registerGCStateWatcher(context.Background(), false, gcStateWatchConfig{
 		initialBatchSize:    2,
 		initChannelCapacity: 1,
 		liveChannelCapacity: 1,
@@ -631,7 +654,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchCanceledBeforeInitialLoaderDoe
 
 	// Suppress the automatic loader so this test can model a loader goroutine that
 	// starts only after registration has synchronously canceled its watcher.
-	w, err := s.manager.registerGCStateWatcher(ctx, true, gcStateWatchConfig{initialBatchSize: 1, liveChannelCapacity: 1})
+	w, err := s.manager.NewRequest().registerGCStateWatcher(ctx, true, gcStateWatchConfig{initialBatchSize: 1, liveChannelCapacity: 1})
 	re.NoError(err)
 	defer w.Close()
 	re.ErrorIs(w.Err(), context.Canceled)
@@ -659,7 +682,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchLiveSuppressesPausedInitial() 
 	defer func() { re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/gc/watchGCStatesInitialStateLoaded")) }()
 	defer releaseLoader()
 
-	w, err := s.manager.registerGCStateWatcher(context.Background(), false, gcStateWatchConfig{initialBatchSize: 1, initChannelCapacity: 16, liveChannelCapacity: 4})
+	w, err := s.manager.NewRequest().registerGCStateWatcher(context.Background(), false, gcStateWatchConfig{initialBatchSize: 1, initChannelCapacity: 16, liveChannelCapacity: 4})
 	re.NoError(err)
 	defer w.Close()
 	select {
@@ -708,8 +731,8 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchInitialFailureTerminatesWatche
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchFullInitChannelDoesNotHoldManagerMutex() {
 	re := s.Require()
-	stop := s.manager.OnNodeBecomesLeader()
-	w, err := s.manager.registerGCStateWatcher(context.Background(), false, gcStateWatchConfig{
+	stop := s.manager.OnNodeBecomesLeader(s.term)
+	w, err := s.manager.NewRequest().registerGCStateWatcher(context.Background(), false, gcStateWatchConfig{
 		initialBatchSize:    1,
 		initChannelCapacity: 1,
 		liveChannelCapacity: 1,
@@ -745,7 +768,7 @@ func (s *gcStateManagerTestSuite) TestGCStateWatchFullInitChannelDoesNotHoldMana
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchConcurrentCloseIsIdempotent() {
 	re := s.Require()
-	stop := s.manager.OnNodeBecomesLeader()
+	stop := s.manager.OnNodeBecomesLeader(s.term)
 	w, err := s.manager.WatchGCStates(context.Background(), false)
 	re.NoError(err)
 

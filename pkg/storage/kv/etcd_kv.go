@@ -209,6 +209,12 @@ func (t *SlowLogTxn) Then(ops ...clientv3.Op) clientv3.Txn {
 	return t
 }
 
+// Else adds the operations to run if the comparisons in If fail.
+func (t *SlowLogTxn) Else(ops ...clientv3.Op) clientv3.Txn {
+	t.Txn = t.Txn.Else(ops...)
+	return t
+}
+
 // Commit implements Txn Commit interface.
 func (t *SlowLogTxn) Commit() (*clientv3.TxnResponse, error) {
 	start := time.Now()
@@ -456,6 +462,8 @@ func (l *rawTxnWrapper) If(conditions ...RawTxnCondition) RawTxn {
 		switch c.CmpType {
 		case RawTxnCmpModRevisionEqual:
 			cmpList = append(cmpList, clientv3.Compare(clientv3.ModRevision(c.Key), "=", c.ModRevision))
+		case RawTxnCmpLeaseEqual:
+			cmpList = append(cmpList, clientv3.Compare(clientv3.LeaseValue(c.Key), "=", c.LeaseID))
 		case RawTxnCmpExists:
 			cmpList = append(cmpList, clientv3.Compare(clientv3.CreateRevision(c.Key), ">", 0))
 		case RawTxnCmpNotExists:
@@ -556,6 +564,7 @@ func (l *rawTxnWrapper) Commit() (RawTxnResponse, error) {
 					Key:         string(kv.Key),
 					Value:       string(kv.Value),
 					ModRevision: kv.ModRevision,
+					LeaseID:     clientv3.LeaseID(kv.Lease),
 				})
 			}
 			respItem = RawTxnResponseItem{
