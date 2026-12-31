@@ -20,7 +20,8 @@ BINDIR="$ROOT/.tools/bin"
 BIN="$BINDIR/pd-gotest"
 if ! mkdir -p "$BINDIR" 2>/dev/null || [[ ! -w "$BINDIR" ]]; then
     BINDIR="${TMPDIR:-/tmp}"
-    BIN="$BINDIR/pd-gotest-$UID"
+    read -r ROOT_SUM ROOT_LEN _ < <(printf '%s' "$ROOT" | cksum)
+    BIN="$BINDIR/pd-gotest-$UID-$ROOT_SUM-$ROOT_LEN"
 fi
 cd "$ROOT" || exit
 TMPBIN="$(mktemp "$BINDIR/.pd-gotest.XXXXXX")" || exit

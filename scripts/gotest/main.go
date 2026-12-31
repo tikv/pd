@@ -189,10 +189,22 @@ func runTest(cmd *exec.Cmd, signals <-chan os.Signal) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	group := -cmd.Process.Pid
+	stopGroup := func(wait time.Duration) {
+		if syscall.Kill(group, syscall.SIGTERM) != nil {
+			return
+		}
+		deadline := time.Now().Add(wait)
+		for syscall.Kill(group, 0) == nil && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		_ = syscall.Kill(group, syscall.SIGKILL)
+	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
+		stopGroup(200 * time.Millisecond)
 		select {
 		case sig := <-signals:
 			return interrupted(sig)
@@ -200,7 +212,6 @@ func runTest(cmd *exec.Cmd, signals <-chan os.Signal) error {
 			return err
 		}
 	case sig := <-signals:
-		group := -cmd.Process.Pid
 		_ = syscall.Kill(group, syscall.SIGTERM)
 		select {
 		case <-done:

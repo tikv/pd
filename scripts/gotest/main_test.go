@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -95,6 +96,17 @@ func TestSample(t *testing.T) {
 		cmdArgs := slices.Concat(chdir, []string{".", "-v", "-run", "^TestSample$/^Inner$"})
 		require.Contains(t, fixtureCommand(t, root, wrapper, cmdArgs...), "=== RUN   TestSample/Inner")
 	}
+
+	tmpFallback, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	t.Setenv("TMPDIR", tmpFallback)
+	toolsDir := filepath.Join(root, ".tools", "bin")
+	require.NoError(t, os.Chmod(toolsDir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(toolsDir, 0o700) })
+	require.Contains(t, fixtureCommand(t, root, wrapper, "-C", "submodule", ".", "-v", "-run", "^TestSample$/^Inner$"), "=== RUN   TestSample/Inner")
+	matches, err := filepath.Glob(filepath.Join(tmpFallback, "pd-gotest-*-*-*"))
+	require.NoError(t, err)
+	require.Len(t, matches, 1)
 }
 
 func TestLinkedWorktreeInterrupt(t *testing.T) {
@@ -162,6 +174,8 @@ pass)
     fi
     printf 'ok\tfixture\t0.01s\n'; exit ;;
 pipe)
+    (trap '' TERM; sleep 30) &
+    printf '%d' "$!" > pipe_bg.pid
     for i in $(seq 1 200); do
         printf '=== RUN   TestProgress_%d\n' "$i" || exit 1
     done
@@ -272,6 +286,15 @@ done
 		}
 		require.NoError(t, rPipe.Close())
 		_ = cmd.Wait()
+		pidBytes, err := os.ReadFile(filepath.Join(root, "pipe_bg.pid"))
+		require.NoError(t, err)
+		var bgPid int
+		_, err = fmt.Sscanf(string(pidBytes), "%d", &bgPid)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return syscall.Kill(bgPid, 0) != nil
+		}, time.Second, 10*time.Millisecond)
+		require.NoError(t, os.Remove(filepath.Join(root, "pipe_bg.pid")))
 		requireRestored(t, allDirs...)
 		t.Setenv("FIXTURE_TEST_MODE", "pass")
 		require.NoError(t, run(root, nil, io.Discard, io.Discard, nil))
