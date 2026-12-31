@@ -737,21 +737,20 @@ func unwrapGetResourceGroupError(err error) error {
 }
 
 func normalizeGetResourceGroupError(name string, err error) error {
-	var groupErr *errs.ErrClientGetResourceGroup
 	switch {
-	case err == nil:
-		return nil
 	case goerrors.Is(err, context.Canceled):
 		return context.Canceled
 	case goerrors.Is(err, context.DeadlineExceeded):
 		return context.DeadlineExceeded
-	case goerrors.As(err, &groupErr):
-		return err
 	case isResourceGroupNotFoundError(err):
+		if _, ok := goerrors.AsType[*errs.ErrClientGetResourceGroup](err); ok {
+			return err
+		}
 		return NewResourceGroupNotExistErr(name)
 	default:
-		// Keep MetaStorage RPC statuses out of client-go's storage retry handling.
-		return errs.ErrClientResourceGroupConfigUnavailable.FastGenByArgs(name + ": " + err.Error())
+		// client-go uses the error text as a metric label. Include only the code
+		// and do not wrap the RPC error, which would expose it to storage retries.
+		return errs.ErrClientResourceGroupConfigUnavailable.FastGenByArgs(status.Code(err).String())
 	}
 }
 
