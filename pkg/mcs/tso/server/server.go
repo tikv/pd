@@ -157,21 +157,21 @@ func (s *Server) SetLogLevel(level string) error {
 
 // Run runs the TSO server.
 func (s *Server) Run() (err error) {
-	go systimemon.StartMonitor(s.Context(), time.Now, func() {
-		log.Error("system time jumps backward", errs.ZapError(errs.ErrIncorrectSystemTime))
-		timeJumpBackCounter.Inc()
-	})
-
 	if err = utils.InitClient(s); err != nil {
 		return err
 	}
 
 	if s.serviceID, s.serviceRegister, err = utils.Register(s, mcs.TSOServiceName); err != nil {
+		s.closeClients()
 		return err
 	}
-
-	s.cgMonitor.StartMonitor(s.Context())
-	return s.startServer()
+	if err = s.startServer(); err != nil {
+		// Close only handles running servers. A startup rejection must not
+		// leave a discoverable address behind.
+		s.deregister()
+		s.closeClients()
+	}
+	return err
 }
 
 // Close closes the server.
@@ -188,9 +188,7 @@ func (s *Server) Close() {
 	// they get the leader-change error once the allocators start to close, and the clients
 	// look for the new primary instead of reconnecting to this server.
 	s.keyspaceGroupManager.Close()
-	if err := s.serviceRegister.Deregister(); err != nil {
-		log.Error("failed to deregister the service", errs.ZapError(err))
-	}
+	s.deregister()
 	utils.StopHTTPServer(s)
 	utils.StopGRPCServer(s)
 	s.GetListener().Close()
@@ -198,6 +196,17 @@ func (s *Server) Close() {
 	s.serverLoopCancel()
 	s.serverLoopWg.Wait()
 
+	s.closeClients()
+	log.Info("tso server is closed")
+}
+
+func (s *Server) deregister() {
+	if err := s.serviceRegister.Deregister(); err != nil {
+		log.Error("failed to deregister the service", errs.ZapError(err))
+	}
+}
+
+func (s *Server) closeClients() {
 	if s.GetClient() != nil {
 		if err := s.GetClient().Close(); err != nil {
 			log.Error("close etcd client meet error", errs.ZapError(errs.ErrCloseEtcdClient, err))
@@ -207,7 +216,6 @@ func (s *Server) Close() {
 	if s.GetHTTPClient() != nil {
 		s.GetHTTPClient().CloseIdleConnections()
 	}
-	log.Info("tso server is closed")
 }
 
 // IsServing implements basicserver.
@@ -364,7 +372,8 @@ func (s *Server) startServer() (err error) {
 	s.keyspaceGroupManager = tso.NewKeyspaceGroupManager(
 		s.serverLoopCtx, s.serviceID, s.GetClient(), s.GetHTTPClient(),
 		s.cfg.AdvertiseListenAddr, s.cfg)
-	if err := s.keyspaceGroupManager.Initialize(); err != nil {
+	if err := s.keyspaceGroupManager.InitializeWithPTP(s.cfg.TSOPTP); err != nil {
+		s.serverLoopCancel()
 		return err
 	}
 
@@ -372,9 +381,17 @@ func (s *Server) startServer() (err error) {
 	s.service = &Service{Server: s}
 
 	if err := s.InitListener(s.GetTLSConfig(), s.cfg.ListenAddr); err != nil {
+		s.keyspaceGroupManager.Close()
+		s.serverLoopCancel()
 		return err
 	}
 
+	go systimemon.StartMonitor(s.serverLoopCtx, time.Now, func() {
+		log.Error("system time jumps backward", errs.ZapError(errs.ErrIncorrectSystemTime))
+		timeJumpBackCounter.Inc()
+	})
+
+	s.cgMonitor.StartMonitor(s.serverLoopCtx)
 	serverReadyChan := make(chan struct{})
 	defer close(serverReadyChan)
 	s.serverLoopWg.Add(1)

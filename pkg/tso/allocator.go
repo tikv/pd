@@ -32,12 +32,14 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
+	keyspace "github.com/tikv/pd/pkg/keyspace/constant"
 	mcsutils "github.com/tikv/pd/pkg/mcs/utils"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/logutil"
+	"github.com/tikv/pd/server/config"
 )
 
 const (
@@ -61,11 +63,12 @@ type Allocator struct {
 	// for election use
 	member          member.Election
 	timestampOracle *timestampOracle
+	fence           *ptpFence
 	// timestampStateMu serializes timestamp initialization and reset.
-	// timestampStateID changes after each successful initialization and every reset,
+	// Each successful initialization publishes a new timestampState, even within
+	// one term. Reset clears the state. Both operations change its identity
 	// so an UpdateTSO failure can only reset the state it started with.
 	timestampStateMu sync.Mutex
-	timestampStateID uint64
 
 	// observability
 	tsoAllocatorRoleGauge prometheus.Gauge
@@ -80,6 +83,28 @@ func NewAllocator(
 	storage endpoint.TSOStorage,
 	cfg Config,
 ) *Allocator {
+	return newAllocatorWithFence(ctx, keyspaceGroupID, member, storage, cfg, nil)
+}
+
+// NewEmbeddedAllocator creates PD's default group allocator. When enabled,
+// its PTP monitor runs across successive PD leader terms.
+func NewEmbeddedAllocator(
+	ctx context.Context, member member.Election, storage endpoint.TSOStorage,
+	cfg Config, ptp config.TSOPTPConfig,
+) *Allocator {
+	if !ptp.Enabled {
+		return NewAllocator(ctx, keyspace.DefaultKeyspaceGroupID, member, storage, cfg)
+	}
+	fence := newPTPFence(member.Client(), time.Duration(cfg.GetLease())*time.Second, ptp.FenceThreshold.Duration)
+	a := newAllocatorWithFence(ctx, keyspace.DefaultKeyspaceGroupID, member, storage, cfg, fence)
+	fence.startSampler(a.ctx, &a.wg, ptp)
+	return a
+}
+
+func newAllocatorWithFence(
+	ctx context.Context, keyspaceGroupID uint32, member member.Election,
+	storage endpoint.TSOStorage, cfg Config, fence *ptpFence,
+) *Allocator {
 	ctx, cancel := context.WithCancel(ctx)
 	keyspaceGroupIDStr := strconv.FormatUint(uint64(keyspaceGroupID), 10)
 	a := &Allocator{
@@ -88,6 +113,7 @@ func NewAllocator(
 		cfg:             cfg,
 		keyspaceGroupID: keyspaceGroupID,
 		member:          member,
+		fence:           fence,
 		timestampOracle: &timestampOracle{
 			keyspaceGroupID:        keyspaceGroupID,
 			member:                 member,
@@ -128,12 +154,12 @@ func (a *Allocator) allocatorUpdater() {
 		select {
 		case <-tsTicker.C:
 			// Only try to update when the member is serving and the allocator is initialized.
-			if !a.isServing() || !a.IsInitialize() {
+			state := a.timestampOracle.state.Load()
+			if state == nil || !a.isServing() {
 				continue
 			}
-			stateIDBeforeUpdate := a.captureTimestampStateID()
 			if err := a.UpdateTSO(); err != nil {
-				a.handleTSOUpdateFailure(stateIDBeforeUpdate, err)
+				a.handleTSOUpdateFailure(state, err)
 			}
 		case <-a.ctx.Done():
 			a.Reset(false)
@@ -162,17 +188,18 @@ func (a *Allocator) Initialize() error {
 	if a.ctx.Err() != nil {
 		return a.notLeaderErr()
 	}
-	a.tsoAllocatorRoleGauge.Set(1)
-	if err := a.timestampOracle.syncTimestamp(); err != nil {
-		return err
+	state := a.newTimestampState()
+	if state == nil {
+		return a.notLeaderErr()
 	}
-	a.timestampStateID++
-	return nil
+	a.tsoAllocatorRoleGauge.Set(1)
+	return a.timestampOracle.syncTimestamp(state)
 }
 
-// IsInitialize is used to indicates whether this allocator is initialized.
+// IsInitialize reports whether the allocator has an initialized clock.
+// The state is nil before the first sync and after resetTimestamp.
 func (a *Allocator) IsInitialize() bool {
-	return a.timestampOracle.isInitialized()
+	return a.timestampOracle.state.Load() != nil
 }
 
 // UpdateTSO is used to update the TSO in memory and the time window in etcd.
@@ -193,17 +220,11 @@ func (a *Allocator) UpdateTSO() (err error) {
 	return err
 }
 
-func (a *Allocator) captureTimestampStateID() uint64 {
-	a.timestampStateMu.Lock()
-	defer a.timestampStateMu.Unlock()
-	return a.timestampStateID
-}
-
-func (a *Allocator) handleTSOUpdateFailure(stateIDBeforeUpdate uint64, err error) {
+func (a *Allocator) handleTSOUpdateFailure(state *timestampState, err error) {
 	a.timestampStateMu.Lock()
 	defer a.timestampStateMu.Unlock()
 
-	if stateIDBeforeUpdate != a.timestampStateID {
+	if state != a.timestampOracle.state.Load() {
 		log.Warn("ignored a stale allocator update failure because the timestamp state has changed",
 			append(a.logFields, errs.ZapError(err))...)
 		return
@@ -230,6 +251,15 @@ func (a *Allocator) GenerateTSO(ctx context.Context, count uint32) (pdpb.Timesta
 	if !a.isServing() || a.ctx.Err() != nil {
 		return pdpb.Timestamp{}, a.notLeaderErr()
 	}
+	if a.fence == nil {
+		return a.reserveTSO(ctx, count)
+	}
+	return a.generateTSOWithPTP(ctx, count)
+}
+
+// reserveTSO allocates the range and maps shutdown errors for both paths.
+// A guarded caller must still validate the range before returning it.
+func (a *Allocator) reserveTSO(ctx context.Context, count uint32) (pdpb.Timestamp, error) {
 	failpoint.InjectCall("afterGenerateTSOServingCheck")
 	ts, err := a.timestampOracle.getTS(ctx, count)
 	// The allocator may also start to close while generating the TSO.
@@ -263,7 +293,6 @@ func (a *Allocator) resetAllocatorLocked(resetLeadership bool) {
 	if resetLeadership && a.isServing() {
 		a.member.Resign()
 	}
-	a.timestampStateID++
 	a.tsoAllocatorRoleGauge.Set(0)
 	a.timestampOracle.resetTimestamp()
 }

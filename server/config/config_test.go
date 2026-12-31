@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -42,6 +43,39 @@ import (
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
+func TestTSOPTPConfig(t *testing.T) {
+	re := require.New(t)
+	const options = `
+[tso-ptp]
+enabled = true
+device-path = "/dev/ptp-test"
+sample-interval = "10ms"`
+	cfg := NewConfig()
+	meta, err := toml.Decode(options, cfg)
+	re.NoError(err)
+	err = cfg.Adjust(&meta, false)
+	if runtime.GOOS == "linux" {
+		re.NoError(err)
+	} else {
+		re.ErrorContains(err, "Linux")
+	}
+	re.Equal(50*time.Millisecond, cfg.TSOPTP.FenceThreshold.Duration)
+	bad := cfg.TSOPTP
+	bad.SampleInterval = bad.FenceThreshold
+	re.ErrorContains(bad.Adjust(5), "fence-threshold")
+	bad.SampleInterval.Duration = 0
+	re.ErrorContains(bad.Adjust(5), "sample-interval")
+
+	// Persisting local PTP settings must not turn them into cluster options.
+	opt := NewPersistOptions(cfg)
+	store := storage.NewStorageWithMemoryBackend()
+	re.NoError(opt.Persist(store))
+	var saved map[string]any
+	_, err = store.LoadConfig(&saved)
+	re.NoError(err)
+	re.NotContains(saved, "tso-ptp")
 }
 
 func TestRedactInfoLogDefault(t *testing.T) {

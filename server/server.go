@@ -547,7 +547,12 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 	s.pdProtoFactory = &tsoutil.PDProtoFactory{}
 	tsoStorage := storage.NewStorageWithEtcdBackend(s.electionClient)
 	s.tsoMember = &embeddedTSOMember{Member: s.member}
-	s.tsoAllocator = tso.NewAllocator(s.ctx, constant.DefaultKeyspaceGroupID, s.tsoMember, tsoStorage, s)
+	// With dynamic switching disabled, API servers only proxy TSO requests.
+	var ptp config.TSOPTPConfig
+	if !s.IsKeyspaceGroupEnabled() {
+		ptp = s.cfg.TSOPTP
+	}
+	s.tsoAllocator = tso.NewEmbeddedAllocator(s.serverLoopCtx, s.tsoMember, tsoStorage, s, ptp)
 	s.basicCluster = core.NewBasicCluster()
 	s.cluster = cluster.NewRaftCluster(ctx, s.GetMember(), s.GetBasicCluster(), s.GetStorage(), syncer.NewRegionSyncer(s), s.client, s.httpClient, s.tsoAllocator)
 	s.cluster.SetTSOReadyCallback(func(lease *election.Lease) {

@@ -61,6 +61,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
+	"github.com/tikv/pd/server/config"
 )
 
 const (
@@ -413,7 +414,8 @@ type KeyspaceGroupManager struct {
 	electionNamePrefix string
 	storage            *endpoint.StorageEndpoint
 	// cfg is the TSO config
-	cfg ServiceConfig
+	cfg   ServiceConfig
+	fence *ptpFence
 
 	loadKeyspaceGroupsBatchSize int64
 	loadFromEtcdMaxRetryTimes   int
@@ -478,6 +480,15 @@ func NewKeyspaceGroupManager(
 	kgm.compiledKGMembershipIDRegexp = keypath.GetCompiledKeyspaceGroupIDRegexp()
 	kgm.initialize()
 	return kgm
+}
+
+// InitializeWithPTP starts the sampler before the group watch creates allocators.
+func (kgm *KeyspaceGroupManager) InitializeWithPTP(ptp config.TSOPTPConfig) error {
+	if ptp.Enabled {
+		kgm.fence = newPTPFence(kgm.etcdClient, time.Duration(kgm.cfg.GetLease())*time.Second, ptp.FenceThreshold.Duration)
+		kgm.fence.startSampler(kgm.ctx, &kgm.wg, ptp)
+	}
+	return kgm.Initialize()
 }
 
 // Initialize this KeyspaceGroupManager
@@ -863,7 +874,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 		})
 	}
 	// Initialize all kinds of maps.
-	allocator := NewAllocator(kgm.ctx, group.ID, participant, kgm.storage, kgm.cfg)
+	allocator := newAllocatorWithFence(kgm.ctx, group.ID, participant, kgm.storage, kgm.cfg, kgm.fence)
 	allocator.startPrimaryElectionLoop()
 	log.Info("created tso allocator",
 		zap.Uint32("keyspace-group-id", group.ID))
@@ -1240,7 +1251,7 @@ func checkKeySpaceGroupID(id uint32) error {
 }
 
 // GetMinTS returns the minimum timestamp across all keyspace groups served by this TSO server/pod.
-func (kgm *KeyspaceGroupManager) GetMinTS() (_ pdpb.Timestamp, kgAskedCount, kgTotalCount uint32, err error) {
+func (kgm *KeyspaceGroupManager) GetMinTS(ctx context.Context) (_ pdpb.Timestamp, kgAskedCount, kgTotalCount uint32, err error) {
 	kgm.RLock()
 	defer kgm.RUnlock()
 
@@ -1269,7 +1280,7 @@ func (kgm *KeyspaceGroupManager) GetMinTS() (_ pdpb.Timestamp, kgAskedCount, kgT
 		if kgm.kgs[i] != nil && kgm.kgs[i].IsSplitTarget() {
 			continue
 		}
-		ts, err := allocator.GenerateTSO(context.Background(), 1)
+		ts, err := allocator.GenerateTSO(ctx, 1)
 		if err != nil {
 			return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
 		}

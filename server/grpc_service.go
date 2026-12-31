@@ -302,7 +302,7 @@ func (s *GrpcServer) GetMinTS(
 
 	var minTS *pdpb.Timestamp
 	if s.IsServiceIndependent(constant.TSOServiceName) {
-		minTS, err = s.GetMinTSFromTSOService()
+		minTS, err = s.GetMinTSFromTSOService(ctx)
 	} else {
 		var ts pdpb.Timestamp
 		start := time.Now()
@@ -327,7 +327,7 @@ func (s *GrpcServer) GetMinTS(
 
 // GetMinTSFromTSOService queries all tso servers and gets the minimum timestamp across
 // all keyspace groups.
-func (s *GrpcServer) GetMinTSFromTSOService() (*pdpb.Timestamp, error) {
+func (s *GrpcServer) GetMinTSFromTSOService(ctx context.Context) (*pdpb.Timestamp, error) {
 	if s.IsClosed() {
 		return nil, errs.ErrNotStarted
 	}
@@ -344,8 +344,11 @@ func (s *GrpcServer) GetMinTSFromTSOService() (*pdpb.Timestamp, error) {
 	for _, addr := range addrs {
 		go func(addr string) {
 			defer wg.Done()
-			resp, err := s.getMinTSFromSingleServer(s.ctx, addr)
+			resp, err := s.getMinTSFromSingleServer(ctx, addr)
 			if err != nil || resp == nil {
+				if ctx.Err() != nil {
+					return
+				}
 				log.Warn("failed to get min ts from tso server",
 					zap.String("address", addr), zap.Error(err))
 				return
@@ -356,6 +359,9 @@ func (s *GrpcServer) GetMinTSFromTSOService() (*pdpb.Timestamp, error) {
 		}(addr)
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Check the results. The returned minimal timestamp is valid if all the conditions are met:
 	// 1. The number of responses is equal to the number of TSO servers/pods.
@@ -401,7 +407,7 @@ func (s *GrpcServer) GetMinTSFromTSOService() (*pdpb.Timestamp, error) {
 func (s *GrpcServer) getMinTSFromSingleServer(
 	ctx context.Context, tsoSrvAddr string,
 ) (*tsopb.GetMinTSResponse, error) {
-	cc, err := s.getDelegateClient(s.ctx, tsoSrvAddr)
+	cc, err := s.getDelegateClient(ctx, tsoSrvAddr)
 	if err != nil {
 		return nil, errs.ErrClientGetMinTSO.FastGenByArgs(
 			fmt.Sprintf("can't connect to tso server %s", tsoSrvAddr))

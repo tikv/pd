@@ -35,14 +35,13 @@ func TestLoadExpireTime(t *testing.T) {
 	emptyLease := &Lease{}
 	re.Equal(typeutil.ZeroTime, emptyLease.loadExpireTime())
 
-	invalidLease := &Lease{}
-	invalidLease.expireTime.Store("invalid expire time")
-	re.Equal(typeutil.ZeroTime, invalidLease.loadExpireTime())
-
-	expireTime := time.Now()
+	expireTime := time.Now().Add(time.Hour)
 	validLease := &Lease{}
-	validLease.expireTime.Store(expireTime)
+	validLease.window.Store(&leaseWindow{expire: expireTime})
 	re.Equal(expireTime, validLease.loadExpireTime())
+	re.False(validLease.IsExpired())
+	validLease.Invalidate()
+	re.True(validLease.IsExpired())
 }
 
 func TestLease(t *testing.T) {

@@ -29,6 +29,33 @@ const (
 )
 
 var (
+	ptpEvents = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: pdNamespace, Subsystem: tsoNamespace, Name: "ptp_events_total",
+		Help: "PTP sampling, lease fencing and confirmation events.",
+	}, []string{typeLabel})
+	ptpComparisons     = ptpEvents.WithLabelValues("comparison")
+	ptpErrors          = ptpEvents.WithLabelValues("read_error")
+	ptpSlowReads       = ptpEvents.WithLabelValues("slow_read")
+	ptpDelayed         = ptpEvents.WithLabelValues("sampling_delayed")
+	ptpFences          = ptpEvents.WithLabelValues("fence")
+	ptpConfirmations   = ptpEvents.WithLabelValues("confirm_request")
+	ptpConfirmFailures = ptpEvents.WithLabelValues("confirm_error")
+	ptpOverloaded      = ptpEvents.WithLabelValues("queue_full")
+	ptpTermLost        = ptpEvents.WithLabelValues("term_lost")
+	ptpRecovered       = ptpEvents.WithLabelValues("grant_restored")
+	ptpWindowOpen      = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: pdNamespace, Subsystem: tsoNamespace, Name: "ptp_lease_window_open",
+		Help: "Whether TSO allocators may obtain local grants. Does not indicate sampling health.",
+	})
+	ptpConfirmDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: pdNamespace, Subsystem: tsoNamespace, Name: "ptp_confirm_duration_seconds",
+		Help:    "Time spent on each linearizable etcd read for TSO confirmation.",
+		Buckets: prometheus.ExponentialBuckets(0.0005, 2, 13),
+	})
+	registerPTPMetrics = sync.OnceFunc(func() {
+		prometheus.MustRegister(ptpEvents, ptpWindowOpen, ptpConfirmDuration)
+	})
+
 	// TSO metrics
 	tsoCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{

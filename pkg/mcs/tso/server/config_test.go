@@ -81,6 +81,10 @@ lease = 123
 tso-save-interval = "10s"
 tso-update-physical-interval = "100ms"
 max-gap-reset-ts = "1h"
+[tso-ptp]
+enabled = false
+device-path = "/dev/ptp-test"
+sample-interval = "10ms"
 `
 
 	cfg := NewConfig()
@@ -97,6 +101,11 @@ max-gap-reset-ts = "1h"
 	re.Equal(time.Duration(10)*time.Second, cfg.TSOSaveInterval.Duration)
 	re.Equal(time.Duration(100)*time.Millisecond, cfg.TSOUpdatePhysicalInterval.Duration)
 	re.Equal(time.Duration(1)*time.Hour, cfg.MaxResetTSGap.Duration)
+	re.Equal("/dev/ptp-test", cfg.TSOPTP.DevicePath)
+	re.Equal(10*time.Millisecond, cfg.TSOPTP.SampleInterval.Duration)
+	cfg.TSOPTP.Enabled = true
+	cfg.TSOPTP.SampleInterval.Duration = 0
+	re.ErrorContains(cfg.Adjust(&meta), "sample-interval")
 }
 
 func TestGetAdvertiseListenHost(t *testing.T) {

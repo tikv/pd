@@ -174,6 +174,11 @@ func (term LeadershipTerm) Comparisons() []clientv3.Cmp {
 	}
 }
 
+// LeaderKey returns the election key captured by the term.
+func (term LeadershipTerm) LeaderKey() string {
+	return term.leaderKey
+}
+
 // LeaderValue returns the leader value captured by the term.
 func (term LeadershipTerm) LeaderValue() string {
 	return term.leaderValue

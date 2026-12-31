@@ -16,6 +16,8 @@ package endpoint
 
 import (
 	"context"
+	stderrors "errors"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -29,6 +31,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
@@ -37,7 +40,7 @@ import (
 // TSOStorage is the interface for timestamp storage.
 type TSOStorage interface {
 	LoadTimestamp(groupID uint32) (time.Time, error)
-	SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership) error
+	SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, term election.LeadershipTerm) error
 	DeleteTimestamp(ctx context.Context, groupID uint32) error
 }
 
@@ -70,32 +73,78 @@ func (se *StorageEndpoint) LoadTimestamp(groupID uint32) (time.Time, error) {
 	return tsWindow, nil
 }
 
-// SaveTimestamp saves the timestamp to the storage. The leadership is used to check if the current server is leader
-// before saving the timestamp to ensure a strong consistency for persistence of the TSO timestamp window.
-func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership) error {
-	logFilds := []zap.Field{
+// SaveTimestamp persists the timestamp window. With PTP enabled, the commit
+// must match the leader value and lease captured when the clock was initialized.
+func (se *StorageEndpoint) SaveTimestamp(
+	ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership, term election.LeadershipTerm,
+) error {
+	logFields := []zap.Field{
 		zap.Uint32("group-id", groupID),
 		zap.Time("ts", ts),
 		zap.String("leader-key", leadership.GetLeaderKey()),
 		zap.String("expected-leader-value", leadership.GetLeaderValue()),
 	}
-	log.Debug("saving timestamp to the storage", logFilds...)
-	// The PD leadership or TSO primary will always be granted first before the TSO timestamp window is saved.
-	// So we here check whether the leader value is filled to see if the requirement is met.
+	log.Debug("saving timestamp to the storage", logFields...)
+	// Reset clears the local leader value before revoking the lease in etcd.
+	// Both paths must reject new saves during that gap.
 	if len(leadership.GetLeaderValue()) == 0 {
 		return errors.Errorf("%s due to leadership has not been granted yet", errs.NotLeaderErr)
 	}
+	save := saveTimestampWindow(groupID, ts, logFields)
+	if term.LeaseID() != 0 {
+		return se.saveTimestampWithTerm(ctx, leadership, term, save)
+	}
 	return se.RunInTxn(ctx, func(txn kv.Txn) error {
-		// Ensure the current server is leader by reading and comparing the leader value.
+		// Without PTP, keep the existing leader-value check.
 		leaderValue, err := txn.Load(leadership.GetLeaderKey())
 		if err != nil {
 			return err
 		}
 		if expected := leadership.GetLeaderValue(); leaderValue != expected {
-			log.Error("leader value does not match", append(logFilds, zap.String("current-leader-value", leaderValue))...)
+			log.Error("leader value does not match", append(logFields, zap.String("current-leader-value", leaderValue))...)
 			return errors.Errorf("%s due to leader value does not match, current: %s, expected: %s", errs.NotLeaderErr, leaderValue, expected)
 		}
+		return save(txn)
+	})
+}
 
+// saveTimestampWithTerm checks the term in the commit that advances the
+// window. A new campaign by the same member has the same value but a new lease.
+func (se *StorageEndpoint) saveTimestampWithTerm(
+	ctx context.Context, leadership *election.Leadership, term election.LeadershipTerm, save func(kv.Txn) error,
+) error {
+	err := se.RunInTxnWithConditions(ctx, term.Comparisons(), save)
+	if err == nil {
+		return nil
+	}
+	// A successor may have already advanced the window. In that case the
+	// callback rejects the write before the commit can compare the term.
+	_, nonIncreasing := stderrors.AsType[*nonIncreasingWindowError](err)
+	if !nonIncreasing && !errs.ErrEtcdTxnConflict.Equal(err) {
+		return err
+	}
+	// A concurrent update in the same term must keep its original error.
+	resp, readErr := etcdutil.EtcdKVGetWithContext(ctx, leadership.GetClient(), term.LeaderKey())
+	if readErr != nil {
+		return err
+	}
+	if len(resp.Kvs) == 0 || resp.Kvs[0].Lease != int64(term.LeaseID()) ||
+		string(resp.Kvs[0].Value) != term.LeaderValue() {
+		return errors.Errorf("timestamp allocator %s", errs.NotLeaderErr)
+	}
+	return err
+}
+
+type nonIncreasingWindowError struct {
+	proposed, previous int64
+}
+
+func (e *nonIncreasingWindowError) Error() string {
+	return fmt.Sprintf("saving timestamp %d is less than or equal to the previous one %d", e.proposed, e.previous)
+}
+
+func saveTimestampWindow(groupID uint32, ts time.Time, fields []zap.Field) func(kv.Txn) error {
+	return func(txn kv.Txn) error {
 		value, err := txn.Load(keypath.TimestampPath(groupID))
 		if err != nil {
 			return err
@@ -105,16 +154,16 @@ func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts
 		if value != "" {
 			previousTS, err = typeutil.ParseTimestamp([]byte(value))
 			if err != nil {
-				log.Error("parse timestamp failed", append(logFilds, zap.String("value", value), zap.Error(err))...)
+				log.Error("parse timestamp failed", append(fields, zap.String("value", value), zap.Error(err))...)
 				return err
 			}
 		}
 		if previousTS != typeutil.ZeroTime && typeutil.SubRealTimeByWallClock(ts, previousTS) <= 0 {
-			return errors.Errorf("saving timestamp %d is less than or equal to the previous one %d", ts.UnixNano(), previousTS.UnixNano())
+			return errors.WithStack(&nonIncreasingWindowError{proposed: ts.UnixNano(), previous: previousTS.UnixNano()})
 		}
 		data := typeutil.Uint64ToBytes(uint64(ts.UnixNano()))
 		return txn.Save(keypath.TimestampPath(groupID), string(data))
-	})
+	}
 }
 
 // DeleteTimestamp deletes the timestamp from the storage.

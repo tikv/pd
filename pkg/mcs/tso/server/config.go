@@ -31,6 +31,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/metricutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
+	pdconfig "github.com/tikv/pd/server/config"
 )
 
 const (
@@ -59,7 +60,8 @@ type Config struct {
 	// LeaderLease defines the time within which a TSO primary/leader must update its TTL
 	// in etcd, otherwise etcd will expire the leader key and other servers can campaign
 	// the primary/leader again. Etcd only supports seconds TTL, so here is second too.
-	LeaderLease int64 `toml:"lease" json:"lease"`
+	LeaderLease int64                 `toml:"lease" json:"lease"`
+	TSOPTP      pdconfig.TSOPTPConfig `toml:"tso-ptp" json:"tso-ptp,omitzero"`
 
 	// Deprecated
 	EnableLocalTSO bool `toml:"enable-local-tso" json:"enable-local-tso"`
@@ -190,6 +192,9 @@ func (c *Config) Adjust(meta *toml.MetaData) error {
 
 	configutil.AdjustDuration(&c.MaxResetTSGap, defaultMaxResetTSGap)
 	configutil.AdjustInt64(&c.LeaderLease, constant.DefaultLease)
+	if err := c.TSOPTP.Adjust(c.LeaderLease); err != nil {
+		return err
+	}
 	configutil.AdjustDuration(&c.TSOSaveInterval, defaultTSOSaveInterval)
 	configutil.AdjustDuration(&c.TSOUpdatePhysicalInterval, defaultTSOUpdatePhysicalInterval)
 

@@ -56,6 +56,9 @@ type tsoObject struct {
 	syncutil.RWMutex
 	physical time.Time
 	logical  int64
+	// saved is the last timestamp window stored in etcd for this clock.
+	// It is protected by the same lock as physical and logical.
+	saved time.Time
 }
 
 // timestampOracle is used to maintain the logic of TSO.
@@ -69,8 +72,8 @@ type timestampOracle struct {
 	maxResetTSGap          func() time.Duration
 	// tso info stored in the memory
 	tsoMux *tsoObject
-	// last timestamp window stored in etcd
-	lastSavedTime atomic.Value // stored as time.Time
+	// Published together with the initialized clock under tsoMux.
+	state atomic.Pointer[timestampState]
 
 	// pre-initialized metrics
 	metrics *tsoMetrics
@@ -84,10 +87,10 @@ func (t *timestampOracle) getStorageTimeout() time.Duration {
 	return timeout - time.Second
 }
 
-func (t *timestampOracle) saveTimestamp(ts time.Time) error {
+func (t *timestampOracle) saveTimestamp(ts time.Time, state *timestampState) error {
 	ctx, cancel := context.WithTimeout(context.Background(), t.getStorageTimeout())
 	defer cancel()
-	return t.storage.SaveTimestamp(ctx, t.keyspaceGroupID, ts, t.member.GetLeadership())
+	return t.storage.SaveTimestamp(ctx, t.keyspaceGroupID, ts, t.member.GetLeadership(), state.term)
 }
 
 // setTSOCondition is the condition for updating physical time.
@@ -109,12 +112,11 @@ func mustOverflowed() setTSOCondition {
 }
 
 // setTSOPhysical sets the TSO's physical part with the given time.
+// The caller holds tsoMux while publishing the window and the physical time.
 // It returns true if the TSO's logical part is overflowed, the caller should wait for the next physical tick.
 // It must satisfy all the following conditions before updating physical time.
 // If not met, it will skip updating physical time and return whether the logical part is overflowed.
 func (t *timestampOracle) setTSOPhysical(next time.Time, conditions ...setTSOCondition) bool {
-	t.tsoMux.Lock()
-	defer t.tsoMux.Unlock()
 	// check all conditions before updating physical time, if any condition is not met,
 	// skip updating physical time and return whether the logical part is overflowed.
 	for _, condition := range conditions {
@@ -155,15 +157,16 @@ func (t *timestampOracle) generateTSO(ctx context.Context, count int64) (physica
 	return physical, logical
 }
 
-func (t *timestampOracle) getLastSavedTime() time.Time {
-	last := t.lastSavedTime.Load()
-	if last == nil {
-		return typeutil.ZeroTime
+// recordSavedTime runs under tsoMux. Saves can finish out of order if a
+// user reset advances the window while a previous save is returning.
+func (t *timestampOracle) recordSavedTime(save time.Time) {
+	last := t.tsoMux.saved
+	if last.IsZero() || typeutil.SubRealTimeByWallClock(save, last) > 0 {
+		t.tsoMux.saved = save
 	}
-	return last.(time.Time)
 }
 
-func (t *timestampOracle) syncTimestamp() error {
+func (t *timestampOracle) syncTimestamp(state *timestampState) error {
 	log.Info("start to sync timestamp", logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0))
 	t.metrics.syncEvent.Inc()
 
@@ -175,24 +178,22 @@ func (t *timestampOracle) syncTimestamp() error {
 	if err != nil {
 		return err
 	}
-	lastSavedTime := t.getLastSavedTime()
-	// We could skip the synchronization if the following conditions are met:
-	//   1. The timestamp in memory has been initialized.
-	//   2. The last saved timestamp in etcd is not zero.
-	//   3. The last saved timestamp in memory is not zero.
-	//   4. The last saved timestamp in etcd is equal to the last saved timestamp in memory.
-	// 1 is to ensure the timestamp in memory could always be initialized. 2-4 are to ensure
-	// the synchronization could be skipped safely.
-	if t.isInitialized() &&
-		last != typeutil.ZeroTime &&
-		lastSavedTime != typeutil.ZeroTime &&
+	// The first request of a group can reuse an initialized clock only if
+	// its term and persisted bound still match. Publish a fresh identity
+	// even on reuse so earlier updates cannot advance this initialization.
+	t.tsoMux.Lock()
+	lastSavedTime, prev := t.tsoMux.saved, t.state.Load()
+	if state.sameTerm(prev) && !last.IsZero() && !lastSavedTime.IsZero() &&
 		typeutil.SubRealTimeByWallClock(last, lastSavedTime) == 0 {
+		t.state.Store(state)
+		t.tsoMux.Unlock()
 		log.Info("skip sync timestamp",
 			logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
 			zap.Time("last", last), zap.Time("last-saved", lastSavedTime))
 		t.metrics.skipSyncEvent.Inc()
 		return nil
 	}
+	t.tsoMux.Unlock()
 
 	next := time.Now()
 	failpoint.Inject("fallBackSync", func() {
@@ -216,11 +217,10 @@ func (t *timestampOracle) syncTimestamp() error {
 	})
 	save := next.Add(t.saveInterval)
 	start := time.Now()
-	if err = t.saveTimestamp(save); err != nil {
+	if err = t.saveTimestamp(save, state); err != nil {
 		t.metrics.errSaveSyncTSEvent.Inc()
 		return err
 	}
-	t.lastSavedTime.Store(save)
 	t.metrics.syncSaveDuration.Observe(time.Since(start).Seconds())
 
 	t.metrics.syncOKEvent.Inc()
@@ -231,19 +231,13 @@ func (t *timestampOracle) syncTimestamp() error {
 		zap.Time("last", last), zap.Time("last-saved", lastSavedTime),
 		zap.Time("save", save), zap.Time("next", next),
 		zap.String("member-name", t.member.Name()))
-	// save into memory
+	// Publish one coherent initialization, including the term that saved it.
+	t.tsoMux.Lock()
+	t.recordSavedTime(save)
 	t.setTSOPhysical(next)
+	t.state.Store(state)
+	t.tsoMux.Unlock()
 	return nil
-}
-
-// isInitialized is used to check whether the timestampOracle is initialized.
-// There are two situations we have an uninitialized timestampOracle:
-// 1. When the SyncTimestamp has not been called yet.
-// 2. When the ResetUserTimestamp has been called already.
-func (t *timestampOracle) isInitialized() bool {
-	t.tsoMux.RLock()
-	defer t.tsoMux.RUnlock()
-	return t.tsoMux.physical != typeutil.ZeroTime
 }
 
 // resetUserTimestamp update the TSO in memory with specified TSO by an atomically way.
@@ -262,7 +256,8 @@ func (t *timestampOracle) resetUserTimestamp(tso uint64, ignoreSmaller, skipUppe
 		physicalDifference        = typeutil.SubTSOPhysicalByWallClock(nextPhysical, t.tsoMux.physical)
 	)
 	// check if the TSO is initialized.
-	if t.tsoMux.physical.Equal(typeutil.ZeroTime) {
+	state := t.state.Load()
+	if state == nil {
 		return errs.ErrResetUserTimestamp.FastGenByArgs("timestamp in memory has not been initialized")
 	}
 	// do not update if next physical time is less/before than prev
@@ -287,14 +282,14 @@ func (t *timestampOracle) resetUserTimestamp(tso uint64, ignoreSmaller, skipUppe
 		return errs.ErrResetUserTimestamp.FastGenByArgs("the specified ts is too larger than now")
 	}
 	// save into etcd only if nextPhysical is close to lastSavedTime
-	if typeutil.SubRealTimeByWallClock(t.getLastSavedTime(), nextPhysical) <= updateTimestampGuard {
+	if typeutil.SubRealTimeByWallClock(t.tsoMux.saved, nextPhysical) <= updateTimestampGuard {
 		save := nextPhysical.Add(t.saveInterval)
 		start := time.Now()
-		if err := t.saveTimestamp(save); err != nil {
+		if err := t.saveTimestamp(save, state); err != nil {
 			t.metrics.errSaveResetTSEvent.Inc()
 			return err
 		}
-		t.lastSavedTime.Store(save)
+		t.recordSavedTime(save)
 		t.metrics.resetSaveDuration.Observe(time.Since(start).Seconds())
 		log.Info("persisted tso window to etcd (user-reset)",
 			logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
@@ -339,10 +334,13 @@ const (
 // NOTICE: this function should be called after the TSO in memory has been initialized
 // and should not be called when the TSO in memory has been reset anymore.
 func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
-	if !t.isInitialized() {
+	t.tsoMux.RLock()
+	prevPhysical, prevLogical := t.tsoMux.physical, t.tsoMux.logical
+	state, saved := t.state.Load(), t.tsoMux.saved
+	t.tsoMux.RUnlock()
+	if prevPhysical.Equal(typeutil.ZeroTime) {
 		return false, errs.ErrUpdateTimestamp.FastGenByArgs("timestamp in memory has not been initialized")
 	}
-	prevPhysical, prevLogical := t.getTSO()
 
 	failpoint.Inject("failedToUpdateTimestamp", func() {
 		failpoint.Return(false, errs.ErrEtcdTxnInternal)
@@ -392,7 +390,8 @@ func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
 
 	// It is not safe to increase the physical time to `next`.
 	// The time window needs to be updated and saved to etcd.
-	if typeutil.SubRealTimeByWallClock(t.getLastSavedTime(), next) <= updateTimestampGuard {
+	var save time.Time
+	if typeutil.SubRealTimeByWallClock(saved, next) <= updateTimestampGuard {
 		// Only IntervalUpdate is allowed to save timestamp into etcd.
 		// It would be dangerous to save timestamp into etcd when handling overflowUpdate.
 		// We don't want to update the physical time too frequently because of logical overflow, which may cause more clock offset issues and etcd load.
@@ -400,22 +399,33 @@ func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
 			t.metrics.notAllowedSaveTimestampEvent.Inc()
 			return true, nil
 		}
-		save := next.Add(t.saveInterval)
+		save = next.Add(t.saveInterval)
 		start := time.Now()
-		if err := t.saveTimestamp(save); err != nil {
+		if err := t.saveTimestamp(save, state); err != nil {
 			log.Warn("save timestamp failed",
 				logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
 				zap.Error(err))
 			t.metrics.errSaveUpdateTSEvent.Inc()
 			return false, err
 		}
-		t.lastSavedTime.Store(save)
 		t.metrics.updateSaveDuration.Observe(time.Since(start).Seconds())
 		log.Debug("persisted tso window to etcd (update)",
 			logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
 			zap.Time("save", save), zap.Time("next", next),
 			zap.String("member-name", t.member.Name()),
 		)
+	}
+	t.tsoMux.Lock()
+	defer t.tsoMux.Unlock()
+	// A successful extension belongs to the term, even if the first request
+	// reinitialized the clock during the save. The tick belongs only to the
+	// initialization that calculated it.
+	current := t.state.Load()
+	if !save.IsZero() && state.sameTerm(current) {
+		t.recordSavedTime(save)
+	}
+	if current != state {
+		return false, nil
 	}
 	// If it's an IntervalUpdate, we don't need to check logical overflow, just update physical time directly.
 	// Otherwise, the caller met logical overflow, so it will allocate physical time to alloc more timestamp in concurrent.
@@ -482,10 +492,11 @@ func (t *timestampOracle) getTS(ctx context.Context, count uint32) (pdpb.Timesta
 func (t *timestampOracle) resetTimestamp() {
 	t.tsoMux.Lock()
 	defer t.tsoMux.Unlock()
+	t.state.Store(nil)
 	log.Info("reset the timestamp in memory", logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0))
 	t.tsoMux.physical = typeutil.ZeroTime
 	t.tsoMux.logical = 0
-	t.lastSavedTime.Store(typeutil.ZeroTime)
+	t.tsoMux.saved = typeutil.ZeroTime
 }
 
 func overflowedLogical(logical int64) bool {
