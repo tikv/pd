@@ -339,6 +339,33 @@ func (suite *configTestSuite) checkConfigAll(cluster *tests.TestCluster) {
 	re.NoError(err)
 }
 
+func (suite *configTestSuite) TestUnknownDRAutoSyncItem() {
+	suite.env.RunTest(suite.checkUnknownDRAutoSyncItem)
+}
+
+func (suite *configTestSuite) checkUnknownDRAutoSyncItem(cluster *tests.TestCluster) {
+	re := suite.Require()
+	addr := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1/config"
+	for _, body := range []string{
+		`{"replication-mode.dr-auto-sync.wait-sync-timeout":"1m"}`,
+		`{"replication-mode.dr-auto-sync":{"wait-sync-timeout":"1m"}}`,
+		`{"replication-mode.dr-auto-sync":{"label-key":"rejected","wait-sync-timeout":"1m"}}`,
+	} {
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, []byte(body),
+			testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, "not found")), body)
+	}
+	re.NotEqual("rejected", cluster.GetLeaderServer().GetPersistOptions().GetReplicationModeConfig().DRAutoSync.LabelKey)
+	// The requests after the first one keep the value and are still accepted. The case of a name does not matter.
+	for _, body := range []string{
+		`{"replication-mode.dr-auto-sync.label-key":"zone"}`,
+		`{"replication-mode.dr-auto-sync.label-key":"zone"}`,
+		`{"replication-mode.dr-auto-sync.LABEL-KEY":"zone"}`,
+		`{"replication-mode.dr-auto-sync":{"label-key":"zone"}}`,
+	} {
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, []byte(body), testutil.StatusOK(re)), body)
+	}
+}
+
 func (suite *configTestSuite) TestConfigSchedule() {
 	suite.env.RunTest(suite.checkConfigSchedule)
 }

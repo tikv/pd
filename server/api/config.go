@@ -15,6 +15,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -353,6 +354,12 @@ func (h *confHandler) updateReplicationModeConfig(config *config.Config, key []s
 
 	if !found {
 		return errors.Errorf("config item %s not found", key)
+	}
+	// MergeJSONObject looks only for the first part of the key.
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(config.ReplicationMode.Clone()); err != nil {
+		return errors.Errorf("config item %s not found: %v", key, err)
 	}
 
 	if updated {
