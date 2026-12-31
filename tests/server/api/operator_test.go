@@ -179,6 +179,24 @@ func (suite *operatorTestSuite) checkAddRemovePeer(cluster *tests.TestCluster) {
 	re.NoError(err)
 }
 
+func (suite *operatorTestSuite) TestSplitRegionWithBadKeys() {
+	suite.env.RunTest(suite.checkSplitRegionWithBadKeys)
+}
+
+func (suite *operatorTestSuite) checkSplitRegionWithBadKeys(cluster *tests.TestCluster) {
+	re := suite.Require()
+	tests.MustPutRegion(re, cluster, 1, 1, []byte("a"), []byte("c"))
+
+	urlPrefix := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1"
+	for _, keys := range []string{`"62"`, `1`, `true`, `{}`, `null`, `[1]`} {
+		body := fmt.Sprintf(`{"name":"split-region", "region_id": 1, "policy": "usekey", "keys": %s}`, keys)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+"/operators", []byte(body),
+			testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, "bad format keys")), keys)
+	}
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+"/operators",
+		[]byte(`{"name":"split-region", "region_id": 1, "policy": "usekey", "keys": ["62"]}`), testutil.StatusOK(re)))
+}
+
 func (suite *operatorTestSuite) TestMergeRegionOperator() {
 	suite.env.RunTest(suite.checkMergeRegionOperator)
 }

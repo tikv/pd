@@ -352,7 +352,11 @@ func (h *Handler) HandleOperatorCreation(input map[string]any) (int, any, error)
 		}
 		var keys []string
 		if ks, ok := input["keys"]; ok {
-			for _, k := range ks.([]any) {
+			items, ok := ks.([]any)
+			if !ok {
+				return http.StatusBadRequest, nil, errors.Errorf("bad format keys")
+			}
+			for _, k := range items {
 				key, ok := k.(string)
 				if !ok {
 					return http.StatusBadRequest, nil, errors.Errorf("bad format keys")
