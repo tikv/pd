@@ -204,7 +204,7 @@ install-tools: install-easyjson
 	@grep '_' tools.go | sed 's/"//g' | awk '$$2 != "$(EASYJSON_PACKAGE)" {print $$2}' | xargs go install
 
 install-test-tools:
-	@mkdir -p $(GO_TOOLS_BIN_PATH)
+	@mkdir -p "$(GO_TOOLS_BIN_PATH)"
 	@go install github.com/pingcap/failpoint/failpoint-ctl
 
 .PHONY: install-easyjson install-tools install-test-tools
@@ -307,13 +307,13 @@ basic-test: install-tools
 	go test $(BASIC_TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 
-# gotest runs a targeted go test with failpoints automatically enabled/disabled.
-# Usage: make gotest GOTEST_ARGS='./pkg/gctuner -run TestInitGCTuner -count=1'
+# gotest runs a targeted go test with automatic failpoint cleanup.
+# GOTEST_ARGS is passed raw to bash; single-quote $-anchors (e.g. GOTEST_ARGS="./pkg/gctuner -run '^TestInitGCTuner$' -count=1").
 GOTEST_ARGS ?= ./...
-gotest: install-tools
-	@$(FAILPOINT_ENABLE)
-	go test $(GOTEST_ARGS) || { $(FAILPOINT_DISABLE); exit 1; }
-	@$(FAILPOINT_DISABLE)
+.PHONY: gotest
+gotest:
+	@command -v failpoint-ctl > /dev/null || $(MAKE) install-test-tools
+	@./scripts/gotest.sh $(value GOTEST_ARGS)
 
 JOB_COUNT ?= 10
 JOB_LAYOUT ?= standard
