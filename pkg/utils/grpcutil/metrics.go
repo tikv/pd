@@ -16,6 +16,7 @@ package grpcutil
 
 import (
 	"math/rand/v2"
+	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
@@ -57,5 +58,8 @@ func RequestCounter(method string, header *pdpb.RequestHeader, err *pdpb.Error, 
 	if callerComponent == "" {
 		callerComponent = "unknown"
 	}
+	// A client can send any bytes here, but a label that is not valid UTF-8 panics.
+	callerID = strings.ToValidUTF8(callerID, "\uFFFD")
+	callerComponent = strings.ToValidUTF8(callerComponent, "\uFFFD")
 	counter.WithLabelValues(method, callerID, callerComponent, string(event)).Inc()
 }
