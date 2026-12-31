@@ -85,6 +85,28 @@ func TestGCCommandErrorOutput(t *testing.T) {
 	}
 }
 
+func TestPDAddrPrecedence(t *testing.T) {
+	const envAddr, flagAddr = "http://env:2379", "http://flag:2379"
+	for _, tc := range []struct {
+		env  string
+		args []string
+		want string
+	}{
+		{"", nil, "http://127.0.0.1:2379"},
+		{"", []string{"-u", flagAddr}, flagAddr},
+		{envAddr, nil, envAddr},
+		{envAddr, []string{"-u", flagAddr}, flagAddr},
+		{envAddr, []string{"--pd", flagAddr}, flagAddr},
+	} {
+		t.Setenv("PD_ADDR", tc.env)
+		root := GetRootCmd()
+		require.NoError(t, root.ParseFlags(tc.args))
+		addr, err := root.PersistentFlags().GetString("pd")
+		require.NoError(t, err)
+		require.Equal(t, tc.want, addr, "PD_ADDR=%q args=%v", tc.env, tc.args)
+	}
+}
+
 func TestCommandErrorOutput(t *testing.T) {
 	for _, annotated := range []bool{false, true} {
 		root := &cobra.Command{Use: "pd-ctl", SilenceErrors: true, SilenceUsage: true}
