@@ -410,8 +410,11 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 	}
 
 	if !c.opController.ExceedStoreLimit(ops...) {
-		c.opController.AddWaitingOperator(ops...)
-		c.RemovePendingProcessedRegion(id)
+		// A rejected operator, e.g. one built from a stale epoch, leaves the
+		// Region pending so that the next pending pass rechecks it.
+		if c.opController.AddWaitingOperator(ops...) > 0 {
+			c.RemovePendingProcessedRegion(id)
+		}
 	} else {
 		c.AddPendingProcessedRegions(true, id)
 	}
