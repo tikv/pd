@@ -252,7 +252,7 @@ func TestRegionStatistics(t *testing.T) {
 	})
 
 	re.NoError(leaderServer.ResignLeader())
-	re.NotEqual(tc.WaitLeader(), leaderName)
+	re.NotEmpty(tc.WaitLeaderChange(leaderName))
 	leaderServer = tc.GetLeaderServer()
 	leaderName = leaderServer.GetServer().Name()
 	rc = leaderServer.GetRaftCluster()
@@ -267,7 +267,7 @@ func TestRegionStatistics(t *testing.T) {
 	re.Len(regions, 1)
 
 	re.NoError(leaderServer.ResignLeader())
-	re.NotEqual(leaderName, tc.WaitLeader())
+	re.NotEmpty(tc.WaitLeaderChange(leaderName))
 	leaderServer = tc.GetLeaderServer()
 	leaderName = leaderServer.GetServer().Name()
 	rc = leaderServer.GetRaftCluster()
@@ -285,12 +285,12 @@ func TestRegionStatistics(t *testing.T) {
 
 	err = leaderServer.ResignLeader()
 	re.NoError(err)
-	re.NotEqual(leaderName, tc.WaitLeader())
+	re.NotEmpty(tc.WaitLeaderChange(leaderName))
 	leaderServer = tc.GetLeaderServer()
 	leaderName = leaderServer.GetServer().Name()
 	err = leaderServer.ResignLeader()
 	re.NoError(err)
-	re.NotEqual(leaderName, tc.WaitLeader())
+	re.NotEmpty(tc.WaitLeaderChange(leaderName))
 	rc = tc.GetLeaderServer().GetRaftCluster()
 	r = rc.GetRegion(region.Id)
 	re.NotNil(r)
