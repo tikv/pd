@@ -244,7 +244,7 @@ func NewClientWithContext(
 	security SecurityOption, opts ...opt.ClientOption,
 ) (Client, error) {
 	return createClientWithKeyspace(ctx, callerComponent,
-		constants.NullKeyspaceID, svrAddrs, security, opts...)
+		constants.NullKeyspaceID, nil, svrAddrs, security, opts...)
 }
 
 // NewClientWithKeyspace creates a client with context and the specified keyspace id.
@@ -259,15 +259,15 @@ func NewClientWithKeyspace(
 		return nil, errors.Errorf("invalid keyspace id %d. It must be in the range of [%d, %d]",
 			keyspaceID, constants.DefaultKeyspaceID, constants.MaxKeyspaceID)
 	}
-	return createClientWithKeyspace(ctx, callerComponent, keyspaceID,
+	return createClientWithKeyspace(ctx, callerComponent, keyspaceID, nil,
 		svrAddrs, security, opts...)
 }
 
-// createClientWithKeyspace creates a client with context and the specified keyspace id.
+// createClientWithKeyspace resolves the ID during initialization when a name is supplied.
 func createClientWithKeyspace(
 	ctx context.Context,
 	callerComponent caller.Component,
-	keyspaceID uint32, svrAddrs []string,
+	keyspaceID uint32, keyspaceName *string, svrAddrs []string,
 	security SecurityOption, opts ...opt.ClientOption,
 ) (Client, error) {
 	tlsCfg, err := tlsutil.TLSConfig{
@@ -301,7 +301,30 @@ func createClientWithKeyspace(
 		opt(c.inner.option)
 	}
 
-	return c, c.inner.init(nil)
+	if keyspaceName == nil {
+		return c, c.inner.init(nil)
+	}
+
+	updateKeyspaceIDFunc := func() error {
+		keyspaceMeta, err := c.LoadKeyspace(clientCtx, *keyspaceName)
+		if err != nil {
+			return err
+		}
+		c.inner.keyspaceID = keyspaceMeta.GetId()
+		c.inner.keyspaceMeta = keyspaceMeta
+		// The inner client is the source of truth for the keyspace ID.
+		c.inner.serviceDiscovery.SetKeyspaceID(c.inner.keyspaceID)
+		return nil
+	}
+
+	if err := c.inner.init(updateKeyspaceIDFunc); err != nil {
+		return nil, err
+	}
+	log.Info("[pd] create pd client with endpoints and keyspace",
+		zap.Strings("pd-address", svrAddrs),
+		zap.String("keyspace-name", *keyspaceName),
+		zap.Uint32("keyspace-id", c.inner.keyspaceID))
+	return c, nil
 }
 
 // APIVersion is the API version the server and the client is using.
@@ -374,73 +397,11 @@ func NewClientWithAPIContext(
 		return NewClientWithContext(ctx, callerComponent, svrAddrs,
 			security, opts...)
 	case V2:
-		return newClientWithKeyspaceName(ctx, callerComponent,
-			keyspaceName, svrAddrs, security, opts...)
+		return createClientWithKeyspace(ctx, callerComponent,
+			constants.NullKeyspaceID, &keyspaceName, svrAddrs, security, opts...)
 	default:
 		return nil, errors.Errorf("[pd] invalid API version %d", apiVersion)
 	}
-}
-
-// newClientWithKeyspaceName creates a client with context and the specified keyspace name.
-func newClientWithKeyspaceName(
-	ctx context.Context,
-	callerComponent caller.Component,
-	keyspaceName string, svrAddrs []string,
-	security SecurityOption, opts ...opt.ClientOption,
-) (Client, error) {
-	tlsCfg, err := tlsutil.TLSConfig{
-		CAPath:   security.CAPath,
-		CertPath: security.CertPath,
-		KeyPath:  security.KeyPath,
-
-		SSLCABytes:   security.SSLCABytes,
-		SSLCertBytes: security.SSLCertBytes,
-		SSLKEYBytes:  security.SSLKEYBytes,
-	}.ToTLSConfig()
-	if err != nil {
-		return nil, err
-	}
-	clientCtx, clientCancel := context.WithCancel(ctx)
-	c := &client{
-		callerComponent: adjustCallerComponent(callerComponent),
-		inner: &innerClient{
-			// Create a service discovery with null keyspace id, then query the real id with the keyspace name,
-			// finally update the keyspace id to the service discovery for the following interactions.
-			keyspaceID:              constants.NullKeyspaceID,
-			updateTokenConnectionCh: make(chan struct{}, 1),
-			ctx:                     clientCtx,
-			cancel:                  clientCancel,
-			svrUrls:                 svrAddrs,
-			tlsCfg:                  tlsCfg,
-			option:                  opt.NewOption(),
-		},
-	}
-
-	// Inject the client options.
-	for _, opt := range opts {
-		opt(c.inner.option)
-	}
-
-	updateKeyspaceIDFunc := func() error {
-		keyspaceMeta, err := c.LoadKeyspace(clientCtx, keyspaceName)
-		if err != nil {
-			return err
-		}
-		c.inner.keyspaceID = keyspaceMeta.GetId()
-		c.inner.keyspaceMeta = keyspaceMeta
-		// c.keyspaceID is the source of truth for keyspace id.
-		c.inner.serviceDiscovery.SetKeyspaceID(c.inner.keyspaceID)
-		return nil
-	}
-
-	if err := c.inner.init(updateKeyspaceIDFunc); err != nil {
-		return nil, err
-	}
-	log.Info("[pd] create pd client with endpoints and keyspace",
-		zap.Strings("pd-address", svrAddrs),
-		zap.String("keyspace-name", keyspaceName),
-		zap.Uint32("keyspace-id", c.inner.keyspaceID))
-	return c, nil
 }
 
 // Close closes the client.
@@ -576,7 +537,34 @@ func (c *client) dispatchTSORequest(ctx context.Context) tso.TSFuture {
 		span = span.Tracer().StartSpan("pdclient.GetTSAsync", opentracing.ChildOf(span.Context()))
 		defer span.Finish()
 	}
-	return c.inner.dispatchTSORequestWithRetry(ctx)
+	var (
+		retryable bool
+		err       error
+		req       *tso.Request
+	)
+	for i := range dispatchRetryCount {
+		// Do not delay for the first time.
+		if i > 0 {
+			time.Sleep(dispatchRetryDelay)
+		}
+		// Get the tsoClient each time, as it may be initialized or switched during the process.
+		tsoClient := c.inner.getTSOClient()
+		if tsoClient == nil {
+			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil")
+			continue
+		}
+		req, retryable, err = dispatchTSOAttempt(ctx, tsoClient, req)
+		if !retryable {
+			break
+		}
+	}
+	if err != nil {
+		if req == nil {
+			return tso.NewRequestFastFail(err)
+		}
+		req.TryDone(err)
+	}
+	return req
 }
 
 // GetLocalTSAsync implements the TSOClient interface.
@@ -1206,10 +1194,6 @@ func (c *client) ScatterRegion(ctx context.Context, regionID uint64) error {
 		span = span.Tracer().StartSpan("pdclient.ScatterRegion", opentracing.ChildOf(span.Context()))
 		defer span.Finish()
 	}
-	return c.scatterRegionsWithGroup(ctx, regionID, "")
-}
-
-func (c *client) scatterRegionsWithGroup(ctx context.Context, regionID uint64, group string) error {
 	start := time.Now()
 	defer func() { metrics.CmdDurationScatterRegion.Observe(time.Since(start).Seconds()) }()
 
@@ -1218,7 +1202,6 @@ func (c *client) scatterRegionsWithGroup(ctx context.Context, regionID uint64, g
 	req := &pdpb.ScatterRegionRequest{
 		Header:   c.requestHeader(),
 		RegionId: regionID,
-		Group:    group,
 	}
 	protoClient, ctx := c.getClientAndContext(ctx)
 	if protoClient == nil {
@@ -1240,7 +1223,35 @@ func (c *client) ScatterRegions(ctx context.Context, regionsID []uint64, opts ..
 		span = span.Tracer().StartSpan("pdclient.ScatterRegions", opentracing.ChildOf(span.Context()))
 		defer span.Finish()
 	}
-	return c.scatterRegionsWithOptions(ctx, regionsID, opts...)
+	start := time.Now()
+	defer func() { metrics.CmdDurationScatterRegions.Observe(time.Since(start).Seconds()) }()
+	options := &opt.RegionsOp{}
+	for _, opt := range opts {
+		opt(options)
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
+	defer cancel()
+	req := &pdpb.ScatterRegionRequest{
+		Header:         c.requestHeader(),
+		Group:          options.Group,
+		RegionsId:      regionsID,
+		RetryLimit:     options.RetryLimit,
+		SkipStoreLimit: options.SkipStoreLimit,
+	}
+
+	protoClient, ctx := c.getClientAndContext(ctx)
+	if protoClient == nil {
+		return nil, errs.ErrClientGetProtoClient
+	}
+	resp, err := protoClient.ScatterRegion(ctx, req)
+
+	if err != nil {
+		return nil, err
+	}
+	if resp.GetHeader().GetError() != nil {
+		return nil, errors.Errorf("scatter regions %v failed: %s", regionsID, resp.GetHeader().GetError().String())
+	}
+	return resp, nil
 }
 
 // SplitAndScatterRegions implements the RPCClient interface.
@@ -1325,38 +1336,6 @@ func (c *client) requestHeader() *pdpb.RequestHeader {
 		CallerId:        string(caller.GetCallerID()),
 		CallerComponent: string(c.callerComponent),
 	}
-}
-
-func (c *client) scatterRegionsWithOptions(ctx context.Context, regionsID []uint64, opts ...opt.RegionsOption) (*pdpb.ScatterRegionResponse, error) {
-	start := time.Now()
-	defer func() { metrics.CmdDurationScatterRegions.Observe(time.Since(start).Seconds()) }()
-	options := &opt.RegionsOp{}
-	for _, opt := range opts {
-		opt(options)
-	}
-	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
-	defer cancel()
-	req := &pdpb.ScatterRegionRequest{
-		Header:         c.requestHeader(),
-		Group:          options.Group,
-		RegionsId:      regionsID,
-		RetryLimit:     options.RetryLimit,
-		SkipStoreLimit: options.SkipStoreLimit,
-	}
-
-	protoClient, ctx := c.getClientAndContext(ctx)
-	if protoClient == nil {
-		return nil, errs.ErrClientGetProtoClient
-	}
-	resp, err := protoClient.ScatterRegion(ctx, req)
-
-	if err != nil {
-		return nil, err
-	}
-	if resp.GetHeader().GetError() != nil {
-		return nil, errors.Errorf("scatter regions %v failed: %s", regionsID, resp.GetHeader().GetError().String())
-	}
-	return resp, nil
 }
 
 // LoadGlobalConfig implements the RPCClient interface.
