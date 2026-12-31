@@ -120,7 +120,7 @@ func (h *regionHandler) GetRegion(w http.ResponseWriter, r *http.Request) {
 
 	regionInfo := rc.GetRegionByKey(paramsByte[0])
 	if regionInfo == nil {
-		h.rd.JSON(w, http.StatusNotFound, errs.ErrRegionNotFound.FastGenByArgs().Error())
+		h.rd.JSON(w, http.StatusNotFound, errs.ErrRegionNotFound.FastGenByArgs("with key "+core.HexRegionKeyStr(paramsByte[0])).Error())
 		return
 	}
 	b, err := response.MarshalRegionInfoJSON(r.Context(), regionInfo)

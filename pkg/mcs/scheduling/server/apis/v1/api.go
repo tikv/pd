@@ -1168,7 +1168,7 @@ func getRegionLabelByKey(c *gin.Context) {
 		return
 	}
 	if region == nil {
-		c.String(http.StatusNotFound, errs.ErrRegionNotFound.FastGenByArgs().Error())
+		c.String(http.StatusNotFound, errs.ErrRegionNotFound.FastGenByArgs(id).Error())
 		return
 	}
 
@@ -1205,7 +1205,7 @@ func getRegionLabels(c *gin.Context) {
 		return
 	}
 	if region == nil {
-		c.String(http.StatusNotFound, errs.ErrRegionNotFound.FastGenByArgs().Error())
+		c.String(http.StatusNotFound, errs.ErrRegionNotFound.FastGenByArgs(id).Error())
 		return
 	}
 	l, err := handler.GetRegionLabeler()

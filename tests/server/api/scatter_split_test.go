@@ -146,4 +146,19 @@ func (suite *scatterSplitSuite) checkScatterRegions(cluster *tests.TestCluster) 
 	body = `{"regions_id": [701, 702, 703]}`
 	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/regions/scatter", urlPrefix), []byte(body), testutil.StatusOK(re))
 	re.NoError(err)
+
+	// The answer names the region that does not exist.
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/regions/scatter", urlPrefix), []byte(`{"regions_id": [999]}`),
+		testutil.StatusNotOK(re), testutil.StringContain(re, "region 999 not found"))
+	re.NoError(err)
+	err = testutil.CheckGetJSON(tests.TestDialClient, urlPrefix+"/region/key/c1", nil,
+		testutil.Status(re, http.StatusNotFound), testutil.StringContain(re, "region with key 6331 not found"))
+	re.NoError(err)
+	if sche := cluster.GetSchedulingPrimaryServer(); sche != nil {
+		for _, path := range []string{"labels", "label/key"} {
+			err = testutil.CheckGetJSON(tests.TestDialClient, sche.GetAddr()+"/scheduling/api/v1/config/regions/999/"+path, nil,
+				testutil.Status(re, http.StatusNotFound), testutil.StringContain(re, "region 999 not found"))
+			re.NoError(err)
+		}
+	}
 }
