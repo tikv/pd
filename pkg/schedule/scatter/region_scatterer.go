@@ -538,7 +538,7 @@ func (r *RegionScatterer) ScatterRegionsByID(regionsID []uint64, group string, r
 		region := r.cluster.GetRegion(regionsID[0])
 		if region == nil {
 			scatterSkipNoRegionCounter.Inc()
-			return 0, nil, errs.ErrRegionNotFound
+			return 0, nil, errs.ErrRegionNotFound.FastGenByArgs(regionsID[0])
 		}
 	}
 	failures := make(map[uint64]error, len(regionsID))
