@@ -347,6 +347,107 @@ func TestSplitBucketsByLoadWithCPUFallback(t *testing.T) {
 	})
 }
 
+func TestSplitBucketsByLoadWithZeroBucketQueryFallback(t *testing.T) {
+	cases := []struct {
+		name        string
+		priorities  []string
+		readBytes   []uint64
+		readKeys    []uint64
+		readQps     []uint64
+		expectSplit string
+	}{
+		{
+			name:        "query first with zero bucket QPS falls back to bytes",
+			priorities:  []string{utils.QueryPriority, utils.BytePriority},
+			readBytes:   []uint64{2 * units.MiB, 2 * units.MiB},
+			readKeys:    []uint64{0, 0},
+			readQps:     []uint64{0, 0},
+			expectSplit: "11",
+		},
+		{
+			name:        "query first uses QPS when non-zero",
+			priorities:  []string{utils.QueryPriority, utils.BytePriority},
+			readBytes:   []uint64{2 * units.MiB, 2 * units.MiB},
+			readKeys:    []uint64{0, 0},
+			readQps:     []uint64{2000, 2000},
+			expectSplit: "11",
+		},
+		{
+			name:        "query first with zero QPS and zero bytes falls back to keys",
+			priorities:  []string{utils.QueryPriority, utils.KeyPriority},
+			readBytes:   []uint64{0, 0},
+			readKeys:    []uint64{1000, 1000},
+			readQps:     []uint64{0, 0},
+			expectSplit: "11",
+		},
+		{
+			name:        "cpu and zero query falls back to bytes",
+			priorities:  []string{utils.CPUPriority, utils.QueryPriority},
+			readBytes:   []uint64{2 * units.MiB, 2 * units.MiB},
+			readKeys:    []uint64{0, 0},
+			readQps:     []uint64{0, 0},
+			expectSplit: "11",
+		},
+		{
+			name:        "all zero bucket loads returns no operator",
+			priorities:  []string{utils.QueryPriority, utils.BytePriority},
+			readBytes:   []uint64{0, 0},
+			readKeys:    []uint64{0, 0},
+			readQps:     []uint64{0, 0},
+			expectSplit: "",
+		},
+	}
+
+	for _, tcCase := range cases {
+		t.Run(tcCase.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				cancel, _, tc, oc := prepareSchedulersTest()
+				tc.SetRegionBucketEnabled(true)
+				tc.SetClusterVersion(versioninfo.MustParseVersion("8.5.7"))
+				defer cancel()
+
+				hb, err := CreateScheduler(readType, oc, storage.NewStorageWithMemoryBackend(), nil)
+				re.NoError(err)
+				hb.(*hotScheduler).conf.ReadPriorities = tcCase.priorities
+				solve := newBalanceSolver(hb.(*hotScheduler), tc, utils.Read, transferLeader)
+				solve.cur = &solution{}
+				region := core.NewTestRegionInfo(1, 1, []byte("10"), []byte("20"))
+
+				b := &metapb.Buckets{
+					RegionId:   1,
+					PeriodInMs: 1000,
+					Keys:       [][]byte{[]byte("10"), []byte("11"), []byte("20")},
+					Stats: &metapb.BucketStats{
+						ReadBytes:  tcCase.readBytes,
+						ReadKeys:   tcCase.readKeys,
+						ReadQps:    tcCase.readQps,
+						WriteBytes: []uint64{0, 0},
+						WriteQps:   []uint64{0, 0},
+						WriteKeys:  []uint64{0, 0},
+					},
+				}
+				task := buckets.NewCheckPeerTask(b)
+				re.True(tc.CheckAsync(task))
+				synctest.Sleep(time.Millisecond * 10)
+
+				ops := solve.createSplitOperator([]*core.RegionInfo{region}, byLoad)
+				if tcCase.expectSplit == "" {
+					re.Empty(ops)
+					return
+				}
+				re.Len(ops, 1)
+				op := ops[0]
+				re.Equal(splitHotReadBuckets, op.Desc())
+
+				expectOp, err := operator.CreateSplitRegionOperator(splitHotReadBuckets, region, operator.OpSplit, pdpb.CheckPolicy_USEKEY, [][]byte{[]byte(tcCase.expectSplit)})
+				re.NoError(err)
+				re.Equal(expectOp.Brief(), op.Brief())
+			})
+		})
+	}
+}
+
 func TestHotCacheSortHotPeer(t *testing.T) {
 	re := require.New(t)
 	cancel, _, tc, oc := prepareSchedulersTest()
