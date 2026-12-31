@@ -424,7 +424,10 @@ func (p GCStateProvider) MigrateNativeBRBarrier(ctx context.Context, client *cli
 	})
 }
 
-// CompatibleLoadTiDBMinStartTS loads the minStartTS reported to etcd directly by TiDB.
+// CompatibleLoadTiDBMinStartTS returns the TiDB instance ID and the smallest
+// MinStartTS reported in etcd, or ("", 0, nil) when there are no reports.
+// Each instance must report a positive MinStartTS or leave its key absent.
+// A stored zero becomes the minimum and masks all other reports in the GC scope.
 func (p GCStateProvider) CompatibleLoadTiDBMinStartTS(ctx context.Context, keyspaceID uint32) (string, uint64, error) {
 	prefix := keypath.CompatibleTiDBMinStartTSPrefix(keyspaceID)
 	// TODO: Limit the count for each call.
