@@ -1285,6 +1285,58 @@ func TestUpStore(t *testing.T) {
 	re.True(errors.ErrorEqual(err, errs.ErrStoreNotFound.FastGenByArgs(4)))
 }
 
+func TestUpStoreAfterLeaderChange(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	store := storage.NewStorageWithMemoryBackend()
+	newLeader := func() *RaftCluster {
+		cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, store)
+		cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+		cluster.ruleManager = placement.NewRuleManager(ctx, store, cluster, cluster.GetOpts())
+		re.NoError(cluster.ruleManager.Initialize(opt.GetMaxReplicas(), opt.GetLocationLabels(), opt.GetIsolationLevel(), false))
+		return cluster
+	}
+	oldLeader := newLeader()
+	stores := newTestStores(7, "5.0.0")
+	tiflash := stores[4].Clone(core.SetStoreLabels([]*metapb.StoreLabel{{Key: core.EngineKey, Value: core.EngineTiFlash}}))
+	stores[4] = tiflash
+	for _, s := range stores {
+		re.NoError(oldLeader.PutMetaStore(s.GetMeta()))
+	}
+	defaultLimit := opt.GetScheduleConfig().GetDefaultStoreLimit().RemovePeer
+	tiflashLimit := sc.DefaultTiFlashStoreLimit.GetDefaultStoreLimit(storelimit.RemovePeer)
+	re.NotEqual(defaultLimit, tiflashLimit)
+
+	for _, id := range []uint64{1, 2, 3, 5} {
+		re.NoError(oldLeader.RemoveStore(id, false))
+		re.Equal(storelimit.Unlimited, oldLeader.GetStoreLimitByType(id, storelimit.RemovePeer))
+	}
+	// The limits of stores 2 and 3 are set by hand while the stores are being removed.
+	re.NoError(oldLeader.SetStoreLimit(2, storelimit.RemovePeer, 77))
+	re.NoError(oldLeader.SetStoreLimit(3, storelimit.RemovePeer, 2*storelimit.Unlimited))
+
+	// Another PD becomes the leader. It loads the stores and does not know the limits
+	// from before the removal.
+	cluster := newLeader()
+	re.NoError(store.LoadStores(cluster.PutStore))
+	// The request can be sent again if the limit is not saved.
+	cluster.storage = &failingSaveConfigStorage{Storage: store}
+	re.Error(cluster.UpStore(1))
+	re.True(cluster.GetStore(1).IsRemoving())
+	cluster.storage = store
+	for _, id := range []uint64{1, 2, 3, 5} {
+		re.True(cluster.GetStore(id).IsRemoving())
+		re.NoError(cluster.UpStore(id))
+	}
+	re.Equal(defaultLimit, cluster.GetStoreLimitByType(1, storelimit.RemovePeer))
+	re.Equal(77.0, cluster.GetStoreLimitByType(2, storelimit.RemovePeer))
+	re.Equal(2*storelimit.Unlimited, cluster.GetStoreLimitByType(3, storelimit.RemovePeer))
+	re.Equal(tiflashLimit, cluster.GetStoreLimitByType(5, storelimit.RemovePeer))
+}
+
 func TestRemovingProcess(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
