@@ -2016,8 +2016,8 @@ func (s *Server) leaderLoop() {
 	)
 	backoff := initialBackoff
 	for {
-		if s.IsClosed() {
-			log.Info("server is closed, return PD leader loop")
+		if s.IsClosed() || s.serverLoopCtx.Err() != nil {
+			log.Info("server is closing, return PD leader loop")
 			return
 		}
 
