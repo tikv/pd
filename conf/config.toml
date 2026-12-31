@@ -227,6 +227,12 @@
 ## When enabled, usage data will be sent to PingCAP for improving user experience.
 # enable-telemetry = false
 
+## When enabled, users are allowed to search and download cluster logs through
+## the Log Search page of Dashboard. Disabling it blocks all Log Search APIs
+## and disables the Log Search entry and page in Dashboard.
+## Requires restarting PD to take effect; configure consistently on all PD nodes.
+# enable-log-search = true
+
 ## When enabled, configuring a custom prometheus address through Dashboard will not be allowed.
 # disable-custom-prom-addr = false
 
