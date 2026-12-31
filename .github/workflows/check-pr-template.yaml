@@ -69,8 +69,9 @@ jobs:
                   return ""
 
               comment = r"^ {0,3}<!--(?:.*?-->|.*\Z)"
-              fence = (r"^ {0,3}(?P<fence>(?P<marker>`|~)(?P=marker){2,})(?!(?P=marker))"
-                       r"(?P<tag>[^\n]*)\n(?P<content>.*?)(?:(?P<closed>^ {0,3}(?P=fence)(?P=marker)*[ \t]*$)|\Z)")
+              fence = (r"^ {0,3}(?P<fence>(?P<bt>`{3,})(?!`)|~{3,}(?!~))"
+                       r"(?P<tag>(?(bt)[^`\n]*|[^\n]*))\n(?P<content>.*?)"
+                       r"(?:(?P<closed>^ {0,3}(?P=fence)(?(bt)`*|~*)[ \t]*$)|\Z)")
               markup = f"{fence}|{comment}"
               prose = re.sub(markup, remove_markup, body, flags=re.MULTILINE | re.DOTALL)
               issue_item = re.compile(
@@ -82,7 +83,7 @@ jobs:
               )
 
               def valid_issue_line(line):
-                  match = re.fullmatch(r"Issue Number:[ \t]*(.*?\S)[ \t]*(?:<!--(?:(?!-->)[^\n])*-->[ \t]*)?", line, re.IGNORECASE)
+                  match = re.fullmatch(r"Issue Number:[ \t]*(.*?\S)\.?[ \t]*(?:<!--(?:(?!-->)[^\n])*-->[ \t]*)?", line, re.IGNORECASE)
                   if match is None:
                       return False
                   entries = [issue_item.fullmatch(part.strip()) for part in match[1].split(",")]
@@ -108,14 +109,14 @@ jobs:
                                     prose, re.MULTILINE | re.DOTALL)
               tests = None
               if checklist:
-                  tests = re.search(r"^Tests(?:[ \t]*|[ \t]+<!--(?:(?!-->)[^\n])*-->[ \t]*)$\n(.*?)(?=^[ \t]*[^\s-]|\Z)",
+                  tests = re.search(r"^Tests(?:[ \t]*|[ \t]+<!--(?:(?!-->)[^\n])*-->[ \t]*)$\n(.*?)(?=^[^\s-]|\Z)",
                                     checklist[1], re.MULTILINE | re.DOTALL)
               test_bullet = (r"^[ \t]*-[ \t]+(?:\[[xX]\][ \t]+)?"
                              r"(?:(?:Unit|Integration|Manual) tests?|No code|No need to test)\b.*")
               if tests is None or not re.search(test_bullet, tests[1], re.MULTILINE):
                   problems.append("Check List / Tests must include a valid test bullet")
 
-              if not any(block.strip() for block in fences.get("release-note", [])):
+              if not any(re.sub(comment, "", block, flags=re.MULTILINE | re.DOTALL).strip() for block in fences.get("release-note", [])):
                   problems.append("body must include a non-empty release-note block")
               return problems
 
