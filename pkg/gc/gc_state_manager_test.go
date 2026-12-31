@@ -864,6 +864,105 @@ func (s *gcStateManagerTestSuite) getLegacyGCWorkerServiceSafePoint(keyspaceID u
 	return nil
 }
 
+func (s *gcStateManagerTestSuite) putExpiredBarriers(id uint32, globals, locals int) {
+	expired := time.Unix(1, 0)
+	for start := 0; start < globals+locals; start += maxExpiredBarrierDeletes {
+		s.Require().NoError(s.provider.RunInGCStateTransaction(s.T().Context(), func(wb *endpoint.GCStateWriteBatch) error {
+			for i := start; i < min(start+maxExpiredBarrierDeletes, globals+locals); i++ {
+				if i < globals {
+					s.Require().NoError(wb.SetGlobalGCBarrier(endpoint.NewGlobalGCBarrier(strconv.Itoa(i), 10, &expired)))
+				} else {
+					s.Require().NoError(wb.SetGCBarrier(id, endpoint.NewGCBarrier(strconv.Itoa(i-globals), 10, &expired)))
+				}
+			}
+			return nil
+		}))
+	}
+}
+
+func (s *gcStateManagerTestSuite) TestAdvanceTxnSafePointExpiredBatches() {
+	ctx, re := s.T().Context(), s.Require()
+	const budget = maxExpiredBarrierDeletes
+	w, err := s.manager.WatchGCStates(ctx, true)
+	re.NoError(err)
+	defer w.Close()
+	for _, tc := range []struct {
+		id                       uint32
+		globals, locals, commits int
+	}{
+		{constant.NullKeyspaceID, 127, 0, 2}, // 127 deletes plus two puts exceed etcd's default limit.
+		{2, 1, budget - 1, 1},
+		{2, 0, 2*budget + 1, 3},
+	} {
+		s.putExpiredBarriers(tc.id, tc.globals, tc.locals)
+		commits := 0
+		wrapper := &gcStateTestKV{Base: s.storage.Base, afterCommit: func() { commits++ }}
+		s.manager.gcMetaStorage = endpoint.NewStorageEndpoint(wrapper, nil).GetGCStateProvider()
+		result, err := s.manager.AdvanceTxnSafePoint(ctx, tc.id, 100, time.Now())
+		s.manager.gcMetaStorage = s.provider
+		re.NoError(err)
+		re.Equal(tc.commits, commits)
+		re.Equal(uint64(100), result.NewTxnSafePoint)
+		re.Empty(s.getAllGlobalGCBarriers())
+		re.Empty(s.getAllGCBarriers(tc.id))
+		re.Len(w.liveCh, 1)
+		re.Equal(result.NewTxnSafePoint, mustUpsert(s.T(), <-w.liveCh).TxnSafePoint)
+	}
+}
+
+func (s *gcStateManagerTestSuite) TestAdvanceTxnSafePointExpiredCancellation() {
+	const id = 2
+	ctx, cancel := context.WithCancel(s.T().Context())
+	defer cancel()
+	re := s.Require()
+	s.putExpiredBarriers(id, maxExpiredBarrierDeletes, 1)
+	s.putLegacyGCWorkerServiceSafePoint(id, 0)
+	w, err := s.manager.WatchGCStates(s.T().Context(), true)
+	re.NoError(err)
+	defer w.Close()
+	wrapper := &gcStateTestKV{Base: s.storage.Base, afterCommit: cancel}
+	s.manager.gcMetaStorage = endpoint.NewStorageEndpoint(wrapper, nil).GetGCStateProvider()
+	result, err := s.manager.AdvanceTxnSafePoint(ctx, id, 100, time.Now())
+	s.manager.gcMetaStorage = s.provider
+	re.ErrorIs(err, context.Canceled)
+	re.Empty(result)
+	re.Empty(s.getAllGlobalGCBarriers())
+	re.NotNil(s.getGCBarrier(id, "0"))
+	re.Zero(s.getLegacyGCWorkerServiceSafePoint(id).SafePoint)
+	revision, err := s.provider.LoadTxnSafePointRevision(s.T().Context(), id)
+	re.NoError(err)
+	re.Zero(revision)
+	re.Empty(w.liveCh)
+}
+
+func (s *gcStateManagerTestSuite) TestAdvanceTxnSafePointExpiredRenewal() {
+	const id = 2
+	ctx, re := s.T().Context(), s.Require()
+	s.putExpiredBarriers(id, maxExpiredBarrierDeletes, 1)
+	s.putLegacyGCWorkerServiceSafePoint(id, 0)
+	s.setTiDBMinStartTS(id, "tidb", 20)
+	// Between batches a writer renews the last local barrier and the report changes.
+	const hook = "github.com/tikv/pd/pkg/gc/beforeGCStateLock"
+	attempt := 0
+	re.NoError(failpoint.EnableCall(hook, func() {
+		attempt++
+		if attempt == 2 {
+			s.setTiDBMinStartTS(id, "tidb", 80)
+			_, err := s.manager.SetGCBarrier(ctx, id, "0", 40, time.Hour, time.Now())
+			re.NoError(err)
+		}
+	}))
+	defer func() { re.NoError(failpoint.Disable(hook)) }()
+	minimum, updated, err := s.manager.CompatibleUpdateServiceGCSafePoint(ctx, id, keypath.GCWorkerServiceSafePointID, 100, math.MaxInt64, time.Now())
+	re.NoError(err)
+	re.True(updated)
+	re.Equal("0", minimum.ServiceID)
+	re.Equal(uint64(40), minimum.SafePoint)
+	re.Equal(minimum.SafePoint, s.getGCBarrier(id, "0").BarrierTS)
+	re.Equal(minimum.SafePoint, s.getLegacyGCWorkerServiceSafePoint(id).SafePoint)
+	s.checkTxnSafePoint(id, minimum.SafePoint)
+}
+
 func (s *gcStateManagerTestSuite) TestAdvanceTxnSafePointBasic() {
 	ctx := s.T().Context()
 	re := s.Require()
