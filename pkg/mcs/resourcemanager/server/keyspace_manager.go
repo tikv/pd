@@ -21,6 +21,7 @@ import (
 	"math"
 	"sort"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
@@ -142,6 +143,10 @@ func parseResourceGroupFromRaw(keyspaceID uint32, name, rawValue string) (*rmpb.
 func validateResourceGroupProto(grouppb *rmpb.ResourceGroup) error {
 	if len(grouppb.Name) == 0 || len(grouppb.Name) > maxGroupNameLength {
 		return errs.ErrInvalidGroup.FastGenByArgs("the group name")
+	}
+	// The name is a metrics label, which has to be valid UTF-8.
+	if !utf8.ValidString(grouppb.Name) {
+		return errs.ErrInvalidGroup.FastGenByArgs("the group name: it is not valid UTF-8")
 	}
 	if grouppb.GetPriority() > maxPriority {
 		return errs.ErrInvalidGroup.FastGenByArgs("the group priority")
