@@ -1550,39 +1550,45 @@ func TestGetResourceGroup(t *testing.T) {
 		})
 	}
 
-	t.Run("server-grpc-status-without-degraded-settings-preserves-original-error", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			code codes.Code
-		}{
-			{name: "canceled", code: codes.Canceled},
-			{name: "deadline-exceeded", code: codes.DeadlineExceeded},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				re := require.New(t)
-				activeCtx, cancel := context.WithCancel(context.Background())
-				t.Cleanup(cancel)
+	for _, tc := range []struct {
+		name   string
+		single bool
+	}{
+		{name: "single-group-rm-failure", single: true},
+		{name: "default-group-rm-fallback-failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			provider := &MockResourceGroupProvider{}
+			provider.On("Get", mock.Anything, []byte(controllerConfigPath), mock.Anything).Return(&meta_storagepb.GetResponse{}, nil).Once()
+			var opts []ResourceControlCreateOption
+			if tc.single {
+				opts = append(opts, EnableSingleGroupByKeyspace())
+			}
+			controller := newController(t, provider, opts...)
+			if !tc.single {
+				provider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, defaultResourceGroupName), mock.Anything).
+					Return(resourceGroupMetaResponse(t, nil, 10), nil)
+			}
+			for _, code := range []codes.Code{codes.Canceled, codes.DeadlineExceeded, codes.Unavailable} {
+				rpcErr := status.Error(code, "resource manager unavailable")
+				provider.On("GetResourceGroup", mock.Anything, defaultResourceGroupName, mock.Anything).
+					Return(nil, wrapGetResourceGroupErr(defaultResourceGroupName, rpcErr)).Once()
 
-				mockProvider := newMockResourceGroupProvider()
-				controller := newController(t, mockProvider)
-
-				serverErr := status.Error(tc.code, "resource manager returned an error")
-				wrappedErr := &errs.ErrClientGetResourceGroup{
-					ResourceGroupName: "test-group",
-					Cause:             serverErr.Error(),
-					Err:               serverErr,
-				}
-				mockLookup(t, mockProvider, nil, wrappedErr).Once()
-
-				gc, err := controller.tryGetResourceGroupController(activeCtx, "test-group", false)
-				re.Nil(gc)
-				re.Same(wrappedErr, err)
-				re.Same(serverErr, wrappedErr.Err)
-				re.Equal(tc.code, status.Code(err))
-				mockProvider.AssertNumberOfCalls(t, "Get", 2)
-			})
-		}
-	})
+				_, _, _, _, err := controller.OnRequestWait(ctx, defaultResourceGroupName, nil)
+				re.ErrorIs(err, errs.ErrClientResourceGroupConfigUnavailable)
+				re.Equal(codes.Unknown, status.Code(err))
+				re.ErrorContains(err, code.String())
+			}
+			for _, ctxErr := range []error{context.Canceled, context.DeadlineExceeded} {
+				provider.On("GetResourceGroup", mock.Anything, defaultResourceGroupName, mock.Anything).
+					Return(nil, wrapGetResourceGroupErr(defaultResourceGroupName, ctxErr)).Once()
+				_, _, _, _, err := controller.OnRequestWait(ctx, defaultResourceGroupName, nil)
+				re.Equal(ctxErr, err)
+			}
+			provider.AssertExpectations(t)
+		})
+	}
 
 	t.Run("grpc-deadline-exceeded-uses-degraded-group", func(t *testing.T) {
 		re := require.New(t)
@@ -1597,45 +1603,61 @@ func TestGetResourceGroup(t *testing.T) {
 		mockProvider.AssertNumberOfCalls(t, "Get", 2)
 	})
 
-	for _, tc := range []struct {
-		name     string
-		err      error
-		degraded bool
-	}{
-		{
-			name:     "resource-group-not-found-returns-original-error",
-			err:      status.Error(codes.Unknown, "[PD:resourcemanager:ErrGroupNotExists]the test-group resource group does not exist"),
-			degraded: true,
-		},
-		{
-			name:     "generic-non-retryable-error-returns-original-error",
-			err:      status.Error(codes.PermissionDenied, "permission denied"),
-			degraded: true,
-		},
-		{
-			name: "without-degraded-settings-propagates-transient-error",
-			err:  status.Error(codes.Unavailable, "resource manager unavailable"),
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			re := require.New(t)
-			var opts []ResourceControlCreateOption
-			if tc.degraded {
-				opts = append(opts, WithDegradedRUSettings(degradedRUSettings))
+	t.Run("resource-group-not-found-does-not-degrade", func(t *testing.T) {
+		re := require.New(t)
+		controller, mockProvider := newDegradedController(t)
+
+		notFoundErr := wrapGetResourceGroupErr("test-group",
+			status.Error(codes.Unknown, "[PD:resourcemanager:ErrGroupNotExists]the test-group resource group does not exist"))
+		mockLookup(t, mockProvider, nil, notFoundErr).Once()
+
+		gc, err := controller.tryGetResourceGroupController(ctx, "test-group", false)
+		re.Error(err)
+		re.Same(notFoundErr, err)
+		re.Nil(gc)
+
+		mockLookup(t, mockProvider, nil, status.Error(codes.Unknown, "resource group does not exist")).Once()
+		_, _, _, _, err = controller.OnRequestWait(ctx, "test-group", nil)
+		var groupErr *errs.ErrClientGetResourceGroup
+		re.ErrorAs(err, &groupErr)
+		re.Equal("test-group", groupErr.ResourceGroupName)
+		re.NoError(groupErr.Err)
+	})
+
+	t.Run("permission-denied-does-not-degrade", func(t *testing.T) {
+		re := require.New(t)
+		controller, mockProvider := newDegradedController(t)
+
+		permissionErr := wrapGetResourceGroupErr("test-group", status.Error(codes.PermissionDenied, "permission denied"))
+		mockLookup(t, mockProvider, nil, permissionErr).Once()
+
+		gc, err := controller.tryGetResourceGroupController(ctx, "test-group", false)
+		re.ErrorIs(err, errs.ErrClientResourceGroupConfigUnavailable)
+		re.Nil(gc)
+		mockProvider.AssertNumberOfCalls(t, "Get", 2)
+	})
+
+	t.Run("metadata-rpc-failure-is-config-unavailable", func(t *testing.T) {
+		re := require.New(t)
+		mockProvider := &MockResourceGroupProvider{}
+		mockProvider.On("Get", mock.Anything, []byte(controllerConfigPath), mock.Anything).Return(&meta_storagepb.GetResponse{}, nil).Once()
+		controller := newController(t, mockProvider)
+
+		for _, code := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.PermissionDenied} {
+			want := errs.ErrClientResourceGroupConfigUnavailable.FastGenByArgs(code.String())
+			for _, name := range []string{"group-a", "group-b"} {
+				rpcErr := status.Error(code, "metadata lookup failed for "+name)
+				mockProvider.On("Get", mock.Anything, resourceGroupMetaKey(controller.keyspaceID, name), mock.Anything).
+					Return(resourceGroupMetaResponse(t, nil, 10), rpcErr).Once()
+
+				_, _, _, _, err := controller.OnRequestWait(ctx, name, nil)
+				re.ErrorIs(err, errs.ErrClientResourceGroupConfigUnavailable)
+				re.EqualError(err, want.Error())
+				re.Equal(codes.Unknown, status.Code(err))
 			}
-			mockProvider := newMockResourceGroupProvider()
-			controller := newController(t, mockProvider, opts...)
-
-			wrappedErr := wrapGetResourceGroupErr("test-group", tc.err)
-			mockLookup(t, mockProvider, nil, wrappedErr).Once()
-
-			gc, err := controller.tryGetResourceGroupController(ctx, "test-group", false)
-			re.Error(err)
-			re.Same(wrappedErr, err)
-			re.Nil(gc)
-			mockProvider.AssertNumberOfCalls(t, "Get", 2)
-		})
-	}
+		}
+		mockProvider.AssertExpectations(t)
+	})
 }
 
 func TestGetResourceGroupRuntimeState(t *testing.T) {

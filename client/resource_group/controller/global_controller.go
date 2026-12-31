@@ -736,14 +736,21 @@ func unwrapGetResourceGroupError(err error) error {
 	return nil
 }
 
-func normalizeGetResourceGroupError(err error) error {
+func normalizeGetResourceGroupError(name string, err error) error {
 	switch {
 	case goerrors.Is(err, context.Canceled):
 		return context.Canceled
 	case goerrors.Is(err, context.DeadlineExceeded):
 		return context.DeadlineExceeded
+	case isResourceGroupNotFoundError(err):
+		if _, ok := goerrors.AsType[*errs.ErrClientGetResourceGroup](err); ok {
+			return err
+		}
+		return NewResourceGroupNotExistErr(name)
 	default:
-		return err
+		// client-go uses the error text as a metric label. Include only the code
+		// and do not wrap the RPC error, which would expose it to storage retries.
+		return errs.ErrClientResourceGroupConfigUnavailable.FastGenByArgs(status.Code(err).String())
 	}
 }
 
@@ -844,7 +851,7 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 				isUseDegradedResourceGroup = true
 				group = c.getDegradedResourceGroup(name)
 			} else {
-				return nil, normalizeGetResourceGroupError(err)
+				return nil, normalizeGetResourceGroupError(name, err)
 			}
 		}
 		if group == nil {
