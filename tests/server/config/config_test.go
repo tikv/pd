@@ -411,6 +411,34 @@ func (suite *configTestSuite) checkConfigSchedule(cluster *tests.TestCluster) {
 	}
 }
 
+func (suite *configTestSuite) TestInvalidIntervals() {
+	suite.env.RunTest(suite.checkInvalidIntervals)
+}
+
+func (suite *configTestSuite) checkInvalidIntervals(cluster *tests.TestCluster) {
+	re := suite.Require()
+	leaderServer := cluster.GetLeaderServer()
+	urlPrefix := leaderServer.GetAddr() + "/pd/api/v1/"
+	schedule := leaderServer.GetPersistOptions().GetScheduleConfig().Clone()
+	pdServer := leaderServer.GetPersistOptions().GetPDServerConfig().Clone()
+	for _, testCase := range []struct {
+		path string
+		body string
+		msg  string
+	}{
+		{"config/schedule", `{"patrol-region-interval":"0s"}`, "patrol-region-interval should be positive"},
+		{"config/schedule", `{"patrol-region-interval":"-1s"}`, "patrol-region-interval should be positive"},
+		{"config", `{"schedule.patrol-region-interval":"0s"}`, "patrol-region-interval should be positive"},
+		{"config/schedule", `{"hot-regions-write-interval":"0s"}`, "hot-regions-write-interval should be positive"},
+		{"config", `{"pd-server.min-resolved-ts-persistence-interval":"-1s"}`, "min-resolved-ts-persistence-interval should be non-negative"},
+	} {
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+testCase.path, []byte(testCase.body),
+			testutil.StatusNotOK(re), testutil.StringContain(re, testCase.msg)))
+	}
+	re.Equal(schedule, leaderServer.GetPersistOptions().GetScheduleConfig())
+	re.Equal(pdServer, leaderServer.GetPersistOptions().GetPDServerConfig())
+}
+
 func (suite *configTestSuite) TestStoreLimitPartialUpdates() {
 	suite.env.RunTest(suite.checkStoreLimitPartialUpdates)
 }

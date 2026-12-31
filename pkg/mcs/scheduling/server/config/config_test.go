@@ -288,6 +288,17 @@ func TestAdjustScheduleConfigDefaultStoreLimit(t *testing.T) {
 	}
 }
 
+func TestAdjustScheduleConfigInvalidIntervals(t *testing.T) {
+	re := require.New(t)
+	for _, interval := range []string{"0s", "-1s"} {
+		watchedConfig := &persistedConfig{}
+		re.NoError(json.Unmarshal([]byte(`{"schedule":{"patrol-region-interval":"`+interval+`","hot-regions-write-interval":"`+interval+`","store-limit":{}}}`), watchedConfig))
+		AdjustScheduleCfg(&watchedConfig.Schedule)
+		re.Equal(10*time.Millisecond, watchedConfig.Schedule.PatrolRegionInterval.Duration)
+		re.Equal(10*time.Minute, watchedConfig.Schedule.HotRegionsWriteInterval.Duration)
+	}
+}
+
 func TestRedactInfoLogDefault(t *testing.T) {
 	re := require.New(t)
 	for _, tc := range []struct {

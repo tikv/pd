@@ -38,6 +38,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/jsonutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
 func TestMain(m *testing.M) {
@@ -243,6 +244,32 @@ func TestReloadConfig(t *testing.T) {
 	re.Equal(5, newOpt.GetMaxReplicas())
 	re.Equal(uint64(10), newOpt.GetMaxSnapshotCount())
 	re.Equal(int64(512), newOpt.GetMaxMovableHotPeerSize())
+}
+
+func TestReloadInvalidIntervals(t *testing.T) {
+	for _, interval := range []time.Duration{0, -time.Second} {
+		re := require.New(t)
+		opt, err := newTestScheduleOption()
+		re.NoError(err)
+		defaultCfg := opt.GetScheduleConfig().Clone()
+		storage := storage.NewStorageWithMemoryBackend()
+		opt.GetScheduleConfig().PatrolRegionInterval = typeutil.NewDuration(interval)
+		opt.GetScheduleConfig().HotRegionsWriteInterval = typeutil.NewDuration(interval)
+		opt.GetPDServerConfig().MinResolvedTSPersistenceInterval = typeutil.NewDuration(interval)
+		re.NoError(opt.Persist(storage))
+
+		newOpt, err := newTestScheduleOption()
+		re.NoError(err)
+		re.NoError(newOpt.Reload(storage))
+		re.Equal(defaultCfg.PatrolRegionInterval, newOpt.GetScheduleConfig().PatrolRegionInterval)
+		re.Equal(defaultCfg.HotRegionsWriteInterval, newOpt.GetScheduleConfig().HotRegionsWriteInterval)
+		if interval == 0 {
+			// Zero turns the persistence of the min resolved ts off.
+			re.Zero(newOpt.GetMinResolvedTSPersistenceInterval())
+		} else {
+			re.Equal(DefaultMinResolvedTSPersistenceInterval, newOpt.GetMinResolvedTSPersistenceInterval())
+		}
+	}
 }
 
 func TestReloadDefaultStoreLimit(t *testing.T) {
@@ -633,6 +660,21 @@ func TestValidation(t *testing.T) {
 	re.NoError(cfg.Schedule.Validate())
 	cfg.Schedule.TolerantSizeRatio = -0.6
 	re.Error(cfg.Schedule.Validate())
+	cfg.Schedule.TolerantSizeRatio = 0
+	for _, interval := range []time.Duration{0, -time.Second} {
+		cfg.Schedule.PatrolRegionInterval = typeutil.NewDuration(interval)
+		re.ErrorContains(cfg.Schedule.Validate(), "patrol-region-interval")
+		cfg.Schedule.PatrolRegionInterval = typeutil.NewDuration(time.Millisecond)
+		cfg.Schedule.HotRegionsWriteInterval = typeutil.NewDuration(interval)
+		re.ErrorContains(cfg.Schedule.Validate(), "hot-regions-write-interval")
+		cfg.Schedule.HotRegionsWriteInterval = typeutil.NewDuration(time.Millisecond)
+	}
+	re.NoError(cfg.Schedule.Validate())
+	// Zero turns the persistence of the min resolved ts off.
+	cfg.PDServerCfg.MinResolvedTSPersistenceInterval = typeutil.NewDuration(0)
+	re.NoError(cfg.PDServerCfg.Validate())
+	cfg.PDServerCfg.MinResolvedTSPersistenceInterval = typeutil.NewDuration(-time.Second)
+	re.ErrorContains(cfg.PDServerCfg.Validate(), "min-resolved-ts-persistence-interval")
 	// check quota
 	re.Equal(defaultQuotaBackendBytes, cfg.QuotaBackendBytes)
 	// check request bytes

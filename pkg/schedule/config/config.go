@@ -384,9 +384,8 @@ func (c *ScheduleConfig) Adjust(meta *configutil.ConfigMetaData, reloading bool)
 	}
 	configutil.AdjustDuration(&c.SplitMergeInterval, DefaultSplitMergeInterval)
 	configutil.AdjustDuration(&c.SwitchWitnessInterval, defaultSwitchWitnessInterval)
-	configutil.AdjustDuration(&c.PatrolRegionInterval, defaultPatrolRegionInterval)
+	c.AdjustTickerIntervals()
 	configutil.AdjustDuration(&c.MaxStoreDownTime, defaultMaxStoreDownTime)
-	configutil.AdjustDuration(&c.HotRegionsWriteInterval, defaultHotRegionsWriteInterval)
 	if !meta.IsDefined("max-store-preparing-time") {
 		configutil.AdjustDuration(&c.MaxStorePreparingTime, defaultMaxStorePreparingTime)
 	}
@@ -500,6 +499,13 @@ func (c *ScheduleConfig) Adjust(meta *configutil.ConfigMetaData, reloading bool)
 		configutil.AdjustFloat64(&c.SlowStoreEvictingAffectedStoreRatioThreshold, defaultSlowStoreEvictingAffectedStoreRatioThreshold)
 	}
 	return c.Validate()
+}
+
+// AdjustTickerIntervals replaces the intervals that cannot drive a ticker with
+// their defaults. A config stored by an older version may contain them.
+func (c *ScheduleConfig) AdjustTickerIntervals() {
+	configutil.AdjustDuration(&c.PatrolRegionInterval, defaultPatrolRegionInterval)
+	configutil.AdjustDuration(&c.HotRegionsWriteInterval, defaultHotRegionsWriteInterval)
 }
 
 func (c *ScheduleConfig) adjustDefaultStoreLimit(meta *configutil.ConfigMetaData) {
@@ -742,6 +748,13 @@ func (c *ScheduleConfig) Validate() error {
 	}
 	if c.PatrolRegionWorkerCount > maxPatrolRegionWorkerCount || c.PatrolRegionWorkerCount < 1 {
 		return errors.Errorf("patrol-region-worker-count should be between 1 and %d", maxPatrolRegionWorkerCount)
+	}
+	// These intervals drive tickers, which panic if the interval is not positive.
+	if c.PatrolRegionInterval.Duration <= 0 {
+		return errors.New("patrol-region-interval should be positive")
+	}
+	if c.HotRegionsWriteInterval.Duration <= 0 {
+		return errors.New("hot-regions-write-interval should be positive")
 	}
 	return nil
 }
