@@ -48,6 +48,7 @@ func TestPrepareCheckerRequiresAllRegions(t *testing.T) {
 		cached        int
 		collected     int
 		storeReported int
+		disconnected  bool
 		prepared      bool
 	}{
 		{name: "global 90 percent", total: 100, cached: 90, collected: 90, storeReported: 90},
@@ -55,15 +56,23 @@ func TestPrepareCheckerRequiresAllRegions(t *testing.T) {
 		{name: "store reported 99 percent", total: 99, cached: 99, collected: 99, storeReported: 100},
 		{name: "store cached 99 percent", total: 99, cached: 100, collected: 99, storeReported: 99},
 		{name: "all collected", total: 100, cached: 100, collected: 100, storeReported: 100, prepared: true},
+		// The regions that it reported last have moved to other stores since.
+		{name: "disconnected store reported more", total: 100, cached: 100, collected: 100, storeReported: 200, disconnected: true, prepared: true},
+		{name: "disconnected store cached 99 percent", total: 99, cached: 100, collected: 99, storeReported: 200, disconnected: true},
 		{name: "exceeds upstream count", total: 99, cached: 100, collected: 100, storeReported: 100, prepared: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
 			cluster := core.NewBasicCluster()
 			peer := &metapb.Peer{Id: 1, StoreId: 1}
+			lastHeartbeat := time.Now()
+			if tc.disconnected {
+				lastHeartbeat = lastHeartbeat.Add(-time.Minute)
+			}
 			cluster.PutStore(core.NewStoreInfo(
 				&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving},
 				core.SetStoreStats(&pdpb.StoreStats{RegionCount: uint32(tc.storeReported)}),
+				core.SetLastHeartbeatTS(lastHeartbeat),
 			))
 			for i := range tc.cached {
 				source := core.Storage
