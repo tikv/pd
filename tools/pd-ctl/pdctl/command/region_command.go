@@ -84,7 +84,7 @@ func NewRegionCommand() *cobra.Command {
 	topRead := &cobra.Command{
 		Use:   `topread [byte|query] <limit> [--jq="<query string>"]`,
 		Short: "show regions with top read flow or query",
-		Run:   showTopReadRegions,
+		Run:   showTopRegions(regionsReadFlowPrefix, regionsReadQueryPrefix),
 	}
 	topRead.Flags().String("jq", "", "jq query")
 	r.AddCommand(topRead)
@@ -92,7 +92,7 @@ func NewRegionCommand() *cobra.Command {
 	topWrite := &cobra.Command{
 		Use:   `topwrite [byte|query] <limit> [--jq="<query string>"]`,
 		Short: "show regions with top write flow or query",
-		Run:   showTopWriteRegions,
+		Run:   showTopRegions(regionsWriteFlowPrefix, regionsWriteQueryPrefix),
 	}
 	topWrite.Flags().String("jq", "", "jq query")
 	r.AddCommand(topWrite)
@@ -160,17 +160,24 @@ func showRegionCommandFunc(cmd *cobra.Command, args []string) {
 		}
 		prefix = regionIDPrefix + "/" + args[0]
 	}
-	r, err := doRequest(cmd, prefix, http.MethodGet, http.Header{})
-	if err != nil {
-		cmd.Printf("Failed to get region: %s\n", err)
-		return
-	}
-	if flag := cmd.Flag("jq"); flag != nil && flag.Value.String() != "" {
-		printWithJQFilter(r, flag.Value.String())
-		return
-	}
+	getAndPrintRegions(cmd, prefix, "region")
+}
 
-	cmd.Println(r)
+func getAndPrintRegions(cmd *cobra.Command, path, description string) {
+	response, err := doRequest(cmd, path, http.MethodGet, http.Header{})
+	if err != nil {
+		cmd.Printf("Failed to get %s: %s\n", description, err)
+		return
+	}
+	printRegionResponse(cmd, response)
+}
+
+func printRegionResponse(cmd *cobra.Command, response string) {
+	if flag := cmd.Flags().Lookup("jq"); flag != nil && flag.Value.String() != "" {
+		printWithJQFilter(response, flag.Value.String())
+	} else {
+		cmd.Println(response)
+	}
 }
 
 func scanRegionCommandFunc(cmd *cobra.Command, _ []string) {
@@ -184,11 +191,7 @@ func scanRegionCommandFunc(cmd *cobra.Command, _ []string) {
 			return
 		}
 
-		if flag := cmd.Flag("jq"); flag != nil && flag.Value.String() != "" {
-			printWithJQFilter(r, flag.Value.String())
-		} else {
-			cmd.Println(r)
-		}
+		printRegionResponse(cmd, r)
 
 		// Extract last region's endkey for next batch.
 		type regionsInfo struct {
@@ -233,50 +236,22 @@ func showRegionsTopCommand(prefix string) run {
 			cmd.Println(cmd.UsageString())
 			return
 		}
-		r, err := doRequest(cmd, prefix, http.MethodGet, http.Header{})
-		if err != nil {
-			cmd.Printf("Failed to get regions: %s\n", err)
-			return
-		}
-		if flag := cmd.Flag("jq"); flag != nil && flag.Value.String() != "" {
-			printWithJQFilter(r, flag.Value.String())
-			return
-		}
-		cmd.Println(r)
+		getAndPrintRegions(cmd, prefix, "regions")
 	}
 }
 
-func showTopReadRegions(cmd *cobra.Command, args []string) {
-	// default to show top read flow
-	if len(args) == 0 {
-		showRegionsTopCommand(regionsReadFlowPrefix)(cmd, args)
-		return
-	}
-	// default to show top read flow with limit
-	switch args[0] {
-	case "query":
-		showRegionsTopCommand(regionsReadQueryPrefix)(cmd, args[1:])
-	case "byte":
-		showRegionsTopCommand(regionsReadFlowPrefix)(cmd, args[1:])
-	default:
-		showRegionsTopCommand(regionsReadFlowPrefix)(cmd, args)
-	}
-}
-
-func showTopWriteRegions(cmd *cobra.Command, args []string) {
-	// default to show top write flow
-	if len(args) == 0 {
-		showRegionsTopCommand(regionsWriteFlowPrefix)(cmd, args)
-		return
-	}
-	// default to show top write flow with limit
-	switch args[0] {
-	case "query":
-		showRegionsTopCommand(regionsWriteQueryPrefix)(cmd, args[1:])
-	case "byte":
-		showRegionsTopCommand(regionsWriteFlowPrefix)(cmd, args[1:])
-	default:
-		showRegionsTopCommand(regionsWriteFlowPrefix)(cmd, args)
+func showTopRegions(flowPrefix, queryPrefix string) run {
+	return func(cmd *cobra.Command, args []string) {
+		if len(args) > 0 {
+			switch args[0] {
+			case "query":
+				showRegionsTopCommand(queryPrefix)(cmd, args[1:])
+				return
+			case "byte":
+				args = args[1:]
+			}
+		}
+		showRegionsTopCommand(flowPrefix)(cmd, args)
 	}
 }
 
@@ -303,12 +278,7 @@ func showRegionWithTableCommandFunc(cmd *cobra.Command, args []string) {
 	}
 	key = url.QueryEscape(key)
 	prefix := regionKeyPrefix + "/" + key
-	r, err := doRequest(cmd, prefix, http.MethodGet, http.Header{})
-	if err != nil {
-		cmd.Printf("Failed to get region: %s\n", err)
-		return
-	}
-	cmd.Println(r)
+	getAndPrintRegions(cmd, prefix, "region")
 }
 
 func parseKey(flags *pflag.FlagSet, key string) (string, error) {
@@ -414,12 +384,7 @@ func showRegionsByKeysCommandFunc(cmd *cobra.Command, args []string) {
 	if len(query) > 0 {
 		prefix += "?" + query.Encode()
 	}
-	r, err := doRequest(cmd, prefix, http.MethodGet, http.Header{})
-	if err != nil {
-		cmd.Printf("Failed to get region: %s\n", err)
-		return
-	}
-	cmd.Println(r)
+	getAndPrintRegions(cmd, prefix, "region")
 }
 
 // NewRegionWithCheckCommand returns a region with check subcommand of regionCmd
@@ -466,17 +431,7 @@ func showRegionWithCheckCommandFunc(cmd *cobra.Command, args []string) {
 	if len(query) > 0 {
 		prefix += "?" + query.Encode()
 	}
-	r, err := doRequest(cmd, prefix, http.MethodGet, http.Header{})
-	if err != nil {
-		cmd.Printf("Failed to get region: %s\n", err)
-		return
-	}
-	if flag := cmd.Flag("jq"); flag != nil && flag.Value.String() != "" {
-		printWithJQFilter(r, flag.Value.String())
-		return
-	}
-
-	cmd.Println(r)
+	getAndPrintRegions(cmd, prefix, "region")
 }
 
 // NewRegionWithSiblingCommand returns a region with sibling subcommand of regionCmd
@@ -496,12 +451,7 @@ func showRegionWithSiblingCommandFunc(cmd *cobra.Command, args []string) {
 	}
 	regionID := args[0]
 	prefix := regionsSiblingPrefix + "/" + regionID
-	r, err := doRequest(cmd, prefix, http.MethodGet, http.Header{})
-	if err != nil {
-		cmd.Printf("Failed to get region sibling: %s\n", err)
-		return
-	}
-	cmd.Println(r)
+	getAndPrintRegions(cmd, prefix, "region sibling")
 }
 
 // NewRegionWithStoreCommand returns regions with store subcommand of regionCmd
@@ -524,12 +474,7 @@ func showRegionWithStoreCommandFunc(cmd *cobra.Command, args []string) {
 	prefix := regionsStorePrefix + "/" + storeID
 	flagType := cmd.Flag("type")
 	prefix += "?type=" + flagType.Value.String()
-	r, err := doRequest(cmd, prefix, http.MethodGet, http.Header{})
-	if err != nil {
-		cmd.Printf("Failed to get regions with the given storeID: %s\n", err)
-		return
-	}
-	cmd.Println(r)
+	getAndPrintRegions(cmd, prefix, "regions with the given storeID")
 }
 
 // NewRegionWithKeyspaceCommand returns regions with keyspace subcommand of regionCmd
@@ -595,12 +540,7 @@ func showRegionWithKeyspaceCommandFunc(cmd *cobra.Command, args []string) {
 		prefix = regionsKeyPrefix + "?" + query.Encode()
 	}
 
-	r, err := doRequest(cmd, prefix, http.MethodGet, http.Header{})
-	if err != nil {
-		cmd.Printf("Failed to get regions with the given keyspace: %s\n", err)
-		return
-	}
-	cmd.Println(r)
+	getAndPrintRegions(cmd, prefix, "regions with the given keyspace")
 }
 
 func makeTableRangeInKeyspace(keyspaceID uint32, tableID int64) (startKey, endKey []byte) {
@@ -645,12 +585,7 @@ func NewRangesWithRangeHolesCommand() *cobra.Command {
 }
 
 func showRangesWithRangeHolesCommandFunc(cmd *cobra.Command, _ []string) {
-	r, err := doRequest(cmd, regionsRangeHolesPrefix, http.MethodGet, http.Header{})
-	if err != nil {
-		cmd.Printf("Failed to get range holes: %s\n", err)
-		return
-	}
-	cmd.Println(r)
+	getAndPrintRegions(cmd, regionsRangeHolesPrefix, "range holes")
 }
 
 func printWithJQFilter(data, filter string) {
