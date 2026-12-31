@@ -198,11 +198,12 @@ func (suite *scheduleTestSuite) checkEvictLeaderSchedulerMultiStore(cluster *tes
 	input = map[string]any{"name": "evict-leader-scheduler", "store_ids": []int{1, 2, 1}}
 	body, err = json.Marshal(input)
 	re.NoError(err)
-	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, body, testutil.StatusOK(re)))
+	// The scheduler may be created even if reading the POST response fails.
 	defer func() {
 		deleteScheduler(re, urlPrefix, "evict-leader-scheduler")
 		assertNoScheduler(re, urlPrefix, "evict-leader-scheduler")
 	}()
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, urlPrefix, body, testutil.StatusOK(re)))
 	suite.assertSchedulerExists(urlPrefix, "evict-leader-scheduler")
 	// The scheduling service can register the scheduler before it reloads the second store.
 	re.EventuallyWithT(func(c *assert.CollectT) {
