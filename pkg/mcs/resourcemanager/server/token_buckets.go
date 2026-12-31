@@ -195,23 +195,17 @@ type GroupTokenBucketState struct {
 
 	// settingChanged is used to avoid that the number of tokens returned is jitter because of changing fill rate.
 	settingChanged bool
-
-	// Slot event accumulators for metrics reporting.
-	slotsCreated uint64
-	slotsDeleted uint64
-	slotsExpired uint64
-	// Cached token loan for metrics reporting. It is derived from tokenSlots and
-	// should not be used by token allocation logic.
-	tokenLoan float64
+	slotsCreated   uint64
+	slotsDeleted   uint64
+	slotsExpired   uint64
 }
 
 func (gts *GroupTokenBucketState) clone() *GroupTokenBucketState {
 	var tokenSlots map[uint64]*tokenSlot
 	if gts.tokenSlots != nil {
 		tokenSlots = make(map[uint64]*tokenSlot)
-		for id, slot := range gts.tokenSlots {
-			slotClone := *slot
-			tokenSlots[id] = &slotClone
+		for id, tokens := range gts.tokenSlots {
+			tokenSlots[id] = tokens
 		}
 	}
 
@@ -228,10 +222,6 @@ func (gts *GroupTokenBucketState) clone() *GroupTokenBucketState {
 		tokenSlots:         tokenSlots,
 		overrideFillRate:   gts.overrideFillRate,
 		overrideBurstLimit: gts.overrideBurstLimit,
-		slotsCreated:       gts.slotsCreated,
-		slotsDeleted:       gts.slotsDeleted,
-		slotsExpired:       gts.slotsExpired,
-		tokenLoan:          gts.tokenLoan,
 	}
 }
 
@@ -240,45 +230,9 @@ func (gts *GroupTokenBucketState) resetLoan() {
 	gts.Tokens = 0
 	// Reset all slots.
 	for _, slot := range gts.tokenSlots {
-		gts.setSlotTokenCapacity(slot, 0)
+		slot.curTokenCapacity = 0
 		slot.lastTokenCapacity = 0
 	}
-}
-
-func (gts *GroupTokenBucketState) getTokenLoan() float64 {
-	return gts.tokenLoan
-}
-
-func (gts *GroupTokenBucketState) setSlotTokenCapacity(slot *tokenSlot, capacity float64) {
-	gts.tokenLoan += tokenLoanContribution(capacity) - tokenLoanContribution(slot.curTokenCapacity)
-	if math.Abs(gts.tokenLoan) < 1e-9 {
-		gts.tokenLoan = 0
-	}
-	slot.curTokenCapacity = capacity
-}
-
-func (gts *GroupTokenBucketState) addSlotTokenCapacity(slot *tokenSlot, delta float64) {
-	gts.setSlotTokenCapacity(slot, slot.curTokenCapacity+delta)
-}
-
-func (gts *GroupTokenBucketState) removeTokenSlot(clientUniqueID uint64) bool {
-	slot, exist := gts.tokenSlots[clientUniqueID]
-	if !exist {
-		return false
-	}
-	gts.tokenLoan -= tokenLoanContribution(slot.curTokenCapacity)
-	if math.Abs(gts.tokenLoan) < 1e-9 {
-		gts.tokenLoan = 0
-	}
-	delete(gts.tokenSlots, clientUniqueID)
-	return true
-}
-
-func tokenLoanContribution(tokenCapacity float64) float64 {
-	if tokenCapacity < 0 {
-		return -tokenCapacity
-	}
-	return 0
 }
 
 func (gtb *GroupTokenBucket) balanceSlotTokens(
@@ -291,34 +245,33 @@ func (gtb *GroupTokenBucket) balanceSlotTokens(
 		// Create a new slot if the slot is not exist and the required token is not 0.
 		slot = newTokenSlot(clientUniqueID, now)
 		gtb.tokenSlots[clientUniqueID] = slot
+		gtb.slotsCreated++
 		log.Debug("create resource group slot",
 			zap.String("resource-group-name", gtb.resourceGroupName),
 			zap.Uint64("client-unique-id", clientUniqueID),
 			zap.Float64("required-token", requiredToken),
 			zap.Int("slot-len", len(gtb.tokenSlots)),
 		)
-		gtb.slotsCreated++
 	} else if exist && requiredToken != 0 {
 		// Update the existing slot.
 		slot.lastReqTime = now
 	} else if requiredToken == 0 {
 		// Clean up the slot that required 0.
 		if exist {
+			gtb.slotsDeleted++
 			log.Debug("delete resource group slot because required token is 0",
 				zap.String("resource-group-name", gtb.resourceGroupName),
 				zap.Uint64("client-unique-id", clientUniqueID),
 				zap.Int("slot-len", len(gtb.tokenSlots)),
 			)
 		}
-		if gtb.removeTokenSlot(clientUniqueID) {
-			gtb.slotsDeleted++
-		}
+		delete(gtb.tokenSlots, clientUniqueID)
 	}
 	// Clean up the expired slots.
 	for clientUniqueID, slot := range gtb.tokenSlots {
 		if time.Since(slot.lastReqTime) >= slotExpireTimeout {
-			gtb.removeTokenSlot(clientUniqueID)
 			gtb.slotsExpired++
+			delete(gtb.tokenSlots, clientUniqueID)
 			log.Info("delete resource group slot because expire",
 				zap.Time("last-req-time", slot.lastReqTime),
 				zap.Duration("expire-timeout", slotExpireTimeout),
@@ -349,10 +302,10 @@ func (gtb *GroupTokenBucket) balanceSlotTokens(
 		for _, slot := range gtb.tokenSlots {
 			// If fill rate is 0 (e.g. service limit throttled), don't grant any existing tokens.
 			if fillRate == 0 {
-				gtb.setSlotTokenCapacity(slot, 0)
+				slot.curTokenCapacity = 0
 				slot.lastTokenCapacity = 0
 			} else {
-				gtb.setSlotTokenCapacity(slot, gtb.Tokens)
+				slot.curTokenCapacity = gtb.Tokens
 				slot.lastTokenCapacity = gtb.Tokens
 			}
 			slot.fillRate, slot.burstLimit = fillRate, burstLimit
@@ -384,7 +337,7 @@ func (gtb *GroupTokenBucket) balanceSlotTokens(
 		for _, slot := range gtb.tokenSlots {
 			slot.fillRate = 0
 			slot.burstLimit = 0
-			gtb.setSlotTokenCapacity(slot, 0)
+			slot.curTokenCapacity = 0
 			slot.lastTokenCapacity = 0
 		}
 		return
@@ -453,7 +406,7 @@ func (gtb *GroupTokenBucket) balanceSlotTokens(
 			assignTokens -= reservedTokens
 		}
 		// Update the slot token capacity.
-		gtb.addSlotTokenCapacity(slot, assignTokens)
+		slot.curTokenCapacity += assignTokens
 		slot.lastTokenCapacity += assignTokens
 		// Update the slot fill rate and burst limit.
 		slot.fillRate = fillRate
@@ -626,7 +579,7 @@ func (gtb *GroupTokenBucket) request(
 			zap.Int("slot-len", len(gtb.tokenSlots)),
 		)
 	}
-	res, trickleDuration := gtb.assignSlotTokens(slot, requiredToken, targetPeriodMs)
+	res, trickleDuration := slot.assignSlotTokens(requiredToken, targetPeriodMs)
 	// When the effective group fill rate is unlimited, there is no group rate to
 	// smooth a loan against. Without this, a slot that holds no tokens (new or in
 	// debt) gets the whole target period as trickle, which holds the client to
@@ -653,7 +606,7 @@ func (gtb *GroupTokenBucket) request(
 	return res, trickleDuration
 }
 
-func (gtb *GroupTokenBucket) assignSlotTokens(ts *tokenSlot, requiredToken float64, targetPeriodMs uint64) (*rmpb.TokenBucket, int64) {
+func (ts *tokenSlot) assignSlotTokens(requiredToken float64, targetPeriodMs uint64) (*rmpb.TokenBucket, int64) {
 	res := &rmpb.TokenBucket{
 		Settings: &rmpb.TokenLimitSettings{BurstLimit: ts.burstLimit},
 		Tokens:   0.0,
@@ -668,13 +621,13 @@ func (gtb *GroupTokenBucket) assignSlotTokens(ts *tokenSlot, requiredToken float
 	}
 	if ts.fillRate == 0 {
 		// Throttled: avoid granting any existing tokens and keep client retrying in next period.
-		gtb.setSlotTokenCapacity(ts, 0)
+		ts.curTokenCapacity = 0
 		ts.lastTokenCapacity = 0
 		return res, int64(targetPeriodMs)
 	}
 	// If the current tokens can directly meet the requirement, returns the need token.
 	if ts.curTokenCapacity >= requiredToken {
-		gtb.addSlotTokenCapacity(ts, -requiredToken)
+		ts.curTokenCapacity -= requiredToken
 		// granted the total request tokens
 		res.Tokens = requiredToken
 		return res, 0
@@ -686,7 +639,7 @@ func (gtb *GroupTokenBucket) assignSlotTokens(ts *tokenSlot, requiredToken float
 	if ts.curTokenCapacity > 0 {
 		grantedTokens = ts.curTokenCapacity
 		requiredToken -= grantedTokens
-		gtb.setSlotTokenCapacity(ts, 0)
+		ts.curTokenCapacity = 0
 		hasConsumedExistingTokens = true
 	}
 
@@ -745,7 +698,7 @@ func (gtb *GroupTokenBucket) assignSlotTokens(ts *tokenSlot, requiredToken float
 		roundReserveTokens := p[i] - loan
 		fillRate := float64(loanCoefficient-i) * fillRate
 		if roundReserveTokens > requiredToken {
-			gtb.addSlotTokenCapacity(ts, -requiredToken)
+			ts.curTokenCapacity -= requiredToken
 			grantedTokens += requiredToken
 			trickleTime += grantedTokens / fillRate
 			requiredToken = 0
@@ -754,20 +707,20 @@ func (gtb *GroupTokenBucket) assignSlotTokens(ts *tokenSlot, requiredToken float
 			if roundReserveTime+trickleTime >= targetPeriodTimeSec {
 				roundTokens := (targetPeriodTimeSec - trickleTime) * fillRate
 				requiredToken -= roundTokens
-				gtb.addSlotTokenCapacity(ts, -roundTokens)
+				ts.curTokenCapacity -= roundTokens
 				grantedTokens += roundTokens
 				trickleTime = targetPeriodTimeSec
 			} else {
 				grantedTokens += roundReserveTokens
 				requiredToken -= roundReserveTokens
-				gtb.addSlotTokenCapacity(ts, -roundReserveTokens)
+				ts.curTokenCapacity -= roundReserveTokens
 				trickleTime += roundReserveTime
 			}
 		}
 	}
 	if requiredToken > 0 && grantedTokens < defaultReserveRatio*fillRate*targetPeriodTimeSec {
 		reservedTokens := math.Min(requiredToken+grantedTokens, defaultReserveRatio*fillRate*targetPeriodTimeSec)
-		gtb.addSlotTokenCapacity(ts, -(reservedTokens - grantedTokens))
+		ts.curTokenCapacity -= reservedTokens - grantedTokens
 		grantedTokens = reservedTokens
 	}
 	res.Tokens = grantedTokens

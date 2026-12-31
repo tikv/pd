@@ -22,7 +22,6 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 
 	"github.com/pingcap/errors"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
@@ -206,27 +205,54 @@ func (rg *ResourceGroup) overrideFillRateAndBurstLimit(fillRate float64, burstLi
 	rg.overrideBurstLimitLocked(burstLimit)
 }
 
-// SlotMetrics holds a snapshot of the token slot state for metrics reporting.
-type SlotMetrics struct {
-	SlotCount int
-	TokenLoan float64
+// slotMetrics holds a read-only snapshot of active token slots for metrics reporting.
+type slotMetrics struct {
+	// HasEvents reports whether there are slot events to drain.
+	HasEvents    bool
+	SlotCount    int
+	TokenLoan    float64
+	LastActivity time.Time
 }
 
-// GetSlotMetrics returns the current token slot snapshot under the group lock.
-func (rg *ResourceGroup) GetSlotMetrics() SlotMetrics {
+// getSlotMetrics returns a read-only snapshot of unexpired token slots at now
+// without mutating allocator state. Callers must invoke it only on the live
+// ResourceGroup, never on a Clone, because cloned maps share tokenSlot pointers.
+func (rg *ResourceGroup) getSlotMetrics(now time.Time) slotMetrics {
 	rg.RLock()
 	defer rg.RUnlock()
 	if rg.RUSettings == nil || rg.RUSettings.RU == nil {
-		return SlotMetrics{}
+		return slotMetrics{}
 	}
-	return SlotMetrics{
-		SlotCount: len(rg.RUSettings.RU.tokenSlots),
-		TokenLoan: rg.RUSettings.RU.getTokenLoan(),
+	ru := rg.RUSettings.RU
+	var (
+		slotCount    int
+		loan         float64
+		lastActivity time.Time
+	)
+	for _, slot := range ru.tokenSlots {
+		if now.Sub(slot.lastReqTime) >= slotExpireTimeout {
+			continue
+		}
+		slotCount++
+		if slot.curTokenCapacity < 0 {
+			loan -= slot.curTokenCapacity
+		}
+		if slot.lastReqTime.After(lastActivity) {
+			lastActivity = slot.lastReqTime
+		}
+	}
+	hasEvents := ru.slotsCreated != 0 || ru.slotsDeleted != 0 || ru.slotsExpired != 0
+	return slotMetrics{
+		HasEvents:    hasEvents,
+		SlotCount:    slotCount,
+		TokenLoan:    loan,
+		LastActivity: lastActivity,
 	}
 }
 
-// DrainSlotEvents returns the accumulated slot event counts and resets them.
-func (rg *ResourceGroup) DrainSlotEvents() (created, deleted, expired uint64) {
+// drainSlotEvents returns the accumulated slot event counts and resets them.
+// Callers must invoke it only on the live ResourceGroup.
+func (rg *ResourceGroup) drainSlotEvents() (created, deleted, expired uint64) {
 	rg.Lock()
 	defer rg.Unlock()
 	if rg.RUSettings == nil || rg.RUSettings.RU == nil {
@@ -329,100 +355,90 @@ func (rg *ResourceGroup) RequestRU(
 	now time.Time,
 	requiredToken float64,
 	targetPeriodMs, clientUniqueID uint64,
-	keyspaceName string,
 	grt *groupRUTracker, sl *serviceLimiter,
-	metrics *requestMetrics,
 ) *rmpb.GrantedRUTokenBucket {
+	tokens, _ := rg.requestRUWithObservation(now, requiredToken, targetPeriodMs, clientUniqueID, grt, sl, false)
+	return tokens
+}
+
+// Ignore tiny rounding errors when a grant combines existing tokens and a loan.
+// This tolerance affects only the observation, never the grant or its accounting.
+const grantRoundingTolerance = 1e-9
+
+func (rg *ResourceGroup) requestRUWithObservation(
+	now time.Time,
+	requiredToken float64,
+	targetPeriodMs, clientUniqueID uint64,
+	grt *groupRUTracker, sl *serviceLimiter, observe bool,
+) (*rmpb.GrantedRUTokenBucket, requestMetricsObservation) {
 	rg.Lock()
-	if rg.RUSettings == nil || rg.RUSettings.RU.Settings == nil {
+	if rg.RUSettings == nil || rg.RUSettings.RU == nil || rg.RUSettings.RU.Settings == nil {
 		rg.Unlock()
-		return nil
+		return nil, requestMetricsObservation{}
 	}
+	ru := rg.RUSettings.RU
 	// Inject the group RU tracker into the resource group.
-	if rg.RUSettings.RU.grt == nil {
-		rg.RUSettings.RU.grt = grt
+	if ru.grt == nil {
+		ru.grt = grt
 	}
 	// First, try to get tokens from the resource group.
-	tb, trickleTimeMs := rg.RUSettings.RU.request(now, requiredToken, targetPeriodMs, clientUniqueID)
+	tb, trickleTimeMs := ru.request(now, requiredToken, targetPeriodMs, clientUniqueID)
 	if tb == nil {
 		rg.Unlock()
-		return nil
+		return nil, requestMetricsObservation{}
 	}
 	// Then, try to apply the service limit.
 	grantedTokens := tb.GetTokens()
 	if grantedTokens > 0 {
 		rg.balanceInUse = true
 	}
-	groupTrickleTimeMs := trickleTimeMs
 	limitedTokens, minTrickleTimeMs := sl.applyServiceLimit(now, grantedTokens)
-	serviceLimited := limitedTokens < grantedTokens
-	if serviceLimited {
+	if limitedTokens < grantedTokens {
 		tb.Tokens = limitedTokens
 		// Retain the unused tokens for the later requests if it has a burst limit.
 		if rg.getBurstLimitLocked() > 0 {
 			rg.RUSettings.RU.reservedServiceTokens += grantedTokens - limitedTokens
 		}
 	}
-	if trickleTimeMs < minTrickleTimeMs {
-		trickleTimeMs = minTrickleTimeMs
+	result := &rmpb.GrantedRUTokenBucket{GrantedTokens: tb, TrickleTimeMs: max(trickleTimeMs, minTrickleTimeMs)}
+	var obs requestMetricsObservation
+	if !observe && !log.L().Core().Enabled(zap.DebugLevel) {
+		rg.Unlock()
+		return result, obs
 	}
-	groupLimited := grantedTokens < requiredToken
-	observation := requestMetricsObservation{
-		grantedTokens:   tb.GetTokens(),
-		trickleTimeMs:   trickleTimeMs,
-		serviceLimited:  serviceLimited,
-		groupLimited:    groupLimited,
-		serviceTrickled: minTrickleTimeMs > 0,
-		groupTrickled:   groupTrickleTimeMs > 0,
+	// Label the policy in effect. Overrides can be nonbinding, and the
+	// current balance already reflects previous requests under that policy.
+	fill, burst := ru.overrideFillRate, ru.overrideBurstLimit
+	overridden := fill >= 0 || burst >= 0
+	minFullGrant := requiredToken * (1 - grantRoundingTolerance)
+	bucketLimited := requiredToken > 0 && grantedTokens < minFullGrant
+	bucketTrickle := requiredToken > 0 && trickleTimeMs > 0
+	obs = requestMetricsObservation{
+		grantedTokens:  tb.GetTokens(),
+		trickleTimeMs:  result.TrickleTimeMs,
+		serviceLimited: requiredToken > 0 && tb.GetTokens() < minFullGrant && (limitedTokens < grantedTokens || (bucketLimited && overridden)),
+		groupLimited:   bucketLimited && !overridden,
+		// A positive pacing floor counts even if the bucket delay is longer.
+		serviceTrickled: requiredToken > 0 && (minTrickleTimeMs > 0 || (bucketTrickle && overridden)),
+		groupTrickled:   bucketTrickle && !overridden,
 	}
-	overrideFillRate := rg.RUSettings.RU.overrideFillRate
-	result := &rmpb.GrantedRUTokenBucket{GrantedTokens: tb, TrickleTimeMs: trickleTimeMs}
 	rg.Unlock()
 
-	metrics.observe(observation)
-	if (observation.serviceLimited || observation.groupLimited || observation.trickleTimeMs > 0) &&
-		log.L().Core().Enabled(zapcore.DebugLevel) {
-		serviceLimit := sl.getServiceLimit()
-		if observation.serviceLimited || observation.groupLimited {
-			sampledRUPerSec := 0.0
-			if grt != nil {
-				sampledRUPerSec = grt.getRUPerSec()
+	if obs.groupLimited || obs.serviceLimited || obs.serviceTrickled || obs.groupTrickled {
+		if ce := log.L().Check(zap.DebugLevel, "resource group token request is constrained"); ce != nil {
+			var keyspaceID uint32
+			if sl != nil {
+				keyspaceID = sl.keyspaceID
 			}
-			cause := groupCauseLabel
-			if observation.serviceLimited {
-				cause = serviceLimitCauseLabel
-			}
-			log.Debug("resource group token request is limited",
-				zap.String("resource-group", rg.Name),
-				zap.String("keyspace-name", keyspaceName),
-				zap.Uint64("client-unique-id", clientUniqueID),
-				zap.Float64("required-token", requiredToken),
-				zap.Float64("granted-token", observation.grantedTokens),
-				zap.Int64("trickle-ms", observation.trickleTimeMs),
-				zap.Float64("sampled-ru-per-sec", sampledRUPerSec),
-				zap.Float64("override-fill-rate", overrideFillRate),
-				zap.Float64("service-limit", serviceLimit),
-				zap.String("cause", cause),
-			)
-		}
-		if observation.trickleTimeMs > 0 {
-			cause := groupCauseLabel
-			if observation.serviceTrickled {
-				cause = serviceLimitCauseLabel
-			}
-			log.Debug("resource group token request is trickled",
-				zap.String("resource-group", rg.Name),
-				zap.String("keyspace-name", keyspaceName),
-				zap.Uint64("client-unique-id", clientUniqueID),
-				zap.Float64("required-token", requiredToken),
-				zap.Float64("granted-token", observation.grantedTokens),
-				zap.Int64("trickle-ms", observation.trickleTimeMs),
-				zap.Float64("service-limit", serviceLimit),
-				zap.String("cause", cause),
-			)
+			ce.Write(zap.String("resource-group", rg.Name), zap.Uint32("keyspace-id", keyspaceID),
+				zap.Uint64("client-unique-id", clientUniqueID), zap.Float64("required-token", requiredToken),
+				zap.Float64("granted-token", obs.grantedTokens), zap.Int64("trickle-ms", obs.trickleTimeMs),
+				zap.Float64("override-fill-rate", fill), zap.Int64("override-burst-limit", burst),
+				zap.Bool("service-limited", obs.serviceLimited), zap.Bool("group-limited", obs.groupLimited),
+				zap.Bool("service-trickled", obs.serviceTrickled), zap.Bool("group-trickled", obs.groupTrickled))
 		}
 	}
-	return result
+	return result, obs
 }
 
 // IntoProtoResourceGroup converts a ResourceGroup to a rmpb.ResourceGroup.
