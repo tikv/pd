@@ -935,6 +935,38 @@ func (m *GroupManager) GetGroupByKeyspaceID(id uint32) (uint32, error) {
 	return 0, errs.ErrKeyspaceNotInAnyKeyspaceGroup
 }
 
+// sameKeyspaceGroupID returns whether both strings name the same group, such as "8" and "0008".
+func sameKeyspaceGroupID(a, b string) bool {
+	idA, errA := strconv.ParseUint(a, 10, 32)
+	idB, errB := strconv.ParseUint(b, 10, 32)
+	return errA == nil && errB == nil && idA == idB
+}
+
+// locateKeyspace returns the ID and the user kind of the keyspace group that lists the
+// keyspace. A split or a merge moves keyspaces without updating their configs, so the
+// configured group may not list the keyspace anymore, or may be gone. The configured
+// values are returned if they are right or no group lists the keyspace.
+func (m *GroupManager) locateKeyspace(
+	keyspaceID uint32, configuredID string, configuredUserKind endpoint.UserKind,
+) (string, endpoint.UserKind) {
+	m.RLock()
+	defer m.RUnlock()
+	actualID, actualUserKind := configuredID, configuredUserKind
+	for userKind, groups := range m.groups {
+		for _, group := range groups.GetAll() {
+			if !slices.Contains(group.Keyspaces, keyspaceID) {
+				continue
+			}
+			groupID := strconv.FormatUint(uint64(group.ID), 10)
+			if groupID == configuredID {
+				return groupID, userKind
+			}
+			actualID, actualUserKind = groupID, userKind
+		}
+	}
+	return actualID, actualUserKind
+}
+
 // RemoveKeyspacesFromGroup removes the specified keyspaces from the given keyspace group.
 // If a keyspace is not in the group, it will be skipped (no error). Large removals
 // are split into bounded transactions. Each batch is atomic. Operations that

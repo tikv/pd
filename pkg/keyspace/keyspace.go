@@ -1106,6 +1106,11 @@ func (manager *Manager) updateKeyspaceConfigTxn(
 		newID := newConfig[TSOKeyspaceGroupIDKey]
 		needUpdate := oldUserKind != newUserKind || oldID != newID
 		if needUpdate && manager.kgm != nil {
+			if !sameKeyspaceGroupID(oldID, newID) {
+				// Move the keyspace out of the group that really lists it. Otherwise two
+				// groups would list it after a split.
+				oldID, oldUserKind = manager.kgm.locateKeyspace(meta.GetId(), oldID, oldUserKind)
+			}
 			if err := manager.kgm.updateKeyspaceGroupWithMembershipLockHeld(oldID, newID, oldUserKind, newUserKind, meta.GetId()); err != nil {
 				return err
 			}
