@@ -63,11 +63,26 @@ const (
 // consumptionItem is used to send the consumption info to the background metrics flusher.
 type consumptionItem struct {
 	keyspaceID        uint32
+	isBackground      bool
+	isTiFlash         bool
 	keyspaceName      string
 	resourceGroupName string
 	*rmpb.Consumption
-	isBackground bool
-	isTiFlash    bool
+	requests *requestObservations
+}
+
+// Keep the common single observation inline in the optional payload.
+type requestObservations struct {
+	first requestMetricsObservation
+	more  []requestMetricsObservation
+}
+
+func (item *consumptionItem) addRequest(obs requestMetricsObservation) {
+	if item.requests == nil {
+		item.requests = &requestObservations{first: obs}
+		return
+	}
+	item.requests.more = append(item.requests.more, obs)
 }
 
 type keyspaceResourceGroupManager struct {
@@ -527,8 +542,8 @@ func (krgm *keyspaceResourceGroupManager) getServingGroup(keyspace *rmpb.Keyspac
 }
 
 func (krgm *keyspaceResourceGroupManager) getMutableResourceGroupList() []*ResourceGroup {
-	krgm.Lock()
-	defer krgm.Unlock()
+	krgm.RLock()
+	defer krgm.RUnlock()
 	res := make([]*ResourceGroup, 0, len(krgm.groups))
 	for _, group := range krgm.groups {
 		res = append(res, group)

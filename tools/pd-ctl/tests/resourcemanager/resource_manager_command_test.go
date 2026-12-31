@@ -127,4 +127,18 @@ func (s *testResourceManagerSuite) TestConfigController() {
 	re.Contains(string(output), "Success!")
 	expectCfg.Controller.EnableControllerTraceLog = true
 	checkShow()
+
+	args = []string{"-u", s.pdAddr, "resource-manager", "config", "controller", "set", "enable-token-allocation-metrics", "true"}
+	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), args...)
+	re.NoError(err)
+	re.Contains(string(output), "Success!")
+	expectCfg.Controller.EnableTokenAllocationMetrics = true
+	checkShow()
+
+	args = []string{"-u", s.pdAddr, "config", "set", "controller.enable-token-allocation-metrics", "false"}
+	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), args...)
+	re.NoError(err)
+	re.Contains(string(output), "Success!")
+	expectCfg.Controller.EnableTokenAllocationMetrics = false
+	checkShow()
 }

@@ -15,6 +15,7 @@
 package server
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 	"time"
@@ -51,4 +52,24 @@ read-cpu-ms-cost =  5.0
 	re.LessOrEqual(math.Abs(cfg.Controller.RequestUnit.WriteBaseCost-3), 1e-7)
 	re.LessOrEqual(math.Abs(cfg.Controller.RequestUnit.ReadCostPerByte-2), 1e-7)
 	re.LessOrEqual(math.Abs(cfg.Controller.RequestUnit.ReadBaseCost-1), 1e-7)
+	re.False(cfg.Controller.EnableTokenAllocationMetrics)
+}
+
+func TestEnableTokenAllocationMetrics(t *testing.T) {
+	re := require.New(t)
+	cfg := NewConfig()
+	meta, err := toml.Decode("[controller]\nenable-token-allocation-metrics = true", cfg)
+	re.NoError(err)
+	re.NoError(cfg.Adjust(&meta))
+	re.True(cfg.Controller.EnableTokenAllocationMetrics)
+
+	var decoded ControllerConfig
+	re.NoError(json.Unmarshal([]byte("{}"), &decoded))
+	re.False(decoded.EnableTokenAllocationMetrics)
+	raw, err := json.Marshal(cfg.Controller)
+	re.NoError(err)
+	re.Contains(string(raw), `"enable-token-allocation-metrics":"true"`)
+	re.NoError(json.Unmarshal(raw, &decoded))
+	re.True(decoded.EnableTokenAllocationMetrics)
+	re.Error(json.Unmarshal([]byte(`{"enable-token-allocation-metrics":true}`), &decoded))
 }

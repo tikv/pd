@@ -174,6 +174,12 @@ type ControllerConfig struct {
 	// EnableControllerTraceLog is to control whether resource control client enable trace.
 	EnableControllerTraceLog bool `toml:"enable-controller-trace-log" json:"enable-controller-trace-log,string"`
 
+	// EnableTokenAllocationMetrics controls whether to expose per-group token allocation
+	// and slot metrics on the server (granted_tokens, trickle_duration_ms,
+	// request_cause_total, active_slot_count, token_loan, slot_events_total).
+	// Disabled by default to bound Prometheus cardinality with many keyspaces or groups.
+	EnableTokenAllocationMetrics bool `toml:"enable-token-allocation-metrics" json:"enable-token-allocation-metrics,string"`
+
 	// PushMetricsAddress is the address to push metrics.
 	PushMetricsAddress string `toml:"push-metrics-address" json:"push-metrics-address"`
 

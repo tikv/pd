@@ -268,8 +268,18 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 				log.Warn("resource group not found", requestFields...)
 				continue
 			}
+<<<<<<< HEAD
 			// Send the consumption to update the metrics.
 			err = s.manager.dispatchConsumption(rg.Name, req)
+=======
+			// Only enabled RU requests need to delay dispatch until the grants are known.
+			var item *consumptionItem
+			if s.manager.metrics.allocationEnabled.Load() && !reportOnly && rg.Mode == rmpb.GroupMode_RUMode {
+				item, err = newConsumptionItem(clientUniqueID, rg.Name, req)
+			} else {
+				err = s.manager.dispatchConsumption(clientUniqueID, rg.Name, req)
+			}
+>>>>>>> 360862d367 (server/resource_group: add allocation observability (#12016))
 			if err != nil {
 				return err
 			}
@@ -283,23 +293,26 @@ func (s *Service) AcquireTokenBuckets(stream rmpb.ResourceManager_AcquireTokenBu
 			}
 			switch rg.Mode {
 			case rmpb.GroupMode_RUMode:
-				var tokens *rmpb.GrantedRUTokenBucket
 				for _, re := range req.GetRuItems().GetRequestRU() {
-					if re.Type == rmpb.RequestUnitType_RU {
-						requiredToken := re.GetValue()
-						log.Debug("process ru token request", append(requestFields,
-							zap.Float64("required-token", requiredToken),
-						)...)
-						// Sample the latest RU demand.
-						grt := krgm.getOrCreateGroupRUTracker(rg.Name)
-						grt.sample(clientUniqueID, now, requiredToken)
-						// Request the tokens from the resource group.
-						tokens = rg.RequestRU(now, requiredToken, targetPeriodMs, clientUniqueID, grt, krgm.getServiceLimiter())
-					}
-					if tokens == nil {
+					if re == nil || re.Type != rmpb.RequestUnitType_RU {
 						continue
 					}
-					resp.GrantedRUTokens = append(resp.GrantedRUTokens, tokens)
+					requiredToken := re.GetValue()
+					log.Debug("process ru token request", append(requestFields,
+						zap.Float64("required-token", requiredToken),
+					)...)
+					grt := krgm.getOrCreateGroupRUTracker(rg.Name)
+					grt.sample(clientUniqueID, now, requiredToken)
+					tokens, obs := rg.requestRUWithObservation(now, requiredToken, targetPeriodMs, clientUniqueID, grt, krgm.getServiceLimiter(), item != nil)
+					if tokens != nil {
+						if item != nil && requiredToken > 0 {
+							item.addRequest(obs)
+						}
+						resp.GrantedRUTokens = append(resp.GrantedRUTokens, tokens)
+					}
+				}
+				if item != nil {
+					s.manager.consumptionDispatcher <- item
 				}
 			case rmpb.GroupMode_RawMode:
 				log.Warn("not supports the resource type",
