@@ -503,7 +503,8 @@ func (c *Cluster) updateScheduler() {
 	// Config changes reconcile both additions and removals. A completed
 	// removal only needs to retry additions that a reserved name blocked.
 	configChanged := make(chan struct{}, 1)
-	removalCompleted := make(chan struct{}, 1)
+	schedulersController := c.coordinator.GetSchedulersController()
+	additionsRequested := schedulersController.SchedulerAdditions()
 	// Make sure the check will be triggered once later.
 	trySend(configChanged)
 	c.persistConfig.SetSchedulersUpdatingNotifier(configChanged)
@@ -511,6 +512,7 @@ func (c *Cluster) updateScheduler() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
+	var retryAdditions <-chan time.Time
 	for {
 		checkRemovals := false
 		select {
@@ -519,7 +521,9 @@ func (c *Cluster) updateScheduler() {
 			return
 		case <-configChanged:
 			checkRemovals = true
-		case <-removalCompleted:
+		case <-additionsRequested:
+		case <-retryAdditions:
+			retryAdditions = nil
 		}
 
 		if !c.running.Load() {
@@ -535,10 +539,7 @@ func (c *Cluster) updateScheduler() {
 		}
 
 		log.Info("schedulers updating notifier is triggered, try to update the scheduler")
-		var (
-			schedulersController   = c.coordinator.GetSchedulersController()
-			latestSchedulersConfig = c.persistConfig.GetScheduleConfig().Schedulers
-		)
+		latestSchedulersConfig := c.persistConfig.GetScheduleConfig().Schedulers
 		// Create the newly added schedulers.
 		for _, scheduler := range latestSchedulersConfig {
 			// Skip the scheduler if it is disabled.
@@ -571,7 +572,11 @@ func (c *Cluster) updateScheduler() {
 					zap.Strings("scheduler-args", scheduler.Args))
 				continue
 			}
-			if err := schedulersController.AddScheduler(s, scheduler.Args...); err != nil {
+			if err := schedulersController.AddSchedulerFromConfig(s, scheduler.Args...); err != nil {
+				if errs.ErrEtcdTxnConflict.Equal(err) ||
+					(schedulerType.IsAutomaticEviction() && !errs.ErrSchedulerNotFound.Equal(err)) {
+					retryAdditions = ticker.C
+				}
 				log.Error("failed to add scheduler",
 					zap.String("scheduler-name", name),
 					zap.Strings("scheduler-args", scheduler.Args),
@@ -598,7 +603,7 @@ func (c *Cluster) updateScheduler() {
 			if shouldKeep {
 				continue
 			}
-			if err := schedulersController.StartRemoveScheduler(scheduler, removalCompleted); err != nil &&
+			if err := schedulersController.StartRemoveScheduler(scheduler); err != nil &&
 				!errs.ErrSchedulerNotFound.Equal(err) {
 				log.Error("failed to start scheduler removal",
 					zap.String("scheduler-name", name),

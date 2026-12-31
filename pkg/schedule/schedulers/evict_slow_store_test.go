@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -31,10 +32,12 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/operator"
@@ -84,6 +87,7 @@ func (suite *evictSlowStoreTestSuite) SetupTest() {
 	var err error
 	suite.es, err = CreateScheduler(types.EvictSlowStoreScheduler, suite.oc, storage, ConfigSliceDecoder(types.EvictSlowStoreScheduler, []string{}), nil)
 	re.NoError(err)
+	re.NoError(SaveSchedulerConfig(storage, suite.es))
 	es, ok := suite.es.(*evictSlowStoreScheduler)
 	re.True(ok)
 	es.conf.EnableNetworkSlowStore = true
@@ -933,11 +937,13 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepareFailureUndoneByCl
 	es2, ok := suite.es.(*evictSlowStoreScheduler)
 	re.True(ok)
 
-	// Store 5 is not in the cluster, so pausing and evicting it fails.
+	// Store 5 disappears between the restore lookup and the marks.
+	suite.tc.AddLeaderStore(5, 0)
+	cluster := &buryAfterEvictionStoreLookupCluster{SchedulerCluster: suite.tc, storeID: 5, deleteRecord: true}
 	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{1, 2}))
 	es2.conf.PausedNetworkSlowStores = []uint64{3, 5}
 	es2.conf.EvictedNetworkSlowStores = []uint64{5}
-	re.Error(suite.es.PrepareConfig(suite.tc))
+	re.Error(suite.es.PrepareConfig(cluster))
 	re.True(suite.tc.GetStore(1).EvictedAsSlowStore())
 	re.True(suite.tc.GetStore(2).EvictedAsSlowStore())
 	re.False(suite.tc.GetStore(3).AllowLeaderTransferIn())
@@ -951,28 +957,28 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepareFailureUndoneByCl
 	suite.tc.ResumeLeaderTransfer(3, constant.In)
 }
 
-// TestEvictSlowStoreCleanConfigReleasesMarksOnPersistFailure: the final cleanup releases
-// every disk-evicted mark even if the empty set cannot be persisted, because nothing runs
-// afterwards to retry. A cleanup during scheduling keeps the set and the marks instead, and
-// the next cycle retries.
-func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanConfigReleasesMarksOnPersistFailure() {
+func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanupAfterPersistFailure() {
 	re := suite.Require()
 	es2, ok := suite.es.(*evictSlowStoreScheduler)
 	re.True(ok)
 	const persistFail = "github.com/tikv/pd/pkg/schedule/schedulers/persistFail"
 
 	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{999, 1, 2}))
-	es2.conf.PausedNetworkSlowStores = []uint64{1}
-	es2.conf.EvictedNetworkSlowStores = []uint64{1}
+	re.NoError(es2.conf.persistLocked(func() {
+		es2.conf.PausedNetworkSlowStores = []uint64{1}
+		es2.conf.EvictedNetworkSlowStores = []uint64{1}
+	}))
 	gauge := evictedSlowStoreStatusGauge
 	gauge.Reset()
 	defer gauge.Reset()
-	gauge.WithLabelValues("1", string(networkSlowStore)).Set(1)
-	gauge.WithLabelValues("1", string(networkEvictedStore)).Set(1)
-	failEvictionPersist(suite.T(), "return(true)")
-	// Pruning 999 cannot be persisted, so 999 stays in the set and prepare fails; 1 and 2
-	// are still marked and CleanConfig, as run by the controller, must release them.
-	re.Error(suite.es.PrepareConfig(suite.tc))
+	re.NoError(failpoint.Enable(persistFail, "return(true)"))
+	// Pruning 999 cannot be persisted, so only the in-memory list is pruned.
+	re.NoError(suite.es.PrepareConfig(suite.tc))
+	re.Equal([]uint64{1, 2}, es2.conf.evictedStores())
+	var unpruned evictSlowStoreSchedulerConfig
+	re.NoError(es2.conf.load(&unpruned))
+	re.Equal([]uint64{999, 1, 2}, unpruned.evictedStores())
+	re.False(suite.tc.GetStore(1).AllowLeaderTransferIn())
 	re.True(suite.tc.GetStore(1).EvictedAsSlowStore())
 	re.True(suite.tc.GetStore(2).EvictedAsSlowStore())
 	for range 2 {
@@ -986,17 +992,69 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanConfigReleasesMarks
 		requireSlowMarkCleared(re, suite.tc, 1, 2)
 	}
 	re.NoError(failpoint.Disable(persistFail))
+	re.NoError(es2.conf.load(&unpruned))
+	re.Equal([]uint64{999, 1, 2}, unpruned.evictedStores())
+	re.Equal([]uint64{1}, unpruned.PausedNetworkSlowStores)
+	re.Equal([]uint64{1}, unpruned.EvictedNetworkSlowStores)
+	re.ErrorIs(es2.conf.setEvictedStoresAndPersist([]uint64{1}), errSchedulerShuttingDown)
 
+	es2 = createTestEvictSlowStoreScheduler(re, suite.oc).(*evictSlowStoreScheduler)
 	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{1}))
-	re.NoError(suite.es.PrepareConfig(suite.tc))
+	re.NoError(es2.PrepareConfig(suite.tc))
 	re.NoError(failpoint.Enable(persistFail, "return(true)"))
-	es2.cleanupEvictLeader(suite.tc, false)
+	es2.cleanupEvictLeader(suite.tc)
 	re.Equal([]uint64{1}, es2.conf.evictedStores())
 	re.True(suite.tc.GetStore(1).EvictedAsSlowStore())
 	re.NoError(failpoint.Disable(persistFail))
-	es2.cleanupEvictLeader(suite.tc, false)
+	es2.cleanupEvictLeader(suite.tc)
 	re.Empty(es2.conf.evictedStores())
 	requireSlowMarkCleared(re, suite.tc, 1)
+	var persisted evictSlowStoreSchedulerConfig
+	re.NoError(es2.conf.load(&persisted))
+	re.Empty(persisted.evictedStores())
+}
+
+func TestRestoredSlowStoreEvictionsWaitForStoreStats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newEvictionTest(t, 1)
+		const id = uint64(1)
+		store := core.NewStoreInfo(f.cluster.GetStore(id).GetMeta())
+		f.cluster.PutStore(store)
+		s := f.scheduler(types.EvictSlowStoreScheduler, "{}").(*evictSlowStoreScheduler)
+		backend := f.cluster.GetStorage()
+		f.NoError(backend.SaveSchedulerConfig(s.GetName(), []byte(`{
+			"evict-stores":[1],"enable-network-slow-store":true,
+			"paused-network-slow-stores":[1],"evicted-network-slow-stores":[1],
+			"recovery-duration":10
+		}`)))
+		f.NoError(s.initEvictionConfig(t.Context(), evictionConfigScheduleList))
+		f.NoError(s.PrepareConfig(f.cluster))
+		t.Cleanup(func() { s.CleanConfig(f.cluster) })
+
+		check := func(evicted bool) {
+			s.Schedule(f.cluster, false)
+			var persisted evictSlowStoreSchedulerConfig
+			f.NoError(s.conf.load(&persisted))
+			f.Equal(evicted, f.cluster.GetStore(id).EvictedAsSlowStore())
+			f.Equal(!evicted, f.cluster.GetStore(id).AllowLeaderTransferIn())
+			if evicted {
+				f.Equal([]uint64{id}, persisted.evictedStores())
+				f.Equal([]uint64{id}, persisted.PausedNetworkSlowStores)
+				f.Equal([]uint64{id}, persisted.EvictedNetworkSlowStores)
+			} else {
+				f.Empty(persisted.evictedStores())
+				f.Empty(persisted.PausedNetworkSlowStores)
+				f.Empty(persisted.EvictedNetworkSlowStores)
+			}
+		}
+		check(true)
+		synctest.Sleep(10 * time.Second)
+		check(true)
+		f.cluster.PutStore(f.cluster.GetStore(id).Clone(core.SetStoreStats(&pdpb.StoreStats{})))
+		check(true)
+		synctest.Sleep(10 * time.Second)
+		check(false)
+	})
 }
 
 func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePersistFail() {
@@ -1035,6 +1093,7 @@ func TestEvictSlowStoreBatch(t *testing.T) {
 	storage := storage.NewStorageWithMemoryBackend()
 	es, err := CreateScheduler(types.EvictSlowStoreScheduler, oc, storage, ConfigSliceDecoder(types.EvictSlowStoreScheduler, []string{}), nil)
 	re.NoError(err)
+	re.NoError(SaveSchedulerConfig(storage, es))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap", "return(true)"))
 	storeInfo := tc.GetStore(1)
 	newStoreInfo := storeInfo.Clone(func(store *core.StoreInfo) {
@@ -1051,15 +1110,19 @@ func TestEvictSlowStoreBatch(t *testing.T) {
 	operatorutil.CheckMultiTargetTransferLeader(re, ops[0], operator.OpLeader, 1, []uint64{2})
 	re.Equal(types.EvictSlowStoreScheduler.String(), ops[0].Desc())
 
-	es.(*evictSlowStoreScheduler).conf.Batch = 5
-	re.NoError(es.(*evictSlowStoreScheduler).conf.save())
+	updateBatch := func(batch int) {
+		resp := httptest.NewRecorder()
+		body := strings.NewReader(`{"batch":` + strconv.Itoa(batch) + `}`)
+		es.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config", body))
+		re.Equal(http.StatusOK, resp.Code, resp.Body.String())
+	}
+	updateBatch(5)
 	testutil.Eventually(re, func() bool {
 		ops, _ = es.Schedule(tc, false)
 		return len(ops) == 5
 	})
 
-	es.(*evictSlowStoreScheduler).conf.Batch = maxEvictLeaderBatchSize
-	re.NoError(es.(*evictSlowStoreScheduler).conf.save())
+	updateBatch(maxEvictLeaderBatchSize)
 	testutil.Eventually(re, func() bool {
 		ops, _ = es.Schedule(tc, false)
 		return len(ops) == maxEvictLeaderBatchSize
@@ -1097,6 +1160,7 @@ func TestEvictSlowStoreBatchLimit(t *testing.T) {
 
 	es, err := CreateScheduler(types.EvictSlowStoreScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.EvictSlowStoreScheduler, []string{}), nil)
 	re.NoError(err)
+	re.NoError(es.initEvictionConfig(context.Background(), evictionConfigDirect))
 
 	body, err := json.Marshal(map[string]any{"batch": maxEvictLeaderBatchSize})
 	re.NoError(err)
@@ -1135,6 +1199,7 @@ func TestRecoveryTime(t *testing.T) {
 		es, err := CreateScheduler(types.EvictSlowStoreScheduler, oc, storage,
 			ConfigSliceDecoder(types.EvictSlowStoreScheduler, []string{}), nil)
 		re.NoError(err)
+		re.NoError(SaveSchedulerConfig(storage, es))
 		bs, err := CreateScheduler(types.BalanceLeaderScheduler, oc, storage,
 			ConfigSliceDecoder(types.BalanceLeaderScheduler, []string{}), nil)
 		re.NoError(err)
@@ -1294,6 +1359,7 @@ func setStoreSlowScore(tc *mockcluster.Cluster, id uint64, score uint64) {
 func createTestEvictSlowStoreScheduler(re *require.Assertions, oc *operator.Controller) Scheduler {
 	es, err := CreateScheduler(types.EvictSlowStoreScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.EvictSlowStoreScheduler, []string{}), nil)
 	re.NoError(err)
+	re.NoError(es.initEvictionConfig(context.Background(), evictionConfigDirect))
 	return es
 }
 
@@ -1852,7 +1918,9 @@ func checkSlowStoreRecoveryWithLeaderLimit(t *testing.T) {
 	tc.AddLabelsStore(5, 0, map[string]string{"zone": "z1", "host": "h5"})
 	tc.AddLeaderRegion(1, 1, 3, 4)
 
-	es := createTestEvictSlowStoreScheduler(re, oc)
+	typ := types.EvictSlowStoreScheduler
+	es, err := CreateScheduler(typ, oc, tc.GetStorage(), ConfigSliceDecoder(typ, nil))
+	re.NoError(err)
 	enableGroupEviction(re, tc, es, "zone", "zone", "host")
 	conf := es.(*evictSlowStoreScheduler).conf
 	conf.RecoverySec = 1
@@ -1968,6 +2036,7 @@ func TestEvictSlowStorePersistedFormatLegacyCompatible(t *testing.T) {
 	es, err := CreateScheduler(types.EvictSlowStoreScheduler, oc, st,
 		ConfigSliceDecoder(types.EvictSlowStoreScheduler, nil), nil)
 	re.NoError(err)
+	re.NoError(SaveSchedulerConfig(st, es))
 	conf := es.(*evictSlowStoreScheduler).conf
 
 	type legacyConfig struct {
@@ -2012,12 +2081,14 @@ func TestEvictSlowStorePersistedFormatLegacyCompatible(t *testing.T) {
 	es2, err := CreateScheduler(types.EvictSlowStoreScheduler, oc, st,
 		ConfigJSONDecoder([]byte(`{"evict-stores":[3,1]}`)), nil)
 	re.NoError(err)
+	es.CleanConfig(tc)
+	re.NoError(es2.PrepareConfig(tc))
 	re.Equal([]uint64{3}, es2.(*evictSlowStoreScheduler).conf.EvictedStores)
 	re.Equal([]uint64{1}, es2.(*evictSlowStoreScheduler).conf.EvictedGroupStores)
 	re.Equal([]uint64{3}, loadLegacy().EvictedStores)
 
 	// The list API exposes the whole group.
-	data, err := json.Marshal(conf)
+	data, err := json.Marshal(es2.(*evictSlowStoreScheduler).conf)
 	re.NoError(err)
 	re.Contains(string(data), `"evict-group-stores":[1]`)
 }
@@ -2067,6 +2138,7 @@ func TestEvictSlowStorePrepareDoesNotOverwriteConcurrentReload(t *testing.T) {
 	es, err := CreateScheduler(types.EvictSlowStoreScheduler, oc, st,
 		ConfigSliceDecoder(types.EvictSlowStoreScheduler, nil), nil)
 	re.NoError(err)
+	re.NoError(SaveSchedulerConfig(st, es))
 	conf := es.(*evictSlowStoreScheduler).conf
 	re.NoError(conf.setEvictedStoresAndPersist([]uint64{1}))
 	re.NoError(es.PrepareConfig(tc))
@@ -2092,7 +2164,7 @@ func TestEvictSlowStorePrepareDoesNotOverwriteConcurrentReload(t *testing.T) {
 	re.NoError(conf.load(&persisted))
 	re.Equal([]uint64{1, 3, 2}, persisted.evictedStoresLocked())
 
-	es.(*evictSlowStoreScheduler).cleanupEvictLeader(tc, true)
+	es.CleanConfig(tc)
 	requireSlowMarkCleared(re, tc, 1, 2, 3)
 }
 
@@ -2111,6 +2183,7 @@ func TestEvictSlowStoreReloadReconcilesSlowMarks(t *testing.T) {
 	es, err := CreateScheduler(types.EvictSlowStoreScheduler, oc, st,
 		ConfigSliceDecoder(types.EvictSlowStoreScheduler, nil), nil)
 	re.NoError(err)
+	re.NoError(SaveSchedulerConfig(st, es))
 	conf := es.(*evictSlowStoreScheduler).conf
 	re.NoError(conf.setEvictedStoresAndPersist([]uint64{1, 2}))
 	re.NoError(es.PrepareConfig(tc))
@@ -2135,7 +2208,7 @@ func TestEvictSlowStoreReloadReconcilesSlowMarks(t *testing.T) {
 
 	// Reloading the same value changes nothing.
 	re.NoError(es.ReloadConfig())
-	es.(*evictSlowStoreScheduler).cleanupEvictLeader(tc, true)
+	es.CleanConfig(tc)
 	requireSlowMarkCleared(re, tc, 1, 2, 3)
 }
 
@@ -2357,29 +2430,103 @@ func TestEvictSlowStoreConfigUpdateKeepsPersistedEvictions(t *testing.T) {
 	tc.AddLeaderStore(3, 0)
 	tc.AddLeaderRegion(1, 1, 2, 3)
 
-	st := storage.NewStorageWithMemoryBackend()
-	service, err := CreateScheduler(types.EvictSlowStoreScheduler, oc, st, ConfigSliceDecoder(types.EvictSlowStoreScheduler, []string{}), nil)
+	st := &evictionConfigSaveHook{ConfigStorage: storage.NewStorageWithMemoryBackend()}
+	typ := types.EvictSlowStoreScheduler
+	service, err := CreateScheduler(typ, oc, st, ConfigSliceDecoder(typ, nil))
 	re.NoError(err)
-	handlerOnly, err := CreateScheduler(types.EvictSlowStoreScheduler, oc, st, ConfigSliceDecoder(types.EvictSlowStoreScheduler, []string{}), nil)
+	re.NoError(SaveSchedulerConfig(st, service))
+	handler, err := CreateScheduler(typ, oc, st, ConfigSliceDecoder(typ, nil))
 	re.NoError(err)
+	controller := NewController(t.Context(), tc, st, oc)
+	re.NoError(controller.AddSchedulerHandler(handler))
+	post := func(batch string) *httptest.ResponseRecorder {
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config", strings.NewReader(batch)))
+		return resp
+	}
+	serviceScheduler := service.(*evictSlowStoreScheduler)
+	checkSaved := func(ids []uint64, batch int) {
+		var conf evictSlowStoreSchedulerConfig
+		re.NoError(serviceScheduler.conf.load(&conf))
+		re.Equal(ids, conf.evictedStoresLocked())
+		re.Equal(batch, conf.Batch)
+	}
 
 	setStoreSlowScore(tc, 1, 100)
-	service.Schedule(tc, false)
-	serviceConf := service.(*evictSlowStoreScheduler).conf
-	re.Equal([]uint64{1}, serviceConf.evictedStores())
-	re.Empty(handlerOnly.(*evictSlowStoreScheduler).conf.evictedStores())
-
-	body, err := json.Marshal(map[string]any{"batch": 5})
-	re.NoError(err)
-	resp := httptest.NewRecorder()
-	handlerOnly.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config", bytes.NewReader(body)))
-	re.Equal(http.StatusOK, resp.Code)
-
-	// The service's config watcher reloads the saved config.
+	st.beforeCommit = func() { service.Schedule(tc, false) }
+	resp := post(`{"batch":5}`)
+	re.Equal(http.StatusOK, resp.Code, resp.Body.String())
+	checkSaved([]uint64{1}, 5)
+	list := httptest.NewRecorder()
+	handler.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/list", nil))
+	re.Equal(http.StatusOK, list.Code)
+	var listed evictSlowStoreSchedulerConfig
+	re.NoError(json.Unmarshal(list.Body.Bytes(), &listed))
+	re.Equal([]uint64{1}, listed.EvictedStores)
+	re.Equal(5, listed.Batch)
 	re.NoError(service.ReloadConfig())
-	re.Equal([]uint64{1}, serviceConf.evictedStores())
-	re.Equal(5, serviceConf.getBatch())
+	re.Equal(5, serviceScheduler.conf.getBatch())
 	re.True(tc.GetStore(1).EvictedAsSlowStore())
+
+	st.beforeCommit = func() { resp = post(`{"batch":6}`) }
+	serviceScheduler.cleanupEvictLeader(tc)
+	re.Equal(http.StatusOK, resp.Code, resp.Body.String())
+	re.False(tc.GetStore(1).EvictedAsSlowStore())
+	checkSaved([]uint64{}, 6)
+
+	var replaceErr error
+	st.beforeCommit = func() {
+		if replaceErr = st.RemoveSchedulerConfig(service.GetName()); replaceErr == nil {
+			replaceErr = st.SaveSchedulerConfig(service.GetName(), []byte(`{"batch":7,"evict-stores":[]}`))
+		}
+	}
+	re.ErrorIs(serviceScheduler.prepareEvictLeader(tc, []uint64{1}), errs.ErrSchedulerNotFound)
+	re.NoError(replaceErr)
+	requireSlowMarkCleared(re, tc, 1)
+	checkSaved([]uint64{}, 7)
+}
+
+func TestNetworkSlowStoreRecoveryConflictDoesNotDuplicateMarks(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+	const storeID uint64 = 1
+	tc.AddLeaderStore(storeID, 0)
+
+	st := &evictionConfigSaveHook{ConfigStorage: storage.NewStorageWithMemoryBackend()}
+	typ := types.EvictSlowStoreScheduler
+	scheduler, err := CreateScheduler(typ, oc, st, ConfigSliceDecoder(typ, nil))
+	re.NoError(err)
+	es := scheduler.(*evictSlowStoreScheduler)
+	const saved = `{"enable-network-slow-store":true,"recovery-duration":0,"paused-network-slow-stores":[1],"evicted-network-slow-stores":[1]}`
+	re.NoError(st.SaveSchedulerConfig(es.GetName(), []byte(saved)))
+	re.NoError(es.initEvictionConfig(t.Context(), evictionConfigDirect))
+	re.NoError(es.PrepareConfig(tc))
+	t.Cleanup(func() { es.CleanConfig(tc) })
+	es.scheduleNetworkSlowStore(tc) // Start the recovery timer.
+
+	var attempts int
+	var writeErr error
+	var conflict func()
+	conflict = func() {
+		attempts++
+		writeErr = st.SaveSchedulerConfig(es.GetName(), []byte(saved+strings.Repeat(" ", attempts)))
+		st.beforeCommit = conflict
+	}
+	st.beforeCommit = conflict
+	es.scheduleNetworkSlowStore(tc)
+	st.beforeCommit = nil
+	re.NoError(writeErr)
+	re.Equal(3, attempts)
+	re.Equal([]uint64{storeID}, es.conf.PausedNetworkSlowStores)
+	re.Equal([]uint64{storeID}, es.conf.EvictedNetworkSlowStores)
+
+	re.NoError(es.ReloadConfig())
+	re.False(tc.GetStore(storeID).AllowLeaderTransferIn())
+	re.True(tc.GetStore(storeID).EvictedAsSlowStore())
+	es.CleanConfig(tc)
+	re.True(tc.GetStore(storeID).AllowLeaderTransferIn())
+	requireSlowMarkCleared(re, tc, storeID)
 }
 
 // TestEvictSlowStoreHealthyDomainsMatchVoterRule: voters are limited to z1-z3, so the healthy
@@ -2451,4 +2598,17 @@ func checkNoGroupEviction(t *testing.T, labels []map[string]string) {
 	ops, _ := es.Schedule(tc, false)
 	re.Empty(ops)
 	re.Empty(es.conf.evictedStores())
+}
+
+func TestRecoverNetworkSlowStoreWithoutPause(t *testing.T) {
+	f := newEvictionTest(t, 1)
+	s := f.scheduler(types.EvictSlowStoreScheduler, `{"recovery-duration":1}`).(*evictSlowStoreScheduler)
+	f.NoError(SaveSchedulerConfig(f.cluster.GetStorage(), s))
+	now := time.Now().Add(-2 * time.Second)
+	s.conf.networkSlowStoreRecoverStartAts[1] = &now
+
+	s.tryRecoverNetworkSlowStores(f.cluster)
+
+	f.Empty(s.conf.networkSlowStoreRecoverStartAts)
+	f.True(f.cluster.GetStore(1).AllowLeaderTransferIn())
 }

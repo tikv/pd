@@ -17,11 +17,13 @@ package schedulers
 import (
 	"context"
 	"testing"
+	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
@@ -63,6 +65,7 @@ func (suite *evictStoppingStoreTestSuite) SetupTest() {
 	var err error
 	suite.es, err = CreateScheduler(types.EvictStoppingStoreScheduler, suite.oc, storage, ConfigSliceDecoder(types.EvictStoppingStoreScheduler, []string{}), nil)
 	re.NoError(err)
+	re.NoError(SaveSchedulerConfig(storage, suite.es))
 	suite.bs, err = CreateScheduler(types.BalanceLeaderScheduler, suite.oc, storage, ConfigSliceDecoder(types.BalanceLeaderScheduler, []string{}), nil)
 	re.NoError(err)
 }
@@ -143,6 +146,10 @@ func (suite *evictStoppingStoreTestSuite) TestEvictStoppingStoreRecovery() {
 	ops, _ = suite.bs.Schedule(suite.tc, false)
 	re.NotEmpty(ops)
 
+	var persisted evictStoppingStoreSchedulerConfig
+	re.NoError(es.conf.load(&persisted))
+	re.Empty(persisted.EvictedStores)
+
 	tc.SetLeaderScheduleLimit(0)
 	tc.PutStore(tc.GetStore(1).Clone(func(store *core.StoreInfo) { store.GetStoreStats().IsStopping = true }))
 	ops, _ = es.Schedule(tc, false)
@@ -152,6 +159,56 @@ func (suite *evictStoppingStoreTestSuite) TestEvictStoppingStoreRecovery() {
 	es.CleanConfig(tc)
 	es.CleanConfig(tc)
 	check(0)
+	var afterCleanup evictStoppingStoreSchedulerConfig
+	re.NoError(es.conf.load(&afterCleanup))
+	re.Equal([]uint64{1}, afterCleanup.EvictedStores)
+	re.ErrorIs(es.prepareEvictLeader(tc, 1), errSchedulerShuttingDown)
+}
+
+func (suite *evictStoppingStoreTestSuite) TestRestoredEvictionWaitsForStoreStats() {
+	re := suite.Require()
+	const storeID = 1
+	store := core.NewStoreInfo(&metapb.Store{Id: storeID, LastHeartbeat: time.Now().UnixNano()})
+	suite.tc.PutStore(store.Clone())
+	backend := storage.NewStorageWithMemoryBackend()
+	typ := types.EvictStoppingStoreScheduler
+	re.NoError(backend.SaveSchedulerConfig(typ.String(), []byte(`{"evicted-stores":[1]}`)))
+	scheduler, err := CreateScheduler(typ, suite.oc, backend, ConfigSliceDecoder(typ, nil))
+	re.NoError(err)
+	re.NoError(scheduler.initEvictionConfig(suite.T().Context(), evictionConfigScheduleList))
+	re.NoError(scheduler.PrepareConfig(suite.tc))
+	suite.T().Cleanup(func() { scheduler.CleanConfig(suite.tc) })
+	re.True(suite.tc.GetStore(storeID).EvictedAsStoppingStore())
+
+	es := scheduler.(*evictStoppingStoreScheduler)
+	for _, step := range []struct {
+		name    string
+		stats   *pdpb.StoreStats
+		evicted bool
+	}{
+		{name: "before heartbeat", evicted: true},
+		{name: "stopping heartbeat", stats: &pdpb.StoreStats{IsStopping: true}, evicted: true},
+		{name: "healthy heartbeat", stats: &pdpb.StoreStats{}},
+	} {
+		suite.Run(step.name, func() {
+			re := suite.Require()
+			if step.stats != nil {
+				store := suite.tc.GetStore(storeID).Clone(core.SetStoreStats(step.stats))
+				suite.tc.PutStore(store.Clone())
+			}
+			ops, _ := scheduler.Schedule(suite.tc, false)
+			re.Equal(step.evicted, suite.tc.GetStore(storeID).EvictedAsStoppingStore())
+			var persisted evictStoppingStoreSchedulerConfig
+			re.NoError(es.conf.load(&persisted))
+			if step.evicted {
+				re.NotEmpty(ops)
+				re.Equal([]uint64{storeID}, persisted.EvictedStores)
+			} else {
+				re.Empty(ops)
+				re.Empty(persisted.EvictedStores)
+			}
+		})
+	}
 }
 
 func (suite *evictStoppingStoreTestSuite) TestRemovedStoppingStore() {
@@ -240,7 +297,7 @@ func (suite *evictStoppingStoreTestSuite) TestEvictionCleanupDoesNotRepublishAft
 				deleteRecord:     state == "deleted",
 			}
 
-			es.cleanupEvictLeader(racingCluster, false)
+			es.cleanupEvictLeader(racingCluster, storeID)
 
 			re.True(racingCluster.buried)
 			re.Zero(promtestutil.CollectAndCount(gauge))
@@ -265,6 +322,7 @@ func (suite *evictStoppingStoreTestSuite) TestEvictionDoesNotPublishMetricsForRe
 			backend := &evictionConfigSaveHook{ConfigStorage: storage.NewStorageWithMemoryBackend()}
 			scheduler, err := CreateScheduler(types.EvictStoppingStoreScheduler, suite.oc, backend, ConfigSliceDecoder(types.EvictStoppingStoreScheduler, nil), nil)
 			re.NoError(err)
+			re.NoError(SaveSchedulerConfig(backend, scheduler))
 			cluster := &buryAfterEvictionStoreLookupCluster{
 				SchedulerCluster: suite.tc,
 				storeID:          storeID,

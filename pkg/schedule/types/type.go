@@ -176,3 +176,13 @@ var (
 		return defaultSchedulers
 	}
 )
+
+// IsAutomaticEviction reports whether this scheduler owns persisted runtime evictions.
+func (t CheckerSchedulerType) IsAutomaticEviction() bool {
+	switch t {
+	case EvictSlowStoreScheduler, EvictSlowTrendScheduler, EvictStoppingStoreScheduler:
+		return true
+	default:
+		return false
+	}
+}

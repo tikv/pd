@@ -21,9 +21,18 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
+	"github.com/pingcap/errors"
+
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
+
+// SchedulerConfigRevision describes the key after a successful config transaction.
+type SchedulerConfigRevision struct {
+	CreateRevision int64
+	ModRevision    int64
+}
 
 // ConfigStorage defines the storage operations on the config.
 type ConfigStorage interface {
@@ -34,6 +43,7 @@ type ConfigStorage interface {
 	LoadAllSchedulerConfigs() ([]string, []string, error)
 	LoadSchedulerConfig(schedulerName string) (string, error)
 	SaveSchedulerConfig(schedulerName string, data []byte) error
+	UpdateSchedulerConfig(ctx context.Context, name string, update func(string, int64) ([]byte, error)) (SchedulerConfigRevision, error)
 	RemoveSchedulerConfig(schedulerName string) error
 }
 
@@ -88,6 +98,58 @@ func (se *StorageEndpoint) LoadSchedulerConfig(schedulerName string) (string, er
 // SaveSchedulerConfig saves the config of the given scheduler.
 func (se *StorageEndpoint) SaveSchedulerConfig(schedulerName string, data []byte) error {
 	return se.Save(keypath.SchedulerConfigPath(schedulerName), string(data))
+}
+
+// UpdateSchedulerConfig passes the stored value and its creation revision to update.
+// A zero creation revision passed to update means the key is absent. On success
+// it returns the creation and modification revisions of the resulting key.
+func (se *StorageEndpoint) UpdateSchedulerConfig(ctx context.Context, name string, update func(string, int64) ([]byte, error)) (SchedulerConfigRevision, error) {
+	return se.UpdateSchedulerConfigWithConditions(ctx, name, update)
+}
+
+// UpdateSchedulerConfigWithConditions also guards the write with the supplied etcd comparisons.
+func (se *StorageEndpoint) UpdateSchedulerConfigWithConditions(
+	ctx context.Context, name string, update func(string, int64) ([]byte, error), conditions ...clientv3.Cmp,
+) (SchedulerConfigRevision, error) {
+	key := keypath.SchedulerConfigPath(name)
+	var result SchedulerConfigRevision
+	var written bool
+	apply := func(txn kv.Txn) error {
+		current, modRevision, createRevision, err := kv.LoadWithRevisions(txn, key)
+		if err != nil {
+			return err
+		}
+		result = SchedulerConfigRevision{CreateRevision: createRevision, ModRevision: modRevision}
+		data, err := update(current, createRevision)
+		if err != nil || data == nil || string(data) == current {
+			return err
+		}
+		written = true
+		return txn.Save(key, string(data))
+	}
+	var revision int64
+	var err error
+	if len(conditions) > 0 {
+		runner, ok := se.Base.(interface {
+			RunInTxnWithConditionsAndRevision(context.Context, []clientv3.Cmp, func(kv.Txn) error) (int64, error)
+		})
+		if !ok {
+			return SchedulerConfigRevision{}, errors.New("storage backend does not support conditional revision transactions")
+		}
+		revision, err = runner.RunInTxnWithConditionsAndRevision(ctx, conditions, apply)
+	} else {
+		revision, err = se.RunInTxnWithRevision(ctx, apply)
+	}
+	if err != nil {
+		return SchedulerConfigRevision{}, err
+	}
+	if written {
+		result.ModRevision = revision
+		if result.CreateRevision == 0 {
+			result.CreateRevision = revision
+		}
+	}
+	return result, nil
 }
 
 // RemoveSchedulerConfig removes the config of the given scheduler.

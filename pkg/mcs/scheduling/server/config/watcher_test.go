@@ -15,6 +15,7 @@
 package config
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -27,6 +28,9 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/operator"
+	"github.com/tikv/pd/pkg/schedule/schedulers"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
 type storeLimitReadHook struct {
@@ -189,4 +193,38 @@ func TestRefreshStoreRateLimitsPreservesConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScheduleConfigSnapshotRetriesMissingSchedulers(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	_, err := client.Put(ctx, keypath.ConfigPath(), `{"schedule":{"schedulers-v2":[{"type":"evict-stopping-store"}]}}`)
+	re.NoError(err)
+
+	cw := &Watcher{
+		ctx:           ctx,
+		etcdClient:    client,
+		basicCluster:  core.NewBasicCluster(),
+		PersistConfig: NewPersistConfig(&Config{}, nil),
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	cw.ctx = ctx
+	cw.cancel = cancel
+	defer cw.Close()
+	re.NoError(cw.initializeConfigWatcher())
+	controller := schedulers.NewController(ctx, nil, nil, nil)
+	cw.SetSchedulersController(controller)
+
+	// Reload the same enabled list, as when compaction skips an intervening deletion.
+	re.Eventually(func() bool {
+		cw.configWatcher.ForceLoad()
+		select {
+		case <-controller.SchedulerAdditions():
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, 20*time.Millisecond)
 }

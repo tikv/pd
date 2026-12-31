@@ -593,6 +593,21 @@ func TestDisabled(t *testing.T) {
 			func(string) error { return nil })
 		re.NoError(err)
 		re.False(bs.IsDisable())
+		if schedulerType.IsAutomaticEviction() {
+			// Enablement for automatic eviction lives in the schedule list.
+			re.Error(bs.SetDisable(true))
+			data, err := s.LoadSchedulerConfig(bs.GetName())
+			re.NoError(err)
+			re.Empty(data)
+			re.NoError(SaveSchedulerConfig(s, bs))
+			data, err = s.LoadSchedulerConfig(bs.GetName())
+			re.NoError(err)
+			re.Error(bs.SetDisable(true))
+			persisted, err := s.LoadSchedulerConfig(bs.GetName())
+			re.NoError(err)
+			re.Equal(data, persisted)
+			continue
+		}
 		re.NoError(bs.SetDisable(true))
 		re.True(bs.IsDisable())
 

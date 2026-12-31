@@ -272,8 +272,17 @@ func (kv *etcdKVBase) RunInTxnWithConditions(
 	conditions []clientv3.Cmp,
 	f func(txn Txn) error,
 ) error {
-	_, err := kv.runTxn(ctx, conditions, f)
+	_, err := kv.RunInTxnWithConditionsAndRevision(ctx, conditions, f)
 	return err
+}
+
+// RunInTxnWithConditionsAndRevision returns the successful conditional commit's revision.
+func (kv *etcdKVBase) RunInTxnWithConditionsAndRevision(
+	ctx context.Context,
+	conditions []clientv3.Cmp,
+	f func(txn Txn) error,
+) (int64, error) {
+	return kv.runTxn(ctx, conditions, f)
 }
 
 func (kv *etcdKVBase) runTxn(ctx context.Context, conditions []clientv3.Cmp, f func(Txn) error) (int64, error) {

@@ -17,6 +17,7 @@ package scheduling
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1255,6 +1256,93 @@ func (suite *multipleServerTestSuite) TearDownSuite() {
 	suite.cluster.Destroy()
 	suite.cancel()
 	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyClusterJobs"))
+}
+
+func (suite *multipleServerTestSuite) TestAutomaticEvictionPersistence() {
+	re := suite.Require()
+	pd := suite.pdLeader
+	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 2, suite.cluster)
+	re.NoError(err)
+	defer tc.Destroy()
+	primary := tc.WaitForPrimaryServing(re)
+	primary.GetCluster().SetPrepared()
+	testutil.Eventually(re, func() bool {
+		return pd.GetRaftCluster().IsServiceIndependent(constant.SchedulingServiceName)
+	})
+
+	name := types.EvictSlowStoreScheduler.String()
+	key := keypath.SchedulerConfigPath(name)
+	check := func(evicted bool, batch int) {
+		testutil.Eventually(re, func() bool {
+			store := primary.GetCluster().GetStore(1)
+			if store == nil || store.EvictedAsSlowStore() != evicted {
+				return false
+			}
+			resp, err := pd.GetEtcdClient().Get(suite.ctx, key)
+			if err != nil || len(resp.Kvs) != 1 {
+				return false
+			}
+			var cfg struct {
+				Stores []uint64 `json:"evict-stores"`
+				Batch  int      `json:"batch"`
+			}
+			re.NoError(json.Unmarshal(resp.Kvs[0].Value, &cfg))
+			return cfg.Batch == batch && slices.Contains(cfg.Stores, uint64(1)) == evicted
+		})
+	}
+	post := func(batch int, recovery uint64) {
+		tests.MustCallSchedulerConfigAPI(re, http.MethodPost, pd.GetAddr(), name, []string{"config"},
+			map[string]any{"batch": batch, "recovery-duration": recovery})
+	}
+	heartbeat := func(score uint64) {
+		grpc := &server.GrpcServer{Server: pd.GetServer()}
+		resp, err := grpc.StoreHeartbeat(suite.ctx, &pdpb.StoreHeartbeatRequest{
+			Header: &pdpb.RequestHeader{ClusterId: pd.GetClusterID()},
+			Stats:  &pdpb.StoreStats{StoreId: 1, SlowScore: score},
+		})
+		re.NoError(err)
+		re.Nil(resp.GetHeader().GetError())
+	}
+	post(4, 1800)
+	heartbeat(100)
+	check(true, 4)
+	post(5, 1800)
+	check(true, 5)
+
+	primary.Close()
+	primary = tc.WaitForPrimaryServing(re)
+	primary.GetCluster().SetPrepared()
+	check(true, 5)
+	heartbeat(0)
+	post(6, 0)
+	check(false, 6)
+
+	// Deliver the independent config before the schedule-list event creates the scheduler.
+	trend := types.EvictSlowTrendScheduler.String()
+	value := `{"evict-by-trend-stores":[1],"recovery-duration":900}`
+	_, err = pd.GetEtcdClient().Put(suite.ctx, keypath.SchedulerConfigPath(trend), value)
+	re.NoError(err)
+	cluster := primary.GetCluster()
+	controller := cluster.GetCoordinator().GetSchedulersController()
+	testutil.Eventually(re, func() bool {
+		names, configs, err := cluster.GetStorage().LoadAllSchedulerConfigs()
+		i := slices.Index(names, trend)
+		return err == nil && i >= 0 && configs[i] == value
+	})
+	re.Nil(controller.GetScheduler(trend))
+	tests.MustAddScheduler(re, pd.GetAddr(), trend, nil)
+	testutil.Eventually(re, func() bool {
+		s := controller.GetScheduler(trend)
+		if s == nil || !cluster.GetStore(1).IsEvictedAsSlowTrend() {
+			return false
+		}
+		list := httptest.NewRecorder()
+		s.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/list", nil))
+		re.Equal(http.StatusOK, list.Code)
+		re.JSONEq(`{"recovery-duration":900,"evict-by-trend-stores":null}`, list.Body.String())
+		return true
+	})
+	tests.MustDeleteScheduler(re, pd.GetAddr(), trend)
 }
 
 func (suite *multipleServerTestSuite) TestReElectLeader() {

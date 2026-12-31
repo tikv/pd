@@ -16,6 +16,7 @@ package schedulers
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net/http"
 	"slices"
@@ -58,19 +59,21 @@ type Controller struct {
 	schedulers map[string]*ScheduleController
 	// schedulerHandlers is used to manage the HTTP handlers of schedulers,
 	// which will only be initialized and used in the microservice env now.
-	schedulerHandlers map[string]http.Handler
-	opController      *operator.Controller
+	schedulerHandlers  map[string]http.Handler
+	opController       *operator.Controller
+	schedulerAdditions chan struct{}
 }
 
 // NewController creates a scheduler controller.
 func NewController(ctx context.Context, cluster sche.SchedulerCluster, storage endpoint.ConfigStorage, opController *operator.Controller) *Controller {
 	return &Controller{
-		ctx:               ctx,
-		cluster:           cluster,
-		storage:           storage,
-		schedulers:        make(map[string]*ScheduleController),
-		schedulerHandlers: make(map[string]http.Handler),
-		opController:      opController,
+		ctx:                ctx,
+		cluster:            cluster,
+		storage:            storage,
+		schedulers:         make(map[string]*ScheduleController),
+		schedulerHandlers:  make(map[string]http.Handler),
+		opController:       opController,
+		schedulerAdditions: make(chan struct{}, 1),
 	}
 }
 
@@ -79,6 +82,26 @@ func (c *Controller) Wait() {
 	c.Lock()
 	defer c.Unlock()
 	c.wg.Wait()
+}
+
+// CleanSchedulerHandlers releases the local state of handler-only schedulers
+// after cancellation. Running schedulers release their state on exit.
+func (c *Controller) CleanSchedulerHandlers() {
+	c.Lock()
+	defer c.Unlock()
+	for _, handler := range c.schedulerHandlers {
+		c.cleanSchedulerHandler(handler.(Scheduler))
+	}
+	clear(c.schedulerHandlers)
+}
+
+// Automatic eviction handlers are registered without owning local store marks.
+func (c *Controller) cleanSchedulerHandler(s Scheduler) {
+	if s.GetType().IsAutomaticEviction() {
+		_ = s.removeConfig(func() error { return nil })
+		return
+	}
+	s.CleanConfig(c.cluster)
 }
 
 // WaitForRemovals waits for pending scheduler removals to finish. Call it
@@ -200,12 +223,29 @@ func ResetSchedulerMetrics() {
 func (c *Controller) AddSchedulerHandler(scheduler Scheduler, args ...string) error {
 	c.Lock()
 	defer c.Unlock()
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
 
 	name := scheduler.GetName()
 	if _, ok := c.schedulerHandlers[name]; ok {
 		return errs.ErrSchedulerExisted.FastGenByArgs()
 	}
 
+	if scheduler.GetType().IsAutomaticEviction() {
+		if err := scheduler.initEvictionConfig(c.ctx, evictionConfigHandler); err != nil {
+			return err
+		}
+	} else if err := c.prepareSchedulerHandler(scheduler); err != nil {
+		return err
+	}
+	c.schedulerHandlers[name] = scheduler
+	c.cluster.GetSchedulerConfig().AddSchedulerCfg(scheduler.GetType(), args)
+	return nil
+}
+
+func (c *Controller) prepareSchedulerHandler(scheduler Scheduler) error {
+	name := scheduler.GetName()
 	// AddSchedulerHandler also runs on restore (InitSchedulers), where
 	// scheduler already carries a pre-existing, possibly config-update-
 	// accumulated persisted config rather than one freshly created by this
@@ -247,8 +287,6 @@ func (c *Controller) AddSchedulerHandler(scheduler Scheduler, args ...string) er
 		}
 		return err
 	}
-	c.schedulerHandlers[name] = scheduler
-	c.cluster.GetSchedulerConfig().AddSchedulerCfg(scheduler.GetType(), args)
 	return nil
 }
 
@@ -259,35 +297,32 @@ func (c *Controller) RemoveSchedulerHandler(name string) error {
 	if c.cluster == nil {
 		return errs.ErrNotBootstrapped.FastGenByArgs()
 	}
-	s, ok := c.schedulerHandlers[name]
+	handler, ok := c.schedulerHandlers[name]
 	if !ok {
 		return errs.ErrSchedulerNotFound.FastGenByArgs()
 	}
 
-	conf := c.cluster.GetSchedulerConfig()
-	conf.RemoveSchedulerCfg(s.(Scheduler).GetType())
-	if err := conf.Persist(c.storage); err != nil {
-		log.Error("the option can not persist scheduler config", errs.ZapError(err))
+	s := handler.(Scheduler)
+	if err := c.removeSchedulerConfig(s); err != nil {
 		return err
 	}
 
-	// nolint:errcheck
-	// SetDisable will not work now, because the config is removed. We can't
-	// remove the config in the future, if we want to use `Disable` of independent
-	// config.
-	_ = s.(Scheduler).SetDisable(true)
-	if err := c.storage.RemoveSchedulerConfig(name); err != nil {
-		log.Error("can not remove the scheduler config", errs.ZapError(err))
-		return err
-	}
-
-	s.(Scheduler).CleanConfig(c.cluster)
+	c.cleanSchedulerHandler(s)
 	delete(c.schedulerHandlers, name)
 	return nil
 }
 
 // AddScheduler adds a scheduler.
 func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
+	return c.addSchedulerWithSource(scheduler, evictionConfigDirect, args...)
+}
+
+// AddSchedulerFromConfig adds a scheduler selected from the persisted schedule list.
+func (c *Controller) AddSchedulerFromConfig(scheduler Scheduler, args ...string) error {
+	return c.addSchedulerWithSource(scheduler, evictionConfigScheduleList, args...)
+}
+
+func (c *Controller) addSchedulerWithSource(scheduler Scheduler, source evictionConfigSource, args ...string) error {
 	c.Lock()
 	defer c.Unlock()
 
@@ -296,30 +331,38 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 		return errs.ErrSchedulerExisted.FastGenByArgs()
 	}
 
-	s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
+	automatic := scheduler.GetType().IsAutomaticEviction()
+	if automatic {
+		if err := scheduler.initEvictionConfig(c.ctx, source); err != nil {
+			return err
+		}
+	}
 	// Run every step that can fail before registering and starting the
 	// scheduler, so a failure here never leaves a scheduler running (or
 	// visible via IsSchedulerExisted) without having actually been persisted.
-	if err := s.PrepareConfig(c.cluster); err != nil {
+	if err := scheduler.PrepareConfig(c.cluster); err != nil {
 		// PrepareConfig may have partially applied itself (e.g. evict-leader-
 		// scheduler pauses every requested store regardless of which one it
 		// failed on) before returning this error, so undo it here too.
 		scheduler.CleanConfig(c.cluster)
 		return err
 	}
-	if err := scheduler.SetDisable(false); err != nil {
-		log.Error("can not update scheduler status", zap.String("scheduler-name", name),
-			errs.ZapError(err))
-		// No need to return here, we still use the scheduler config to control the `disable` now.
+	if !automatic {
+		if err := scheduler.SetDisable(false); err != nil {
+			log.Warn("can not update scheduler status", zap.String("scheduler-name", name),
+				errs.ZapError(err))
+			// No need to return here, we still use the scheduler config to control the `disable` now.
+		}
+		if err := SaveSchedulerConfig(c.storage, scheduler); err != nil {
+			log.Warn("can not save scheduler config", zap.String("scheduler-name", scheduler.GetName()), errs.ZapError(err))
+			// PrepareConfig above may already have taken effect (e.g. paused
+			// stores), so undo it before returning: this call must not leave
+			// the scheduler half set up.
+			scheduler.CleanConfig(c.cluster)
+			return err
+		}
 	}
-	if err := SaveSchedulerConfig(c.storage, scheduler); err != nil {
-		log.Error("can not save scheduler config", zap.String("scheduler-name", scheduler.GetName()), errs.ZapError(err))
-		// PrepareConfig above may already have taken effect (e.g. paused
-		// stores), so undo it before returning: this call must not leave
-		// the scheduler half set up.
-		scheduler.CleanConfig(c.cluster)
-		return err
-	}
+	s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
 	c.wg.Add(1)
 	go c.runScheduler(s)
 	c.schedulers[s.GetName()] = s
@@ -329,7 +372,7 @@ func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
 
 // RemoveScheduler removes a scheduler by name.
 func (c *Controller) RemoveScheduler(name string) error {
-	done, err := c.beginSchedulerRemoval(name, nil, nil)
+	done, err := c.beginSchedulerRemoval(name, nil)
 	if err != nil {
 		return err
 	}
@@ -337,56 +380,63 @@ func (c *Controller) RemoveScheduler(name string) error {
 	return nil
 }
 
+// SchedulerAdditions returns notifications to reconcile missing schedulers.
+func (c *Controller) SchedulerAdditions() <-chan struct{} {
+	return c.schedulerAdditions
+}
+
+// NotifySchedulerAdditions requests reconciliation without retiring running schedulers.
+func (c *Controller) NotifySchedulerAdditions() {
+	select {
+	case c.schedulerAdditions <- struct{}{}:
+	default:
+	}
+}
+
 // StartRemoveScheduler starts removing the given instance without waiting for it
-// to exit. Once the instance is unregistered, it signals the reconciliation
-// notifier without blocking. Use the same buffered notifier for repeated
-// requests and leave it open.
-func (c *Controller) StartRemoveScheduler(scheduler *ScheduleController, notifier chan<- struct{}) error {
-	_, err := c.beginSchedulerRemoval(scheduler.GetName(), scheduler, notifier)
+// to exit. Automatic eviction configs are owned by PD and their local copies
+// are maintained by the config watcher.
+func (c *Controller) StartRemoveScheduler(scheduler *ScheduleController) error {
+	_, err := c.beginSchedulerRemoval(scheduler.GetName(), scheduler)
 	return err
 }
 
-func (c *Controller) beginSchedulerRemoval(name string, expected *ScheduleController, notifier chan<- struct{}) (<-chan struct{}, error) {
+func (c *Controller) beginSchedulerRemoval(name string, expected *ScheduleController) (<-chan struct{}, error) {
 	c.Lock()
 	defer c.Unlock()
 	if c.cluster == nil {
 		return nil, errs.ErrNotBootstrapped.FastGenByArgs()
 	}
 	s, ok := c.schedulers[name]
-	if !ok || (expected != nil && s != expected) {
+	if !ok || (expected != nil && (s != expected || c.ctx.Err() != nil)) {
 		return nil, errs.ErrSchedulerNotFound.FastGenByArgs()
 	}
 	if done := s.removalDone; done != nil {
-		if notifier != nil {
-			s.removalNotifier = notifier
-		}
 		return done, nil
 	}
 
-	conf := c.cluster.GetSchedulerConfig()
-	conf.RemoveSchedulerCfg(s.GetType())
-	if err := conf.Persist(c.storage); err != nil {
-		log.Error("the option can not persist scheduler config", errs.ZapError(err))
-		return nil, err
+	if expected == nil || !s.GetType().IsAutomaticEviction() {
+		if err := c.removeSchedulerConfig(s.Scheduler); err != nil {
+			return nil, err
+		}
 	}
 
-	// nolint:errcheck
-	// SetDisable will not work now, because the config is removed. We can't
-	// remove the config in the future, if we want to use `Disable` of independent
-	// config.
-	_ = s.SetDisable(true)
-	if err := c.storage.RemoveSchedulerConfig(name); err != nil {
-		log.Error("can not remove the scheduler config", errs.ZapError(err))
-		return nil, err
-	}
-
-	// Stop only after config deletion succeeds. Keep the name reserved until
-	// the loop and CleanConfig finish, without blocking unrelated scheduler APIs.
+	// Keep the name reserved until the loop and CleanConfig finish.
 	s.removalDone = make(chan struct{})
-	s.removalNotifier = notifier
 	s.Stop()
 	go c.finishRemoveScheduler(name, s)
 	return s.removalDone, nil
+}
+
+func (c *Controller) removeSchedulerConfig(s Scheduler) error {
+	conf := c.cluster.GetSchedulerConfig()
+	conf.RemoveSchedulerCfg(s.GetType())
+	if err := conf.Persist(c.storage); err != nil {
+		return err
+	}
+	return s.removeConfig(func() error {
+		return c.storage.RemoveSchedulerConfig(s.GetName())
+	})
 }
 
 func (c *Controller) finishRemoveScheduler(name string, s *ScheduleController) {
@@ -398,10 +448,7 @@ func (c *Controller) finishRemoveScheduler(name string, s *ScheduleController) {
 	delete(c.schedulers, name)
 	// A config update may already have tried to re-add this name. Reconcile
 	// again now that the name is free; a pending signal is enough.
-	select {
-	case s.removalNotifier <- struct{}{}:
-	default:
-	}
+	c.NotifySchedulerAdditions()
 	close(s.removalDone)
 }
 
@@ -441,22 +488,49 @@ func (c *Controller) PauseOrResumeScheduler(name string, t int64) error {
 
 // ReloadSchedulerConfig reloads a scheduler's config if it exists.
 func (c *Controller) ReloadSchedulerConfig(name string) error {
-	c.RLock()
-	if c.cluster == nil {
-		c.RUnlock()
-		return errs.ErrNotBootstrapped.FastGenByArgs()
-	}
-	c.RUnlock()
-	if exist, _ := c.IsSchedulerExisted(name); !exist {
-		return errs.ErrSchedulerNotFound.FastGenByArgs()
-	}
-	scheduler := c.GetScheduler(name)
-	if scheduler == nil {
-		// Scheduler exists in handlers but not in schedulers map, which means it's a handler-only scheduler
-		// Handler-only schedulers don't have config reloading capability
-		return errs.ErrSchedulerNotFound.FastGenByArgs()
+	scheduler, err := c.schedulerForReload(name)
+	if err != nil {
+		return err
 	}
 	return scheduler.ReloadConfig()
+}
+
+// ReloadSchedulerConfigFromWatch applies the watched config to the matching instance.
+func (c *Controller) ReloadSchedulerConfigFromWatch(name string, data []byte, revision endpoint.SchedulerConfigRevision) error {
+	scheduler, err := c.schedulerForReload(name)
+	if err != nil {
+		return err
+	}
+	err = scheduler.reloadConfigWhileActive(func(s Scheduler) error {
+		if watched, ok := s.(interface {
+			reloadWatchedConfig([]byte, endpoint.SchedulerConfigRevision) error
+		}); ok {
+			return watched.reloadWatchedConfig(data, revision)
+		}
+		return s.ReloadConfig()
+	})
+	if errors.Is(err, errSchedulerConfigRecreated) {
+		// The schedule-list watcher can coalesce a delete and re-add before
+		// reconciliation sees the removal. Retire the instance bound to the old key.
+		return c.StartRemoveScheduler(scheduler)
+	}
+	if errors.Is(err, errSchedulerConfigStale) {
+		return nil
+	}
+	return err
+}
+
+func (c *Controller) schedulerForReload(name string) (*ScheduleController, error) {
+	c.RLock()
+	defer c.RUnlock()
+	if c.cluster == nil {
+		return nil, errs.ErrNotBootstrapped.FastGenByArgs()
+	}
+	scheduler := c.schedulers[name]
+	if scheduler == nil {
+		return nil, errs.ErrSchedulerNotFound.FastGenByArgs()
+	}
+	return scheduler, nil
 }
 
 // IsSchedulerAllowed returns whether a scheduler is allowed to schedule, a scheduler is not allowed to schedule if it is paused or blocked by unsafe recovery.
@@ -520,8 +594,6 @@ func (c *Controller) runScheduler(s *ScheduleController) {
 	defer logutil.LogPanic()
 	defer c.wg.Done()
 	defer close(s.done)
-	// TODO(#11562): In MCS, let only the watcher write scheduler config.
-	// CleanConfig should release runtime state without modifying watched config.
 	defer s.cleanOnExit()
 
 	ticker := time.NewTicker(s.GetInterval())
@@ -614,10 +686,9 @@ type ScheduleController struct {
 	nextInterval       time.Duration
 	ctx                context.Context
 	cancel             context.CancelFunc
-	done               chan struct{}   // Closed by runScheduler after CleanConfig returns.
-	removalDone        chan struct{}   // Guarded by the owning Controller's lock; closed after unregistration.
-	removalNotifier    chan<- struct{} // Guarded by the owning Controller's lock.
-	lifecycleMu        syncutil.Mutex  // Serializes reload with exit cleanup.
+	done               chan struct{}  // Closed by runScheduler after CleanConfig returns.
+	removalDone        chan struct{}  // Guarded by the owning Controller's lock; closed after unregistration.
+	lifecycleMu        syncutil.Mutex // Serializes reload with exit cleanup.
 	delayAt            atomic.Int64
 	delayUntil         atomic.Int64
 	diagnosticRecorder *DiagnosticRecorder
@@ -650,12 +721,16 @@ func (s *ScheduleController) Stop() {
 
 // ReloadConfig applies config only if the scheduler has not started shutting down.
 func (s *ScheduleController) ReloadConfig() error {
+	return s.reloadConfigWhileActive(Scheduler.ReloadConfig)
+}
+
+func (s *ScheduleController) reloadConfigWhileActive(reload func(Scheduler) error) error {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	if s.ctx.Err() != nil {
 		return errs.ErrSchedulerNotFound.FastGenByArgs()
 	}
-	return s.Scheduler.ReloadConfig()
+	return reload(s.Scheduler)
 }
 
 func (s *ScheduleController) cleanOnExit() {

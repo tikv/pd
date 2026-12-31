@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -278,10 +277,7 @@ func (o *PersistConfig) GetScheduleConfig() *sc.ScheduleConfig {
 func (o *PersistConfig) SetScheduleConfig(cfg *sc.ScheduleConfig) {
 	o.scheduleMu.Lock()
 	defer o.scheduleMu.Unlock()
-	o.installScheduleConfig(cfg)
-}
 
-func (o *PersistConfig) installScheduleConfig(cfg *sc.ScheduleConfig) {
 	old := o.GetScheduleConfig()
 	o.schedule.Store(cfg)
 	// The coordinator is not aware of the underlying scheduler config changes,
@@ -291,18 +287,8 @@ func (o *PersistConfig) installScheduleConfig(cfg *sc.ScheduleConfig) {
 	}
 }
 
-// SetSchedulers replaces only the scheduler list.
-func (o *PersistConfig) SetSchedulers(schedulers sc.SchedulerConfigs) {
-	o.scheduleMu.Lock()
-	defer o.scheduleMu.Unlock()
-
-	next := o.GetScheduleConfig().Clone()
-	next.Schedulers = slices.Clone(schedulers)
-	if len(next.Schedulers) == 0 {
-		next.Schedulers = nil
-	}
-	o.installScheduleConfig(next)
-}
+// SetSchedulers leaves the scheduler list to the PD config watcher.
+func (*PersistConfig) SetSchedulers(sc.SchedulerConfigs) {}
 
 // AdjustScheduleCfg adjusts the schedule config during the initialization.
 func AdjustScheduleCfg(scheduleCfg *sc.ScheduleConfig) {

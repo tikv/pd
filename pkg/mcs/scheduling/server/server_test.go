@@ -19,7 +19,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +36,8 @@ import (
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/ratelimit"
@@ -268,7 +274,9 @@ func TestSchedulerReconciliationDoesNotWaitForRemoval(t *testing.T) {
 	// Let the initial reconciliation observe A's disable without queuing a
 	// second config notification.
 	a.Disable = true
-	persistConfig.SetSchedulers(sc.SchedulerConfigs{a, b})
+	next := cfg.Schedule.Clone()
+	next.Schedulers = sc.SchedulerConfigs{a, b}
+	persistConfig.SetScheduleConfig(next)
 	cluster.heartbeatRunner.Start(ctx)
 	cluster.miscRunner.Start(ctx)
 	cluster.logRunner.Start(ctx)
@@ -293,7 +301,9 @@ func TestSchedulerReconciliationDoesNotWaitForRemoval(t *testing.T) {
 	// Reconciliation must see A's re-enable before starting B's removal.
 	// Keep B's cleanup blocked too so only A's completion can wake the next pass.
 	a.Disable, b.Disable = false, true
-	persistConfig.SetSchedulers(sc.SchedulerConfigs{a, b})
+	next = cfg.Schedule.Clone()
+	next.Schedulers = sc.SchedulerConfigs{a, b}
+	persistConfig.SetScheduleConfig(next)
 	waitForCleanup(bCleaning, types.BalanceLeaderScheduler.String())
 	re.Same(oldA, controller.GetScheduler(aName))
 
@@ -529,4 +539,258 @@ func TestSchedulingRunDoesNotRegisterBeforeBind(t *testing.T) {
 	resp, err := client.Get(t.Context(), keypath.RegistryPath(constant.SchedulingServiceName, occupiedAddr))
 	re.NoError(err)
 	re.Empty(resp.Kvs)
+}
+
+func TestInitEvictionConfigRequiresEnabledScheduler(t *testing.T) {
+	re := require.New(t)
+	defaultLimit := sc.DefaultStoreLimitConfig()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	_, err := endpoint.InitClusterID(client)
+	re.NoError(err)
+	t.Cleanup(keypath.ResetClusterID)
+
+	leader := election.NewLeadership(client, "/test-scheduling-leader", "test", "scheduling")
+	re.NoError(leader.Campaign(60, "test"))
+	term, ok := leader.CaptureTerm()
+	re.True(ok)
+	backend := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	store := &schedulingStorage{etcd: backend, term: term}
+	ctx := t.Context()
+	name := types.EvictSlowTrendScheduler.String()
+	const enabled = `{"schedule":{"schedulers-v2":[{"type":"evict-slow-trend"}]}}`
+	const removed = `{"schedule":{"schedulers-v2":[]}}`
+	setConfig := func(data string) {
+		_, err := client.Put(ctx, keypath.ConfigPath(), data)
+		re.NoError(err)
+	}
+	create := func(_ string, creationRevision int64) ([]byte, error) {
+		re.Zero(creationRevision)
+		return []byte(`{}`), nil
+	}
+
+	setConfig(enabled)
+	_, err = store.InitSchedulerConfig(ctx, name, func(_ string, creationRevision int64) ([]byte, error) {
+		// PD deletes the scheduler after MCS reads the enabled list and missing key.
+		setConfig(removed)
+		re.NoError(backend.RemoveSchedulerConfig(name))
+		re.Zero(creationRevision)
+		return []byte(`{}`), nil
+	})
+	re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+	_, err = store.InitSchedulerConfig(ctx, name, create)
+	re.ErrorIs(err, errs.ErrSchedulerNotFound)
+	value, err := backend.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.Empty(value)
+
+	setConfig(`{"schedule":{"schedulers-v2":[{"type":"evict-slow-trend","disable":true}]}}`)
+	_, err = store.InitSchedulerConfig(ctx, name, create)
+	re.ErrorIs(err, errs.ErrSchedulerNotFound)
+	value, err = backend.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.Empty(value)
+
+	setConfig(enabled)
+	createRevision, err := store.InitSchedulerConfig(ctx, name, create)
+	re.NoError(err)
+	resp, err := client.Get(ctx, keypath.SchedulerConfigPath(name))
+	re.NoError(err)
+	re.Len(resp.Kvs, 1)
+	re.Equal(resp.Kvs[0].CreateRevision, createRevision.CreateRevision)
+	re.Equal(resp.Kvs[0].ModRevision, createRevision.ModRevision)
+	value, err = backend.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.JSONEq(`{}`, value)
+
+	// Old persisted configs can omit default schedulers.
+	defaultName := types.EvictSlowStoreScheduler.String()
+	setConfig(removed)
+	_, err = store.InitSchedulerConfig(ctx, defaultName, create)
+	re.NoError(err)
+	value, err = backend.LoadSchedulerConfig(defaultName)
+	re.NoError(err)
+	re.JSONEq(`{}`, value)
+	setConfig(`{"schedule":{"schedulers-v2":[{"type":"evict-slow-store","disable":true}]}}`)
+	re.NoError(backend.RemoveSchedulerConfig(defaultName))
+	_, err = store.InitSchedulerConfig(ctx, defaultName, create)
+	re.ErrorIs(err, errs.ErrSchedulerNotFound)
+	re.Equal(defaultLimit, sc.DefaultStoreLimitConfig())
+}
+
+type evictionConfigTimeoutStorage struct {
+	*schedulingStorage
+	initCalls atomic.Int32
+}
+
+func (s *evictionConfigTimeoutStorage) InitSchedulerConfig(ctx context.Context, name string, update func(string, int64) ([]byte, error)) (endpoint.SchedulerConfigRevision, error) {
+	if name == types.EvictStoppingStoreScheduler.String() && s.initCalls.Add(1) == 1 {
+		return endpoint.SchedulerConfigRevision{}, context.DeadlineExceeded
+	}
+	return s.schedulingStorage.InitSchedulerConfig(ctx, name, update)
+}
+
+func (s *evictionConfigTimeoutStorage) LoadSchedulerConfig(name string) (string, error) {
+	if name == types.EvictStoppingStoreScheduler.String() {
+		return "", context.DeadlineExceeded
+	}
+	return s.schedulingStorage.LoadSchedulerConfig(name)
+}
+
+type schedulerConfigInitHook struct {
+	*endpoint.StorageEndpoint
+	afterInit func(string) error
+}
+
+func (s *schedulerConfigInitHook) InitSchedulerConfig(ctx context.Context, name string, update func(string, int64) ([]byte, error)) (endpoint.SchedulerConfigRevision, error) {
+	revision, err := s.UpdateSchedulerConfig(ctx, name, update)
+	if err != nil {
+		return revision, err
+	}
+	return revision, s.afterInit(name)
+}
+
+func TestInitSchedulersPreservesWatchedDisable(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	schedulers.Register()
+	typ := types.EvictStoppingStoreScheduler
+	name := typ.String()
+	cfg, err := GenerateConfig(&config.Config{})
+	re.NoError(err)
+	cfg.Schedule.Schedulers = sc.SchedulerConfigs{{Type: types.SchedulerTypeCompatibleMap[typ]}}
+	persistConfig := config.NewPersistConfig(cfg, nil)
+	disabled := cfg.Schedule.Clone()
+	disabled.Schedulers[0].Disable = true
+	backend := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	re.NoError(backend.SaveSchedulerConfig(name, []byte(`{"evicted-stores":[1]}`)))
+	store := &schedulerConfigInitHook{
+		StorageEndpoint: backend,
+		afterInit: func(name string) error {
+			// The initialization has read both enabled snapshots. Apply the PD
+			// updates before InitSchedulers can publish its old scheduler list.
+			persistConfig.SetScheduleConfig(disabled)
+			return backend.RemoveSchedulerConfig(name)
+		},
+	}
+	basicCluster := core.NewBasicCluster()
+	basicCluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}, core.SetStoreStats(&pdpb.StoreStats{IsStopping: true})))
+	hbStreams := hbstream.NewHeartbeatStreams(ctx, constant.SchedulingServiceName, basicCluster)
+	cluster, err := NewCluster(ctx, persistConfig, store, basicCluster, hbStreams, nil, nil, "")
+	re.NoError(err)
+	coordinator := cluster.GetCoordinator()
+	controller := coordinator.GetSchedulersController()
+	t.Cleanup(func() {
+		cluster.StopBackgroundJobs()
+		controller.Wait()
+		cluster.cleanupRuntimeResources()
+	})
+	coordinator.InitSchedulers(true)
+	re.NotNil(controller.GetScheduler(name))
+	re.True(basicCluster.GetStore(1).EvictedAsStoppingStore())
+	re.Equal(disabled.Schedulers, persistConfig.GetScheduleConfig().Schedulers)
+	data, err := backend.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.Empty(data)
+
+	cluster.heartbeatRunner.Start(ctx)
+	cluster.miscRunner.Start(ctx)
+	cluster.logRunner.Start(ctx)
+	cluster.running.Store(true)
+	cluster.wg.Add(1)
+	go cluster.updateScheduler()
+	testutil.Eventually(re, func() bool {
+		return controller.GetScheduler(name) == nil && !basicCluster.GetStore(1).EvictedAsStoppingStore()
+	}, testutil.WithWaitFor(5*time.Second))
+}
+
+func TestDynamicEvictionSchedulerRetriesAndReloadsFromWatch(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	_, err := endpoint.InitClusterID(client)
+	re.NoError(err)
+	defer keypath.ResetClusterID()
+	leader := election.NewLeadership(client, "/test-scheduling-leader", "test", "scheduling")
+	re.NoError(leader.Campaign(60, "test"))
+	term, ok := leader.CaptureTerm()
+	re.True(ok)
+
+	schedulers.Register()
+	cfg, err := GenerateConfig(&config.Config{})
+	re.NoError(err)
+	cfg.Schedule.Schedulers = nil
+	persistConfig := config.NewPersistConfig(cfg, nil)
+	basicCluster := core.NewBasicCluster()
+	hbStreams := hbstream.NewHeartbeatStreams(ctx, constant.SchedulingServiceName, basicCluster)
+	store := &evictionConfigTimeoutStorage{schedulingStorage: &schedulingStorage{
+		StorageEndpoint: endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil),
+		etcd:            endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil),
+		term:            term,
+	}}
+	cluster, err := NewCluster(ctx, persistConfig, store, basicCluster, hbStreams, nil, nil, "")
+	re.NoError(err)
+	coordinator := cluster.GetCoordinator()
+	controller := coordinator.GetSchedulersController()
+	defer func() {
+		cluster.StopBackgroundJobs()
+		controller.Wait()
+		cluster.cleanupRuntimeResources()
+	}()
+	coordinator.InitSchedulers(true)
+	typ := types.EvictStoppingStoreScheduler
+	name := typ.String()
+	re.Nil(controller.GetScheduler(name))
+
+	_, err = client.Put(ctx, keypath.ConfigPath(), `{"schedule":{"schedulers-v2":[{"type":"evict-stopping-store"}]}}`)
+	re.NoError(err)
+	re.NoError(store.etcd.SaveSchedulerConfig(name, []byte(`{"batch":4}`)))
+	watcher, err := config.NewWatcher(ctx, client, persistConfig, basicCluster, store.StorageEndpoint)
+	re.NoError(err)
+	defer watcher.Close()
+	watcher.SetSchedulersController(controller)
+
+	cluster.heartbeatRunner.Start(ctx)
+	cluster.miscRunner.Start(ctx)
+	cluster.logRunner.Start(ctx)
+	cluster.running.Store(true)
+	cluster.wg.Add(1)
+	go cluster.updateScheduler()
+
+	testutil.Eventually(re, func() bool {
+		return controller.GetScheduler(name) != nil
+	}, testutil.WithWaitFor(5*time.Second))
+	re.Equal(int32(2), store.initCalls.Load())
+	running := controller.GetScheduler(name)
+	listConfig := func() string {
+		response := httptest.NewRecorder()
+		running.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/list", nil))
+		return response.Body.String()
+	}
+	re.Contains(listConfig(), `"batch": 4`)
+	re.NoError(store.etcd.SaveSchedulerConfig(name, []byte(`{"batch":7}`)))
+	re.Eventually(func() bool {
+		return strings.Contains(listConfig(), `"batch": 7`)
+	}, 5*time.Second, 20*time.Millisecond)
+	cached, err := store.StorageEndpoint.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.JSONEq(`{"batch":7}`, cached)
+
+	// The global schedule list can coalesce both changes. The key's new
+	// creation revision must still replace the retired running instance.
+	re.NoError(store.etcd.RemoveSchedulerConfig(name))
+	re.NoError(store.etcd.SaveSchedulerConfig(name, []byte(`{"batch":8}`)))
+	testutil.Eventually(re, func() bool {
+		current := controller.GetScheduler(name)
+		if current == nil || current == running {
+			return false
+		}
+		response := httptest.NewRecorder()
+		current.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/list", nil))
+		return strings.Contains(response.Body.String(), `"batch": 8`)
+	}, testutil.WithWaitFor(5*time.Second))
+	cached, err = store.StorageEndpoint.LoadSchedulerConfig(name)
+	re.NoError(err)
+	re.JSONEq(`{"batch":8}`, cached)
 }
