@@ -761,6 +761,25 @@ func TestResourceGroupFromRawBehavior(t *testing.T) {
 	}
 }
 
+func TestResourceGroupNameNotUTF8(t *testing.T) {
+	re := require.New(t)
+	svc, store := newCSETestService(t)
+	m := svc.manager
+	bad, good := newTestResourceGroup("\xff\xfe", 5, 100, 200), newTestResourceGroup("good", 5, 100, 200)
+	re.ErrorIs(m.AddResourceGroup(bad), errs.ErrInvalidGroup)
+	re.Empty(mustLoadGroupKey(t, store, keypath.KeyspaceResourceGroupSettingPath(constant.NullKeyspaceID, bad.Name)))
+
+	// A group that is already saved is skipped, and the others are loaded.
+	re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, bad.Name, bad))
+	re.NoError(store.SaveResourceGroupSetting(constant.NullKeyspaceID, good.Name, good))
+	re.NoError(m.loadKeyspaceResourceGroups())
+	krgm := m.getKeyspaceResourceGroupManager(constant.NullKeyspaceID)
+	re.Nil(krgm.getMutableResourceGroup(bad.Name))
+	re.NotNil(krgm.getMutableResourceGroup(good.Name))
+	re.ErrorIs(m.applyResourceGroupSettingFromRaw(constant.NullKeyspaceID, bad.Name, mustMarshalResourceGroup(t, bad), 1, 1), errs.ErrInvalidGroup)
+	re.Nil(krgm.getMutableResourceGroup(bad.Name))
+}
+
 func TestSetRawStatesIntoResourceGroup(t *testing.T) {
 	re := require.New(t)
 
