@@ -882,7 +882,7 @@ func (s *gcStateManagerTestSuite) putExpiredBarriers(id uint32, globals, locals 
 
 func (s *gcStateManagerTestSuite) TestAdvanceTxnSafePointExpiredBatches() {
 	ctx, re := s.T().Context(), s.Require()
-	const budget = maxExpiredBarrierDeletes
+	const budget = 100
 	w, err := s.manager.WatchGCStates(ctx, true)
 	re.NoError(err)
 	defer w.Close()
@@ -892,6 +892,7 @@ func (s *gcStateManagerTestSuite) TestAdvanceTxnSafePointExpiredBatches() {
 	}{
 		{constant.NullKeyspaceID, 127, 0, 2}, // 127 deletes plus two puts exceed etcd's default limit.
 		{2, 1, budget - 1, 1},
+		{2, 1, budget, 2},
 		{2, 0, 2*budget + 1, 3},
 	} {
 		s.putExpiredBarriers(tc.id, tc.globals, tc.locals)

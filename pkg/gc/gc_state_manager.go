@@ -35,7 +35,6 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
-	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
@@ -576,8 +575,9 @@ func (m *GCStateManager) AdvanceTxnSafePoint(ctx context.Context, keyspaceID uin
 	return m.advanceTxnSafePointImpl(ctx, keyspaceID, keyspaceMeta, target, now)
 }
 
-// Reserve puts for the GC revision, the txn safe point and the optional legacy gc_worker.
-const maxExpiredBarrierDeletes = etcdutil.MaxEtcdTxnOps - 3
+// Local and global deletes share this limit, leaving room for the GC revision,
+// txn safe point and optional legacy gc_worker writes.
+const maxExpiredBarrierDeletes = 100
 
 // Keep the checked scope and expiration time fixed across cleanup batches.
 func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID uint32, keyspaceMeta txnSafePointKeyspace, target uint64, now time.Time) (AdvanceTxnSafePointResult, error) {
