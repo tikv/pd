@@ -437,8 +437,8 @@ func isPriorityValid(priorities []string) (map[string]bool, error) {
 	if len(priorityMap) != len(priorities) {
 		return nil, errs.ErrSchedulerConfig.FastGenByArgs("priorities shouldn't be repeated")
 	}
-	if len(priorityMap) != 0 && len(priorityMap) < 2 {
-		return nil, errs.ErrSchedulerConfig.FastGenByArgs("priorities should have at least 2 dimensions")
+	if len(priorityMap) != 0 && len(priorityMap) != 2 {
+		return nil, errs.ErrSchedulerConfig.FastGenByArgs("priorities should have exactly 2 dimensions")
 	}
 	return priorityMap, nil
 }
@@ -538,7 +538,7 @@ func (conf *hotRegionSchedulerParam) validateLocked() error {
 	return nil
 }
 
-// adjustLegacyConfig keeps previously accepted numeric settings from preventing
+// adjustLegacyConfig keeps previously accepted settings from preventing
 // startup or reload. New configurations and online updates still use strict validation.
 func (conf *hotRegionSchedulerConfig) adjustLegacyConfig() error {
 	validationErr := conf.validateLocked()
@@ -581,6 +581,13 @@ func (conf *hotRegionSchedulerConfig) adjustLegacyConfig() error {
 			conf.MinorDecRatio = defaults.MinorDecRatio
 		}
 		conf.GreatDecRatio = min(conf.GreatDecRatio, conf.MinorDecRatio)
+	}
+	// More than 2 priorities used to be accepted, but the scheduler ran with the defaults.
+	if len(conf.ReadPriorities) > 2 {
+		conf.ReadPriorities = defaults.ReadPriorities
+	}
+	if len(conf.WriteLeaderPriorities) > 2 {
+		conf.WriteLeaderPriorities = defaults.WriteLeaderPriorities
 	}
 	if err := conf.validateLocked(); err != nil {
 		return err

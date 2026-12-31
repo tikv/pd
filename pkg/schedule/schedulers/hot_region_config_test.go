@@ -62,6 +62,7 @@ func TestHotRegionConfigRejectsUnsafeUpdates(t *testing.T) {
 		{`{"min-hot-cpu-rate":-1}`, "min-hot-cpu-rate"},
 		{`{"src-tolerance-ratio":-1}`, "src-tolerance-ratio"},
 		{`{"dst-tolerance-ratio":-1}`, "dst-tolerance-ratio"},
+		{`{"write-leader-priorities":["byte","key","query"]}`, "exactly 2 dimensions"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.body, func(t *testing.T) {
@@ -124,6 +125,7 @@ func TestHotRegionConfigRestoresLegacyNumericValues(t *testing.T) {
 		{`{"min-hot-key-rate":-1,"src-tolerance-ratio":-1}`, `{"min-hot-key-rate":0,"src-tolerance-ratio":0}`},
 		{`{"rank-formula-version":"v1","great-dec-ratio":0,"minor-dec-ratio":2}`, `{"great-dec-ratio":0.95,"minor-dec-ratio":0.99}`},
 		{`{"rank-formula-version":"v1","great-dec-ratio":0.99,"minor-dec-ratio":0.95}`, `{"great-dec-ratio":0.95,"minor-dec-ratio":0.95}`},
+		{`{"write-leader-priorities":["byte","key","query"]}`, `{"write-leader-priorities":["query","byte"]}`},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
 			re := require.New(t)

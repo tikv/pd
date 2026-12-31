@@ -3001,11 +3001,17 @@ func TestConfigValidation(t *testing.T) {
 	err = hc.validateLocked()
 	re.Error(err)
 
-	// priorities should have at least 2 dimensions
+	// priorities should have exactly 2 dimensions
 	hc = initHotRegionScheduleConfig()
 	hc.WriteLeaderPriorities = []string{"byte"}
 	err = hc.validateLocked()
 	re.Error(err)
+	hc = initHotRegionScheduleConfig()
+	hc.ReadPriorities = []string{"byte", "key", "query"}
+	re.ErrorContains(hc.validateLocked(), "exactly 2 dimensions")
+	// a persisted config with 3 dimensions falls back to the defaults it was already running with
+	re.NoError(hc.adjustLegacyConfig())
+	re.Equal([]string{"cpu", "byte"}, hc.ReadPriorities)
 
 	// query is not allowed to be set in priorities for write-peer-priorities
 	hc = initHotRegionScheduleConfig()
