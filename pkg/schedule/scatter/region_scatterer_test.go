@@ -2057,6 +2057,19 @@ func TestScatterBatchRequestAccounting(t *testing.T) {
 	}
 }
 
+func TestScatterNegativeRetryLimit(t *testing.T) {
+	re := require.New(t)
+	sc, regions := newScatterBatchFixture(t, 64, 3, 1, 10)
+	ids := make([]uint64, len(regions))
+	for i, region := range regions {
+		ids[i] = region.GetID()
+	}
+	count, failures, err := sc.ScatterRegionsByID(ids, "negative", -1, true)
+	re.NoError(err)
+	re.Equal(len(regions), count+len(failures))
+	re.Positive(count)
+}
+
 // newScatterTopologyFixture uses complete hierarchy paths and keeps original voters
 // on stores 1..peerCount. Only store 1 is biased toward moving in the tests.
 func newScatterTopologyFixture(t *testing.T, rules bool, labels []string, paths [][]string, peerCount int) (*RegionScatterer, *mockcluster.Cluster, *core.RegionInfo) {

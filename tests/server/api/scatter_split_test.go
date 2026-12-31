@@ -129,7 +129,8 @@ func (suite *scatterSplitSuite) checkScatterRegions(cluster *tests.TestCluster) 
 	tests.MustPutRegionInfo(re, cluster, r3)
 	checkRegionCount(re, cluster, 3)
 
-	body := fmt.Sprintf(`{"start_key":"%s", "end_key": "%s"}`, hex.EncodeToString([]byte("b1")), hex.EncodeToString([]byte("b3")))
+	// A negative retry limit still tries each region once.
+	body := fmt.Sprintf(`{"start_key":"%s", "end_key": "%s", "retry_limit": -1}`, hex.EncodeToString([]byte("b1")), hex.EncodeToString([]byte("b3")))
 	err := testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/regions/scatter", urlPrefix), []byte(body), testutil.StatusOK(re))
 	re.NoError(err)
 	oc := leader.GetRaftCluster().GetOperatorController()
