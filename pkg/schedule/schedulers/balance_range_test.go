@@ -32,6 +32,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
@@ -650,4 +651,16 @@ func TestAddBalanceRangeJobWithInvalidFieldType(t *testing.T) {
 	})
 	re.NoError(err)
 	checkFn(body, false)
+}
+
+func TestDeleteUnknownBalanceRangeJob(t *testing.T) {
+	re := require.New(t)
+	conf := &balanceRangeSchedulerConfig{schedulerConfig: &baseSchedulerConfig{}}
+	conf.init("test", storage.NewStorageWithMemoryBackend(), conf)
+	resp := httptest.NewRecorder()
+	newBalanceRangeHandler(conf).ServeHTTP(resp, httptest.NewRequest(http.MethodDelete, "/job?job-id=7", http.NoBody))
+	re.Equal(http.StatusInternalServerError, resp.Code)
+	var msg string
+	re.NoError(json.Unmarshal(resp.Body.Bytes(), &msg), resp.Body.String())
+	re.Equal(errs.ErrScheduleConfigNotExist.FastGenByArgs().Error(), msg)
 }

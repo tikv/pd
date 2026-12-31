@@ -497,7 +497,7 @@ func (handler *evictLeaderHandler) updateConfig(w http.ResponseWriter, r *http.R
 	var explicitRanges []keyutil.KeyRange
 	if hasRanges {
 		if len(ids) == 0 {
-			handler.rd.JSON(w, http.StatusBadRequest, errs.ErrSchedulerConfig.FastGenByArgs("id"))
+			handler.rd.JSON(w, http.StatusBadRequest, errs.ErrSchedulerConfig.FastGenByArgs("id").Error())
 			return
 		}
 		strs, ok := decodeStringSlice(rawRanges)

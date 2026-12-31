@@ -736,6 +736,12 @@ func (suite *keyspaceTestSuite) TestKeyspaceErrorMessage() {
 	re.NoError(json.NewDecoder(resp.Body).Decode(&errorMsg))
 	re.NotEmpty(errorMsg, "Error message should not be empty")
 	re.Contains(errorMsg, "invalid", "Error message should indicate invalid input")
+
+	// Test UpdateKeyspaceState with an unknown state
+	errorMsg = ""
+	re.NoError(testutil.CheckPutJSON(tests.TestDialClient, suite.server.GetAddr()+keyspacesPrefix+"/test/state",
+		[]byte(`{"state":"unknown"}`), testutil.Status(re, http.StatusBadRequest), testutil.ExtractJSON(re, &errorMsg)))
+	re.Equal("unknown target state: unknown", errorMsg)
 }
 
 func (suite *keyspaceTestSuite) TestGCModePolicy() {
