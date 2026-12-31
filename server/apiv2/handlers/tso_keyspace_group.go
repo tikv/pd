@@ -588,7 +588,7 @@ func SetPriorityForKeyspaceGroup(c *gin.Context) {
 }
 
 func validateKeyspaceGroupID(c *gin.Context) (uint32, error) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
 	if err != nil {
 		return 0, err
 	}

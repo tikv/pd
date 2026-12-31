@@ -429,6 +429,14 @@ func (suite *keyspaceTestSuite) TestCreateLoadKeyspaceByID() {
 	re.Equal(keyspacepb.KeyspaceState_ENABLED, bootstrapKeyspace.State)
 }
 
+func (suite *keyspaceTestSuite) TestLoadKeyspaceByIDOutOfRange() {
+	re := suite.Require()
+	// 1<<32 must not name the keyspace 0.
+	addr := suite.server.GetAddr() + keyspacesPrefix + "/id/4294967296"
+	re.NoError(testutil.CheckGetJSON(tests.TestDialClient, addr, nil,
+		testutil.StatusNotOK(re), testutil.StringContain(re, "invalid keyspace id")))
+}
+
 func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfig() {
 	re := suite.Require()
 	keyspaces := mustMakeTestKeyspaces(re, suite.server, 10)

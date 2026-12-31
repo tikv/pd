@@ -315,6 +315,21 @@ func (suite *keyspaceGroupTestSuite) TestDeleteDefaultKeyspaceGroupReturnsBadReq
 	re.NotNil(MustLoadKeyspaceGroupByID(re, suite.server, kgconstant.DefaultKeyspaceGroupID))
 }
 
+// TestKeyspaceGroupIDOutOfRange verifies that an ID of more than 32 bits does not name another group.
+func (suite *keyspaceGroupTestSuite) TestKeyspaceGroupIDOutOfRange() {
+	re := suite.Require()
+	MustCreateKeyspaceGroup(re, suite.server, &handlers.CreateKeyspaceGroupParams{KeyspaceGroups: []*endpoint.KeyspaceGroup{
+		{ID: 1, UserKind: endpoint.Standard.String()},
+	}})
+	// 1<<32 + 1
+	addr := suite.server.GetAddr() + keyspaceGroupsPrefix + "/4294967297"
+	re.NoError(testutil.CheckGetJSON(tests.TestDialClient, addr, nil,
+		testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, "invalid keyspace group id")))
+	re.NoError(testutil.CheckDelete(tests.TestDialClient, addr,
+		testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, "invalid keyspace group id")))
+	re.NotNil(MustLoadKeyspaceGroupByID(re, suite.server, 1))
+}
+
 func (suite *keyspaceGroupTestSuite) TestSplitKeyspaceGroup() {
 	re := suite.Require()
 	kgs := &handlers.CreateKeyspaceGroupParams{KeyspaceGroups: []*endpoint.KeyspaceGroup{
