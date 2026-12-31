@@ -246,7 +246,6 @@ func RegionFromHeartbeat(heartbeat RegionHeartbeatRequest, flowRoundDivisor uint
 	}
 
 	region := &RegionInfo{
-<<<<<<< HEAD
 		term:             heartbeat.GetTerm(),
 		meta:             heartbeat.GetRegion(),
 		leader:           heartbeat.GetLeader(),
@@ -263,26 +262,7 @@ func RegionFromHeartbeat(heartbeat RegionHeartbeatRequest, flowRoundDivisor uint
 		source:           Heartbeat,
 		flowRoundDivisor: flowRoundDivisor,
 		bucketMeta:       heartbeat.GetBucketMeta(),
-=======
-		term:                heartbeat.GetTerm(),
-		meta:                heartbeat.GetRegion(),
-		leader:              heartbeat.GetLeader(),
-		downPeers:           heartbeat.GetDownPeers(),
-		pendingPeers:        heartbeat.GetPendingPeers(),
-		writtenBytes:        heartbeat.GetBytesWritten(),
-		writtenKeys:         heartbeat.GetKeysWritten(),
-		readBytes:           heartbeat.GetBytesRead(),
-		readKeys:            heartbeat.GetKeysRead(),
-		approximateSize:     int64(regionSize),
-		approximateIAKvSize: heartbeat.GetApproximateIaKvSize(),
-		approximateKeys:     int64(heartbeat.GetApproximateKeys()),
-		interval:            heartbeat.GetInterval(),
-		queryStats:          heartbeat.GetQueryStats(),
-		source:              Heartbeat,
-		flowRoundDivisor:    flowRoundDivisor,
-		bucketMeta:          heartbeat.GetBucketMeta(),
-		cpuStats:            heartbeat.GetCpuStats(),
->>>>>>> ac6694bd91 (server, core, tests: preserve region heartbeat fields in scheduling (#10609))
+		cpuStats:         heartbeat.GetCpuStats(),
 	}
 
 	// Only PD heartbeats carry legacy CPU usage, storage accounting, and replication status.
@@ -1042,8 +1022,6 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 				saveCache = true
 				return
 			}
-<<<<<<< HEAD
-=======
 			// Split scatter retries use the cached region read CPU to project leader moves.
 			// SyncRegions does not serialize region CPU fields.
 			// Only cpu_stats drives this refresh. A legacy cpu_usage-only heartbeat must not
@@ -1051,7 +1029,6 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 			if region.GetReadCPUUsage() != origin.GetReadCPUUsage() {
 				saveCache = true
 			}
->>>>>>> ac6694bd91 (server, core, tests: preserve region heartbeat fields in scheduling (#10609))
 		}
 		return
 	}

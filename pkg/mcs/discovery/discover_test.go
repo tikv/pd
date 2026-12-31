@@ -63,12 +63,8 @@ func TestServiceRegistryEntry(t *testing.T) {
 	entry1 := &ServiceRegistryEntry{ServiceAddr: "127.0.0.1:1"}
 	s1, err := entry1.Serialize()
 	re.NoError(err)
-<<<<<<< HEAD
-	sr1 := NewServiceRegister(context.Background(), client, "test_service", "127.0.0.1:1", s1, DefaultLeaseInSeconds)
-=======
 	re.NotContains(s1, "max-recv-msg-size")
-	sr1 := NewServiceRegister(context.Background(), client, "test_service", "127.0.0.1:1", s1, testLeaseInSeconds)
->>>>>>> ac6694bd91 (server, core, tests: preserve region heartbeat fields in scheduling (#10609))
+	sr1 := NewServiceRegister(context.Background(), client, "test_service", "127.0.0.1:1", s1, DefaultLeaseInSeconds)
 	err = sr1.Register()
 	re.NoError(err)
 	entry2 := &ServiceRegistryEntry{ServiceAddr: "127.0.0.1:2", MaxRecvMsgSize: 8 << 20}

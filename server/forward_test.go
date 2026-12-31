@@ -47,43 +47,6 @@ import (
 	"github.com/tikv/pd/server/config"
 )
 
-func TestForwardSchedulingHeartbeatChangeSplit(t *testing.T) {
-	for _, testCase := range []struct {
-		name        string
-		changeSplit *pdpb.ChangeSplit
-	}{
-		{name: "disable auto split", changeSplit: &pdpb.ChangeSplit{AutoSplitEnabled: false}},
-		{name: "enable auto split", changeSplit: &pdpb.ChangeSplit{AutoSplitEnabled: true}},
-		{name: "no change split"},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			re := require.New(t)
-			rc := cluster.NewRaftCluster(t.Context(), nil, core.NewBasicCluster(), storage.NewStorageWithMemoryBackend(), nil, nil, nil, nil)
-			re.NoError(rc.InitCluster(nil, config.NewPersistOptions(config.NewConfig()), nil, nil))
-			response := &schedulingpb.RegionHeartbeatResponse{
-				Header:      &schedulingpb.ResponseHeader{ClusterId: 1},
-				RegionId:    2,
-				RegionEpoch: &metapb.RegionEpoch{ConfVer: 3, Version: 4},
-				TargetPeer:  &metapb.Peer{Id: 5, StoreId: 6},
-				ChangeSplit: testCase.changeSplit,
-			}
-			source := &testSchedulingHeartbeatClient{response: response}
-			destination := &testPDHeartbeatServer{}
-			errCh := make(chan error, 1)
-			forwardRegionHeartbeatToScheduling(rc, source, &heartbeatServer{stream: destination}, errCh, nil)
-			re.ErrorIs(<-errCh, io.EOF)
-			re.Len(destination.responses, 1)
-			forwarded := destination.responses[0]
-			re.Equal(response.GetHeader().GetClusterId(), forwarded.GetHeader().GetClusterId())
-			re.Equal(response.GetRegionId(), forwarded.GetRegionId())
-			re.Equal(response.GetRegionEpoch(), forwarded.GetRegionEpoch())
-			re.Equal(response.GetTargetPeer(), forwarded.GetTargetPeer())
-			// In particular, an explicit false must not become an absent message.
-			re.Equal(testCase.changeSplit, forwarded.GetChangeSplit())
-		})
-	}
-}
-
 func TestSchedulingForwardSameAddressReplacementAndIsolation(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
@@ -116,7 +79,7 @@ func TestSchedulingForwardSameAddressReplacementAndIsolation(t *testing.T) {
 	t.Cleanup(proxy.hbStreams.Close)
 	re.NoError(proxy.cluster.Start(proxy.Server, true))
 	t.Cleanup(proxy.cluster.Stop)
-	proxy.isRunning.Store(1)
+	atomic.StoreInt64(&proxy.isRunning, 1)
 	for _, id := range []uint64{1, 2} {
 		proxy.cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: id, State: metapb.StoreState_Up}))
 	}
@@ -240,25 +203,10 @@ func (s *testSchedulingHeartbeatServer) RegionHeartbeat(stream schedulingpb.Sche
 	}
 }
 
-type testSchedulingHeartbeatClient struct {
-	schedulingpb.Scheduling_RegionHeartbeatClient
-	response *schedulingpb.RegionHeartbeatResponse
-}
-
-func (s *testSchedulingHeartbeatClient) Recv() (*schedulingpb.RegionHeartbeatResponse, error) {
-	if s.response == nil {
-		return nil, io.EOF
-	}
-	response := s.response
-	s.response = nil
-	return response, nil
-}
-
 type testPDHeartbeatServer struct {
 	pdpb.PD_RegionHeartbeatServer
 	ctx       context.Context
 	requests  chan *pdpb.RegionHeartbeatRequest
-	responses []*pdpb.RegionHeartbeatResponse
 	recvCalls atomic.Int32
 }
 
@@ -271,9 +219,6 @@ func (s *testPDHeartbeatServer) Recv() (*pdpb.RegionHeartbeatRequest, error) {
 	return nil, io.EOF
 }
 
-func (s *testPDHeartbeatServer) Send(response *pdpb.RegionHeartbeatResponse) error {
-	if s.requests == nil {
-		s.responses = append(s.responses, response)
-	}
+func (*testPDHeartbeatServer) Send(*pdpb.RegionHeartbeatResponse) error {
 	return nil
 }

@@ -1503,7 +1503,6 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 					ClusterId: request.GetHeader().GetClusterId(),
 					SenderId:  request.GetHeader().GetSenderId(),
 				},
-<<<<<<< HEAD
 				Region:          request.GetRegion(),
 				Leader:          request.GetLeader(),
 				DownPeers:       request.GetDownPeers(),
@@ -1517,23 +1516,8 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 				Interval:        request.GetInterval(),
 				Term:            request.GetTerm(),
 				QueryStats:      request.GetQueryStats(),
-=======
-				Region:              request.GetRegion(),
-				Leader:              request.GetLeader(),
-				DownPeers:           request.GetDownPeers(),
-				PendingPeers:        request.GetPendingPeers(),
-				BytesWritten:        request.GetBytesWritten(),
-				BytesRead:           request.GetBytesRead(),
-				KeysWritten:         request.GetKeysWritten(),
-				KeysRead:            request.GetKeysRead(),
-				ApproximateSize:     request.GetApproximateSize(),
-				ApproximateKeys:     request.GetApproximateKeys(),
-				ApproximateIaKvSize: request.GetApproximateIaKvSize(),
-				Interval:            request.GetInterval(),
-				Term:                request.GetTerm(),
-				QueryStats:          request.GetQueryStats(),
-				BucketMeta:          request.GetBucketMeta(),
-				CpuStats:            request.GetCpuStats(),
+				BucketMeta:      request.GetBucketMeta(),
+				CpuStats:        request.GetCpuStats(),
 			}
 			if schedulingpbReq.BucketMeta != nil && schedulingpbReq.Size() > schedulingMaxRecvMsgSize {
 				schedulingpbReq.BucketMeta = nil
@@ -1544,7 +1528,6 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 					continue
 				}
 				regionHeartbeatCounter.WithLabelValues(storeAddress, storeLabel, "forward", "strip-bucket-meta").Inc()
->>>>>>> ac6694bd91 (server, core, tests: preserve region heartbeat fields in scheduling (#10609))
 			}
 			if err := forwardSchedulingStream.Send(schedulingpbReq); err != nil {
 				forwardSchedulingStream = nil

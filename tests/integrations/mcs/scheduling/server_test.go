@@ -43,11 +43,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
-<<<<<<< HEAD
-=======
 	"github.com/tikv/pd/pkg/core"
-	coreconstant "github.com/tikv/pd/pkg/core/constant"
->>>>>>> ac6694bd91 (server, core, tests: preserve region heartbeat fields in scheduling (#10609))
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/mcs/discovery"

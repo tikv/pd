@@ -17,11 +17,7 @@ package server
 import (
 	"context"
 	"io"
-<<<<<<< HEAD
-=======
 	"net"
-	"sync"
->>>>>>> ac6694bd91 (server, core, tests: preserve region heartbeat fields in scheduling (#10609))
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,6 +29,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/storage/endpoint"
