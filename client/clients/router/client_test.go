@@ -1230,10 +1230,70 @@ func TestRouterRequestAndStreamLifecycle(t *testing.T) {
 		cli.cancel()
 		select {
 		case callErr := <-doneCh:
-			re.ErrorIs(callErr, context.Canceled)
+			re.ErrorIs(callErr, errs.ErrClientRouterClosed)
 		case <-time.After(time.Second):
 			t.Fatal("enqueue deadlocked after router client close")
 		}
+	})
+
+	t.Run("closed router prioritizes caller cancellation over ErrClientRouterClosed", func(t *testing.T) {
+		re := require.New(t)
+		cli := newRouterClient(t.Context(), newMockLeaderDiscovery(queryRegionTestLeaderURL), nil, opt.NewOption())
+		cli.requestCh = make(chan *Request, 1)
+		cli.requestCh <- newTestRequest(context.Background())
+		cli.cancel()
+
+		// checkEnqueueCtx: active caller gets ErrClientRouterClosed; canceled caller gets its own ctx error.
+		re.ErrorIs(cli.checkEnqueueCtx(t.Context()), errs.ErrClientRouterClosed)
+		canceledReqCtx, cancelReq := context.WithCancel(t.Context())
+		cancelReq()
+		re.ErrorIs(cli.checkEnqueueCtx(canceledReqCtx), context.Canceled)
+		re.NotErrorIs(cli.checkEnqueueCtx(canceledReqCtx), errs.ErrClientRouterClosed)
+
+		// enqueueAndWait: when both caller and router contexts are canceled on a full queue,
+		// caller cancellation must win even when select picks <-c.ctx.Done().
+		for range 100 {
+			req := cli.newRequest(canceledReqCtx, opt.GetRegionOp{})
+			_, err := cli.enqueueAndWait(canceledReqCtx, req)
+			re.ErrorIs(err, context.Canceled)
+			re.NotErrorIs(err, errs.ErrClientRouterClosed)
+		}
+
+		// wait() completion branch: force select onto <-req.done using non-signaling contexts
+		// whose Err() is already non-nil.
+		errOnlyReqCtx := errOnlyContext{err: context.DeadlineExceeded}
+		errOnlyClientCtx := errOnlyContext{err: context.Canceled}
+
+		req := cli.newRequest(errOnlyReqCtx, opt.GetRegionOp{})
+		req.clientCtx = errOnlyClientCtx
+		req.done <- context.Canceled
+		_, err := req.wait()
+		re.ErrorIs(err, context.DeadlineExceeded)
+		re.NotErrorIs(err, errs.ErrClientRouterClosed)
+
+		// wait() completion branch with active caller and closed router returns ErrClientRouterClosed
+		// without recording query-region failure metrics.
+		sampleCount := func(obs prometheus.Observer) uint64 {
+			m := &dto.Metric{}
+			re.NoError(obs.(prometheus.Metric).Write(m))
+			return m.GetHistogram().GetSampleCount()
+		}
+		waitFailBefore := sampleCount(metrics.CmdFailedDurationQueryRegionWait)
+		totalFailBefore := sampleCount(metrics.CmdFailedDurationQueryRegion)
+		activeReq := cli.newRequest(t.Context(), opt.GetRegionOp{})
+		activeReq.clientCtx = errOnlyClientCtx
+		activeReq.done <- context.Canceled
+		_, err = activeReq.wait()
+		re.ErrorIs(err, errs.ErrClientRouterClosed)
+		re.Equal(waitFailBefore, sampleCount(metrics.CmdFailedDurationQueryRegionWait))
+		re.Equal(totalFailBefore, sampleCount(metrics.CmdFailedDurationQueryRegion))
+
+		// wait() clientCtx.Done() branch: force select onto <-req.clientCtx.Done() when
+		// req.requestCtx already errored, ensuring caller cancellation still wins.
+		clientDoneReq := cli.newRequest(errOnlyReqCtx, opt.GetRegionOp{})
+		_, err = clientDoneReq.wait()
+		re.ErrorIs(err, context.DeadlineExceeded)
+		re.NotErrorIs(err, errs.ErrClientRouterClosed)
 	})
 
 	for _, phase := range []string{"Send", "Recv"} {
@@ -1459,3 +1519,14 @@ func TestRouterRequestAndStreamLifecycle(t *testing.T) {
 		re.Len(healthyStream.requests, 2)
 	})
 }
+
+// errOnlyContext reports a non-nil Err() while leaving Done() nil so select statements
+// in Request.wait can deterministically exercise non-requestCtx branches.
+type errOnlyContext struct {
+	err error
+}
+
+func (errOnlyContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (errOnlyContext) Done() <-chan struct{}       { return nil }
+func (c errOnlyContext) Err() error                { return c.err }
+func (errOnlyContext) Value(any) any               { return nil }
