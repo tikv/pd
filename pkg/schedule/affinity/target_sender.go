@@ -78,7 +78,8 @@ func (m *Manager) finishTargetProposals(batch []*targetProposal, result GroupTar
 		switch {
 		case group.modRevision > 0 && result.WrittenRevisions[id] == group.modRevision:
 			// PD confirmed an idempotent request, so there is no new watch event.
-			m.confirmUnchangedTargetLocked(group)
+			group.awaitingTarget = nil
+			m.restoreHealthyTargetLocked(group, true)
 		case slices.Contains(result.WrittenGroupIDs, id), slices.Contains(result.StaleGroupIDs, id):
 			proposal.state = targetAwaitingWatch
 		case err == nil, group.lastSentPolicyMismatch, rejected, notReady && !proposal.retry:

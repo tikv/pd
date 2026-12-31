@@ -20,7 +20,6 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
@@ -30,7 +29,6 @@ import (
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/slice"
-	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
 // SelectSourceStores selects stores that be selected as source store from the list.
@@ -1046,26 +1044,4 @@ func (f *isolationFilter) Target(_ config.SharedConfigProvider, store *core.Stor
 		}
 	}
 	return statusOK
-}
-
-// createRegionForRuleFit is used to create a clone region with RegionCreateOptions which is only used for
-// FitRegion in filter
-func createRegionForRuleFit(startKey, endKey []byte,
-	peers []*metapb.Peer, leader *metapb.Peer, config ...core.RegionCreateOption) *core.RegionInfo {
-	copyLeader := typeutil.DeepClone(leader, core.RegionPeerFactory)
-	copyPeers := make([]*metapb.Peer, 0, len(peers))
-	for _, p := range peers {
-		peer := &metapb.Peer{
-			Id:      p.Id,
-			StoreId: p.StoreId,
-			Role:    p.Role,
-		}
-		copyPeers = append(copyPeers, peer)
-	}
-	cloneRegion := core.NewRegionInfo(&metapb.Region{
-		StartKey: startKey,
-		EndKey:   endKey,
-		Peers:    copyPeers,
-	}, copyLeader, config...)
-	return cloneRegion
 }

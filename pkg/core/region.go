@@ -2084,13 +2084,6 @@ func (r *RegionsInfo) RandPendingRegions(storeID uint64, ranges []keyutil.KeyRan
 	return r.pendingPeers[storeID].RandomRegions(randomRegionMaxRetry, ranges)
 }
 
-// This function is used for test only.
-func (r *RegionsInfo) randLeaderRegion(storeID uint64, ranges []keyutil.KeyRange) {
-	r.st.RLock()
-	defer r.st.RUnlock()
-	_ = r.leaders[storeID].randomRegion(ranges)
-}
-
 // RandLeaderRegions randomly gets a store's n leader regions.
 func (r *RegionsInfo) RandLeaderRegions(storeID uint64, ranges []keyutil.KeyRange) []*RegionInfo {
 	r.st.RLock()

@@ -278,12 +278,6 @@ func (s *RegionSyncer) observeDownstreamReplayWindowLocked(appendCount uint64) {
 	s.history.observeRequiredWindow(endIndex - minSendIndex)
 }
 
-func (s *RegionSyncer) minDownstreamSendIndex() (uint64, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.minDownstreamSendIndexLocked()
-}
-
 func (s *RegionSyncer) minDownstreamSendIndexLocked() (uint64, bool) {
 	var minIndex uint64
 	var ok bool
@@ -478,12 +472,6 @@ func buildSyncRegionResponse(startIndex uint64, records []*core.RegionInfo) *pdp
 		RegionLeaders: leaders,
 		Buckets:       buckets,
 	}
-}
-
-func (s *RegionSyncer) syncHistoryRecords(startIndex uint64, records []*core.RegionInfo, stream *regionSyncStream) error {
-	stream.sendMu.Lock()
-	defer stream.sendMu.Unlock()
-	return s.syncHistoryRecordsLocked(startIndex, records, stream)
 }
 
 func (*RegionSyncer) syncHistoryRecordsLocked(startIndex uint64, records []*core.RegionInfo, stream *regionSyncStream) error {

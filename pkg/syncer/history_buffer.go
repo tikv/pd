@@ -155,12 +155,6 @@ func (h *historyBuffer) prepareRequiredWindowLocked(appendCount uint64) {
 	}
 }
 
-func (h *historyBuffer) recordsFrom(index uint64) []*core.RegionInfo {
-	h.RLock()
-	defer h.RUnlock()
-	return h.recordsFromLocked(index)
-}
-
 func (h *historyBuffer) recordsFromLocked(index uint64) []*core.RegionInfo {
 	return h.recordsBetweenLocked(index, h.nextIndex())
 }
@@ -334,12 +328,6 @@ func (h *historyBuffer) getFirstIndex() uint64 {
 	h.RLock()
 	defer h.RUnlock()
 	return h.firstIndex()
-}
-
-func (h *historyBuffer) get(index uint64) *core.RegionInfo {
-	h.RLock()
-	defer h.RUnlock()
-	return h.getLocked(index)
 }
 
 func (h *historyBuffer) reload() {

@@ -143,10 +143,6 @@ func (s *baseHotScheduler) prepareForBalance(typ resourceType, cluster sche.Sche
 	}
 }
 
-func (s *baseHotScheduler) updateHistoryLoadConfig(sampleDuration, sampleInterval time.Duration) {
-	s.stHistoryLoads = s.stHistoryLoads.UpdateConfig(sampleDuration, sampleInterval)
-}
-
 func (s *baseHotScheduler) getEffectivePendingWeight() float64 {
 	if conf, ok := s.conf.(*hotRegionSchedulerConfig); ok {
 		pendingWeight := conf.getPendingWeight()
@@ -324,8 +320,7 @@ func (s *hotScheduler) Schedule(cluster sche.SchedulerCluster, _ bool) ([]*opera
 func (s *hotScheduler) dispatch(typ resourceType, cluster sche.SchedulerCluster) (ops []*operator.Operator) {
 	s.Lock()
 	defer s.Unlock()
-	duration, interval := s.conf.getHistorySampleConfig()
-	s.updateHistoryLoadConfig(duration, interval)
+	s.stHistoryLoads = s.stHistoryLoads.UpdateConfig(s.conf.getHistorySampleConfig())
 	s.prepareForBalance(typ, cluster)
 	// isForbidRWType can not be move earlier to support to use api and metrics.
 	switch typ {

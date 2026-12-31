@@ -122,14 +122,6 @@ func decodeSplitScatterRegionKey(
 	return decodedKey, nil
 }
 
-func splitScatterPrefixRange(rawPrefix []byte) splitScatterRangeHint {
-	return splitScatterPrefixRangeWithGroup(rawPrefix, "")
-}
-
-func splitScatterPrefixRangeWithGroup(rawPrefix []byte, scatterGroup string) splitScatterRangeHint {
-	return splitScatterPrefixRangeWithKeyspaceGroup(nil, rawPrefix, scatterGroup)
-}
-
 func splitScatterPrefixRangeWithKeyspaceGroup(keyspacePrefix, rawPrefix []byte, scatterGroup string) splitScatterRangeHint {
 	startKey := codec.EncodeBytes(appendKeyspacePrefix(keyspacePrefix, rawPrefix))
 	endRawPrefix := splitScatterNextPrefix(rawPrefix)

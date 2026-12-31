@@ -143,11 +143,3 @@ func (p *PriorityInspector) RemovePriorityRegion(regionID uint64) {
 	defer p.mu.Unlock()
 	p.mu.queue.Remove(regionID)
 }
-
-// getQueueLen returns the length of priority queue.
-// it's only used for test.
-func (p *PriorityInspector) getQueueLen() int {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.mu.queue.Len()
-}

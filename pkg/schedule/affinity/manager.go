@@ -651,12 +651,6 @@ func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64)
 	}
 }
 
-// confirmUnchangedTargetLocked reconciles an accepted target that produces no watch event.
-func (m *Manager) confirmUnchangedTargetLocked(group *runtimeGroupInfo) {
-	group.awaitingTarget = nil
-	m.restoreHealthyTargetLocked(group, true)
-}
-
 // restoreHealthyTargetLocked resumes scheduling for healthy targets under the write lock.
 func (m *Manager) restoreHealthyTargetLocked(group *runtimeGroupInfo, confirmed bool) {
 	if (group.GetAvailability() == groupDegraded || (confirmed && group.IsExpired())) &&
