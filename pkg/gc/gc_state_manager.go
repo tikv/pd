@@ -283,6 +283,10 @@ func (m *GCStateManager) SetConfigGetter(getConfig func() *config.PDServerConfig
 // StateRequest pins a single request to the generation that admitted it.
 // This includes lazy migrations triggered by reads or barrier operations.
 // The zero value rejects local execution.
+//
+// RPC and HTTP handlers must call [GCStateManager.NewRequest] before checking
+// local leadership and reuse the result throughout the request. Calling the
+// corresponding manager methods directly can pick up a later leadership term.
 type StateRequest struct {
 	manager    *GCStateManager
 	generation *gcStateGeneration
@@ -466,6 +470,11 @@ func isGCWriteCanceledBeforeCommit(ctx context.Context, err error) bool {
 	return ctxErr != nil && errors.Is(err, ctxErr) && !errors.Is(err, errs.ErrEtcdTxnInternal)
 }
 
+// A failed write must never evict a newer generation's cached safe points.
+func (r StateRequest) shouldInvalidateSafePoints(ctx context.Context, err error) bool {
+	return r.current() && !isGCWriteCanceledBeforeCommit(ctx, err)
+}
+
 // publishSafePointsLocked finishes a confirmed transaction even if the caller
 // has gone away. A successful no-op can repair a missed notification from a
 // previous write whose response was lost.
@@ -482,15 +491,20 @@ func (m *GCStateManager) runInSafePointTransactionLocked(ctx context.Context, g 
 	}
 	err := m.gcMetaStorage.RunInSafePointTransaction(ctx, g.term, f)
 	if errors.Is(err, errs.ErrNotLeader) && !errors.Is(err, errs.ErrEtcdTxnInternal) {
-		// A migration can detect lease loss before cluster shutdown. Wake all
-		// joined readers and stop warmup retries even in that interval.
+		// A transaction can detect lease loss before cluster shutdown.
 		m.retireGCStateGeneration(g)
+		// Idle watches wait on their own context, so retirement alone
+		// cannot wake them to reconnect to the new leader.
+		if m.generation == g {
+			m.terminateAllGCStateWatchersLocked(errs.ErrNotLeader, watcherTerminationLeaderLost)
+		}
 	}
 	return err
 }
 
 // AdvanceGCSafePoint tries to advance the GC safe point to the given target. If the target is less than the current
 // value or greater than the txn safe point, it returns an error.
+// RPC handlers should use [StateRequest.AdvanceGCSafePoint] instead.
 //
 // WARNING: This method is only used to manage the GC procedure, and should never be called by code that doesn't
 // have the responsibility to manage GC. It can only be called on NullKeyspace or keyspaces with keyspace level GC
@@ -508,6 +522,7 @@ func (r StateRequest) AdvanceGCSafePoint(ctx context.Context, keyspaceID uint32,
 // current value, it returns the current value without updating it.
 // This is provided for compatibility purpose, making the existing uses of the deprecated API `UpdateGCSafePoint`
 // still work.
+// RPC handlers should use [StateRequest.CompatibleUpdateGCSafePoint] instead.
 func (m *GCStateManager) CompatibleUpdateGCSafePoint(ctx context.Context, keyspaceID uint32, target uint64) (oldGCSafePoint uint64, newGCSafePoint uint64, err error) {
 	return m.NewRequest().CompatibleUpdateGCSafePoint(ctx, keyspaceID, target)
 }
@@ -566,7 +581,7 @@ func (r StateRequest) advanceGCSafePointImpl(ctx context.Context, keyspaceID uin
 		return wb.SetGCSafePoint(keyspaceID, target)
 	})
 	if err != nil {
-		if r.current() && !isGCWriteCanceledBeforeCommit(ctx, err) {
+		if r.shouldInvalidateSafePoints(ctx, err) {
 			log.Error("failed to advance GC safe point",
 				zap.Uint32("keyspace-id", keyspaceID), zap.String("keyspace-name", getKeyspaceNameFromCtx(ctx)),
 				zap.Uint64("target", target), zap.Bool("compatible-mode", compatible), zap.Error(err))
@@ -601,6 +616,7 @@ func (r StateRequest) advanceGCSafePointImpl(ctx context.Context, keyspaceID uin
 // AdvanceTxnSafePoint tries to advance the txn safe point to the given target.
 // The caller must ensure that target does not exceed a timestamp already issued
 // by the TSO for this GC scope.
+// RPC handlers should use [StateRequest.AdvanceTxnSafePoint] instead.
 //
 // Returns a struct AdvanceTxnSafePointResult, which contains the old txn safe point, the target, and the new
 // txn safe point it finally made it to advance to. If there's something blocking the txn safe point from being
@@ -801,7 +817,7 @@ func (r StateRequest) advanceTxnSafePointImpl(ctx context.Context, keyspaceID ui
 		return wb.SetTxnSafePoint(keyspaceID, newTxnSafePoint)
 	})
 	if err != nil {
-		if r.current() && !isGCWriteCanceledBeforeCommit(ctx, err) {
+		if r.shouldInvalidateSafePoints(ctx, err) {
 			log.Error("failed to advance txn safe point",
 				zap.Uint32("keyspace-id", keyspaceID), zap.String("keyspace-name", getKeyspaceNameFromCtx(ctx)),
 				zap.Uint64("old-txn-safe-point", oldTxnSafePoint), zap.Uint64("target", target),
@@ -947,6 +963,7 @@ func (*GCStateManager) logAdvancingTxnSafePoint(ctx context.Context, keyspaceID 
 // The given barrierTS must be greater than or equal to the current txn safe point, or an error will be returned.
 //
 // When this function executes successfully, its result is never nil.
+// RPC handlers should use [StateRequest.SetGCBarrier] instead.
 func (m *GCStateManager) SetGCBarrier(ctx context.Context, keyspaceID uint32, barrierID string, barrierTS uint64, ttl time.Duration, now time.Time) (*endpoint.GCBarrier, error) {
 	return m.NewRequest().SetGCBarrier(ctx, keyspaceID, barrierID, barrierTS, ttl, now)
 }
@@ -1173,6 +1190,7 @@ func (m *GCStateManager) getGCStateSnapshotLocked(ctx context.Context, keyspaceI
 }
 
 // GetGCState returns the GC state of the given keyspace.
+// RPC and HTTP handlers should use [StateRequest.GetGCState] instead.
 //
 // When this method is called on a keyspace without keyspace-level GC enabled, it will be equivalent to calling it on
 // the NullKeyspace.
@@ -1203,6 +1221,7 @@ func (r StateRequest) GetGCState(ctx context.Context, keyspaceID uint32, exclude
 
 // GetGCStateWithGlobalGCBarriers gets one keyspace's GC state and every global
 // GC barrier from one storage snapshot.
+// RPC handlers should use [StateRequest.GetGCStateWithGlobalGCBarriers] instead.
 func (m *GCStateManager) GetGCStateWithGlobalGCBarriers(ctx context.Context, keyspaceID uint32, excludeGCBarriers bool) (GCState, []*endpoint.GlobalGCBarrier, error) {
 	return m.NewRequest().GetGCStateWithGlobalGCBarriers(ctx, keyspaceID, excludeGCBarriers)
 }
@@ -1239,6 +1258,7 @@ func (r StateRequest) GetGCStateWithGlobalGCBarriers(ctx context.Context, keyspa
 
 // GetAllKeyspacesGCStates returns the NullKeyspace and all enabled keyspaces
 // in the active leadership generation. Unified keyspaces have no local state.
+// RPC handlers should use [StateRequest.GetAllKeyspacesGCStates] instead.
 //
 // Concurrent calls with the same options may share a read-only result. Each
 // call waits for a scan that starts after its invocation.
@@ -1477,6 +1497,7 @@ func (m *GCStateManager) LoadAllGlobalGCBarriers(ctx context.Context) ([]*endpoi
 //     with the service ID equals to "gc_worker".
 //
 // Pass zero for now to use the PD host clock.
+// RPC handlers should use [StateRequest.CompatibleUpdateServiceGCSafePoint] instead.
 func (m *GCStateManager) CompatibleUpdateServiceGCSafePoint(ctx context.Context, keyspaceID uint32, serviceID string, newServiceSafePoint uint64, ttl int64, now time.Time) (minServiceSafePoint *endpoint.ServiceSafePoint, updated bool, err error) {
 	return m.NewRequest().CompatibleUpdateServiceGCSafePoint(ctx, keyspaceID, serviceID, newServiceSafePoint, ttl, now)
 }
@@ -1570,6 +1591,7 @@ func (r StateRequest) CompatibleUpdateServiceGCSafePoint(ctx context.Context, ke
 // For "native_br", a positive TTL sets the global barrier and returns its stored timestamp.
 // If an explicit timestamp is too low, it returns the minimum accepted timestamp so the client can retry.
 // A non-positive TTL deletes the barrier and returns zero. Other services use the NullKeyspace GC scope.
+// RPC handlers should use [StateRequest.UpdateServiceSafePointV1] instead.
 func (m *GCStateManager) UpdateServiceSafePointV1(ctx context.Context, serviceID string, ts uint64, ttl int64, now time.Time) (*endpoint.ServiceSafePoint, bool, error) {
 	return m.NewRequest().UpdateServiceSafePointV1(ctx, serviceID, ts, ttl, now)
 }

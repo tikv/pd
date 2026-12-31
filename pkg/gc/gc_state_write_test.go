@@ -95,6 +95,7 @@ func TestGCWriteLeadershipLostBeforeCommit(t *testing.T) {
 			defer func() { m.gcMetaStorage = provider }()
 			re.ErrorIs(tc.write(m.NewRequest()), errs.ErrNotLeader)
 			re.False(m.nodeIsLeader())
+			re.ErrorIs(w.Err(), errs.ErrNotLeader, "idle watches must end before cluster cleanup")
 			re.Empty(w.liveCh)
 			_, cached := m.gcStateCache.load(id)
 			re.False(cached)

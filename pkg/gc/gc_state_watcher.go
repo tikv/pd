@@ -307,6 +307,7 @@ func (w *GCStateWatcher) CloseForSlowConsumer() {
 }
 
 // WatchGCStates registers a watcher in the current local leadership generation.
+// RPC handlers should use [StateRequest.WatchGCStates] instead.
 func (m *GCStateManager) WatchGCStates(ctx context.Context, skipLoadingInitial bool) (*GCStateWatcher, error) {
 	return m.NewRequest().WatchGCStates(ctx, skipLoadingInitial)
 }

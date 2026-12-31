@@ -1417,6 +1417,17 @@ func TestAdvanceTxnSafePointRejectsOldLeaderAfterTransfer(t *testing.T) {
 	re.Nil(advance.GetHeader().GetError())
 	re.Equal(uint64(130), advance.GetNewGcSafePoint())
 	wantTxn, wantGC = txn.GetNewTxnSafePoint(), advance.GetNewGcSafePoint()
+
+	// Return to the member that cached (100, 90). Check the initial watch
+	// snapshot before any foreground read can fill the new term's cache.
+	re.NoError(leader.ResignLeaderWithRetry())
+	re.Equal(oldLeader.GetConfig().Name, cluster.WaitLeaderChange(newLeader))
+	client = oldClient
+	if kerneltype.IsNextGen() {
+		stream, cancelWatch := openWatchGCStates(t, client, req.Header, false)
+		defer cancelWatch()
+		checkPair(recvWatchGCStateForKeyspace(t, stream, constant.NullKeyspaceID))
+	}
 	for _, excludeLocal := range []bool{false, true} {
 		for _, includeGlobal := range []bool{false, true} {
 			check(excludeLocal, includeGlobal)
@@ -1431,11 +1442,6 @@ func TestAdvanceTxnSafePointRejectsOldLeaderAfterTransfer(t *testing.T) {
 		})
 		re.NotEqual(-1, index)
 		checkPair(all.GetGcStates()[index])
-	}
-	if kerneltype.IsNextGen() {
-		stream, cancelWatch := openWatchGCStates(t, client, req.Header, false)
-		defer cancelWatch()
-		checkPair(recvWatchGCStateForKeyspace(t, stream, constant.NullKeyspaceID))
 	}
 }
 
