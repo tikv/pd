@@ -27,6 +27,7 @@ import (
 
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
@@ -87,6 +88,10 @@ func (m *Manager) applyMetadataSnapshot(snapshot *metadataSnapshot) error {
 	present := make(map[uint32]map[string]struct{})
 	for _, item := range snapshot.puts {
 		if err := loaded.handleMetadataWatchPut(item); err != nil {
+			// An invalid group is already logged. It must not keep the others from being loaded.
+			if errs.ErrInvalidGroup.Equal(err) {
+				continue
+			}
 			return err
 		}
 		target, ok := parseResourceGroupWatchPath(string(item.Key))

@@ -26,6 +26,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
@@ -778,6 +779,25 @@ func TestResourceGroupNameNotUTF8(t *testing.T) {
 	re.NotNil(krgm.getMutableResourceGroup(good.Name))
 	re.ErrorIs(m.applyResourceGroupSettingFromRaw(constant.NullKeyspaceID, bad.Name, mustMarshalResourceGroup(t, bad), 1, 1), errs.ErrInvalidGroup)
 	re.Nil(krgm.getMutableResourceGroup(bad.Name))
+
+	// The snapshot of the metadata watcher skips it as well.
+	watched := newMetadataWatcherTestManager(store)
+	snapshot := watched.newMetadataSnapshot()
+	for _, group := range []*rmpb.ResourceGroup{bad, good} {
+		snapshot.puts = append(snapshot.puts, &mvccpb.KeyValue{
+			Key:         []byte(keypath.KeyspaceResourceGroupSettingPath(constant.NullKeyspaceID, group.Name)),
+			Value:       []byte(mustMarshalResourceGroup(t, group)),
+			ModRevision: 1,
+		}, &mvccpb.KeyValue{
+			Key:         []byte(keypath.KeyspaceResourceGroupStatePath(constant.NullKeyspaceID, group.Name)),
+			Value:       []byte("{}"),
+			ModRevision: 1,
+		})
+	}
+	re.NoError(watched.applyMetadataSnapshot(snapshot))
+	krgm = watched.getKeyspaceResourceGroupManager(constant.NullKeyspaceID)
+	re.Nil(krgm.getMutableResourceGroup(bad.Name))
+	re.NotNil(krgm.getMutableResourceGroup(good.Name))
 }
 
 func TestSetRawStatesIntoResourceGroup(t *testing.T) {
