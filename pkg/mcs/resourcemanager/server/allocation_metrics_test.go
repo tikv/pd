@@ -148,12 +148,16 @@ func TestRequestObservationEnvelope(t *testing.T) {
 				re.Empty(samples)
 			} else {
 				re.Equal([]float64{float64(tc.obs), tc.sum, float64(tc.obs)}, []float64{samples["granted_tokens_count"], samples["granted_tokens_sum"], samples["trickle_duration_ms_count"]})
+				if tc.deny {
+					re.Equal(1.0, samples["request_cause_total/throttling/service_limit"])
+				}
 			}
 			if tc.report == nil {
 				re.Empty(m.metrics.counterMetricsMap)
 				return
 			}
 			re.Equal([]float64{tc.report.RRU, tc.report.RRU}, []float64{rg.RUConsumption.RRU, m.ruCollector.keyspaceRUMetering[ks].oltpRU})
+			re.Len(m.metrics.counterMetricsMap, 1)
 			for _, cm := range m.metrics.counterMetricsMap {
 				re.Equal(tc.report.RRU, promtestutil.ToFloat64(cm.RRUMetrics))
 			}
@@ -358,7 +362,9 @@ func TestAllocationMetricsExpiry(t *testing.T) {
 	now = m.metrics.allocationMetricsMap[key].lastObserved
 	group.RequestRU(now, 10, 1000, 1, nil, nil)
 	tick(now)
-	re.Len(allocationSamples(t, key), 10)
+	s := allocationSamples(t, key)
+	re.Len(s, 10)
+	re.Equal(1.0, s["request_cause_total/throttling/group_fill_rate_or_burst"])
 	tick(now.Add(11 * time.Minute))
 	re.Zero(allocationSamples(t, key)["active_slot_count"])
 	old := &consumptionItem{keyspaceID: 123, keyspaceName: key.keyspaceName, resourceGroupName: key.groupName, Consumption: &rmpb.Consumption{RRU: 1}}
@@ -367,7 +373,7 @@ func TestAllocationMetricsExpiry(t *testing.T) {
 	group.RequestRU(fresh, 10, 1000, 2, nil, nil)
 	m.cleanUpMetrics(ctx)
 	tick(fresh)
-	s := allocationSamples(t, key)
+	s = allocationSamples(t, key)
 	re.NotContains(s, "granted_tokens_count")
 	re.Equal([]float64{2, 1}, []float64{s["slot_events_total/created"], s["active_slot_count"]})
 	// Active TP does not pin silent slots; create+release drains once and expires after 20m.
