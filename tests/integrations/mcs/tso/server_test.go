@@ -694,6 +694,14 @@ func (suite *CommonTestSuite) TestBootstrapDefaultKeyspaceGroup() {
 	re.NoError(err)
 	suite.pdLeader = suite.cluster.GetServer(suite.cluster.WaitLeader())
 	check()
+
+	// The original leader can campaign several times during the join and handoff.
+	// Prevent the campaign frequency check from reversing the transfer back.
+	const skipCampaignLeaderCheck = "github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck"
+	re.NoError(failpoint.Enable(skipCampaignLeaderCheck, "return(true)"))
+	defer func() {
+		re.NoError(failpoint.Disable(skipCampaignLeaderCheck))
+	}()
 	err = suite.pdLeader.ResignLeader()
 	re.NoError(err)
 	suite.pdLeader = suite.cluster.GetServer(suite.cluster.WaitLeader())
