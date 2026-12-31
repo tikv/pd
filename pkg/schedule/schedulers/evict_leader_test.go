@@ -295,6 +295,11 @@ func TestEvictLeaderUpdateConfigStoreIDsValidation(t *testing.T) {
 	re.Equal(http.StatusBadRequest, resp.Code)
 	re.Contains(resp.Body.String(), "please input a right store id")
 
+	// ranges need a store id.
+	resp = post(map[string]any{"ranges": []string{"a", "b"}})
+	re.Equal(http.StatusBadRequest, resp.Code)
+	re.Contains(resp.Body.String(), "wrong scheduler config id")
+
 	// a JSON array of strings for "ranges" decodes as []any, not []string;
 	// it must still be accepted and applied.
 	resp = post(map[string]any{"store_ids": []int{2}, "ranges": []string{"a", "b"}})

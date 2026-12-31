@@ -178,26 +178,26 @@ func (handler *grantHotRegionHandler) updateConfig(w http.ResponseWriter, r *htt
 	}
 	ids, ok := input["store-id"].(string)
 	if !ok {
-		handler.rd.JSON(w, http.StatusBadRequest, errs.ErrSchedulerConfig)
+		handler.rd.JSON(w, http.StatusBadRequest, errs.ErrSchedulerConfig.FastGenByArgs("store-id").Error())
 		return
 	}
 	storeIDs := make([]uint64, 0)
 	for v := range strings.SplitSeq(ids, ",") {
 		id, err := strconv.ParseUint(v, 10, 64)
 		if err != nil {
-			handler.rd.JSON(w, http.StatusBadRequest, errs.ErrBytesToUint64)
+			handler.rd.JSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		storeIDs = append(storeIDs, id)
 	}
 	leaderStr, ok := input["store-leader-id"].(string)
 	if !ok {
-		handler.rd.JSON(w, http.StatusBadRequest, errs.ErrSchedulerConfig)
+		handler.rd.JSON(w, http.StatusBadRequest, errs.ErrSchedulerConfig.FastGenByArgs("store-leader-id").Error())
 		return
 	}
 	leaderID, err := strconv.ParseUint(leaderStr, 10, 64)
 	if err != nil {
-		handler.rd.JSON(w, http.StatusBadRequest, errs.ErrBytesToUint64)
+		handler.rd.JSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	handler.config.setStore(leaderID, storeIDs)

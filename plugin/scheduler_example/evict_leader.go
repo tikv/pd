@@ -313,7 +313,7 @@ func (handler *evictLeaderHandler) deleteConfig(w http.ResponseWriter, r *http.R
 	defer handler.config.mu.Unlock()
 	ranges, exists := handler.config.StoreIDWitRanges[id]
 	if !exists {
-		handler.rd.JSON(w, http.StatusInternalServerError, errors.New("the config does not exist"))
+		handler.rd.JSON(w, http.StatusInternalServerError, "the config does not exist")
 		return
 	}
 	delete(handler.config.StoreIDWitRanges, id)

@@ -61,6 +61,24 @@ func TestGrantHotRegionUpdateConfigWithInvalidLeaderIDType(t *testing.T) {
 	re.Equal(http.StatusBadRequest, resp.Code)
 }
 
+func TestGrantHotRegionUpdateConfigErrorMessage(t *testing.T) {
+	re := require.New(t)
+	handler := newGrantHotRegionHandler(&grantHotRegionSchedulerConfig{})
+	for _, tc := range []struct{ body, msg string }{
+		{`{"store-id":1,"store-leader-id":"1"}`, "wrong scheduler config store-id"},
+		{`{"store-id":"1,2"}`, "wrong scheduler config store-leader-id"},
+		{`{"store-id":"1,x","store-leader-id":"1"}`, `parsing "x"`},
+		{`{"store-id":"1,2","store-leader-id":"x"}`, `parsing "x"`},
+	} {
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config", bytes.NewBufferString(tc.body)))
+		re.Equal(http.StatusBadRequest, resp.Code)
+		var msg string
+		re.NoError(json.Unmarshal(resp.Body.Bytes(), &msg), resp.Body.String())
+		re.Contains(msg, tc.msg)
+	}
+}
+
 func TestGrantHotRegionTransferLeaderInLimit(t *testing.T) {
 	re := require.New(t)
 	cancel, _, tc, oc := prepareSchedulersTest()

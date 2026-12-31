@@ -169,7 +169,7 @@ func (handler *balanceRangeSchedulerHandler) deleteJob(w http.ResponseWriter, r 
 		return
 	}
 	if err := handler.config.deleteJob(jobID); err != nil {
-		handler.rd.JSON(w, http.StatusInternalServerError, err)
+		handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	handler.rd.JSON(w, http.StatusOK, nil)
@@ -209,7 +209,7 @@ func (conf *balanceRangeSchedulerConfig) deleteJob(jobID uint64) error {
 	for _, job := range conf.jobs {
 		if job.JobID == jobID {
 			if job.isComplete() {
-				return errs.ErrInvalidArgument.FastGenByArgs(fmt.Sprintf(
+				return errs.ErrInvalidArgument.FastGenByArgs("job-id", fmt.Sprintf(
 					"The job:%d has been completed and cannot be cancelled.", jobID))
 			}
 			return conf.persistLocked(func() {
@@ -222,7 +222,7 @@ func (conf *balanceRangeSchedulerConfig) deleteJob(jobID uint64) error {
 			})
 		}
 	}
-	return errs.ErrScheduleConfigNotExist.FastGenByArgs(jobID)
+	return errs.ErrScheduleConfigNotExist.FastGenByArgs()
 }
 
 func (conf *balanceRangeSchedulerConfig) gcLocked() error {

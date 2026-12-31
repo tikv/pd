@@ -316,7 +316,9 @@ func (suite *regionTestSuite) checkRegion(cluster *tests.TestCluster) {
 	r.UpdateBuckets(buckets, r.GetBuckets())
 	tests.MustPutRegionInfo(re, cluster, r)
 	url := fmt.Sprintf("%s/region/id/%d", urlPrefix, 0)
-	re.NoError(testutil.CheckGetJSON(tests.TestDialClient, url, nil, testutil.Status(re, http.StatusBadRequest)))
+	re.NoError(testutil.CheckGetJSON(tests.TestDialClient, url, nil,
+		testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, "invalid region id"),
+		testutil.ExtractJSON(re, new(string))))
 	url = fmt.Sprintf("%s/region/id/%d", urlPrefix, 2333)
 	re.NoError(testutil.CheckGetJSON(tests.TestDialClient, url, nil, testutil.Status(re, http.StatusNotFound)))
 	url = fmt.Sprintf("%s/region/id/%d", urlPrefix, r.GetID())
