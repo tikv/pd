@@ -1110,12 +1110,10 @@ func (bs *balanceSolver) prepareForRegion(region *core.RegionInfo, fit *placemen
 		hotSchedulerPlacementScopeFallbackCounter.Inc()
 		return nil
 	}
-	scope := bs.getPlacementLoadScope(rules, source.IsTiKV())
-	if scope == nil {
-		// The rules do not narrow the engine population; keep the global stats.
-		hotSchedulerPlacementScopeFallbackCounter.Inc()
-	}
-	return scope
+	// When the rules cover the full engine population, getPlacementLoadScope
+	// returns nil and the solver uses the engine-wide statistics without
+	// counting a fallback.
+	return bs.getPlacementLoadScope(rules, source.IsTiKV())
 }
 
 // recordStorePlacementRestriction marks an engine as "may restrict" when any

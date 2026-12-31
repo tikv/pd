@@ -1689,10 +1689,19 @@ func BenchmarkScatterPlacementBatch(b *testing.B) {
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
+			iters, ops := 0, 0
 			for b.Loop() {
-				if _, err := sc.Scatter(region, "test", true); err != nil {
+				op, err := sc.Scatter(region, "test", true)
+				if err != nil {
 					b.Fatal(err)
 				}
+				if op != nil {
+					ops++
+				}
+				iters++
+			}
+			if iters > 0 {
+				b.ReportMetric(float64(ops)/float64(iters), "operators/op")
 			}
 		})
 	}
