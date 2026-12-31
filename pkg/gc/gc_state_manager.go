@@ -575,29 +575,58 @@ func (m *GCStateManager) AdvanceTxnSafePoint(ctx context.Context, keyspaceID uin
 	return m.advanceTxnSafePointImpl(ctx, keyspaceID, keyspaceMeta, target, now)
 }
 
-// advanceTxnSafePointImpl prepares external reports before acquiring the GC mutex, then advances the checked keyspace.
-// Local reports are read inside the transaction so queued requests use the latest local state.
+// Local and global deletes share this limit, leaving room for the GC revision,
+// txn safe point and optional legacy gc_worker writes.
+const maxExpiredBarrierDeletes = 100
+
+// Keep the checked scope and expiration cutoff fixed across cleanup batches.
+// If PD's clock jumps backward, a barrier renewed between batches may have
+// a stored expiration earlier than this cutoff. The next batch can then
+// delete the renewed barrier and advance past its TS before its TTL elapses.
 func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID uint32, keyspaceMeta txnSafePointKeyspace, target uint64, now time.Time) (AdvanceTxnSafePointResult, error) {
 	failpoint.InjectCall("txnSafePointKeyspaceLoaded")
 	generation := m.activeGeneration.Load()
 	if err := m.ensureMigratedTxnSafePoint(ctx, generation, keyspaceID); err != nil {
 		return AdvanceTxnSafePointResult{}, err
 	}
+	previous := math.MaxInt
+	for {
+		result, remaining, err := m.advanceTxnSafePointBatch(ctx, keyspaceID, keyspaceMeta, target, now, generation)
+		if err != nil || remaining == 0 {
+			return result, err
+		}
+		// Bound the work even if concurrent writers keep adding expired barriers.
+		if remaining >= previous {
+			return AdvanceTxnSafePointResult{}, errs.ErrEtcdTxnConflict.GenWithStackByArgs()
+		}
+		previous = remaining
+		if err := ctx.Err(); err != nil {
+			return AdvanceTxnSafePointResult{}, err
+		}
+		if m.activeGeneration.Load() != generation {
+			return AdvanceTxnSafePointResult{}, errs.ErrNotLeader
+		}
+	}
+}
+
+// advanceTxnSafePointBatch returns a positive remaining count only after a cleanup-only commit.
+// Re-read all blockers on each attempt, preparing external reports outside the GC mutex.
+func (m *GCStateManager) advanceTxnSafePointBatch(ctx context.Context, keyspaceID uint32, keyspaceMeta txnSafePointKeyspace, target uint64, now time.Time, generation *gcStateGeneration) (AdvanceTxnSafePointResult, int, error) {
 	var externalMinStartTS *minStartTSInfo
 	groupID := keyspaceMeta.meta.GetConfig()[keyspace.MetaServiceGroupIDKey]
 	if keyspaceID != constant.NullKeyspaceID && groupID != "" {
 		var err error
 		externalMinStartTS, err = m.prepareExternalMinStartTSReport(ctx, keyspaceID, groupID)
 		if err != nil {
-			return AdvanceTxnSafePointResult{}, err
+			return AdvanceTxnSafePointResult{}, 0, err
 		}
 	}
 	if err := lockGCState(ctx, &m.mu); err != nil {
-		return AdvanceTxnSafePointResult{}, err
+		return AdvanceTxnSafePointResult{}, 0, err
 	}
 	defer m.mu.Unlock()
-	if m.migrationCutoff != 0 && m.activeGeneration.Load() != generation {
-		return AdvanceTxnSafePointResult{}, errs.ErrNotLeader
+	if m.activeGeneration.Load() != generation {
+		return AdvanceTxnSafePointResult{}, 0, errs.ErrNotLeader
 	}
 
 	// Marks whether it's needed to provide the compatibility for old versions.
@@ -619,6 +648,7 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 		gcSafePoint             uint64
 		observedBarriers        []*endpoint.GCBarrier
 		observedGlobals         []*endpoint.GlobalGCBarrier
+		remaining               int
 	)
 
 	err := m.gcMetaStorage.RunInGCStateTransaction(ctx, func(wb *endpoint.GCStateWriteBatch) error {
@@ -655,6 +685,8 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 		}
 
 		observedBarriers = barriers
+		var expiredLocalIDs []string
+		expired := 0
 		for _, barrier := range barriers {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -665,18 +697,11 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 			}
 
 			if barrier.IsExpired(now) {
-				// Perform lazy delete to the expired GC barriers.
-				// WARNING: It might look like a reasonable optimization idea to perform the lazy-deletion in a lower
-				// frequency (instead of everytime checking it). However, it's UNSAFE considering the possibility of
-				// system clock drifts and PD leader changes, in which case an expired GC barrier may be back to
-				// not-expired state again. Once we regard a GC barrier as expired, it must be expired *strictly*,
-				// otherwise it may break the constraint that GC barriers must block the txn safe point from being
-				// advanced over them.
-				err1 = wb.DeleteGCBarrier(keyspaceID, barrier.BarrierID)
-				if err1 != nil {
-					return err1
+				// Give global barriers priority because they affect every keyspace.
+				expired++
+				if len(expiredLocalIDs) < maxExpiredBarrierDeletes {
+					expiredLocalIDs = append(expiredLocalIDs, barrier.BarrierID)
 				}
-				// Do not block GC with expired barriers.
 				continue
 			}
 
@@ -712,22 +737,37 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 			return err2
 		}
 		observedGlobals = globals
+		budget := maxExpiredBarrierDeletes
 		for _, barrier := range globals {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if barrier.IsExpired(now) {
-				err1 = wb.DeleteGlobalGCBarrier(barrier.BarrierID)
-				if err1 != nil {
-					return err1
+				expired++
+				if budget > 0 {
+					if err := wb.DeleteGlobalGCBarrier(barrier.BarrierID); err != nil {
+						return err
+					}
+					budget--
 				}
-				// Do not block GC with expired barriers.
 				continue
 			}
 			if barrier.BarrierTS < minBlocker {
 				minBlocker = barrier.BarrierTS
 				blockingGlobalBarrier = barrier
 			}
+		}
+
+		for _, id := range expiredLocalIDs[:min(len(expiredLocalIDs), budget)] {
+			if err := wb.DeleteGCBarrier(keyspaceID, id); err != nil {
+				return err
+			}
+		}
+		// Clock drift or a leader change can make a retained barrier appear live
+		// again. Never advance until all ignored barriers are durably deleted.
+		if expired > maxExpiredBarrierDeletes {
+			remaining = expired - maxExpiredBarrierDeletes
+			return nil
 		}
 
 		// Txn safe point never decreases.
@@ -750,7 +790,10 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 				zap.Uint64("new-txn-safe-point", newTxnSafePoint), zap.Bool("downgrade-compatible-mode", downgradeCompatibleMode), zap.Error(err))
 			m.gcStateCache.remove(keyspaceID)
 		}
-		return AdvanceTxnSafePointResult{}, err
+		return AdvanceTxnSafePointResult{}, 0, err
+	}
+	if remaining > 0 {
+		return AdvanceTxnSafePointResult{}, remaining, nil
 	}
 
 	if observation, ok := ctx.Value(barrierObservationKey{}).(*barrierObservation); ok {
@@ -791,7 +834,7 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 		simulatedServiceID: simulatedServiceID,
 	}
 	m.logAdvancingTxnSafePoint(ctx, keyspaceID, result, minBlocker, downgradeCompatibleMode)
-	return result, nil
+	return result, 0, nil
 }
 
 // minStartTSInfo binds a pre-read min-start-ts report to its config and GC scope revisions.
