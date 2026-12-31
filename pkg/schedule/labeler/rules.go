@@ -217,6 +217,9 @@ func (rule *LabelRule) checkAndRemoveExpireLabels(now time.Time) {
 }
 
 func (rule *LabelRule) checkAndAdjust() error {
+	if rule == nil {
+		return errs.ErrRegionRuleContent.FastGenByArgs("rule should not be empty")
+	}
 	if err := rule.adjust(); err != nil {
 		return err
 	}

@@ -118,6 +118,13 @@ func (suite *regionLabelTestSuite) checkGetSet(cluster *tests.TestCluster) {
 	sort.Slice(resp, func(i, j int) bool { return resp[i].ID < resp[j].ID })
 	re.Equal([]*labeler.LabelRule{rules[1], rules[2]}, resp)
 
+	// A null rule is refused, and the rest of the patch is not applied.
+	err = testutil.CheckPatchJSON(tests.TestDialClient, urlPrefix+"/rules", []byte(`{"sets":[null], "deletes":["rule3"]}`),
+		testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, "rule should not be empty"))
+	re.NoError(err)
+	err = testutil.CheckGetJSON(tests.TestDialClient, urlPrefix+"/rule/rule3", nil, testutil.StatusOK(re))
+	re.NoError(err)
+
 	err = testutil.CheckDelete(tests.TestDialClient, urlPrefix+"/rule/no-exist", testutil.Status(re, http.StatusNotFound))
 	re.NoError(err)
 }

@@ -354,6 +354,9 @@ func (suite *ruleTestSuite) checkSetAll(cluster *tests.TestCluster) {
 	setErrData, err := json.Marshal([]*placement.Rule{&rule1, &rule4})
 	re.NoError(err)
 
+	nullErrData, err := json.Marshal([]*placement.Rule{nil, &rule5})
+	re.NoError(err)
+
 	defaultData, err := json.Marshal([]*placement.Rule{&rule1, &rule5})
 	re.NoError(err)
 
@@ -398,6 +401,22 @@ func (suite *ruleTestSuite) checkSetAll(cluster *tests.TestCluster) {
 `,
 		},
 		{
+			name:          "Null rule",
+			rawData:       []byte("[null]"),
+			success:       false,
+			isDefaultRule: false,
+			response: `"[PD:placement:ErrRuleContent]invalid rule content, rule should not be empty"
+`,
+		},
+		{
+			name:          "Null rule before the default rule",
+			rawData:       nullErrData,
+			success:       false,
+			isDefaultRule: false,
+			response: `"[PD:placement:ErrRuleContent]invalid rule content, rule should not be empty"
+`,
+		},
+		{
 			name:          "Set Rule Failed",
 			rawData:       setErrData,
 			success:       false,
@@ -432,8 +451,11 @@ func (suite *ruleTestSuite) checkSetAll(cluster *tests.TestCluster) {
 			}
 		} else {
 			err := testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+"/rules", testCase.rawData,
+				testutil.Status(re, http.StatusBadRequest),
 				testutil.StringEqual(re, testCase.response))
 			re.NoError(err)
+			// A rejected request does not change the replication config.
+			re.Equal(3, int(leaderServer.GetPersistOptions().GetReplicationConfig().MaxReplicas))
 		}
 	}
 }
@@ -798,6 +820,20 @@ func (suite *ruleTestSuite) checkBatch(cluster *tests.TestCluster) {
 `,
 		},
 		{
+			name:    "Add without a rule",
+			rawData: []byte(`[{"action":"add"}]`),
+			success: false,
+			response: `"[PD:placement:ErrRuleContent]invalid rule content, rule should not be empty"
+`,
+		},
+		{
+			name:    "Delete without a rule",
+			rawData: []byte(`[{"action":"del"}]`),
+			success: false,
+			response: `"[PD:placement:ErrRuleContent]invalid rule content, rule should not be empty"
+`,
+		},
+		{
 			name:    "Set Rule Failed",
 			rawData: setErrData,
 			success: false,
@@ -812,7 +848,7 @@ func (suite *ruleTestSuite) checkBatch(cluster *tests.TestCluster) {
 			re.NoError(err)
 		} else {
 			err := testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+"/rules/batch", testCase.rawData,
-				testutil.StatusNotOK(re),
+				testutil.Status(re, http.StatusBadRequest),
 				testutil.StringEqual(re, testCase.response))
 			re.NoError(err)
 		}
@@ -950,11 +986,17 @@ func (suite *ruleTestSuite) checkBundleBadRequest(cluster *tests.TestCluster) {
 		{"/placement-rule/foo", `{"group_id":"foo", "rules": [{"group_id":"bar", "id":"baz", "role":"voter", "count":1}]}`, false},
 		{"/placement-rule", `[{"group_id":"foo", "rules": [{"group_id":"foo", "id":"baz", "role":"voter", "count":1}]}]`, true},
 		{"/placement-rule", `[{"group_id":"foo", "rules": [{"group_id":"bar", "id":"baz", "role":"voter", "count":1}]}]`, false},
+		{"/placement-rule/foo", `{"group_id":"foo", "rules": [null]}`, false},
+		{"/placement-rule", `[{"group_id":"foo", "rules": [null]}]`, false},
 	}
 	for _, testCase := range testCases {
 		err := testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+testCase.uri, []byte(testCase.data),
 			func(_ []byte, code int, _ http.Header) {
-				re.Equal(testCase.ok, code == http.StatusOK)
+				if testCase.ok {
+					re.Equal(http.StatusOK, code)
+				} else {
+					re.Equal(http.StatusBadRequest, code)
+				}
 			})
 		re.NoError(err)
 	}

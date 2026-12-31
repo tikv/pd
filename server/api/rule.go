@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 
 	"github.com/gorilla/mux"
 	"github.com/unrolled/render"
@@ -110,6 +111,11 @@ func (h *ruleHandler) SetAllRules(w http.ResponseWriter, r *http.Request) {
 	manager := getRuleManager(r)
 	var rules []*placement.Rule
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &rules); err != nil {
+		return
+	}
+	// Check this before the default rule is synchronized, which already changes the config.
+	if slices.Contains(rules, nil) {
+		h.rd.JSON(w, http.StatusBadRequest, errs.ErrRuleContent.FastGenByArgs("rule should not be empty").Error())
 		return
 	}
 	for _, v := range rules {

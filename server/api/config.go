@@ -524,6 +524,11 @@ func (h *confHandler) SetReplicationConfig(w http.ResponseWriter, r *http.Reques
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &config); err != nil {
 		return
 	}
+	// The body is null, so there is nothing to update.
+	if config == nil {
+		h.rd.JSON(w, http.StatusOK, "The config is updated.")
+		return
+	}
 
 	if err := h.svr.SetReplicationConfig(*config); err != nil {
 		h.rd.JSON(w, http.StatusInternalServerError, err.Error())
@@ -641,6 +646,11 @@ func (h *confHandler) GetReplicationModeConfig(w http.ResponseWriter, _ *http.Re
 func (h *confHandler) SetReplicationModeConfig(w http.ResponseWriter, r *http.Request) {
 	config := h.svr.GetReplicationModeConfig()
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &config); err != nil {
+		return
+	}
+	// The body is null, so there is nothing to update.
+	if config == nil {
+		h.rd.JSON(w, http.StatusOK, "The replication mode config is updated.")
 		return
 	}
 
