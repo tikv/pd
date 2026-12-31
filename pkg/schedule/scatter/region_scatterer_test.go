@@ -45,6 +45,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -2261,6 +2262,649 @@ func TestScatterAccumulatesFivePeers(t *testing.T) {
 				selectedHosts[hosts[id-1]] = struct{}{}
 			}
 			require.Len(t, selectedHosts, 5)
+		})
+	}
+}
+
+// setScatterPeerOrder processes the peers on the given stores in order,
+// independently of map iteration order.
+func setScatterPeerOrder(t *testing.T, region *core.RegionInfo, order ...uint64) {
+	t.Helper()
+	next := 0
+	const fp = "github.com/tikv/pd/pkg/schedule/scatter/scatterPeerOrder"
+	require.NoError(t, failpoint.EnableCall(fp, func(peer **metapb.Peer) {
+		require.Less(t, next, len(order))
+		*peer = region.GetStorePeer(order[next])
+		next++
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable(fp))
+		require.Equal(t, len(order), next)
+	})
+}
+
+// scatterWithCounts scatters the region with the given per-store selection
+// history and returns the region expected after the operator finishes.
+func scatterWithCounts(t *testing.T, sc *RegionScatterer, region *core.RegionInfo, internal bool, peerCounts, leaderCounts map[uint64]uint64) (*operator.Operator, *core.RegionInfo) {
+	t.Helper()
+	const group = "leader-fit"
+	original := region.Clone()
+	var (
+		op  *operator.Operator
+		err error
+	)
+	// Engine filters keep each context on its own stores, so the ordinary and
+	// TiFlash contexts can share the same peer counts.
+	if internal {
+		state := sc.newScatterState()
+		state.ordinaryEngine.selectedPeer.InitGroupDistribution(group, peerCounts)
+		state.ordinaryEngine.selectedLeader.InitGroupDistribution(group, leaderCounts)
+		sc.getOrCreateSpecialEngineState(state, core.EngineTiFlash).selectedPeer.InitGroupDistribution(group, peerCounts)
+		op, err = sc.scatterWithOptions(region, group, false, true, state)
+	} else {
+		flash := sc.getOrCreateSpecialEngineContext(core.EngineTiFlash)
+		for id, count := range peerCounts {
+			for range count {
+				sc.ordinaryEngine.selectedPeer.Put(id, group)
+				flash.selectedPeer.Put(id, group)
+			}
+		}
+		for id, count := range leaderCounts {
+			for range count {
+				sc.ordinaryEngine.selectedLeader.Put(id, group)
+			}
+		}
+		op, err = sc.Scatter(region, group, true)
+	}
+	require.NoError(t, err)
+	require.NotNil(t, op)
+	require.Equal(t, original.GetMeta(), region.GetMeta())
+	require.Equal(t, original.GetLeader(), region.GetLeader())
+
+	return op, scatterFinalRegion(t, region, op)
+}
+
+// scatterFinalRegion returns the region expected after the operator finishes.
+func scatterFinalRegion(t *testing.T, region *core.RegionInfo, op *operator.Operator) *core.RegionInfo {
+	t.Helper()
+	targets, leader := scatterOperatorTargets(t, region, op)
+	assertScatterMembership(t, region, targets, leader)
+	peers := make([]*metapb.Peer, 0, len(targets))
+	for _, peer := range targets {
+		peers = append(peers, peer)
+	}
+	return region.Clone(core.SetPeers(peers), core.WithLeader(targets[leader]))
+}
+
+// newPoolFollowerScatter creates a region whose two host-isolated voters are on
+// stores 1 and 3 and whose pool=F follower is on store 2. With tiflash, it also
+// has a learner on store 6 that can move to store 7.
+func newPoolFollowerScatter(t *testing.T, tiflash bool) (*RegionScatterer, *mockcluster.Cluster, *core.RegionInfo) {
+	t.Helper()
+	sc, tc, region := newPlacementTestScatter(t, true, []string{"A", "A", "B", "C", "D", "E", "F"})
+	for id, labels := range map[uint64]map[string]string{
+		1: {"host": "A", "pool": "N"},
+		2: {"host": "A", "pool": "F"},
+		3: {"host": "B", "pool": "F"},
+		4: {"host": "C", "pool": "N"},
+		5: {"host": "D", "pool": "N"},
+		6: {"host": "E", core.EngineKey: core.EngineTiFlash},
+		7: {"host": "F", core.EngineKey: core.EngineTiFlash},
+	} {
+		tc.SetStoreLabel(id, labels)
+	}
+	rm := tc.GetRuleManager()
+	voter := rm.GetRule("pd", "default").Clone()
+	voter.Count = 2
+	require.NoError(t, rm.SetRule(voter))
+	require.NoError(t, rm.SetRule(&placement.Rule{
+		GroupID:          "pd",
+		ID:               "follower",
+		Role:             placement.Follower,
+		Count:            1,
+		LabelConstraints: []placement.LabelConstraint{{Key: "pool", Op: placement.In, Values: []string{"F"}}},
+	}))
+	if tiflash {
+		require.NoError(t, rm.SetRule(&placement.Rule{
+			GroupID:          "pd",
+			ID:               "tiflash",
+			Role:             placement.Learner,
+			Count:            1,
+			LabelConstraints: []placement.LabelConstraint{{Key: core.EngineKey, Op: placement.In, Values: []string{core.EngineTiFlash}}},
+		}))
+		region = tc.AddRegionWithLearner(101, 1, []uint64{2, 3}, []uint64{6})
+	}
+	fit := rm.FitRegionWithoutCache(tc, region)
+	require.True(t, fit.IsSatisfied())
+	require.Equal(t, "follower", fit.GetRuleFit(region.GetStorePeer(2).GetId()).Rule.ID)
+	return sc, tc, region
+}
+
+func TestScatterLeaderMatchesFinalFit(t *testing.T) {
+	for _, internal := range []bool{false, true} {
+		for _, tiflash := range []bool{false, true} {
+			t.Run(fmt.Sprintf("internal=%t/tiflash=%t", internal, tiflash), func(t *testing.T) {
+				sc, tc, region := newPoolFollowerScatter(t, tiflash)
+				order := []uint64{1, 2, 3}
+				if tiflash {
+					order = append(order, 6)
+				}
+				setScatterPeerOrder(t, region, order...)
+				// Moving 1 -> 4 lets store 2 match the voter rule, so its peer can
+				// move to store 5. That leaves store 3 as the only pool=F peer.
+				_, final := scatterWithCounts(t, sc, region, internal,
+					map[uint64]uint64{1: 30, 2: 30, 4: 10, 5: 20, 6: 30},
+					// Store 3 has the fewest leaders. Store 5 comes next, although its
+					// peer matched the follower rule in the original layout.
+					map[uint64]uint64{1: 20, 4: 11, 5: 10})
+				for _, storeID := range []uint64{3, 4, 5} {
+					require.NotNil(t, final.GetStorePeer(storeID))
+				}
+				if tiflash {
+					require.NotNil(t, final.GetStorePeer(7))
+				}
+				fit := tc.GetRuleManager().FitRegionWithoutCache(tc, final)
+				require.True(t, fit.IsSatisfied(), "leader is on store %d", final.GetLeader().GetStoreId())
+				require.Equal(t, "follower", fit.GetRuleFit(final.GetStorePeer(3).GetId()).Rule.ID)
+				require.Equal(t, uint64(5), final.GetLeader().GetStoreId())
+			})
+		}
+	}
+}
+
+func TestScatterLeaderWithoutPeerMove(t *testing.T) {
+	for _, internal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("internal=%t", internal), func(t *testing.T) {
+			sc, tc, region := newPoolFollowerScatter(t, false)
+			// Store 2 has the fewest leaders but must remain the pool=F follower.
+			op, final := scatterWithCounts(t, sc, region, internal, nil, map[uint64]uint64{1: 20, 3: 10})
+			require.Equal(t, 1, op.Len())
+			require.IsType(t, operator.TransferLeader{}, op.Step(0))
+			require.Equal(t, uint64(3), final.GetLeader().GetStoreId())
+			require.True(t, tc.GetRuleManager().FitRegionWithoutCache(tc, final).IsSatisfied())
+		})
+	}
+}
+
+func TestInternalScatterKeepsReservedLeaderWithFinalFit(t *testing.T) {
+	sc, tc, region := newPoolFollowerScatter(t, false)
+	require.NoError(t, tc.PauseLeaderTransfer(1, constant.Out))
+	setScatterPeerOrder(t, region, 1, 2, 3)
+	_, final := scatterWithCounts(t, sc, region, true,
+		map[uint64]uint64{3: 30, 4: 20, 5: 10},
+		map[uint64]uint64{1: 20, 2: 10, 4: 10})
+	require.NotNil(t, final.GetStorePeer(2))
+	require.NotNil(t, final.GetStorePeer(5))
+	require.Equal(t, uint64(1), final.GetLeader().GetStoreId())
+	require.True(t, tc.GetRuleManager().FitRegionWithoutCache(tc, final).IsSatisfied())
+}
+
+func TestScatterLeaderWithoutPlacementRules(t *testing.T) {
+	for _, internal := range []bool{false, true} {
+		// Every moved peer remains eligible, so the least used store is selected.
+		for _, target := range []uint64{4, 5, 6} {
+			t.Run(fmt.Sprintf("internal=%t/target=%d", internal, target), func(t *testing.T) {
+				sc, _, region := newPlacementTestScatter(t, false, []string{"A", "B", "C", "D", "E", "F"})
+				leaderCounts := map[uint64]uint64{1: 20, 4: 10, 5: 10, 6: 10}
+				delete(leaderCounts, target)
+				_, final := scatterWithCounts(t, sc, region, internal, map[uint64]uint64{1: 10, 2: 10, 3: 10}, leaderCounts)
+				for _, storeID := range []uint64{4, 5, 6} {
+					require.NotNil(t, final.GetStorePeer(storeID))
+				}
+				require.Equal(t, target, final.GetLeader().GetStoreId())
+			})
+		}
+	}
+}
+
+func TestScatterLeaderExcludesLearnerAndWitness(t *testing.T) {
+	for _, internal := range []bool{false, true} {
+		for _, witness := range []bool{false, true} {
+			t.Run(fmt.Sprintf("internal=%t/witness=%t", internal, witness), func(t *testing.T) {
+				sc, tc, region := newScatterTopologyFixture(t, true, []string{"host"}, [][]string{{"a"}, {"b"}, {"c"}, {"d"}, {"e"}, {"f"}}, 3)
+				rm := tc.GetRuleManager()
+				voter := rm.GetRule("pd", "default").Clone()
+				voter.Count = 2
+				require.NoError(t, rm.SetRule(voter))
+				other := voter.Clone()
+				other.ID, other.Count = "other", 1
+				if witness {
+					tc.SetEnableWitness(true)
+					other.IsWitness = true
+					region = region.Clone(core.WithWitness(region.GetStorePeer(3).GetId()))
+				} else {
+					other.Role = placement.Learner
+					region = region.Clone(core.WithRole(region.GetStorePeer(3).GetId(), metapb.PeerRole_Learner))
+				}
+				require.NoError(t, rm.SetRule(other))
+				setScatterPeerOrder(t, region, 1, 2, 3)
+				// Peers move 1 -> 4, 2 -> 5, 3 -> 6, and store 6 has the fewest leaders.
+				_, final := scatterWithCounts(t, sc, region, internal,
+					map[uint64]uint64{1: 30, 2: 30, 3: 30, 5: 10, 6: 20},
+					map[uint64]uint64{1: 20, 4: 10, 5: 11})
+				require.NotNil(t, final.GetStorePeer(5))
+				require.Equal(t, witness, final.GetStorePeer(6).GetIsWitness())
+				require.Equal(t, !witness, core.IsLearner(final.GetStorePeer(6)))
+				require.Equal(t, uint64(4), final.GetLeader().GetStoreId())
+				require.True(t, rm.FitRegionWithoutCache(tc, final).IsSatisfied())
+			})
+		}
+	}
+}
+
+// scatterLiveGroup adds one region per layout, where the first store holds the
+// leader, and scatters the first region through the public entries. The layouts
+// are also the group's distribution.
+func scatterLiveGroup(t *testing.T, sc *RegionScatterer, tc *mockcluster.Cluster, internal bool, layouts [][]uint64) (region, final *core.RegionInfo) {
+	t.Helper()
+	const group = "live-group"
+	for i, stores := range layouts {
+		id := uint64(i + 1)
+		tc.AddLeaderRegionWithRange(id, string(rune('a'+i)), string(rune('b'+i)), stores[0], stores[1:]...)
+		if !internal {
+			peers := make(map[uint64]*metapb.Peer, len(stores))
+			for _, peer := range tc.GetRegion(id).GetPeers() {
+				peers[peer.GetStoreId()] = peer
+			}
+			sc.Put(peers, stores[0], group)
+		}
+	}
+	region = tc.GetRegion(1)
+	require.True(t, tc.GetRuleManager().FitRegionWithoutCache(tc, region).IsSatisfied())
+	var (
+		op  *operator.Operator
+		err error
+	)
+	if internal {
+		op, err = sc.ScatterInternal(region, group, []byte("a"), []byte{byte('a' + len(layouts))})
+	} else {
+		op, err = sc.Scatter(region, group, true)
+	}
+	require.NoError(t, err)
+	return region, scatterFinalRegion(t, region, op)
+}
+
+func TestScatterLeaderSatisfiesLeaderRule(t *testing.T) {
+	for _, internal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("internal=%t", internal), func(t *testing.T) {
+			sc, tc, _ := newPlacementTestScatter(t, true, []string{"L", "A", "B", "C"})
+			for id, host := range map[uint64]string{2: "A", 3: "B", 4: "C"} {
+				tc.SetStoreLabel(id, map[string]string{"host": host, "pool": "F"})
+			}
+			rm := tc.GetRuleManager()
+			// Limit the rules to the scattered region, so the other regions can put
+			// their leaders on any store.
+			newRule := func(id string, role placement.PeerRoleType, label string, values ...string) *placement.Rule {
+				return &placement.Rule{
+					GroupID: "leader", ID: id, StartKeyHex: "61", EndKeyHex: "62", Role: role, Count: 1,
+					LabelConstraints: []placement.LabelConstraint{{Key: label, Op: placement.In, Values: values}},
+				}
+			}
+			require.NoError(t, rm.SetRules([]*placement.Rule{
+				newRule("1-leader", placement.Leader, "host", "L"),
+				newRule("2-voter", placement.Voter, "host", "B", "C"),
+				newRule("3-follower", placement.Follower, "pool", "F"),
+			}))
+			require.NoError(t, rm.SetRuleGroup(&placement.RuleGroup{ID: "leader", Index: 10, Override: true}))
+
+			// Stores 1 to 4 hold 4, 7, 5 and 5 peers, and lead 3, 0, 4 and 0 regions.
+			// Only 2 -> 4 balances the peers, and store 4 has the fewest leaders.
+			_, final := scatterLiveGroup(t, sc, tc, internal,
+				[][]uint64{{1, 2, 3}, {3, 1, 2}, {1, 2, 4}, {1, 2, 4}, {3, 2, 4}, {3, 2, 4}, {3, 2, 4}})
+			for _, storeID := range []uint64{1, 3, 4} {
+				require.NotNil(t, final.GetStorePeer(storeID))
+			}
+			require.Equal(t, uint64(1), final.GetLeader().GetStoreId())
+			require.True(t, rm.FitRegionWithoutCache(tc, final).IsSatisfied())
+		})
+	}
+}
+
+func TestScatterLeaderKeepsOverlappingRules(t *testing.T) {
+	for _, internal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("internal=%t", internal), func(t *testing.T) {
+			sc, tc, _ := newPlacementTestScatter(t, true, []string{"B", "A", "A", "A", "A"})
+			tc.SetStoreLabel(1, map[string]string{"host": "B", "pool": "F", "pin": "yes"})
+			for id := uint64(3); id <= 5; id++ {
+				tc.SetStoreLabel(id, map[string]string{"host": "A", "pool": "F"})
+			}
+			rm := tc.GetRuleManager()
+			voter := rm.GetRule("pd", "default").Clone()
+			voter.Count = 1
+			require.NoError(t, rm.SetRule(voter))
+			require.NoError(t, rm.SetRule(&placement.Rule{
+				GroupID: "pd", ID: "a-follower", Role: placement.Follower, Count: 2, LocationLabels: []string{"host"},
+				LabelConstraints: []placement.LabelConstraint{{Key: "pool", Op: placement.In, Values: []string{"F"}}},
+			}))
+			require.NoError(t, rm.SetRule(&placement.Rule{
+				GroupID: "pd", ID: "b-pinned", Role: placement.Voter, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "pin", Op: placement.In, Values: []string{"yes"}}},
+			}))
+			region := tc.AddLeaderRegion(101, 1, 2, 3, 4)
+			require.True(t, rm.FitRegionWithoutCache(tc, region).IsSatisfied())
+			setScatterPeerOrder(t, region, 1, 2, 3, 4)
+			// After 2 -> 5, another leader would let store 1 match the follower rule
+			// for better isolation, leaving no peer for the pinned voter rule.
+			_, final := scatterWithCounts(t, sc, region, internal,
+				map[uint64]uint64{2: 30, 5: 10}, map[uint64]uint64{1: 10, 3: 11, 5: 11})
+			for _, storeID := range []uint64{1, 3, 4, 5} {
+				require.NotNil(t, final.GetStorePeer(storeID))
+			}
+			require.Equal(t, uint64(1), final.GetLeader().GetStoreId())
+			require.True(t, rm.FitRegionWithoutCache(tc, final).IsSatisfied())
+		})
+	}
+}
+
+// newFollowerIsolationScatter creates stores on the given hosts with one leader
+// rule and a rule for two followers on different hosts.
+func newFollowerIsolationScatter(t *testing.T, hosts []string) (*RegionScatterer, *mockcluster.Cluster, *core.RegionInfo) {
+	t.Helper()
+	sc, tc, region := newPlacementTestScatter(t, true, hosts)
+	rm := tc.GetRuleManager()
+	require.NoError(t, rm.SetRule(&placement.Rule{GroupID: "pd", ID: "a-leader", Role: placement.Leader, Count: 1}))
+	follower := rm.GetRule("pd", "default").Clone()
+	follower.Role, follower.Count = placement.Follower, 2
+	require.NoError(t, rm.SetRule(follower))
+	require.True(t, rm.FitRegionWithoutCache(tc, region).IsSatisfied())
+	return sc, tc, region
+}
+
+func areFollowersIsolated(t *testing.T, tc *mockcluster.Cluster, region *core.RegionInfo) bool {
+	t.Helper()
+	fit := tc.GetRuleManager().FitRegionWithoutCache(tc, region)
+	require.True(t, fit.IsSatisfied())
+	require.Len(t, fit.RuleFits, 2)
+	followers := fit.RuleFits[1]
+	require.Equal(t, placement.Follower, followers.Rule.Role)
+	require.Equal(t, "host", followers.Rule.IsolationLevel)
+	return statistics.IsRegionLabelIsolationSatisfied(followers.Stores, followers.Rule.LocationLabels, followers.Rule.IsolationLevel)
+}
+
+func TestScatterLeaderPreservesFollowerIsolation(t *testing.T) {
+	// Store 3 has the fewest leaders.
+	stay := [][]uint64{{1, 2, 3}, {1, 2, 3}, {2, 1, 3}}
+	// One follower moves to store 4, and the other one has the fewest leaders.
+	move := [][]uint64{{1, 2, 3}, {1, 2, 3}, {4, 2, 3}, {4, 2, 3}}
+	for _, tt := range []struct {
+		name    string
+		hosts   []string
+		layouts [][]uint64
+		// Whether the peer with the fewest leaders can lead without putting both
+		// followers on one host.
+		transfer bool
+	}{
+		{"stay-shared-host", []string{"A", "A", "B"}, stay, false},
+		{"stay-isolated", []string{"A", "B", "C"}, stay, true},
+		{"move-shared-host", []string{"A", "B", "C", "A"}, move, false},
+		{"move-isolated", []string{"A", "B", "C", "D"}, move, true},
+	} {
+		for _, internal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/internal=%t", tt.name, internal), func(t *testing.T) {
+				sc, tc, _ := newFollowerIsolationScatter(t, tt.hosts)
+				region, final := scatterLiveGroup(t, sc, tc, internal, tt.layouts)
+				require.True(t, areFollowersIsolated(t, tc, region))
+				require.True(t, areFollowersIsolated(t, tc, final))
+				fewestLeaders := uint64(3)
+				if len(tt.hosts) == 4 {
+					require.NotNil(t, final.GetStorePeer(1))
+					require.NotNil(t, final.GetStorePeer(4))
+					if final.GetStorePeer(3) == nil {
+						fewestLeaders = 2
+					}
+				}
+				require.Equal(t, tt.transfer, final.GetLeader().GetStoreId() == fewestLeaders)
+			})
+		}
+	}
+}
+
+func TestScatterLeaderKeepsRepairedIsolation(t *testing.T) {
+	for _, internal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("internal=%t", internal), func(t *testing.T) {
+			sc, tc, region := newFollowerIsolationScatter(t, []string{"A", "A", "A", "B"})
+			require.False(t, areFollowersIsolated(t, tc, region))
+			setScatterPeerOrder(t, region, 2, 1, 3)
+			// Moving 2 -> 4 isolates the followers. Store 4 has the fewest leaders, but
+			// leading from it would leave both followers on host A again.
+			_, final := scatterWithCounts(t, sc, region, internal,
+				map[uint64]uint64{2: 30, 4: 10}, map[uint64]uint64{1: 10, 3: 11})
+			require.NotNil(t, final.GetStorePeer(4))
+			require.NotEqual(t, uint64(4), final.GetLeader().GetStoreId())
+			require.True(t, areFollowersIsolated(t, tc, final))
+		})
+	}
+}
+
+func TestScatterMovesLeaderMatchingFollowerRule(t *testing.T) {
+	newFixture := func(t *testing.T) (*RegionScatterer, *mockcluster.Cluster, *core.RegionInfo) {
+		sc, tc, region := newPlacementTestScatter(t, true, []string{"A", "A", "A", "B"})
+		for id, host := range map[uint64]string{1: "A", 2: "A", 4: "B"} {
+			tc.SetStoreLabel(id, map[string]string{"host": host, "pool": "F"})
+		}
+		rm := tc.GetRuleManager()
+		voter := rm.GetRule("pd", "default").Clone()
+		voter.Count = 2
+		require.NoError(t, rm.SetRule(voter))
+		require.NoError(t, rm.SetRule(&placement.Rule{
+			GroupID: "pd", ID: "follower", Role: placement.Follower, Count: 1,
+			LabelConstraints: []placement.LabelConstraint{{Key: "pool", Op: placement.In, Values: []string{"F"}}},
+		}))
+		require.True(t, rm.FitRegionWithoutCache(tc, region).IsSatisfied())
+		setScatterPeerOrder(t, region, 1, 2, 3)
+		return sc, tc, region
+	}
+	// Moving 2 -> 4 isolates the voters on stores 3 and 4, so the current leader on
+	// store 1 has to become the pool=F follower.
+	peerCounts := map[uint64]uint64{2: 30, 4: 10}
+	for _, internal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("internal=%t", internal), func(t *testing.T) {
+			sc, tc, region := newFixture(t)
+			_, final := scatterWithCounts(t, sc, region, internal, peerCounts, nil)
+			require.NotNil(t, final.GetStorePeer(4))
+			require.NotEqual(t, uint64(1), final.GetLeader().GetStoreId())
+			require.True(t, tc.GetRuleManager().FitRegionWithoutCache(tc, final).IsSatisfied())
+		})
+	}
+	t.Run("source-paused-out", func(t *testing.T) {
+		sc, tc, region := newFixture(t)
+		require.NoError(t, tc.PauseLeaderTransfer(1, constant.Out))
+		state := sc.newScatterState()
+		state.ordinaryEngine.selectedPeer.InitGroupDistribution("paused", peerCounts)
+		op, err := sc.scatterWithOptions(region, "paused", false, true, state)
+		require.ErrorContains(t, err, "no target leader")
+		require.Nil(t, op)
+	})
+}
+
+// fitCountingCluster counts the rule manager lookups. Collecting leader
+// candidates looks it up once for each refit.
+type fitCountingCluster struct {
+	*mockcluster.Cluster
+	refits int
+}
+
+// GetRuleManager returns the rule manager and counts the call.
+func (c *fitCountingCluster) GetRuleManager() *placement.RuleManager {
+	c.refits++
+	return c.Cluster.GetRuleManager()
+}
+
+func peersByStore(region *core.RegionInfo) map[uint64]*metapb.Peer {
+	peers := make(map[uint64]*metapb.Peer, len(region.GetPeers()))
+	for _, peer := range region.GetPeers() {
+		peers[peer.GetStoreId()] = peer
+	}
+	return peers
+}
+
+func TestCollectLeaderCandidateStores(t *testing.T) {
+	setRole := func(role placement.PeerRoleType) func(*testing.T, *mockcluster.Cluster) {
+		return func(t *testing.T, tc *mockcluster.Cluster) {
+			rule := tc.GetRuleManager().GetRule("pd", "follower").Clone()
+			rule.Role = role
+			require.NoError(t, tc.GetRuleManager().SetRule(rule))
+		}
+	}
+	for _, tt := range []struct {
+		name       string
+		setup      func(*testing.T, *mockcluster.Cluster)
+		candidates []uint64
+		refits     int
+	}{
+		{"voter-rules", setRole(placement.Voter), []uint64{3, 4, 5}, 0},
+		{"follower-rule", setRole(placement.Follower), []uint64{4, 5}, 2},
+		{"leader-rule", func(t *testing.T, tc *mockcluster.Cluster) {
+			rule := tc.GetRuleManager().GetRule("pd", "follower").Clone()
+			rule.Role = placement.Leader
+			rule.LabelConstraints = []placement.LabelConstraint{{Key: "host", Op: placement.In, Values: []string{"A", "C"}}}
+			require.NoError(t, tc.GetRuleManager().SetRule(rule))
+		}, []uint64{4}, 2},
+		// No leader can satisfy the rules while a peer is missing.
+		{"missing-tiflash-peer", func(t *testing.T, tc *mockcluster.Cluster) {
+			require.NoError(t, tc.GetRuleManager().SetRule(&placement.Rule{
+				GroupID: "pd", ID: "tiflash", Role: placement.Learner, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: core.EngineKey, Op: placement.In, Values: []string{core.EngineTiFlash}}},
+			}))
+		}, nil, 2},
+		// Disabling the rules doesn't unload them. The original fit still decides the
+		// candidates, so the peer that matched the follower rule is excluded.
+		{"rules-disabled", func(_ *testing.T, tc *mockcluster.Cluster) {
+			tc.SetEnablePlacementRules(false)
+		}, []uint64{3, 4}, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sc, tc, region := newPoolFollowerScatter(t, false)
+			tt.setup(t, tc)
+			rm := tc.GetRuleManager()
+			planned := region.Clone()
+			moveScatterPeer(planned, region.GetStorePeer(1).GetId(), 4)
+			moveScatterPeer(planned, region.GetStorePeer(2).GetId(), 5)
+			oldFit := rm.FitRegionWithoutCache(tc, region)
+			plannedFit := oldFit
+			if tc.GetSharedConfig().IsPlacementRulesEnabled() {
+				plannedFit = rm.FitRegionWithoutCache(tc, planned)
+			}
+			cluster := &fitCountingCluster{Cluster: tc}
+			sc.cluster = cluster
+			before := planned.Clone()
+			require.ElementsMatch(t, tt.candidates, sc.collectLeaderCandidateStores(peersByStore(region), planned, oldFit, plannedFit))
+			require.Equal(t, tt.refits, cluster.refits)
+			require.Equal(t, before.GetMeta(), planned.GetMeta())
+			require.Equal(t, before.GetLeader(), planned.GetLeader())
+		})
+	}
+}
+
+func TestCollectLeaderCandidateStoresSkipsNonLeaders(t *testing.T) {
+	for name, change := range map[string]func(peerID uint64) core.RegionCreateOption{
+		"learner":        func(id uint64) core.RegionCreateOption { return core.WithRole(id, metapb.PeerRole_Learner) },
+		"demoting-voter": func(id uint64) core.RegionCreateOption { return core.WithRole(id, metapb.PeerRole_DemotingVoter) },
+		"witness":        core.WithWitness,
+	} {
+		for _, role := range []placement.PeerRoleType{placement.Leader, placement.Follower} {
+			t.Run(fmt.Sprintf("%s/%s-rule", name, role), func(t *testing.T) {
+				sc, tc, region := newPoolFollowerScatter(t, false)
+				rm := tc.GetRuleManager()
+				rule := rm.GetRule("pd", "follower").Clone()
+				rule.Role = role
+				require.NoError(t, rm.SetRule(rule))
+				region = region.Clone(change(region.GetStorePeer(3).GetId()))
+				fit := rm.FitRegionWithoutCache(tc, region)
+				cluster := &fitCountingCluster{Cluster: tc}
+				sc.cluster = cluster
+				peers := map[uint64]*metapb.Peer{3: region.GetStorePeer(3)}
+				require.Empty(t, sc.collectLeaderCandidateStores(peers, region, fit, fit))
+				require.Zero(t, cluster.refits)
+			})
+		}
+	}
+}
+
+func TestCollectLeaderCandidateStoresAfterRuleUpdate(t *testing.T) {
+	t.Run("reordered-rules", func(t *testing.T) {
+		sc, tc, region := newPlacementTestScatter(t, true, []string{"A", "B", "C", "D"})
+		rm := tc.GetRuleManager()
+		newRule := func(id string, index int, role placement.PeerRoleType, hosts ...string) *placement.Rule {
+			rule := &placement.Rule{GroupID: "pd", ID: id, Index: index, Role: role, Count: 1}
+			if len(hosts) > 0 {
+				rule.LabelConstraints = []placement.LabelConstraint{{Key: "host", Op: placement.In, Values: hosts}}
+			}
+			return rule
+		}
+		require.NoError(t, rm.SetRules([]*placement.Rule{
+			newRule("a", 0, placement.Follower, "A", "B"),
+			newRule("default", 0, placement.Voter, "A"),
+			newRule("z", 0, placement.Voter, "D"),
+		}))
+		oldFit := rm.FitRegionWithoutCache(tc, region)
+		require.False(t, oldFit.IsSatisfied())
+		require.NoError(t, rm.SetRules([]*placement.Rule{
+			newRule("z", 1, placement.Voter),
+			newRule("default", 2, placement.Voter, "A"),
+		}))
+		// With store 2 as the leader, the rules match 1, 1 and 0 peers as they did in
+		// the old order, but the default rule loses its only peer.
+		fit := rm.FitRegionWithoutCache(tc, region.Clone(core.WithLeader(region.GetStorePeer(2))))
+		require.Equal(t, "default", fit.RuleFits[2].Rule.ID)
+		require.Empty(t, fit.RuleFits[2].Peers)
+		// The old fit of the current leader is unsatisfied as well.
+		require.Equal(t, []uint64{3}, sc.collectLeaderCandidateStores(peersByStore(region), region, oldFit, oldFit))
+	})
+
+	for _, updated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("violated-isolation/updated=%t", updated), func(t *testing.T) {
+			sc, tc, region := newFollowerIsolationScatter(t, []string{"A", "A", "A"})
+			oldFit := tc.GetRuleManager().FitRegionWithoutCache(tc, region)
+			candidates := []uint64{1, 2, 3}
+			if updated {
+				// The old violation doesn't excuse one of the updated rule.
+				rule := tc.GetRuleManager().GetRule("pd", "default").Clone()
+				rule.LabelConstraints = []placement.LabelConstraint{{Key: "host", Op: placement.In, Values: []string{"A"}}}
+				require.NoError(t, tc.GetRuleManager().SetRule(rule))
+				candidates = []uint64{1}
+			}
+			require.ElementsMatch(t, candidates, sc.collectLeaderCandidateStores(peersByStore(region), region, oldFit, oldFit))
+		})
+	}
+}
+
+func TestKeepsRuleIsolationAfterRuleRecreation(t *testing.T) {
+	_, tc, region := newPlacementTestScatter(t, true, []string{"A", "A", "B"})
+	for id, host := range map[uint64]string{1: "A", 2: "A", 3: "B"} {
+		tc.SetStoreLabel(id, map[string]string{"rack": "R", "host": host})
+	}
+	leader := &placement.Rule{GroupID: "pd", ID: "a-leader", Role: placement.Leader, Count: 1}
+	// All stores share a rack, so every layout violates this rule.
+	follower := &placement.Rule{
+		GroupID: "pd", ID: "b-follower", Role: placement.Follower, Count: 2,
+		LocationLabels: []string{"rack", "host"}, IsolationLevel: "rack", CreateTimestamp: 100,
+	}
+	rm := tc.GetRuleManager()
+	oldFit := rm.FitRegionWithRules(tc, region, []*placement.Rule{leader, follower})
+	require.True(t, oldFit.IsSatisfied())
+	require.True(t, keepsRuleIsolation(oldFit, oldFit))
+	// Leading from store 3 leaves both followers on host A.
+	newRegion := region.Clone(core.WithLeader(region.GetStorePeer(3)))
+	for _, tt := range []struct {
+		name   string
+		change func(*placement.Rule)
+		keeps  bool
+	}{
+		{"unchanged", nil, true},
+		{"updated", func(rule *placement.Rule) { rule.Version++ }, false},
+		{"recreated", func(rule *placement.Rule) { rule.CreateTimestamp++ }, false},
+		{"recreated-in-same-second", func(rule *placement.Rule) { rule.IsolationLevel = "host" }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			newFollower := follower
+			if tt.change != nil {
+				newFollower = follower.Clone()
+				tt.change(newFollower)
+			}
+			newFit := rm.FitRegionWithRules(tc, newRegion, []*placement.Rule{leader, newFollower})
+			require.True(t, newFit.IsSatisfied())
+			require.Equal(t, tt.keeps, keepsRuleIsolation(oldFit, newFit))
 		})
 	}
 }
