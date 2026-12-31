@@ -29,11 +29,6 @@ import (
 )
 
 func main() {
-	pdAddr := os.Getenv("PD_ADDR")
-	if pdAddr != "" {
-		os.Args = append(os.Args, "-u", pdAddr)
-	}
-
 	sc := make(chan os.Signal, 1)
 	signal.Notify(sc,
 		syscall.SIGHUP,
