@@ -517,6 +517,11 @@ func (td *tsoDispatcher) processRequests(
 		defer td.batchBufferPool.Put(tbc)
 		if err != nil {
 			td.cancelCollectedRequests(tbc, stream.streamID, err)
+			// A receive failure may be the last request on this provider.
+			// Don't wait for the next batch to notice the broken stream.
+			if _, ok := svcDiscovery.(sd.TSOServiceDiscovery); ok && td.ctx.Err() == nil && !stream.hasNewLeader(svcDiscovery.GetServingURL()) {
+				svcDiscovery.ScheduleCheckMemberChanged()
+			}
 			return
 		}
 

@@ -29,6 +29,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 
 	"github.com/pingcap/errors"
@@ -57,6 +58,8 @@ const (
 	// CheckMemberChanged, which callers use after a primary change is detected.
 	checkMemberMaxRetryInterval = 500 * time.Millisecond
 	checkMemberMaxRetryTimes    = 10
+	// Bound the extra wait before falling back to PD if a cached member is unreachable.
+	cachedMemberTimeout = 100 * time.Millisecond
 )
 
 var _ ServiceDiscovery = (*tsoServiceDiscovery)(nil)
@@ -92,14 +95,15 @@ func (k *keyspaceGroupSvcDiscovery) getModRevision() uint64 {
 // it doesn't include the change of primary URLs.
 func (k *keyspaceGroupSvcDiscovery) update(
 	keyspaceGroup *tsopb.KeyspaceGroup,
-	newPrimaryURL string,
+	expectedPrimary, newPrimaryURL string,
 	secondaryURLs, urls []string,
 	modRevision uint64,
 ) (oldPrimaryURL string, primarySwitched, metaChanged bool) {
 	k.Lock()
 	defer k.Unlock()
-	// the mod revision just ensures the member use is the latest one, and the primary can't be protected by the mod revision.
-	if k.getModRevision() > modRevision {
+	// The group revision does not change on election. A lookup started before
+	// another caller switched primary must not switch it back.
+	if k.primaryURL != expectedPrimary || k.getModRevision() > modRevision {
 		return "", false, false
 	}
 	// If the new primary URL is empty, we don't switch the primary URL.
@@ -152,7 +156,10 @@ type tsoServiceDiscovery struct {
 	// tsoLeaderUpdatedCb will be called when the TSO leader is updated.
 	tsoLeaderUpdatedCb LeaderSwitchedCallbackFunc
 
-	checkMembershipCh chan struct{}
+	// Record the primary at the time of the error so a queued check can
+	// notice that another caller already switched it.
+	checkMembershipCh chan string
+	primaryLookup     singleflight.Group
 
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -203,7 +210,7 @@ func NewTSOServiceDiscoveryWithInitRetry(
 		tlsCfg:            tlsCfg,
 		option:            option,
 		initRetryTimes:    initRetryTimes,
-		checkMembershipCh: make(chan struct{}, 1),
+		checkMembershipCh: make(chan string, 1),
 	}
 	c.keyspaceID.Store(keyspaceID)
 	c.keyspaceGroupSD = &keyspaceGroupSvcDiscovery{
@@ -283,8 +290,13 @@ func (c *tsoServiceDiscovery) startCheckMemberLoop() {
 
 	for {
 		select {
-		case <-c.checkMembershipCh:
+		case failedPrimary := <-c.checkMembershipCh:
+			if c.trySwitchPrimary(failedPrimary) {
+				continue
+			}
 		case <-ticker.C:
+			// Always refresh the registered TSO servers, even when the
+			// cached group members are still reachable.
 		case <-ctx.Done():
 			log.Info("[tso] exit check member loop")
 			return
@@ -361,7 +373,11 @@ func (c *tsoServiceDiscovery) GetBackupURLs() []string {
 
 // GetOrCreateGRPCConn returns the corresponding grpc client connection of the given URL.
 func (c *tsoServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
-	return grpcutil.GetOrCreateGRPCConn(c.ctx, &c.clientConns, url, c.tlsCfg, c.option.GRPCDialOptions...)
+	return c.getOrCreateGRPCConnWithContext(c.ctx, url)
+}
+
+func (c *tsoServiceDiscovery) getOrCreateGRPCConnWithContext(ctx context.Context, url string) (*grpc.ClientConn, error) {
+	return grpcutil.GetOrCreateGRPCConn(ctx, &c.clientConns, url, c.tlsCfg, c.option.GRPCDialOptions...)
 }
 
 // RemoveClientConn removes and closes the gRPC connection of the given URL.
@@ -378,16 +394,22 @@ func (c *tsoServiceDiscovery) RemoveClientConn(url string) {
 // ScheduleCheckMemberChanged is used to trigger a check to see if there is any change in service endpoints.
 func (c *tsoServiceDiscovery) ScheduleCheckMemberChanged() {
 	select {
-	case c.checkMembershipCh <- struct{}{}:
+	case c.checkMembershipCh <- c.getPrimaryURL():
 	default:
 	}
 }
 
-// CheckMemberChanged Immediately check if there is any membership change among the primary/secondaries in
-// a primary/secondary configured cluster.
+// CheckMemberChanged tries the current keyspace group before refreshing PD
+// membership and the registered TSO servers.
 func (c *tsoServiceDiscovery) CheckMemberChanged() error {
 	// Read the primary before any query so that a switch made by others meanwhile is noticed.
 	oldPrimaryURL := c.getPrimaryURL()
+	if c.trySwitchPrimary(oldPrimaryURL) {
+		return nil
+	}
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
 	if err := c.serviceDiscovery.CheckMemberChanged(); err != nil {
 		log.Warn("[tso] failed to check member changed", errs.ZapError(err))
 	}
@@ -396,6 +418,63 @@ func (c *tsoServiceDiscovery) CheckMemberChanged() error {
 		return err
 	}
 	return nil
+}
+
+// trySwitchPrimary asks a known group member before consulting PD. Only a
+// confirmed change can short-circuit discovery: the old primary may have
+// stepped down before its peers learned the election result.
+func (c *tsoServiceDiscovery) trySwitchPrimary(oldPrimary string) bool {
+	if oldPrimary == "" {
+		return false
+	}
+	// The receive callback and the next batch may notice the same failure.
+	_, err, _ := c.primaryLookup.Do(oldPrimary, func() (any, error) {
+		urls := c.getSecondaryURLs()
+		if len(urls) == 0 || c.getPrimaryURL() != oldPrimary {
+			return nil, nil
+		}
+		// A response without a primary lists all members as secondaries.
+		start := rand.IntN(len(urls))
+		for i := range urls {
+			url := urls[(start+i)%len(urls)]
+			if url != "" && !strings.EqualFold(url, oldPrimary) {
+				return nil, c.probeGroupMember(url, oldPrimary)
+			}
+		}
+		return nil, nil
+	})
+	if err != nil {
+		log.Debug("[tso] failed to discover primary from cached group member", zap.Error(err))
+	}
+	return !strings.EqualFold(c.getPrimaryURL(), oldPrimary)
+}
+
+func (c *tsoServiceDiscovery) probeGroupMember(url, oldPrimary string) error {
+	ctx, cancel := context.WithTimeout(c.ctx, cachedMemberTimeout)
+	defer cancel()
+	keyspaceID, groupID := c.GetKeyspaceID(), c.GetKeyspaceGroupID()
+	for attempt := range 2 {
+		if attempt > 0 {
+			// Allow one short election gap without putting PD on the critical path.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(UpdateMemberBackOffBaseTime):
+			}
+		}
+		group, revision, err := c.findGroupByKeyspaceID(ctx, keyspaceID, url, c.keyspaceGroupSD.getModRevision())
+		if err != nil {
+			return err
+		}
+		if group.Id != groupID {
+			return nil
+		}
+		err = c.applyKeyspaceGroup(ctx, keyspaceID, url, group, revision, oldPrimary)
+		if !errors.ErrorEqual(err, errNoPrimaryURL) {
+			return err
+		}
+	}
+	return errNoPrimaryURL
 }
 
 // updateMemberWithBackoff calls updateMember until it succeeds or the primary is no longer
@@ -411,6 +490,9 @@ func (c *tsoServiceDiscovery) updateMemberWithBackoff(
 	oldPrimaryURL string, maxInterval time.Duration, maxRetryTimes int,
 ) error {
 	return execWithBackoff(c.ctx, maxInterval, maxRetryTimes, func() error {
+		if !strings.EqualFold(c.getPrimaryURL(), oldPrimaryURL) {
+			return nil
+		}
 		err := c.updateMember()
 		// Another caller, such as the background check loop, may find the new primary while
 		// the servers queried here still miss it, so stop once the primary has switched.
@@ -569,6 +651,8 @@ func (c *tsoServiceDiscovery) checkAndHandleFallbackInMicroserviceMode(keyspaceI
 }
 
 func (c *tsoServiceDiscovery) updateMember() error {
+	// A cached peer may resolve a failover while the PD lookup is in flight.
+	oldPrimary := c.getPrimaryURL()
 	// The keyspace membership or the primary serving URL of the keyspace group, to which this
 	// keyspace belongs, might have been changed. We need to query tso servers to get the latest info.
 	tsoServerURL, err := c.getTSOServer(c.serviceDiscovery)
@@ -583,7 +667,7 @@ func (c *tsoServiceDiscovery) updateMember() error {
 		}
 	})
 
-	err = c.updateMemberInner(tsoServerURL)
+	err = c.updateMemberInner(tsoServerURL, oldPrimary)
 	// the url is not one of the group members, so it can't get the primary URL but can get the keyspace meta info.
 	// If met errNoPrimaryURL error, it should try to get primary url from the member url.
 	if errors.ErrorEqual(err, errNoPrimaryURL) {
@@ -592,19 +676,24 @@ func (c *tsoServiceDiscovery) updateMember() error {
 			return err
 		}
 		url := urls[rand.IntN(len(urls))]
-		err = c.updateMemberInner(url)
+		err = c.updateMemberInner(url, oldPrimary)
 	}
 	return err
 }
 
-func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
+func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL, oldPrimary string) error {
+	if c.getPrimaryURL() != oldPrimary {
+		return nil
+	}
 	keyspaceID := c.GetKeyspaceID()
 	var keyspaceGroup *tsopb.KeyspaceGroup
 	var modRevision uint64
 	var err error
 	curModRevision := c.keyspaceGroupSD.getModRevision()
 	if len(tsoServerURL) > 0 {
-		keyspaceGroup, modRevision, err = c.findGroupByKeyspaceID(keyspaceID, tsoServerURL, UpdateMemberTimeout, c.keyspaceGroupSD.getModRevision())
+		ctx, cancel := context.WithTimeout(c.ctx, UpdateMemberTimeout)
+		defer cancel()
+		keyspaceGroup, modRevision, err = c.findGroupByKeyspaceID(ctx, keyspaceID, tsoServerURL, curModRevision)
 		if err != nil {
 			log.Error("[tso] failed to find the keyspace group",
 				zap.Uint32("keyspace-id-in-request", keyspaceID),
@@ -661,6 +750,13 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 		}
 	}
 
+	return c.applyKeyspaceGroup(c.ctx, keyspaceID, tsoServerURL, keyspaceGroup, modRevision, oldPrimary)
+}
+
+func (c *tsoServiceDiscovery) applyKeyspaceGroup(
+	ctx context.Context, keyspaceID uint32, tsoServerURL string,
+	keyspaceGroup *tsopb.KeyspaceGroup, modRevision uint64, expectedPrimary string,
+) error {
 	oldGroupID := c.GetKeyspaceGroupID()
 	if oldGroupID != keyspaceGroup.Id {
 		log.Info("[tso] the keyspace group changed",
@@ -685,8 +781,8 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 	// If the primary URL is not empty, we need to create a grpc connection to it, and do it
 	// out of the critical section of the keyspace group service discovery.
 	if len(primaryURL) > 0 {
-		if primarySwitched := !strings.EqualFold(primaryURL, c.getPrimaryURL()); primarySwitched {
-			if _, err := c.GetOrCreateGRPCConn(primaryURL); err != nil {
+		if !strings.EqualFold(primaryURL, expectedPrimary) {
+			if _, err := c.getOrCreateGRPCConnWithContext(ctx, primaryURL); err != nil {
 				log.Warn("[tso] failed to connect the next primary",
 					zap.Uint32("keyspace-id-in-request", keyspaceID),
 					zap.String("tso-server-url", tsoServerURL),
@@ -697,7 +793,10 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 	}
 
 	oldPrimary, primarySwitched, metaChanged :=
-		c.keyspaceGroupSD.update(keyspaceGroup, primaryURL, secondaryURLs, urls, modRevision)
+		c.keyspaceGroupSD.update(keyspaceGroup, expectedPrimary, primaryURL, secondaryURLs, urls, modRevision)
+	if !metaChanged && c.getPrimaryURL() != expectedPrimary {
+		return nil
+	}
 
 	if primarySwitched {
 		log.Info("[tso] updated keyspace group service discovery info",
@@ -724,7 +823,7 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 // Query the keyspace group info from the tso server by the keyspace ID. The server side will return
 // the info of the keyspace group to which this keyspace belongs.
 func (c *tsoServiceDiscovery) findGroupByKeyspaceID(
-	keyspaceID uint32, tsoSrvURL string, timeout time.Duration, modRevision uint64,
+	ctx context.Context, keyspaceID uint32, tsoSrvURL string, modRevision uint64,
 ) (*tsopb.KeyspaceGroup, uint64, error) {
 	failpoint.Inject("unexpectedCallOfFindGroupByKeyspaceID", func(val failpoint.Value) {
 		keyspaceToCheck, ok := val.(int)
@@ -732,10 +831,7 @@ func (c *tsoServiceDiscovery) findGroupByKeyspaceID(
 			panic("findGroupByKeyspaceID is called unexpectedly")
 		}
 	})
-	ctx, cancel := context.WithTimeout(c.ctx, timeout)
-	defer cancel()
-
-	cc, err := c.GetOrCreateGRPCConn(tsoSrvURL)
+	cc, err := c.getOrCreateGRPCConnWithContext(ctx, tsoSrvURL)
 	if err != nil {
 		return nil, 0, err
 	}
