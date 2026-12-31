@@ -398,6 +398,14 @@ func (suite *ruleTestSuite) checkSetAll(cluster *tests.TestCluster) {
 `,
 		},
 		{
+			name:          "Null rule",
+			rawData:       []byte("[null]"),
+			success:       false,
+			isDefaultRule: false,
+			response: `"[PD:placement:ErrRuleContent]invalid rule content, rule should not be empty"
+`,
+		},
+		{
 			name:          "Set Rule Failed",
 			rawData:       setErrData,
 			success:       false,
@@ -798,6 +806,20 @@ func (suite *ruleTestSuite) checkBatch(cluster *tests.TestCluster) {
 `,
 		},
 		{
+			name:    "Add without a rule",
+			rawData: []byte(`[{"action":"add"}]`),
+			success: false,
+			response: `"[PD:placement:ErrRuleContent]invalid rule content, rule should not be empty"
+`,
+		},
+		{
+			name:    "Delete without a rule",
+			rawData: []byte(`[{"action":"del"}]`),
+			success: false,
+			response: `"[PD:placement:ErrRuleContent]invalid rule content, rule should not be empty"
+`,
+		},
+		{
 			name:    "Set Rule Failed",
 			rawData: setErrData,
 			success: false,
@@ -950,11 +972,17 @@ func (suite *ruleTestSuite) checkBundleBadRequest(cluster *tests.TestCluster) {
 		{"/placement-rule/foo", `{"group_id":"foo", "rules": [{"group_id":"bar", "id":"baz", "role":"voter", "count":1}]}`, false},
 		{"/placement-rule", `[{"group_id":"foo", "rules": [{"group_id":"foo", "id":"baz", "role":"voter", "count":1}]}]`, true},
 		{"/placement-rule", `[{"group_id":"foo", "rules": [{"group_id":"bar", "id":"baz", "role":"voter", "count":1}]}]`, false},
+		{"/placement-rule/foo", `{"group_id":"foo", "rules": [null]}`, false},
+		{"/placement-rule", `[{"group_id":"foo", "rules": [null]}]`, false},
 	}
 	for _, testCase := range testCases {
 		err := testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+testCase.uri, []byte(testCase.data),
 			func(_ []byte, code int, _ http.Header) {
-				re.Equal(testCase.ok, code == http.StatusOK)
+				if testCase.ok {
+					re.Equal(http.StatusOK, code)
+				} else {
+					re.Equal(http.StatusBadRequest, code)
+				}
 			})
 		re.NoError(err)
 	}

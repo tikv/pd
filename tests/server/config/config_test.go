@@ -530,6 +530,23 @@ func (suite *configTestSuite) checkConfigReplication(cluster *tests.TestCluster)
 	})
 }
 
+func (suite *configTestSuite) TestConfigNullBody() {
+	suite.env.RunTest(suite.checkConfigNullBody)
+}
+
+func (suite *configTestSuite) checkConfigNullBody(cluster *tests.TestCluster) {
+	re := suite.Require()
+	leaderServer := cluster.GetLeaderServer()
+	replication := leaderServer.GetPersistOptions().GetReplicationConfig().Clone()
+	replicationMode := leaderServer.GetPersistOptions().GetReplicationModeConfig().Clone()
+	for _, path := range []string{"schedule", "replicate", "replication-mode"} {
+		addr := leaderServer.GetAddr() + "/pd/api/v1/config/" + path
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, []byte("null"), testutil.StatusOK(re)), path)
+	}
+	re.Equal(replication, leaderServer.GetPersistOptions().GetReplicationConfig())
+	re.Equal(replicationMode, leaderServer.GetPersistOptions().GetReplicationModeConfig())
+}
+
 func (suite *configTestSuite) TestConfigLabelProperty() {
 	suite.env.RunTest(suite.checkConfigLabelProperty)
 }

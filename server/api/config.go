@@ -521,7 +521,7 @@ func (h *confHandler) GetReplicationConfig(w http.ResponseWriter, r *http.Reques
 //	@Router		/config/replicate [post]
 func (h *confHandler) SetReplicationConfig(w http.ResponseWriter, r *http.Request) {
 	config := h.svr.GetReplicationConfig()
-	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &config); err != nil {
+	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, config); err != nil {
 		return
 	}
 
@@ -640,7 +640,7 @@ func (h *confHandler) GetReplicationModeConfig(w http.ResponseWriter, _ *http.Re
 //	@Router		/config/replication-mode [post]
 func (h *confHandler) SetReplicationModeConfig(w http.ResponseWriter, r *http.Request) {
 	config := h.svr.GetReplicationModeConfig()
-	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &config); err != nil {
+	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, config); err != nil {
 		return
 	}
 

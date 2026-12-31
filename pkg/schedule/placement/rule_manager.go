@@ -247,6 +247,9 @@ func (m *RuleManager) loadGroups() error {
 
 // AdjustRule check and adjust rule from client or storage.
 func (m *RuleManager) AdjustRule(r *Rule, groupID string) (err error) {
+	if r == nil {
+		return errs.ErrRuleContent.FastGenByArgs("rule should not be empty")
+	}
 	r.StartKey, err = hex.DecodeString(r.StartKeyHex)
 	if err != nil {
 		return errs.ErrHexDecodingString.FastGenByArgs(r.StartKeyHex)
@@ -778,6 +781,9 @@ func (m *RuleManager) Batch(todo []RuleOp) error {
 		case RuleOpAdd:
 			patch.SetRule(t.Rule)
 		case RuleOpDel:
+			if t.Rule == nil {
+				return errs.ErrRuleContent.FastGenByArgs("rule should not be empty")
+			}
 			if !t.DeleteByIDPrefix {
 				patch.DeleteRule(t.GroupID, t.ID)
 			} else {
