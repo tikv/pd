@@ -532,7 +532,8 @@ func (m *GroupManager) doPatrolKeyspaceGroupSizeForAutoSplit(ctx context.Context
 }
 
 // findNextAvailableKeyspaceGroupID returns the smallest unused keyspace group ID in
-// [1, maxCount). Group 0 is reserved for the default keyspace group.
+// [1, maxCount). Group 0 is reserved for the default keyspace group. The ID of a group
+// that is being merged stays in use until the merge finishes.
 func findNextAvailableKeyspaceGroupID(groups []*endpoint.KeyspaceGroup, maxCount uint32) (uint32, bool) {
 	if maxCount <= 1 {
 		return 0, false
@@ -541,6 +542,11 @@ func findNextAvailableKeyspaceGroupID(groups []*endpoint.KeyspaceGroup, maxCount
 	for _, g := range groups {
 		if g.ID < maxCount {
 			used[g.ID] = struct{}{}
+		}
+		if g.IsMergeTarget() {
+			for _, id := range g.MergeState.MergeList {
+				used[id] = struct{}{}
+			}
 		}
 	}
 	for id := uint32(1); id < maxCount; id++ {
@@ -744,6 +750,13 @@ func (m *GroupManager) CreateKeyspaceGroups(keyspaceGroups []*endpoint.KeyspaceG
 	defer m.membershipMutationLock.Unlock()
 	m.Lock()
 	defer m.Unlock()
+	ids := make([]uint32, 0, len(keyspaceGroups))
+	for _, keyspaceGroup := range keyspaceGroups {
+		ids = append(ids, keyspaceGroup.ID)
+	}
+	if err := m.checkNotBeingMerged(ids...); err != nil {
+		return err
+	}
 	if err := m.saveKeyspaceGroups(keyspaceGroups); err != nil {
 		return err
 	}
@@ -752,6 +765,28 @@ func (m *GroupManager) CreateKeyspaceGroups(keyspaceGroups []*endpoint.KeyspaceG
 		m.putKeyspaceGroupToCacheLocked(keyspaceGroup)
 	}
 
+	return nil
+}
+
+// checkNotBeingMerged returns an error if one of the IDs is in the merge list of
+// a keyspace group. The merge deletes the records of the merged groups when it
+// starts, so their IDs look free. If a new group took such an ID, its primary
+// would keep the merge from finishing.
+func (m *GroupManager) checkNotBeingMerged(ids ...uint32) error {
+	groups, err := m.store.LoadKeyspaceGroups(constant.DefaultKeyspaceGroupID, 0)
+	if err != nil {
+		return err
+	}
+	for _, group := range groups {
+		if !group.IsMergeTarget() {
+			continue
+		}
+		for _, id := range ids {
+			if slices.Contains(group.MergeState.MergeList, id) {
+				return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(id)
+			}
+		}
+	}
 	return nil
 }
 
@@ -1578,6 +1613,9 @@ func (m *GroupManager) splitKeyspaceGroupWithConditions(
 	defer m.membershipMutationLock.Unlock()
 	m.Lock()
 	defer m.Unlock()
+	if err := m.checkNotBeingMerged(splitTargetID); err != nil {
+		return err
+	}
 	if err := m.runKeyspaceGroupTxn(ctx, conditions, func(txn kv.Txn) (err error) {
 		// Load the old keyspace group first.
 		splitSourceKg, err = m.store.LoadKeyspaceGroup(txn, splitSourceID)

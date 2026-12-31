@@ -541,7 +541,7 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
 		err   error
 	}{
 		{"split", &endpoint.KeyspaceGroup{ID: 10, UserKind: endpoint.Standard.String(), SplitState: &endpoint.SplitState{SplitSource: 10}}, errs.ErrKeyspaceGroupInSplit},
-		{"merge", &endpoint.KeyspaceGroup{ID: 20, UserKind: endpoint.Enterprise.String(), MergeState: &endpoint.MergeState{MergeList: []uint32{21}}}, errs.ErrKeyspaceGroupInMerging},
+		{"merge", &endpoint.KeyspaceGroup{ID: 20, UserKind: endpoint.Enterprise.String(), MergeState: &endpoint.MergeState{MergeList: []uint32{29}}}, errs.ErrKeyspaceGroupInMerging},
 	} {
 		id, kind, before := tc.group.ID, tc.group.UserKind, 3*i
 		saveGroup(tc.group)

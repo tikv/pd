@@ -1871,6 +1871,36 @@ func (suite *keyspaceGroupTestSuite) TestKeyspaceGroupSplitRange() {
 	re.Equal(kg2.Members, kg4.Members)
 }
 
+func (suite *keyspaceGroupTestSuite) TestReuseKeyspaceGroupIDDuringMerge() {
+	re := suite.Require()
+	members := make([]endpoint.KeyspaceGroupMember, mcs.DefaultKeyspaceGroupReplicaCount)
+	newGroup := func(id uint32, keyspaces ...uint32) *endpoint.KeyspaceGroup {
+		return &endpoint.KeyspaceGroup{
+			ID: id, UserKind: endpoint.Basic.String(), Keyspaces: keyspaces, Members: members,
+		}
+	}
+	re.NoError(suite.kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+		newGroup(1, 111), newGroup(2, 222), newGroup(3, 333, 334),
+	}))
+	re.NoError(suite.kgm.MergeKeyspaceGroups(1, []uint32{2}))
+
+	// The record of group 2 is gone, but its ID stays taken until the merge
+	// finishes. Otherwise the merge could never finish.
+	re.ErrorIs(suite.kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{newGroup(2)}), errs.ErrKeyspaceGroupInMerging)
+	re.ErrorIs(suite.kgm.SplitKeyspaceGroupByID(3, 2, []uint32{334}), errs.ErrKeyspaceGroupInMerging)
+	groups, err := suite.kgm.GetKeyspaceGroups(0, 0)
+	re.NoError(err)
+	nextID, ok := findNextAvailableKeyspaceGroupID(groups, 10)
+	re.True(ok)
+	re.Equal(uint32(4), nextID)
+	re.NoError(suite.kgm.FinishMergeKeyspaceByID(1))
+
+	re.NoError(suite.kgm.SplitKeyspaceGroupByID(3, 2, []uint32{334}))
+	kg, err := suite.kgm.GetKeyspaceGroupByID(2)
+	re.NoError(err)
+	re.Equal([]uint32{334}, kg.Keyspaces)
+}
+
 func (suite *keyspaceGroupTestSuite) TestKeyspaceGroupMerge() {
 	re := suite.Require()
 
