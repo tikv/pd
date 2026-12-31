@@ -39,6 +39,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/handler"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/apiutil"
@@ -877,6 +878,17 @@ func (suite *schedulingForwardingTestSuite) TestForwardingAndLocalBehavior() {
 		fmt.Println(followerCfg.Replication.MaxReplicas)
 		return followerCfg.Replication.MaxReplicas == 4.
 	})
+
+	// The saved schedulers are not loaded yet, so that must not look like there are none.
+	configListURL := followerURL("/schedulers/config/" + types.BalanceLeaderScheduler.String() + "/list")
+	for _, url := range []string{followerURL("/schedulers"), configListURL} {
+		re.NoError(testutil.CheckGetJSON(tests.TestDialClient, url, nil,
+			testutil.Status(re, http.StatusInternalServerError),
+			testutil.StringContain(re, "schedulers are not initialized yet")))
+	}
+	suite.primary.GetCluster().SetPrepared()
+	testutil.Eventually(re, suite.primary.GetCluster().GetCoordinator().AreSchedulersInitialized)
+	re.NoError(testutil.CheckGetJSON(tests.TestDialClient, configListURL, nil, testutil.StatusOK(re)))
 
 	// Case 4: GET /schedulers will be handled by primary
 	schedulersURL := followerURL("/schedulers")

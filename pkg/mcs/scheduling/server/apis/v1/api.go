@@ -691,14 +691,21 @@ func getSchedulerConfig(c *gin.Context) {
 // @Router   /schedulers/config/{name}/list [get]
 func getSchedulerConfigByName(c *gin.Context) {
 	handler := c.MustGet(handlerKey).(*handler.Handler)
-	sc, err := handler.GetSchedulersController()
-	if err != nil {
-		c.String(http.StatusInternalServerError, err.Error())
+	// The cluster may stop during the request, so take the coordinator only once.
+	co := handler.GetCoordinator()
+	if co == nil {
+		c.String(http.StatusInternalServerError, errs.ErrNotBootstrapped.GenWithStackByArgs().Error())
 		return
 	}
+	sc := co.GetSchedulersController()
 	handlers := sc.GetSchedulerHandlers()
 	name := c.Param("name")
 	if _, ok := handlers[name]; !ok {
+		// Do not answer 404 for a scheduler that is saved but not loaded yet.
+		if err := co.CheckSavedSchedulersLoaded(); err != nil {
+			c.String(http.StatusInternalServerError, err.Error())
+			return
+		}
 		c.String(http.StatusNotFound, errs.ErrSchedulerNotFound.GenWithStackByArgs().Error())
 		return
 	}

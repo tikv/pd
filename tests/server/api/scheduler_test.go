@@ -105,6 +105,66 @@ func TestLegacyHotRegionConfigRemainsEditableThroughAPI(t *testing.T) {
 	})
 }
 
+// A new leader loads the saved schedulers once it is prepared. Until then the API must not
+// answer that there are none.
+func TestSchedulersAreNotInitializedYet(t *testing.T) {
+	re := require.New(t)
+	env := tests.NewSchedulingTestEnvironment(t)
+	env.SkipBootstrap = true
+	defer env.Cleanup()
+	env.RunTestInNonMicroserviceEnv(func(cluster *tests.TestCluster) {
+		leader := cluster.GetLeaderServer()
+		name := types.BalanceLeaderScheduler.String()
+		re.NoError(leader.BootstrapCluster())
+		rc := leader.GetRaftCluster()
+		re.NotNil(rc)
+		schedulersURL := leader.GetAddr() + "/pd/api/v1/schedulers"
+		// A new cluster has no saved schedulers.
+		re.NoError(testutil.CheckGetJSON(tests.TestDialClient, schedulersURL, nil,
+			testutil.StatusOK(re), testutil.StringEqual(re, "[]\n")))
+		rc.SetPrepared()
+		testutil.Eventually(re, rc.GetCoordinator().AreSchedulersInitialized)
+
+		re.NoError(leader.ResignLeader())
+		re.NotEmpty(cluster.WaitLeader())
+		testutil.Eventually(re, func() bool {
+			rc = leader.GetRaftCluster()
+			return rc != nil && rc.IsRunning()
+		})
+		co := rc.GetCoordinator()
+		re.False(co.AreSchedulersInitialized())
+		configURL := leader.GetAddr() + server.SchedulerConfigHandlerPath + "/" + name
+		check := func(do func(...func([]byte, int, http.Header)) error) {
+			re.NoError(do(testutil.Status(re, http.StatusInternalServerError),
+				testutil.StringContain(re, "schedulers are not initialized yet")))
+		}
+		check(func(checks ...func([]byte, int, http.Header)) error {
+			return testutil.CheckGetJSON(tests.TestDialClient, schedulersURL, nil, checks...)
+		})
+		for _, target := range []string{name, "all"} {
+			check(func(checks ...func([]byte, int, http.Header)) error {
+				return testutil.CheckPostJSON(tests.TestDialClient, schedulersURL+"/"+target, []byte(`{"delay":30}`), checks...)
+			})
+		}
+		check(func(checks ...func([]byte, int, http.Header)) error {
+			return testutil.CheckDelete(tests.TestDialClient, schedulersURL+"/"+name, checks...)
+		})
+		check(func(checks ...func([]byte, int, http.Header)) error {
+			return testutil.CheckGetJSON(tests.TestDialClient, configURL+"/list", nil, checks...)
+		})
+
+		rc.SetPrepared()
+		testutil.Eventually(re, co.AreSchedulersInitialized)
+		var names []string
+		re.NoError(testutil.CheckGetJSON(tests.TestDialClient, schedulersURL, nil,
+			testutil.StatusOK(re), testutil.ExtractJSON(re, &names)))
+		re.Contains(names, name)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, schedulersURL+"/"+name, []byte(`{"delay":30}`), testutil.StatusOK(re)))
+		re.NoError(testutil.CheckGetJSON(tests.TestDialClient, configURL+"/list", nil, testutil.StatusOK(re)))
+		re.NoError(testutil.CheckDelete(tests.TestDialClient, schedulersURL+"/"+name, testutil.StatusOK(re)))
+	})
+}
+
 func TestInvalidIndependentSchedulerConfigFallsBackThroughAPI(t *testing.T) {
 	re := require.New(t)
 	env := tests.NewSchedulingTestEnvironment(t)

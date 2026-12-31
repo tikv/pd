@@ -511,6 +511,14 @@ func (s *SchedulingTestEnvironment) Reset(re *require.Assertions) {
 			}
 			return true
 		})
+		// A leader that restarted during the test has not loaded the saved schedulers yet.
+		if sche := cluster.GetSchedulingPrimaryServer(); sche != nil {
+			sche.GetCluster().SetPrepared()
+			testutil.Eventually(re, sche.GetCluster().GetCoordinator().AreSchedulersInitialized)
+		} else {
+			rc.SetPrepared()
+			testutil.Eventually(re, rc.GetCoordinator().AreSchedulersInitialized)
+		}
 		// clean schedulers
 		schedulerURL := fmt.Sprintf("%s/schedulers", urlPrefix)
 		testutil.Eventually(re, func() bool {
@@ -658,6 +666,9 @@ func (s *SchedulingTestEnvironment) startCluster(m Env) {
 		cluster.SetSchedulingCluster(tc)
 		testutil.Eventually(re, func() bool {
 			return cluster.GetLeaderServer().GetServer().IsServiceIndependent(constant.SchedulingServiceName)
+		})
+		testutil.Eventually(re, func() bool {
+			return tc.GetPrimaryServer().GetCluster().GetCoordinator().AreSchedulersInitialized()
 		})
 		s.clusters[MicroserviceEnv] = cluster
 	}

@@ -128,6 +128,42 @@ func (c *Coordinator) AreSchedulersInitialized() bool {
 	return c.schedulersInitialized
 }
 
+// CheckSavedSchedulersLoaded returns an error if a saved scheduler is not loaded yet. A new
+// leader loads the saved schedulers once it is prepared.
+func (c *Coordinator) CheckSavedSchedulersLoaded() error {
+	if c.AreSchedulersInitialized() {
+		return nil
+	}
+	storage := c.cluster.GetStorage()
+	if storage == nil {
+		// The cluster has stopped.
+		return errs.ErrNotBootstrapped.GenWithStackByArgs()
+	}
+	names, _, err := storage.LoadAllSchedulerConfigs()
+	if err != nil {
+		return err
+	}
+	scheduleCfg := c.cluster.GetSchedulerConfig().GetScheduleConfig()
+	handlers := c.schedulers.GetSchedulerHandlers()
+	for _, name := range names {
+		if _, ok := handlers[name]; ok || c.schedulers.GetScheduler(name) != nil {
+			continue
+		}
+		typ := types.SchedulerTypeCompatibleMap[schedulers.FindSchedulerTypeByName(name)]
+		if !slices.ContainsFunc(scheduleCfg.Schedulers, func(cfg sc.SchedulerConfig) bool {
+			return cfg.Type == typ && !cfg.Disable
+		}) {
+			// It will not be loaded, see InitSchedulers.
+			continue
+		}
+		if c.AreSchedulersInitialized() {
+			return nil
+		}
+		return errs.ErrSchedulersNotInitialized.GenWithStackByArgs()
+	}
+	return nil
+}
+
 // IsPendingRegion returns if the region is in the pending list.
 func (c *Coordinator) IsPendingRegion(region uint64) bool {
 	return c.checkers.IsPendingRegion(region)

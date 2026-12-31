@@ -808,9 +808,22 @@ func (h *Handler) GetSchedulersController() (*schedulers.Controller, error) {
 	return co.GetSchedulersController(), nil
 }
 
+// getLoadedSchedulersController returns the schedulers controller, or an error if a saved
+// scheduler is not loaded yet.
+func (h *Handler) getLoadedSchedulersController() (*schedulers.Controller, error) {
+	co := h.GetCoordinator()
+	if co == nil {
+		return nil, errs.ErrNotBootstrapped.GenWithStackByArgs()
+	}
+	if err := co.CheckSavedSchedulersLoaded(); err != nil {
+		return nil, err
+	}
+	return co.GetSchedulersController(), nil
+}
+
 // GetSchedulerNames returns all names of schedulers.
 func (h *Handler) GetSchedulerNames() ([]string, error) {
-	sc, err := h.GetSchedulersController()
+	sc, err := h.getLoadedSchedulersController()
 	if err != nil {
 		return nil, err
 	}
@@ -825,7 +838,7 @@ type schedulerPausedPeriod struct {
 
 // GetSchedulerByStatus returns all names of schedulers by status.
 func (h *Handler) GetSchedulerByStatus(status string, needTS bool) (any, error) {
-	sc, err := h.GetSchedulersController()
+	sc, err := h.getLoadedSchedulersController()
 	if err != nil {
 		return nil, err
 	}
@@ -917,7 +930,7 @@ func (h *Handler) GetDiagnosticResult(name string) (*schedulers.DiagnosticResult
 // t == 0 : resume scheduler.
 // t > 0 : scheduler delays t seconds.
 func (h *Handler) PauseOrResumeScheduler(name string, t int64) (err error) {
-	sc, err := h.GetSchedulersController()
+	sc, err := h.getLoadedSchedulersController()
 	if err != nil {
 		return err
 	}
