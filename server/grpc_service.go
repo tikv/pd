@@ -967,6 +967,19 @@ func (s *GrpcServer) StoreHeartbeat(ctx context.Context, request *pdpb.StoreHear
 		}, nil
 	}
 
+	// After the tombstone and unknown-store rejects, before stats handling.
+	// HandleColumnarSyncReport rechecks IsRemoved under storeStateLock, so a
+	// bury that lands after checkStore cannot accept this report. StoreReport
+	// skips HandleStoreHeartbeat below, but columnar totals on that heartbeat
+	// are still applied. Scheduling is forwarded stats only.
+	// start_time is the CSE boot second and is the generation key for this
+	// phase. A delayed heartbeat after PD failover can still be applied.
+	rc.HandleColumnarSyncReport(
+		storeID,
+		request.GetStats().GetStartTime(),
+		request.GetColumnarSync(),
+	)
+
 	resp := &pdpb.StoreHeartbeatResponse{Header: grpcutil.WrapHeader()}
 	// Bypass stats handling if the store report for unsafe recover is not empty.
 	if request.GetStoreReport() == nil {

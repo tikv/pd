@@ -80,6 +80,34 @@ var (
 			Help:      "Bucketed histogram of processing time (s) of raft cluster start.",
 			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 13), // 1ms ~ 4s
 		}, []string{"type"})
+
+	// columnarSyncRejectedTotal counts reports or keyspaces that were not
+	// written. reason is invalid, keyspace_not_found, keyspace_disabled, or
+	// keyspace_inactive. A disabled keyspace still advances the watermark.
+	columnarSyncRejectedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "pd",
+			Subsystem: "cluster",
+			Name:      "columnar_sync_rejected_total",
+			Help:      "Columnar sync reports or keyspaces dropped before metering.",
+		}, []string{"reason"})
+	columnarSyncRejectedInvalid  = columnarSyncRejectedTotal.WithLabelValues("invalid")
+	columnarSyncRejectedNotFound = columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found")
+	columnarSyncRejectedDisabled = columnarSyncRejectedTotal.WithLabelValues("keyspace_disabled")
+	columnarSyncRejectedInactive = columnarSyncRejectedTotal.WithLabelValues("keyspace_inactive")
+
+	// columnarSyncOlderGenerationTotal counts reports ignored because the store
+	// start_time is older than the generation this PD leader term already tracks.
+	// That includes a delayed old process and a CSE clock step backward. The
+	// backward case lasts until this PD leader term ends. The previous and
+	// current start_time stay in the log.
+	columnarSyncOlderGenerationTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "pd",
+			Subsystem: "cluster",
+			Name:      "columnar_sync_older_generation_total",
+			Help:      "Columnar sync reports ignored because the store start_time went backward.",
+		})
 )
 
 func init() {
@@ -91,4 +119,6 @@ func init() {
 	prometheus.MustRegister(updateStoreStatsGauge)
 	prometheus.MustRegister(storeTriggerNetworkSlowEvict)
 	prometheus.MustRegister(raftClusterStartDuration)
+	prometheus.MustRegister(columnarSyncRejectedTotal)
+	prometheus.MustRegister(columnarSyncOlderGenerationTotal)
 }
