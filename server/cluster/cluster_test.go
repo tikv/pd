@@ -97,12 +97,31 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
+type failNextTxnStorage struct {
+	storage.Storage
+	failNext  atomic.Bool
+	conflicts atomic.Int32
+}
+
+func (s *failNextTxnStorage) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	if !s.failNext.Swap(false) {
+		return s.Storage.RunInTxn(ctx, f)
+	}
+	return s.Storage.RunInTxn(ctx, func(txn kv.Txn) error {
+		if err := f(txn); err != nil {
+			return err
+		}
+		s.conflicts.Add(1)
+		return errs.ErrEtcdTxnConflict.FastGenByArgs()
+	})
+}
+
 func TestRunKeyspaceAssignmentPatrol(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		store := storage.NewStorageWithMemoryBackend()
+		store := &failNextTxnStorage{Storage: storage.NewStorageWithMemoryBackend()}
 		groups := keyspace.NewKeyspaceGroupManager(ctx, store, nil)
 		re.NoError(groups.Bootstrap(ctx))
 		manager := keyspace.NewKeyspaceManager(ctx, store, nil, nil, nil, groups, nil)
@@ -120,7 +139,9 @@ func TestRunKeyspaceAssignmentPatrol(t *testing.T) {
 		go c.runKeyspaceAssignmentPatrol(manager)
 		synctest.Wait()
 		re.NoError(groups.FinishMergeKeyspaceByID(target))
+		store.failNext.Store(true)
 		c.wg.Wait()
+		re.Equal(int32(1), store.conflicts.Load())
 		groupID, err := groups.GetGroupByKeyspaceID(orphan)
 		re.NoError(err)
 		re.Equal(target, groupID)
