@@ -184,12 +184,13 @@ func LoadKeyspace(c *gin.Context) {
 //	@Param		id	path	string	true	"Keyspace id"
 //	@Produce	json
 //	@Success	200	{object}	KeyspaceMeta
+//	@Failure	400	{string}	string	"The input is invalid."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/keyspaces/id/{id} [get]
 func LoadKeyspaceByID(c *gin.Context) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, "invalid keyspace id")
+		c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace id")
 		return
 	}
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
