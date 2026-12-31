@@ -1305,12 +1305,12 @@ func TestClientRPCs(t *testing.T) {
 			re.Positive(physical)
 			re.GreaterOrEqual(logical, int64(0))
 		} else {
-			re.ErrorContains(err, context.Canceled.Error())
+			re.True(errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled, "unexpected error: %v", err)
 			re.Zero(physical)
 			re.Zero(logical)
 		}
 		physical, logical, err = cli.GetTSAsync(ctx).Wait()
-		re.ErrorContains(err, context.Canceled.Error())
+		re.ErrorIs(err, context.Canceled)
 		re.Zero(physical)
 		re.Zero(logical)
 	})
@@ -1503,7 +1503,7 @@ func (suite *clientStatelessTestSuite) TestBatchScanRegions() {
 		{"bounded without limit", []router.KeyRange{keyRange(1, 6)}, 0, regions[1:6], []opt.GetRegionOption{strict}},
 		{"bounded with limit", []router.KeyRange{keyRange(1, 6)}, 2, regions[1:3], nil},
 		{"disjoint", disjoint, 10, []*metapb.Region{regions[0], regions[2], regions[4], regions[6], regions[8]}, []opt.GetRegionOption{strict}},
-		{"disjoint with limit", disjoint, 3, []*metapb.Region{regions[0], regions[2], regions[4]}, nil},
+		{"disjoint with limit", disjoint, 3, []*metapb.Region{regions[0], regions[2], regions[4]}, []opt.GetRegionOption{strict}},
 		{"ranges in the same region", []router.KeyRange{
 			{StartKey: []byte{0}, EndKey: []byte{0, 1}},
 			{StartKey: []byte{0, 2}, EndKey: []byte{0, 3}},
@@ -1696,6 +1696,9 @@ func (s *clientStatefulTestSuite) TestGCClientRPCs() {
 		point, err := tc.client.UpdateGCSafePoint(ctx, tc.point) //nolint:staticcheck
 		re.NoError(err)
 		re.Equal(tc.point, point)
+		decreased, err := tc.client.UpdateGCSafePoint(ctx, tc.point-1) //nolint:staticcheck
+		re.NoError(err)
+		re.Equal(tc.point, decreased)
 		state, err := client.GetGCStatesClient(tc.keyspace).GetGCState(ctx)
 		re.NoError(err)
 		re.Equal(tc.point, state.GCSafePoint)
@@ -1724,13 +1727,46 @@ func (s *clientStatefulTestSuite) TestGCClientRPCs() {
 	re.Equal(gc.AdvanceGCSafePointResult{OldGCSafePoint: 4, Target: 8, NewGCSafePoint: 8}, gcAdvance)
 	_, err = controller.AdvanceGCSafePoint(ctx, 11)
 	re.ErrorContains(err, "ErrGCSafePointExceedsTxnSafePoint")
+	_, err = controller.AdvanceTxnSafePoint(ctx, 9)
+	re.ErrorContains(err, "ErrDecreasingTxnSafePoint")
+	_, err = local.SetGCBarrier(ctx, "stale", 9, lifetime)
+	re.ErrorContains(err, "ErrGCBarrierTSBehindTxnSafePoint")
+	_, err = local.SetGlobalGCBarrier(ctx, "stale-global", 9, lifetime)
+	re.ErrorContains(err, "ErrGlobalGCBarrierTSUnsafe")
 
-	// Set through a keyed client and read through the unified scope.
+	// Set through a keyed client and read through both keyed and unified scopes.
 	global, err := local.SetGlobalGCBarrier(ctx, "global", 0, gc.TTLNeverExpire)
 	re.NoError(err)
 	re.Equal("global", global.BarrierID)
 	re.Positive(global.BarrierTS)
 	re.Equal(gc.TTLNeverExpire, global.TTL)
+
+	explicitTS := global.BarrierTS + 10
+	explicitGlobal, err := local.SetGlobalGCBarrier(ctx, "global-explicit", explicitTS, lifetime)
+	re.NoError(err)
+	re.Equal("global-explicit", explicitGlobal.BarrierID)
+	re.Equal(explicitTS, explicitGlobal.BarrierTS)
+	re.NotEqual(gc.TTLNeverExpire, explicitGlobal.TTL)
+	re.Greater(explicitGlobal.TTL, lifetime-time.Minute)
+	re.LessOrEqual(explicitGlobal.TTL, lifetime+time.Minute)
+
+	keyedWithGlobal, err := local.GetGCState(ctx, gc.ExcludeGCBarriers(false), gc.ExcludeGlobalGCBarriers(false))
+	re.NoError(err)
+	re.True(keyedWithGlobal.IsKeyspaceLevelGC)
+	re.Equal(uint64(8), keyedWithGlobal.GCSafePoint)
+	re.Equal(uint64(10), keyedWithGlobal.TxnSafePoint)
+	keyedLocalBarriers, err := keyedWithGlobal.GetGCBarriers()
+	re.NoError(err)
+	re.Len(keyedLocalBarriers, 1)
+	re.Equal(barrier.BarrierID, keyedLocalBarriers[0].BarrierID)
+	keyedGlobalBarriers, err := keyedWithGlobal.GetGlobalGCBarriers()
+	re.NoError(err)
+	re.Len(keyedGlobalBarriers, 2)
+
+	deletedExplicit, err := local.DeleteGlobalGCBarrier(ctx, explicitGlobal.BarrierID)
+	re.NoError(err)
+	re.Equal(explicitGlobal.BarrierID, deletedExplicit.BarrierID)
+	re.Equal(explicitTS, deletedExplicit.BarrierTS)
 	null := client.GetGCStatesClient(constants.NullKeyspaceID)
 	state, err := null.GetGCState(ctx, gc.ExcludeGlobalGCBarriers(false))
 	re.NoError(err)

@@ -1294,20 +1294,32 @@ func (suite *resourceManagerClientTestSuite) TestAcquireTokenBuckets() {
 	background.IsBackground = true
 	foreground := *req.Requests[1]
 	foreground.ConsumptionSinceLastRequest = nil
+	consumptionOnly := &rmpb.TokenBucketRequest{
+		ResourceGroupName:           keyspaces[2].group.Name,
+		KeyspaceId:                  keyspaces[2].group.GetKeyspaceId(),
+		ConsumptionSinceLastRequest: keyspaces[2].consumption,
+	}
 	testutil.Eventually(re, func() bool {
 		buckets, err = keyedClient.AcquireTokenBuckets(ctx, &rmpb.TokenBucketsRequest{
 			TargetRequestPeriodMs: req.TargetRequestPeriodMs,
 			ClientUniqueId:        req.ClientUniqueId,
-			Requests:              []*rmpb.TokenBucketRequest{&background, &foreground},
+			Requests:              []*rmpb.TokenBucketRequest{&background, &foreground, consumptionOnly},
 		})
 		return err == nil
 	})
-	re.Len(buckets, 1)
+	re.Len(buckets, 2)
 	re.Equal(foreground.GetResourceGroupName(), buckets[0].GetResourceGroupName())
 	re.Equal(30000.0, buckets[0].GetGrantedRUTokens()[0].GetGrantedTokens().GetTokens())
+	re.Equal(keyspaces[2].id, buckets[1].GetKeyspaceId().GetValue())
+	re.Equal(keyspaces[2].group.Name, buckets[1].GetResourceGroupName())
+	re.Empty(buckets[1].GetGrantedRUTokens())
 	testutil.Eventually(re, func() bool {
 		group, err := suite.client.GetResourceGroup(ctx, legacy.Name, pd.WithRUStats)
 		return err == nil && group.GetRUStats().GetRRU() == 2*keyspaces[0].consumption.RRU
+	})
+	testutil.Eventually(re, func() bool {
+		group, err := keyspaces[2].client.GetResourceGroup(ctx, keyspaces[2].group.Name, pd.WithRUStats)
+		return err == nil && group.GetRUStats().GetRRU() == 2*keyspaces[2].consumption.RRU
 	})
 	for _, ks := range keyspaces {
 		waitLeaderServingClient(re, ks.client, suite.cluster.GetLeaderServer().GetAddr())
@@ -1331,6 +1343,9 @@ func (suite *resourceManagerClientTestSuite) TestResourceGroupCRUD() {
 		}
 		group := newResourceGroup(groupName, 10000)
 		resp, err := cli.AddResourceGroup(ctx, group)
+		re.NoError(err)
+		re.Contains(resp, "Success!")
+		resp, err = cli.AddResourceGroup(ctx, group)
 		re.NoError(err)
 		re.Contains(resp, "Success!")
 		waitGroup := func() {
@@ -1420,6 +1435,9 @@ func (suite *resourceManagerClientTestSuite) TestHTTPResourceGroupCRUDViaFollowe
 	follower := suite.cluster.GetServer(suite.cluster.GetFollower()).GetAddr()
 	group := newResourceGroup("http_crud", 10000)
 	body, code := sendRequest(re, follower, http.MethodPost, "/config/group", nil, group)
+	re.Equal(http.StatusOK, code, string(body))
+	re.Equal("Success!", string(body))
+	body, code = sendRequest(re, follower, http.MethodPost, "/config/group", nil, group)
 	re.Equal(http.StatusOK, code, string(body))
 	re.Equal("Success!", string(body))
 
@@ -1932,8 +1950,11 @@ func (suite *resourceManagerClientTestSuite) TestResourceGroupControllerConfigCh
 		sendRequest("POST", getAddr()+configURL, strings.NewReader(fmt.Sprintf(`{"degraded-mode-wait-duration": "%v"}`, time.Second)))
 	}()
 	// Ensure both controllers have established their background config watches before mutating testCases.
-	probeWait := 999 * time.Millisecond
+	probeWait := 998 * time.Millisecond
 	testutil.Eventually(re, func() bool {
+		if c1.GetConfig().DegradedModeWaitDuration == probeWait && c2.GetConfig().DegradedModeWaitDuration == probeWait {
+			return true
+		}
 		if probeWait == 999*time.Millisecond {
 			probeWait = 998 * time.Millisecond
 		} else {
