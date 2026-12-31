@@ -577,6 +577,7 @@ func SetPriorityForKeyspaceGroup(c *gin.Context) {
 		return members[i].IsAddressEquivalent(node)
 	}) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, "tso node does not exist in the keyspace group")
+		return
 	}
 	// set priority
 	err = manager.SetPriorityForKeyspaceGroup(id, node, setParams.Priority)

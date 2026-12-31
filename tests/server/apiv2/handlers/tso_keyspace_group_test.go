@@ -445,6 +445,15 @@ func (suite *keyspaceGroupTestSuite) TestKeyspaceGroupErrorMessage() {
 	re.NoError(json.NewDecoder(resp.Body).Decode(&errorMsg))
 	re.NotEmpty(errorMsg, "Error message should not be empty")
 	re.Contains(errorMsg, "invalid", "Error message should indicate invalid input")
+
+	// Test SetPriorityForKeyspaceGroup with a node that is not in the group
+	MustCreateKeyspaceGroup(re, suite.server, &handlers.CreateKeyspaceGroupParams{KeyspaceGroups: []*endpoint.KeyspaceGroup{
+		{ID: uint32(1), UserKind: endpoint.Standard.String()},
+	}})
+	errorMsg = ""
+	re.NoError(testutil.CheckPatchJSON(tests.TestDialClient, suite.server.GetAddr()+keyspaceGroupsPrefix+"/1/unknown-node",
+		[]byte(`{"priority":200}`), testutil.Status(re, http.StatusBadRequest), testutil.ExtractJSON(re, &errorMsg)))
+	re.Equal("tso node does not exist in the keyspace group", errorMsg)
 }
 
 func (suite *keyspaceGroupTestSuite) TestRemoveKeyspacesFromGroup() {

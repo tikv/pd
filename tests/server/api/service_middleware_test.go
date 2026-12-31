@@ -136,7 +136,8 @@ func (suite *auditMiddlewareTestSuite) checkConfigAuditSwitch(cluster *tests.Tes
 	ms = map[string]any{}
 	postData, err = json.Marshal(ms)
 	re.NoError(err)
-	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, postData, testutil.StatusOK(re), testutil.StringContain(re, "The input is empty.")))
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, postData, testutil.StatusOK(re),
+		testutil.StringContain(re, "The input is empty."), testutil.StringNotContain(re, "is updated")))
 	ms = map[string]any{
 		"audit": "false",
 	}
