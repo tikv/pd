@@ -72,6 +72,10 @@ func CreateKeyspaceGroups(c *gin.Context) {
 		return
 	}
 	for _, keyspaceGroup := range createParams.KeyspaceGroups {
+		if keyspaceGroup == nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, "keyspace group should not be empty")
+			return
+		}
 		if !isValid(keyspaceGroup.ID) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, "invalid keyspace group id")
 			return
