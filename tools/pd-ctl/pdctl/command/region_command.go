@@ -392,7 +392,6 @@ func showRegionsByKeysCommandFunc(cmd *cobra.Command, args []string) {
 		return
 	}
 	query := make(url.Values)
-	startKey = url.QueryEscape(startKey)
 	query.Set("key", startKey)
 	if len(args) >= 2 {
 		endKey, err := parseKey(cmd.Flags(), args[1])
@@ -400,7 +399,6 @@ func showRegionsByKeysCommandFunc(cmd *cobra.Command, args []string) {
 			cmd.Println("Error: ", err)
 			return
 		}
-		endKey = url.QueryEscape(endKey)
 		query.Set("end_key", endKey)
 	}
 	if len(args) == 3 {
