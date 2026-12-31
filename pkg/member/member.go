@@ -409,6 +409,20 @@ func (m *Member) GetEtcdLeader() uint64 {
 	return m.etcd.Server.Lead()
 }
 
+// WaitEtcdLeaderChange waits until the etcd leader changes, ctx is canceled, or timeout elapses.
+func (m *Member) WaitEtcdLeaderChange(ctx context.Context, leaderID uint64, timeout time.Duration) {
+	leaderChanged := m.etcd.Server.LeaderChangedNotify()
+	// Recheck after subscribing in case the leader changed before we subscribed.
+	if m.GetEtcdLeader() != leaderID {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-leaderChanged:
+	case <-time.After(timeout):
+	}
+}
+
 // isSameLeader checks whether a server is the leader itself.
 func (m *Member) isSameLeader(leader any) bool {
 	return leader.(*pdpb.Member).GetMemberId() == m.ID()

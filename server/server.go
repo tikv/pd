@@ -2010,6 +2010,11 @@ func (s *Server) leaderLoop() {
 	defer logutil.LogPanic()
 	defer s.serverLoopWg.Done()
 
+	const (
+		initialBackoff = 10 * time.Millisecond
+		maxBackoff     = 100 * time.Millisecond
+	)
+	backoff := initialBackoff
 	for {
 		if s.IsClosed() {
 			log.Info("server is closed, return PD leader loop")
@@ -2027,6 +2032,7 @@ func (s *Server) leaderLoop() {
 			continue
 		}
 		if leader != nil {
+			backoff = initialBackoff
 			err := s.reloadConfigFromKV()
 			if err != nil {
 				log.Error("reload config failed", errs.ZapError(err))
@@ -2077,9 +2083,11 @@ func (s *Server) leaderLoop() {
 				zap.String("server-name", s.Name()),
 				zap.Uint64("etcd-leader-id", etcdLeader),
 				zap.Uint64("member-id", s.member.ID()))
-			time.Sleep(200 * time.Millisecond)
+			s.member.WaitEtcdLeaderChange(s.serverLoopCtx, etcdLeader, backoff)
+			backoff = min(backoff*2, maxBackoff)
 			continue
 		}
+		backoff = initialBackoff
 		s.campaignLeader()
 	}
 }
