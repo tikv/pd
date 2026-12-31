@@ -2467,6 +2467,24 @@ func (r *RegionsInfo) GetRangeHoles() [][]string {
 	return rangeHoles
 }
 
+// IsStoreEmpty returns whether no Region has a peer on the store, and whether that is known for
+// sure: every key belongs to a Region. After a split, the keys of the part that is not reported
+// yet belong to none, and that part may have a peer on the store. Both are checked on the same
+// view of the root tree. The scan stops as soon as the answer is no. A cluster without any Region
+// has no peers: the first Region comes with the bootstrap and is loaded before the stores are checked.
+func (r *RegionsInfo) IsStoreEmpty(storeID uint64) bool {
+	r.t.RLock()
+	defer r.t.RUnlock()
+	empty := true
+	lastEndKey := []byte("")
+	r.tree.scanRange(lastEndKey, func(region *RegionInfo) bool {
+		empty = bytes.Equal(lastEndKey, region.GetStartKey()) && region.GetStorePeer(storeID) == nil
+		lastEndKey = region.GetEndKey()
+		return empty
+	})
+	return empty && len(lastEndKey) == 0
+}
+
 // GetAverageRegionSize returns the average region approximate size.
 func (r *RegionsInfo) GetAverageRegionSize() int64 {
 	r.t.RLock()
