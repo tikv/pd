@@ -576,9 +576,8 @@ func (r *RegionScatterer) scatterRegions(regions map[uint64]*core.RegionInfo, fa
 		scatterSkipEmptyRegionCounter.Inc()
 		return 0, errs.ErrEmptyRegion
 	}
-	if retryLimit > maxRetryLimit {
-		retryLimit = maxRetryLimit
-	}
+	// Each region is tried at least once, even if the limit is negative.
+	retryLimit = max(0, min(retryLimit, maxRetryLimit))
 	// opsCount represents the number of regions successfully processed (not necessarily
 	// with operators created). This includes regions skipped due to affinity or already
 	// in ideal distribution.
@@ -596,7 +595,6 @@ func (r *RegionScatterer) scatterRegions(regions map[uint64]*core.RegionInfo, fa
 				continue
 			}
 			delete(regions, region.GetID())
-			opsCount++
 			if op != nil {
 				if ok := r.opController.AddOperator(op); !ok {
 					// If there existed any operator failed to be added into Operator Controller, add its regions into unProcessedRegions
@@ -608,6 +606,7 @@ func (r *RegionScatterer) scatterRegions(regions map[uint64]*core.RegionInfo, fa
 					r.opController.RemoveOperator(op, operator.AdminStop)
 				})
 			}
+			opsCount++
 			delete(failures, region.GetID())
 		}
 		// all regions have been relocated, break the loop.
