@@ -698,6 +698,9 @@ func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID
 			}
 			failpoint.InjectCall("txnSafePointMinStartTSLoaded")
 		}
+		// We treat a zero minimum as no reports. Each TiDB instance must report a
+		// positive MinStartTS or leave its key absent. A single zero would make
+		// this check ignore all MinStartTS reports in the GC scope.
 		if minStartTS != 0 && len(ownerKey) != 0 && minStartTS < minBlocker {
 			// Note that txn safe point is defined inclusive: snapshots that exactly equals to the txn safe point are
 			// considered valid.
