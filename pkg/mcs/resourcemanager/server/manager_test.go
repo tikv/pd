@@ -738,6 +738,15 @@ func getCSETestGroup(t *testing.T, svc *Service, name string) *rmpb.ResourceGrou
 	return resp.GetGroup()
 }
 
+func TestPutMissingResourceGroup(t *testing.T) {
+	re := require.New(t)
+	svc, _ := newCSETestService(t)
+	_, err := svc.AddResourceGroup(t.Context(), &rmpb.PutResourceGroupRequest{})
+	re.ErrorIs(err, errs.ErrInvalidGroup)
+	_, err = svc.ModifyResourceGroup(t.Context(), &rmpb.PutResourceGroupRequest{})
+	re.ErrorIs(err, errs.ErrInvalidGroup)
+}
+
 func TestDefaultInitFailure(t *testing.T) {
 	const name = DefaultResourceGroupName
 	for _, failure := range []string{"before_commit", "lost_response"} {

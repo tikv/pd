@@ -620,7 +620,7 @@ func (m *Manager) ModifyResourceGroup(grouppb *rmpb.ResourceGroup) error {
 		return errMetadataWriteDisabled
 	}
 	keyspaceID := ExtractKeyspaceID(grouppb.GetKeyspaceId())
-	krgm, err := m.accessKeyspaceResourceGroupManager(keyspaceID, grouppb.Name)
+	krgm, err := m.accessKeyspaceResourceGroupManager(keyspaceID, grouppb.GetName())
 	if err != nil {
 		return err
 	}

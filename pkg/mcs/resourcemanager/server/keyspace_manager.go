@@ -140,7 +140,7 @@ func parseResourceGroupFromRaw(keyspaceID uint32, name, rawValue string) (*rmpb.
 }
 
 func validateResourceGroupProto(grouppb *rmpb.ResourceGroup) error {
-	if len(grouppb.Name) == 0 || len(grouppb.Name) > maxGroupNameLength {
+	if len(grouppb.GetName()) == 0 || len(grouppb.GetName()) > maxGroupNameLength {
 		return errs.ErrInvalidGroup.FastGenByArgs("the group name")
 	}
 	if grouppb.GetPriority() > maxPriority {
