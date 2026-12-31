@@ -2952,6 +2952,7 @@ func (c *RaftCluster) runMinResolvedTSJob() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	saveFailed := false
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -2960,10 +2961,16 @@ func (c *RaftCluster) runMinResolvedTSJob() {
 		case <-ticker.C:
 			interval = c.opt.GetMinResolvedTSPersistenceInterval()
 			if interval != 0 {
-				if current, needPersist := c.CheckAndUpdateMinResolvedTS(); needPersist {
-					if err := c.storage.SaveMinResolvedTS(current); err != nil {
+				current, needPersist := c.CheckAndUpdateMinResolvedTS()
+				// The value is math.MaxUint64 if the cluster is not initialized.
+				if needPersist || (saveFailed && current != math.MaxUint64) {
+					err := c.storage.SaveMinResolvedTS(current)
+					if err != nil {
 						log.Error("persist min resolved ts meet error", errs.ZapError(err))
 					}
+					// The value in memory has been updated already, so the next check may
+					// find no change. Save it again until it succeeds.
+					saveFailed = err != nil
 				}
 			} else {
 				// If interval in config is zero, it means not to persist resolved ts and check config with this interval
