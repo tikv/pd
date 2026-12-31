@@ -291,7 +291,12 @@ func (s *tsoProxyTestSuite) TestProxyClientIsCancelledQuicklyOnServerShutdown() 
 	s.serverCancel()
 
 	start := time.Now()
-	s.assertReceiveError(re, "Canceled")
+	// If shutdown already closed the stream, Send returns io.EOF and Recv reports the RPC status.
+	if err := s.proxyClient.Send(s.defaultReq); err != nil {
+		re.ErrorIs(err, io.EOF)
+	}
+	_, err := s.proxyClient.Recv()
+	re.Equal(codes.Canceled, status.Code(err))
 
 	// verify fails faster than timeout, otherwise the unavailable time will be too long.
 	re.Less(time.Since(start), time.Second)
