@@ -1409,14 +1409,7 @@ func (manager *Manager) loadRangeKeyspaceWithContext(ctx context.Context, startI
 	if startID > constant.MaxValidKeyspaceID {
 		return nil, errors.Errorf("startID of the scan %d exceeds spaceID Max %d", startID, constant.MaxValidKeyspaceID)
 	}
-	var (
-		keyspaces []*keyspacepb.KeyspaceMeta
-		err       error
-	)
-	err = manager.store.RunInTxn(ctx, func(txn kv.Txn) error {
-		keyspaces, err = manager.store.LoadRangeKeyspace(txn, startID, limit)
-		return err
-	})
+	keyspaces, err := manager.store.LoadRangeKeyspaceWithContext(ctx, startID, limit)
 	if err != nil {
 		return nil, err
 	}

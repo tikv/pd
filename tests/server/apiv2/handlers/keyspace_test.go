@@ -608,11 +608,19 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceState() {
 
 func (suite *keyspaceTestSuite) TestLoadRangeKeyspace() {
 	re := suite.Require()
-	keyspaces := mustMakeTestKeyspaces(re, suite.server, 50)
+	// A 128-entry page scans one extra key for its continuation token.
+	const pageSize = 128
+	keyspaces := mustMakeTestKeyspaces(re, suite.server, 130)
 	loadResponse := sendLoadRangeRequest(re, suite.server, "", "")
 	re.Empty(loadResponse.NextPageToken) // Load response should contain no more pages.
 	// Load response should contain all created keyspace and a bootstrap keyspace.
 	re.Len(loadResponse.Keyspaces, len(keyspaces)+1)
+	first := sendLoadRangeRequest(re, suite.server, "", strconv.Itoa(pageSize))
+	re.Equal(loadResponse.Keyspaces[:pageSize], first.Keyspaces)
+	re.Equal(strconv.FormatUint(uint64(loadResponse.Keyspaces[pageSize].GetId()), 10), first.NextPageToken)
+	last := sendLoadRangeRequest(re, suite.server, first.NextPageToken, strconv.Itoa(pageSize))
+	re.Equal(loadResponse.Keyspaces[pageSize:], last.Keyspaces)
+	re.Empty(last.NextPageToken)
 
 	// Find the bootstrap keyspace in the response
 	var bootstrapKeyspace *handlers.KeyspaceMeta

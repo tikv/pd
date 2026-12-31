@@ -1584,8 +1584,8 @@ type iteratorPageStorage struct {
 	onLoad func(context.Context) error
 }
 
-func (s *iteratorPageStorage) RunInTxn(ctx context.Context, _ func(kv.Txn) error) error {
-	return s.onLoad(ctx)
+func (s *iteratorPageStorage) LoadRangeKeyspaceWithContext(ctx context.Context, _ uint32, _ int) ([]*keyspacepb.KeyspaceMeta, error) {
+	return nil, s.onLoad(ctx)
 }
 
 func TestIterateKeyspacesCancellation(t *testing.T) {
@@ -1608,7 +1608,7 @@ func TestIterateKeyspacesCancellation(t *testing.T) {
 				case <-pageCtx.Done():
 					return pageCtx.Err()
 				case <-time.After(3 * time.Second):
-					t.Fatal("page transaction did not receive cancellation")
+					t.Fatal("page read did not receive cancellation")
 					return nil
 				}
 			}}

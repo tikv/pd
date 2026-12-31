@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
+	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
@@ -103,6 +104,25 @@ func TestLoadRangeKeyspaces(t *testing.T) {
 		return nil
 	})
 	re.NoError(err)
+}
+
+type cancelOnRangeRead struct {
+	kv.Base
+	cancel context.CancelFunc
+}
+
+func (s cancelOnRangeRead) LoadRange(key, endKey string, limit int) (keys, values []string, err error) {
+	defer s.cancel()
+	return s.Base.LoadRange(key, endKey, limit)
+}
+
+func TestLoadRangeKeyspacesCanceledDuringFallbackRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := endpoint.NewStorageEndpoint(cancelOnRangeRead{kv.NewMemoryKV(), cancel}, nil)
+	keyspaces, err := store.LoadRangeKeyspaceWithContext(ctx, 0, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, keyspaces)
 }
 
 func makeTestKeyspaces() []*keyspacepb.KeyspaceMeta {

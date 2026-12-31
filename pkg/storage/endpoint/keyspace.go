@@ -48,6 +48,7 @@ type KeyspaceStorage interface {
 	RemoveKeyspace(txn kv.Txn, id uint32, name string) error
 	// LoadRangeKeyspace loads no more than limit keyspaces starting at startID.
 	LoadRangeKeyspace(txn kv.Txn, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error)
+	LoadRangeKeyspaceWithContext(ctx context.Context, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error)
 	RunInTxn(ctx context.Context, f func(txn kv.Txn) error) error
 }
 
@@ -133,9 +134,33 @@ func (*StorageEndpoint) LoadKeyspaceID(txn kv.Txn, name string) (bool, uint32, e
 // LoadRangeKeyspace loads keyspaces starting at startID.
 // limit specifies the limit of loaded keyspaces.
 func (*StorageEndpoint) LoadRangeKeyspace(txn kv.Txn, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error) {
+	return loadRangeKeyspace(startID, limit, txn.LoadRange)
+}
+
+// LoadRangeKeyspaceWithContext reads keyspace metadata without a write transaction.
+func (se *StorageEndpoint) LoadRangeKeyspaceWithContext(ctx context.Context, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if reader, ok := se.Base.(kv.ReadWithContextCapable); ok {
+		return loadRangeKeyspace(startID, limit, func(key, endKey string, limit int) ([]string, []string, error) {
+			return reader.LoadRangeWithContext(ctx, key, endKey, limit)
+		})
+	}
+	keyspaces, err := loadRangeKeyspace(startID, limit, se.LoadRange)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return keyspaces, nil
+}
+
+func loadRangeKeyspace(startID uint32, limit int, loadRange func(string, string, int) ([]string, []string, error)) ([]*keyspacepb.KeyspaceMeta, error) {
 	startKey := keypath.KeyspaceMetaPath(startID)
 	endKey := clientv3.GetPrefixRangeEnd(keypath.KeyspaceMetaPrefix())
-	keys, values, err := txn.LoadRange(startKey, endKey, limit)
+	keys, values, err := loadRange(startKey, endKey, limit)
 	if err != nil {
 		return nil, err
 	}
