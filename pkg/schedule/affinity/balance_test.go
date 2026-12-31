@@ -157,6 +157,8 @@ func TestBalanceTableLifecycle(t *testing.T) {
 	test.NoError(test.DeleteAffinityGroups(ids[1:2], true))
 	changed()
 	test.NoError(test.DeleteAffinityGroups(ids[:1], true))
+	_, exists = test.GetBalanceVersion(balanceTestTableID)
+	test.False(exists)
 	test.Nil(test.balanceSnapshot())
 	test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: ids[0]}}))
 	changed()
