@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/keyutil"
@@ -302,6 +303,22 @@ func TestInherit(t *testing.T) {
 	}))
 	new1.Inherit(origin, true)
 	re.Equal(uint64(1), new1.GetReportBuckets().Version)
+}
+
+func TestRegionFromHeartbeatCPUFields(t *testing.T) {
+	re := require.New(t)
+	peer := &metapb.Peer{Id: 11, StoreId: 1}
+	meta := &metapb.Region{Id: 100, Peers: []*metapb.Peer{peer}}
+	stats := &pdpb.CPUStats{UnifiedRead: 80}
+	pd := &pdpb.RegionHeartbeatRequest{Region: meta, Leader: peer, CpuUsage: 100, CpuStats: stats}
+	scheduling := &schedulingpb.RegionHeartbeatRequest{Region: meta, Leader: peer, CpuStats: stats}
+
+	region := RegionFromHeartbeat(pd, 0)
+	re.Equal(uint64(100), region.GetCPUUsage())
+	re.Equal(uint64(80), region.GetReadCPUUsage())
+	region = RegionFromHeartbeat(scheduling, 0)
+	re.Zero(region.GetCPUUsage())
+	re.Equal(uint64(80), region.GetReadCPUUsage())
 }
 
 func TestRegionRoundingFlow(t *testing.T) {

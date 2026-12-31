@@ -257,8 +257,8 @@ func (f *HotPeerCache) CheckColdPeer(storeID uint64, reportRegions map[uint64]*c
 			deltaLoads := make([]float64, utils.RegionStatCount)
 			thresholds := f.calcHotThresholds(storeID)
 			source := utils.Direct
-			for i, loads := range thresholds {
-				deltaLoads[i] = loads * float64(interval)
+			for dim, kind := range f.kind.RegionStats() {
+				deltaLoads[kind] = thresholds[dim] * float64(interval)
 			}
 			stat := f.updateHotPeerStat(region, newItem, oldItem, deltaLoads, time.Duration(interval)*time.Second, source)
 			if stat != nil {
