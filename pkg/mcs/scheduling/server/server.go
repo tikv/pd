@@ -152,11 +152,17 @@ func (s *Server) SetLogLevel(level string) error {
 
 // Run runs the scheduling server.
 func (s *Server) Run() (err error) {
+	if err = s.InitListener(s.GetTLSConfig(), s.cfg.GetListenAddr()); err != nil {
+		return err
+	}
 	if err = utils.InitClient(s); err != nil {
+		_ = s.GetListener().Close()
 		return err
 	}
 
 	if s.serviceID, s.serviceRegister, err = utils.Register(s, constant.SchedulingServiceName); err != nil {
+		_ = s.GetListener().Close()
+		_ = s.GetClient().Close()
 		return err
 	}
 
@@ -502,9 +508,6 @@ func (s *Server) startServer() (err error) {
 	s.service = &Service{Server: s}
 	s.AddServiceReadyCallback(s.startCluster)
 	s.AddServiceExitCallback(s.stopCluster)
-	if err := s.InitListener(s.GetTLSConfig(), s.cfg.GetListenAddr()); err != nil {
-		return err
-	}
 
 	serverReadyChan := make(chan struct{})
 	defer close(serverReadyChan)
