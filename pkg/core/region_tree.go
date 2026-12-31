@@ -105,7 +105,7 @@ func (t *regionTree) GetCountByRange(startKey, endKey []byte) int {
 	if item == nil {
 		item = t.tree.GetAt(startIndex - 1)
 		// if the item is not nil and the start key in the previous item range, the previous should be included.
-		if item != nil && bytes.Compare(item.GetEndKey(), startKey) > 0 {
+		if item != nil && item.contain(startKey) {
 			startIndex--
 		}
 	}

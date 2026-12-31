@@ -1852,6 +1852,15 @@ func TestRegionCount(t *testing.T) {
 		checkCount(key, "i", "startKey", key)
 		checkCount(key, "", "startKey", key)
 	}
+
+	// The last region has no end key, so it contains every key after its start key.
+	regions.CheckAndPutRegion(NewTestRegionInfo(4, 1, []byte("k"), []byte("")))
+	for _, key := range []string{"i", "j", "k", "l", "m", ""} {
+		checkCount("a", key, "endKey", key)
+		checkCount(key, "n", "startKey", key)
+		checkCount(key, "", "startKey", key)
+	}
+	re.Equal(1, regions.GetRegionCount([]byte("l"), []byte("m")))
 }
 
 func TestResetRegionCache(t *testing.T) {
