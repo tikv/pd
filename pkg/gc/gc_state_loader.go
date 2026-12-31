@@ -140,14 +140,15 @@ func (m *GCStateManager) publishMigrationResults(ctx context.Context, generation
 	generation.mu.Lock()
 	defer generation.mu.Unlock()
 	for _, item := range items {
-		pair := endpoint.GCSafePointReadResult{Err: item.err}
-		if pair.Err == nil {
-			pair.Err = err
-			if err == nil {
-				pair, pairs = pairs[0], pairs[1:]
-				if pair.Err == nil {
-					pair.Err = validateGCSafePointPair(pair)
-				}
+		loadErr := item.err
+		if loadErr == nil {
+			loadErr = err
+		}
+		pair := endpoint.GCSafePointReadResult{Err: loadErr}
+		if loadErr == nil {
+			pair, pairs = pairs[0], pairs[1:]
+			if pair.Err == nil {
+				pair.Err = validateGCSafePointPair(pair)
 			}
 		}
 		m.finishGCStateFlight(ctx, generation, batch, item.index, pair)
@@ -289,7 +290,7 @@ func (m *GCStateManager) waitForGCStateLoad(ctx context.Context, generation *gcS
 		gcStateCacheAccessMissCounter.Inc()
 		failpoint.InjectCall("onGCStateLoadJoined", id)
 	} else {
-		go m.runForegroundGCStateLoad(generation.ctx, generation, id, flight)
+		go m.runForegroundGCStateLoad(generation, id, flight)
 	}
 	// Retirement wakes callers even if the loader is still waiting for the
 	// manager lock. Only the loader completes the foreground flight.
@@ -304,9 +305,9 @@ func (m *GCStateManager) waitForGCStateLoad(ctx context.Context, generation *gcS
 }
 
 // The generation owns the load even when all its callers have canceled.
-func (m *GCStateManager) runForegroundGCStateLoad(ctx context.Context, generation *gcStateGeneration, id uint32, flight *gcStateLoadFlight) {
+func (m *GCStateManager) runForegroundGCStateLoad(generation *gcStateGeneration, id uint32, flight *gcStateLoadFlight) {
 	pending := true
-	result, err := m.loadGCStateBatch(ctx, generation, func() (uint32, bool) {
+	result, err := m.loadGCStateBatch(generation.ctx, generation, func() (uint32, bool) {
 		if !pending {
 			return 0, false
 		}
@@ -318,7 +319,7 @@ func (m *GCStateManager) runForegroundGCStateLoad(ctx context.Context, generatio
 		// Warmup may already own the batch flight. Wait only after the
 		// batch has released the manager lock.
 		if batchFlight := result.joined[id]; batchFlight != nil {
-			err = batchFlight.wait(ctx)
+			err = batchFlight.wait(generation.ctx)
 			failpoint.InjectCall("afterGCStateLoadJoinedWait")
 		}
 	}
@@ -341,25 +342,19 @@ func (m *GCStateManager) loadGCState(ctx context.Context, generation *gcStateGen
 		failpoint.InjectCall("afterGCStateLoadCompleted")
 		// A shared result can race with cancellation or retirement. Report
 		// leadership loss before propagating a canceled loader's error.
-		if err := ctx.Err(); err != nil {
+		if err := m.checkGCStateGeneration(ctx, generation); err != nil {
 			return GCState{}, err
-		}
-		if m.activeGeneration.Load() != generation {
-			return GCState{}, errs.ErrNotLeader
 		}
 		if loadErr != nil {
 			return GCState{}, loadErr
 		}
 		// Recheck the cache in case an intervening writer invalidated the load.
 		cached, ok := m.gcStateCache.load(id)
-		if err := ctx.Err(); err != nil {
+		if err := m.checkGCStateGeneration(ctx, generation); err != nil {
 			return GCState{}, err
 		}
-		if m.activeGeneration.Load() != generation {
-			return GCState{}, errs.ErrNotLeader
-		}
 		if ok {
-			return GCState{KeyspaceID: id, IsKeyspaceLevel: id != constant.NullKeyspaceID, TxnSafePoint: cached.TxnSafePoint, GCSafePoint: cached.GCSafePoint}, nil
+			return cached.asGCState(id), nil
 		}
 	}
 	// Keep request cancellation responsive even if the direct reader is waiting
@@ -378,11 +373,8 @@ func (m *GCStateManager) loadGCState(ctx context.Context, generation *gcStateGen
 		failpoint.InjectCall("beforeGCStateLoadDirectReturn")
 		// Retirement or request cancellation may happen after the reader releases
 		// its lock, even when the ready branch wins the select above.
-		if err := ctx.Err(); err != nil {
+		if err := m.checkGCStateGeneration(ctx, generation); err != nil {
 			return GCState{}, err
-		}
-		if m.activeGeneration.Load() != generation {
-			return GCState{}, errs.ErrNotLeader
 		}
 		if result.Err != nil {
 			return GCState{}, result.Err

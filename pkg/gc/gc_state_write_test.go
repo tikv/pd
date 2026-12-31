@@ -334,3 +334,7 @@ func TestGCWriteCancellationStopsAdmissionRetry(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, wrapper.ranges, "must not restart admission after cancellation")
 }
+
+func (m *GCStateManager) nodeIsLeader() bool {
+	return m.activeGeneration.Load() != nil
+}

@@ -39,6 +39,13 @@ import (
 	"github.com/tikv/pd/server/config"
 )
 
+// getEtcdClient exercises the client cache independently of the persisted config snapshot.
+func (m *MetaServiceGroupManager) getEtcdClient(groupID string) (*clientv3.Client, error) {
+	m.Lock()
+	defer m.Unlock()
+	return m.getEtcdClientLocked(groupID)
+}
+
 func TestMetaServiceGroupClientConfigSnapshot(t *testing.T) {
 	re := require.New(t)
 	ctx := context.Background()

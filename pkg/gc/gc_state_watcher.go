@@ -167,56 +167,43 @@ func (w *GCStateWatcher) receiveOne(block bool) (GCStateChange, bool, error) {
 		}
 		w.pendingInit = nil
 
-		if w.initDone {
-			if block {
-				select {
-				case <-w.ctx.Done():
-					return GCStateChange{}, false, w.Err()
-				case change := <-w.liveCh:
-					return change, true, nil
-				}
-			}
-			select {
-			case <-w.ctx.Done():
-				return GCStateChange{}, false, w.Err()
-			case change := <-w.liveCh:
-				return change, true, nil
-			default:
-				return GCStateChange{}, false, nil
-			}
+		var initCh <-chan []GCStateChange
+		if !w.initDone {
+			initCh = w.initCh
 		}
 
 		var (
 			change GCStateChange
 			batch  []GCStateChange
 			ok     bool
+			live   bool
 		)
 		if block {
 			select {
 			case <-w.ctx.Done():
 				return GCStateChange{}, false, w.Err()
 			case change = <-w.liveCh:
-				if keyspaceID, valid := change.KeyspaceID(); valid {
-					// Marking live scopes dirty preserves the alternate v2-only order when
-					// initial v1 has not yet been delivered.
-					w.dirtyDuringInit[keyspaceID] = struct{}{}
-				}
-				return change, true, nil
-			case batch, ok = <-w.initCh:
+				live = true
+			case batch, ok = <-initCh:
 			}
 		} else {
 			select {
 			case <-w.ctx.Done():
 				return GCStateChange{}, false, w.Err()
 			case change = <-w.liveCh:
-				if keyspaceID, valid := change.KeyspaceID(); valid {
-					w.dirtyDuringInit[keyspaceID] = struct{}{}
-				}
-				return change, true, nil
-			case batch, ok = <-w.initCh:
+				live = true
+			case batch, ok = <-initCh:
 			default:
 				return GCStateChange{}, false, nil
 			}
+		}
+		if live {
+			if initCh != nil {
+				if keyspaceID, valid := change.KeyspaceID(); valid {
+					w.dirtyDuringInit[keyspaceID] = struct{}{}
+				}
+			}
+			return change, true, nil
 		}
 
 		if !ok {
@@ -542,11 +529,6 @@ func (m *GCStateManager) terminateGCStateWatcherLocked(
 	}
 	delete(m.watchers, watcher.id)
 	gcStateWatcherGauge.Dec()
-	recordGCStateWatcherTerminationMetrics(reason)
-	watcher.cancel(cause)
-}
-
-func recordGCStateWatcherTerminationMetrics(reason gcStateWatcherTerminationReason) {
 	switch reason {
 	case watcherTerminationClientCancel:
 		gcStateWatcherTerminationClientCancelCounter.Inc()
@@ -559,6 +541,7 @@ func recordGCStateWatcherTerminationMetrics(reason gcStateWatcherTerminationReas
 	default:
 		panic("unknown GC state watcher termination reason")
 	}
+	watcher.cancel(cause)
 }
 
 // The caller holds mu during generation cleanup.

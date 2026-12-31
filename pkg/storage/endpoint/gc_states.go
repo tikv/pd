@@ -256,17 +256,16 @@ func (se *StorageEndpoint) GetGCStateProvider() GCStateProvider {
 	return newGCStateProvider(se)
 }
 
+func newGCStateProvider(storage *StorageEndpoint) GCStateProvider {
+	return GCStateProvider{storage: storage}
+}
+
 // GCStateProvider is a stateless wrapper over StorageEndpoint that provides methods for reading/writing GC states.
 // It can be dangerous to misuse GC related operations. As an explicit wrapper, it hides the GC related methods away
 // from the StorageEndpoint type and the Storage interface, making it less likely to be misused unintentionally when
 // the Storage or StorageEndpoint is used in other context.
 type GCStateProvider struct {
 	storage *StorageEndpoint
-}
-
-// newGCStateProvider creates a new GCStateProvider.
-func newGCStateProvider(storage *StorageEndpoint) GCStateProvider {
-	return GCStateProvider{storage: storage}
 }
 
 // GCStateWriteBatch is the batch of write operations within a GCStateTransaction, which can be started by calling
@@ -593,36 +592,21 @@ func (wb *GCStateWriteBatch) writeJSON(key string, data any) error {
 	if err != nil {
 		return errs.ErrJSONMarshal.Wrap(err).GenWithStackByArgs()
 	}
-	wb.ops = append(wb.ops, kv.RawTxnOp{
-		Key:    key,
-		OpType: kv.RawTxnOpPut,
-		Value:  string(value),
-	})
+	wb.put(key, string(value))
 	return nil
+}
+
+func (wb *GCStateWriteBatch) put(key, value string) {
+	wb.ops = append(wb.ops, kv.RawTxnOp{Key: key, OpType: kv.RawTxnOpPut, Value: value})
 }
 
 // SetGCSafePoint sets the GC safe point for the given keyspace.
 func (wb *GCStateWriteBatch) SetGCSafePoint(keyspaceID uint32, gcSafePoint uint64) error {
-	if keyspaceID == constant.NullKeyspaceID {
-		return wb.setGCSafePointForUnifiedGC(gcSafePoint)
-	}
-	return wb.setGCSafePointForKeyspaceLevelGC(keyspaceID, gcSafePoint)
-}
-
-// setGCSafePointForUnifiedGC sets the GC safe point for unified GC (NullKeyspace).
-func (wb *GCStateWriteBatch) setGCSafePointForUnifiedGC(gcSafePoint uint64) error {
-	value := strconv.FormatUint(gcSafePoint, 16)
-	wb.ops = append(wb.ops, kv.RawTxnOp{
-		Key:    keypath.GCSafePointPath(constant.NullKeyspaceID),
-		OpType: kv.RawTxnOpPut,
-		Value:  value,
-	})
-	return nil
-}
-
-// setGCSafePointForKeyspaceLevelGC sets the GC safe point for keyspace-level GC for the specific keyspace.
-func (wb *GCStateWriteBatch) setGCSafePointForKeyspaceLevelGC(keyspaceID uint32, gcSafePoint uint64) error {
 	key := keypath.GCSafePointPath(keyspaceID)
+	if keyspaceID == constant.NullKeyspaceID {
+		wb.put(key, strconv.FormatUint(gcSafePoint, 16))
+		return nil
+	}
 	return wb.writeJSON(key, keyspaceGCSafePoint{
 		KeyspaceID: keyspaceID,
 		SafePoint:  gcSafePoint,
@@ -631,13 +615,7 @@ func (wb *GCStateWriteBatch) setGCSafePointForKeyspaceLevelGC(keyspaceID uint32,
 
 // SetTxnSafePoint sets the transaction safe point for the given keyspace.
 func (wb *GCStateWriteBatch) SetTxnSafePoint(keyspaceID uint32, txnSafePoint uint64) error {
-	key := keypath.TxnSafePointPath(keyspaceID)
-	value := strconv.FormatUint(txnSafePoint, 10)
-	wb.ops = append(wb.ops, kv.RawTxnOp{
-		Key:    key,
-		OpType: kv.RawTxnOpPut,
-		Value:  value,
-	})
+	wb.put(keypath.TxnSafePointPath(keyspaceID), strconv.FormatUint(txnSafePoint, 10))
 	return nil
 }
 

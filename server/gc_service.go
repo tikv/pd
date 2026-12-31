@@ -522,17 +522,10 @@ func gcBarrierToProto(b *endpoint.GCBarrier, now time.Time) *pdpb.GCBarrierInfo 
 		return nil
 	}
 
-	// After rounding, the actual TTL might be not exactly the same as the specified value. Recalculate it anyway.
-	// MaxInt64 represents that the expiration time is not specified and it never expires.
-	var resultTTL int64 = math.MaxInt64
-	if b.ExpirationTime != nil {
-		resultTTL = int64(max(math.Floor(b.ExpirationTime.Sub(now).Seconds()), 0))
-	}
-
 	return &pdpb.GCBarrierInfo{
 		BarrierId:  b.BarrierID,
 		BarrierTs:  b.BarrierTS,
-		TtlSeconds: resultTTL,
+		TtlSeconds: gcBarrierRemainingTTL(b.ExpirationTime, now),
 	}
 }
 
@@ -541,18 +534,19 @@ func globalGCBarrierToProto(b *endpoint.GlobalGCBarrier, now time.Time) *pdpb.Gl
 		return nil
 	}
 
-	// After rounding, the actual TTL might be not exactly the same as the specified value. Recalculate it anyway.
-	// MaxInt64 represents that the expiration time is not specified and it never expires.
-	var resultTTL int64 = math.MaxInt64
-	if b.ExpirationTime.Time != nil {
-		resultTTL = int64(max(math.Floor(b.ExpirationTime.Time.Sub(now).Seconds()), 0))
-	}
-
 	return &pdpb.GlobalGCBarrierInfo{
 		BarrierId:  b.BarrierID,
 		BarrierTs:  b.BarrierTS,
-		TtlSeconds: resultTTL,
+		TtlSeconds: gcBarrierRemainingTTL(b.ExpirationTime.Time, now),
 	}
+}
+
+func gcBarrierRemainingTTL(expiration *time.Time, now time.Time) int64 {
+	// Reads and deletes report remaining whole seconds. An absent expiration never expires.
+	if expiration == nil {
+		return math.MaxInt64
+	}
+	return int64(max(math.Floor(expiration.Sub(now).Seconds()), 0))
 }
 
 func gcStateToProto(gcState gc.GCState, now time.Time) *pdpb.GCState {

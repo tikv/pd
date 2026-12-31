@@ -69,6 +69,16 @@ func (g *gcStateGeneration) retire() {
 	}
 }
 
+func (m *GCStateManager) checkGCStateGeneration(ctx context.Context, g *gcStateGeneration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.activeGeneration.Load() != g {
+		return errs.ErrNotLeader
+	}
+	return nil
+}
+
 // LoadMigrationCutoff returns the creation revision of the GC migration cutoff,
 // or zero if it is absent. During a Starter upgrade, the upgrade process creates
 // this key before upgraded PD starts. PD uses the revision to identify legacy
@@ -170,8 +180,4 @@ func (m *GCStateManager) stopGCStateGeneration(generation *gcStateGeneration) {
 	m.lifecycleMu.Unlock()
 	// Runtime workers may need manager and warmup state locks to finish cancellation.
 	generation.waitRuntime()
-}
-
-func (m *GCStateManager) nodeIsLeader() bool {
-	return m.activeGeneration.Load() != nil
 }
