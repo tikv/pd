@@ -49,6 +49,13 @@ type Watcher struct {
 	basicCluster *core.BasicCluster
 	storeWatcher *etcdutil.LoopWatcher
 
+	// The weights of a store have their own keys, so they have their own watcher.
+	weightWatcher *etcdutil.LoopWatcher
+	// weightMu makes sure that a new store gets the weights that are known, and that
+	// weights which arrive meanwhile are not lost.
+	weightMu sync.Mutex
+	weights  map[uint64]storeWeight
+
 	// onStoreTombstoned is late-bound via SetOnStoreTombstoned once the parent
 	// Cluster (which owns hotStat and the scheduling-server-only metrics that this
 	// package can't import without a cycle) finishes construction. The watcher
@@ -56,6 +63,19 @@ type Watcher struct {
 	// pointer to stay safe against a store event racing the setup.
 	onStoreTombstoned atomic.Pointer[func(storeID uint64)]
 }
+
+// storeWeight is the balance weight of a store.
+type storeWeight struct {
+	leader float64
+	region float64
+}
+
+func (sw storeWeight) options() []core.StoreCreateOption {
+	return []core.StoreCreateOption{core.SetLeaderWeight(sw.leader), core.SetRegionWeight(sw.region)}
+}
+
+// defaultWeight is the weight of a store that has no saved one.
+const defaultWeight = 1.0
 
 // NewWatcher creates a new watcher to watch the meta change from PD.
 func NewWatcher(
@@ -69,13 +89,77 @@ func NewWatcher(
 		cancel:       cancel,
 		etcdClient:   etcdClient,
 		basicCluster: basicCluster,
+		weights:      make(map[uint64]storeWeight),
 	}
-	err := w.initializeStoreWatcher()
+	// Load the weights first, so that no store is scheduled with a default weight meanwhile.
+	err := w.initializeWeightWatcher()
+	if err == nil {
+		err = w.initializeStoreWatcher()
+	}
 	if err != nil {
 		w.Close()
 		return nil, err
 	}
 	return w, nil
+}
+
+func (w *Watcher) initializeWeightWatcher() error {
+	setWeight := func(key []byte, weight float64) error {
+		storeID, isLeader, err := keypath.ExtractStoreIDFromWeightPath(string(key))
+		if err != nil {
+			return err
+		}
+		w.weightMu.Lock()
+		defer w.weightMu.Unlock()
+		sw := w.getWeightLocked(storeID)
+		if isLeader {
+			sw.leader = weight
+		} else {
+			sw.region = weight
+		}
+		w.weights[storeID] = sw
+		if store := w.basicCluster.GetStore(storeID); store != nil {
+			w.basicCluster.PutStore(store, sw.options()...)
+		}
+		return nil
+	}
+	putFn := func(kv *mvccpb.KeyValue) error {
+		weight, err := strconv.ParseFloat(string(kv.Value), 64)
+		if err != nil {
+			return err
+		}
+		return setWeight(kv.Key, weight)
+	}
+	deleteFn := func(kv *mvccpb.KeyValue) error {
+		return setWeight(kv.Key, defaultWeight)
+	}
+	w.weightWatcher = etcdutil.NewLoopWatcher(
+		w.ctx, &w.wg,
+		w.etcdClient,
+		"scheduling-store-weight-watcher",
+		keypath.StoreWeightPathPrefix(),
+		func([]*clientv3.Event) error { return nil },
+		putFn, deleteFn,
+		func([]*clientv3.Event) error { return nil },
+		true, /* withPrefix */
+	)
+	w.weightWatcher.SetReconcileDeletedKeys()
+	w.weightWatcher.StartWatchLoop()
+	return w.weightWatcher.WaitLoad()
+}
+
+func (w *Watcher) getWeightLocked(storeID uint64) storeWeight {
+	if sw, ok := w.weights[storeID]; ok {
+		return sw
+	}
+	return storeWeight{leader: defaultWeight, region: defaultWeight}
+}
+
+// putNewStore puts a store that is not known yet, with the weights that are known.
+func (w *Watcher) putNewStore(store *metapb.Store) {
+	w.weightMu.Lock()
+	defer w.weightMu.Unlock()
+	w.basicCluster.PutStore(core.NewStoreInfo(store, w.getWeightLocked(store.GetId()).options()...))
 }
 
 func (w *Watcher) initializeStoreWatcher() error {
@@ -89,7 +173,7 @@ func (w *Watcher) initializeStoreWatcher() error {
 		log.Debug("update store meta", zap.Stringer("store", store))
 		origin := w.basicCluster.GetStore(store.GetId())
 		if origin == nil {
-			w.basicCluster.PutStore(core.NewStoreInfo(store))
+			w.putNewStore(store)
 		} else {
 			w.basicCluster.PutStore(origin, core.SetStoreMeta(store))
 		}

@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/pingcap/errors"
+
 	"github.com/tikv/pd/pkg/keyspace/constant"
 )
 
@@ -43,6 +45,7 @@ const (
 	schedulerConfigPathFormat   = "/pd/%d/scheduler_config/%s"                // "/pd/{cluster_id}/scheduler_config/{scheduler_name}"
 	storeLeaderWeightPathFormat = "/pd/%d/schedule/store_weight/%020d/leader" // "/pd/{cluster_id}/schedule/store_weight/{store_id}/leader"
 	storeRegionWeightPathFormat = "/pd/%d/schedule/store_weight/%020d/region" // "/pd/{cluster_id}/schedule/store_weight/{store_id}/region"
+	storeWeightPathPrefixFormat = "/pd/%d/schedule/store_weight/"             // "/pd/{cluster_id}/schedule/store_weight/"
 
 	serviceMiddlewarePathFormat   = "/pd/%d/service_middleware"                  // "/pd/{cluster_id}/service_middleware"
 	replicationModePathFormat     = "/pd/%d/replication_mode/%s"                 // "/pd/{cluster_id}/replication_mode/{mode}"
@@ -262,6 +265,22 @@ func StoreLeaderWeightPath(storeID uint64) string {
 // StoreRegionWeightPath returns the store region weight key path with the given store ID.
 func StoreRegionWeightPath(storeID uint64) string {
 	return fmt.Sprintf(storeRegionWeightPathFormat, ClusterID(), storeID)
+}
+
+// StoreWeightPathPrefix returns the path prefix of the leader and region weights of all stores.
+func StoreWeightPathPrefix() string {
+	return fmt.Sprintf(storeWeightPathPrefixFormat, ClusterID())
+}
+
+// ExtractStoreIDFromWeightPath extracts the store ID from the given weight path.
+// `isLeader` tells whether it is the path of the leader weight or of the region weight.
+func ExtractStoreIDFromWeightPath(path string) (storeID uint64, isLeader bool, err error) {
+	idStr, kind, _ := strings.Cut(strings.TrimPrefix(path, StoreWeightPathPrefix()), "/")
+	if kind != "leader" && kind != "region" {
+		return 0, false, errors.Errorf("invalid store weight path: %s", path)
+	}
+	storeID, err = strconv.ParseUint(idStr, 10, 64)
+	return storeID, kind == "leader", err
 }
 
 // ReplicationModePath returns the path to save the replication mode with the given mode.
