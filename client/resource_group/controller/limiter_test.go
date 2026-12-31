@@ -253,14 +253,38 @@ func TestRefundTokens(t *testing.T) {
 	limBurst.RefundTokens(t0, 80) // tokens = 20 + 80 = 100, burst = 100
 	checkTokens(re, limBurst, t0, 100)
 
-	// Refund beyond burst - capped by getTokens.
-	limBurst.RefundTokens(t0, 50) // tokens = 100 + 50 = 150, capped to 100
+	// Refund beyond burst - kept, because the tokens were already charged.
+	limBurst.RefundTokens(t0, 50) // tokens = 100 + 50 = 150
+	checkTokens(re, limBurst, t0, 150)
+	limBurst.Reconfigure(t0, tokenBucketReconfigureArgs{newBurst: 100})
 	checkTokens(re, limBurst, t0, 100)
 
 	// Burstable (burst < 0): RefundTokens is a no-op.
 	limUnlimited := NewLimiter(t0, 0, -1, 100, nc)
 	limUnlimited.RefundTokens(t0, 50)
 	checkTokens(re, limUnlimited, t0, 100)
+}
+
+func TestGrantAboveBurst(t *testing.T) {
+	re := require.New(t)
+	nc := make(chan notifyMsg, 1)
+	lim := NewLimiter(t0, 0, 100, 0, nc)
+
+	// A grant above the burst limit stays usable as time passes.
+	lim.Reconfigure(t0, tokenBucketReconfigureArgs{newTokens: 300, newFillRate: 100, newBurst: 100})
+	checkTokens(re, lim, t5, 300)
+
+	// Refill does not start until the balance is below the burst limit.
+	lim.RemoveTokens(t5, 150)
+	checkTokens(re, lim, t8, 150)
+	lim.RemoveTokens(t8, 100)
+	checkTokens(re, lim, t8.Add(time.Second), 100)
+
+	// The next response cuts only the old balance to the new burst limit.
+	lim.Reconfigure(t8, tokenBucketReconfigureArgs{newTokens: 300, newBurst: 40})
+	checkTokens(re, lim, t8, 340)
+	lim.Reconfigure(t8, tokenBucketReconfigureArgs{newTokens: 10, newBurst: 40})
+	checkTokens(re, lim, t8, 50)
 }
 
 func TestNotify(t *testing.T) {
