@@ -354,6 +354,9 @@ func (suite *ruleTestSuite) checkSetAll(cluster *tests.TestCluster) {
 	setErrData, err := json.Marshal([]*placement.Rule{&rule1, &rule4})
 	re.NoError(err)
 
+	nullErrData, err := json.Marshal([]*placement.Rule{nil, &rule5})
+	re.NoError(err)
+
 	defaultData, err := json.Marshal([]*placement.Rule{&rule1, &rule5})
 	re.NoError(err)
 
@@ -406,6 +409,14 @@ func (suite *ruleTestSuite) checkSetAll(cluster *tests.TestCluster) {
 `,
 		},
 		{
+			name:          "Null rule before the default rule",
+			rawData:       nullErrData,
+			success:       false,
+			isDefaultRule: false,
+			response: `"[PD:placement:ErrRuleContent]invalid rule content, rule should not be empty"
+`,
+		},
+		{
 			name:          "Set Rule Failed",
 			rawData:       setErrData,
 			success:       false,
@@ -442,6 +453,8 @@ func (suite *ruleTestSuite) checkSetAll(cluster *tests.TestCluster) {
 			err := testutil.CheckPostJSON(tests.TestDialClient, urlPrefix+"/rules", testCase.rawData,
 				testutil.StringEqual(re, testCase.response))
 			re.NoError(err)
+			// A rejected request does not change the replication config.
+			re.Equal(3, int(leaderServer.GetPersistOptions().GetReplicationConfig().MaxReplicas))
 		}
 	}
 }

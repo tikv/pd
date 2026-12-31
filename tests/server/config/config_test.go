@@ -35,6 +35,7 @@ import (
 	cfg "github.com/tikv/pd/pkg/mcs/scheduling/server/config"
 	"github.com/tikv/pd/pkg/ratelimit"
 	sc "github.com/tikv/pd/pkg/schedule/config"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -539,9 +540,22 @@ func (suite *configTestSuite) checkConfigNullBody(cluster *tests.TestCluster) {
 	leaderServer := cluster.GetLeaderServer()
 	replication := leaderServer.GetPersistOptions().GetReplicationConfig().Clone()
 	replicationMode := leaderServer.GetPersistOptions().GetReplicationModeConfig().Clone()
+	configRevision := func() int64 {
+		resp, err := leaderServer.GetEtcdClient().Get(suite.T().Context(), keypath.ConfigPath())
+		re.NoError(err)
+		if len(resp.Kvs) == 0 {
+			return 0
+		}
+		return resp.Kvs[0].ModRevision
+	}
 	for _, path := range []string{"schedule", "replicate", "replication-mode"} {
+		revision := configRevision()
 		addr := leaderServer.GetAddr() + "/pd/api/v1/config/" + path
 		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, []byte("null"), testutil.StatusOK(re)), path)
+		// These two would write the config they read before, and could revert a concurrent update.
+		if path != "schedule" {
+			re.Equal(revision, configRevision(), path)
+		}
 	}
 	re.Equal(replication, leaderServer.GetPersistOptions().GetReplicationConfig())
 	re.Equal(replicationMode, leaderServer.GetPersistOptions().GetReplicationModeConfig())
