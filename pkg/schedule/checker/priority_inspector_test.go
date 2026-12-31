@@ -90,3 +90,11 @@ func checkPriorityRegionTest(re *require.Assertions, pc *PriorityInspector, tc *
 	tc.AddLeaderRegion(2, 2, 3)
 	pc.RemovePriorityRegion(uint64(3))
 }
+
+// getQueueLen returns the length of priority queue.
+// it's only used for test.
+func (p *PriorityInspector) getQueueLen() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.mu.queue.Len()
+}

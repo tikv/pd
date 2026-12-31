@@ -71,24 +71,6 @@ func (pq *PriorityQueue) Get(id uint64) *Entry {
 	return pq.items[id]
 }
 
-// peek returns the highest priority entry.
-// It only is used for test.
-func (pq *PriorityQueue) peek() *Entry {
-	if max, ok := pq.btree.Max(); ok {
-		return max
-	}
-	return nil
-}
-
-// tail returns the lowest priority entry.
-// It only is used for test.
-func (pq *PriorityQueue) tail() *Entry {
-	if min, ok := pq.btree.Min(); ok {
-		return min
-	}
-	return nil
-}
-
 // Elems returns all elements in queue.
 func (pq *PriorityQueue) Elems() []*Entry {
 	rs := make([]*Entry, pq.Len())

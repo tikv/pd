@@ -373,3 +373,7 @@ func TestAdjustPrioritiesConfigCPUFallback(t *testing.T) {
 		re.Equal(test.expect, got, test.name)
 	}
 }
+
+func (s *baseHotScheduler) updateHistoryLoadConfig(sampleDuration, sampleInterval time.Duration) {
+	s.stHistoryLoads = s.stHistoryLoads.UpdateConfig(sampleDuration, sampleInterval)
+}

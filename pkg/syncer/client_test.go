@@ -131,3 +131,27 @@ func TestHandleRegionSyncResponseSkipsErrorResponse(t *testing.T) {
 	re.Equal(uint64(10), syncer.history.getNextIndex())
 	re.False(syncer.IsRunning())
 }
+
+func (h *historyBuffer) recordsFrom(index uint64) []*core.RegionInfo {
+	h.RLock()
+	defer h.RUnlock()
+	return h.recordsFromLocked(index)
+}
+
+func (h *historyBuffer) get(index uint64) *core.RegionInfo {
+	h.RLock()
+	defer h.RUnlock()
+	return h.getLocked(index)
+}
+
+func (s *RegionSyncer) minDownstreamSendIndex() (uint64, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.minDownstreamSendIndexLocked()
+}
+
+func (s *RegionSyncer) syncHistoryRecords(startIndex uint64, records []*core.RegionInfo, stream *regionSyncStream) error {
+	stream.sendMu.Lock()
+	defer stream.sendMu.Unlock()
+	return s.syncHistoryRecordsLocked(startIndex, records, stream)
+}

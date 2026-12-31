@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 
+	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
@@ -47,4 +48,10 @@ func BenchmarkProtoClone(b *testing.B) {
 		dst := clone(src)
 		dst.Id = 1
 	}
+}
+
+func (r *RegionsInfo) randLeaderRegion(storeID uint64, ranges []keyutil.KeyRange) {
+	r.st.RLock()
+	defer r.st.RUnlock()
+	_ = r.leaders[storeID].randomRegion(ranges)
 }

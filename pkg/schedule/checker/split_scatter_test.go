@@ -1296,3 +1296,7 @@ func newSplitScatterKeyspaceKey(keyspaceID uint32, mode byte, rawKey []byte) []b
 	key := codec.MakeKeyspacePrefix(mode, keyspaceID)
 	return codec.EncodeBytes(append(key, rawKey...))
 }
+
+func splitScatterPrefixRange(rawPrefix []byte) splitScatterRangeHint {
+	return splitScatterPrefixRangeWithKeyspaceGroup(nil, rawPrefix, "")
+}
