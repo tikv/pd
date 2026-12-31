@@ -579,7 +579,10 @@ func (m *GCStateManager) AdvanceTxnSafePoint(ctx context.Context, keyspaceID uin
 // txn safe point and optional legacy gc_worker writes.
 const maxExpiredBarrierDeletes = 100
 
-// Keep the checked scope and expiration time fixed across cleanup batches.
+// Keep the checked scope and expiration cutoff fixed across cleanup batches.
+// If PD's clock jumps backward, a barrier renewed between batches may have
+// a stored expiration earlier than this cutoff. The next batch can then
+// delete the renewed barrier and advance past its TS before its TTL elapses.
 func (m *GCStateManager) advanceTxnSafePointImpl(ctx context.Context, keyspaceID uint32, keyspaceMeta txnSafePointKeyspace, target uint64, now time.Time) (AdvanceTxnSafePointResult, error) {
 	failpoint.InjectCall("txnSafePointKeyspaceLoaded")
 	generation := m.activeGeneration.Load()

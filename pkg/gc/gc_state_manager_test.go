@@ -936,6 +936,40 @@ func (s *gcStateManagerTestSuite) TestAdvanceTxnSafePointExpiredCancellation() {
 	re.Empty(w.liveCh)
 }
 
+func (s *gcStateManagerTestSuite) TestAdvanceTxnSafePointExpiredNoProgress() {
+	const id = 2
+	ctx, re := s.T().Context(), s.Require()
+	s.putExpiredBarriers(id, maxExpiredBarrierDeletes, 1)
+	w, err := s.manager.WatchGCStates(ctx, true)
+	re.NoError(err)
+	defer w.Close()
+
+	// Refill the globals once so both cleanup batches leave one expired local
+	// barrier. Without the progress check a third batch would advance GC.
+	wrapper := &gcStateTestKV{Base: s.storage.Base, afterCommit: sync.OnceFunc(func() {
+		s.putExpiredBarriers(id, maxExpiredBarrierDeletes, 0)
+	})}
+	s.manager.gcMetaStorage = endpoint.NewStorageEndpoint(wrapper, nil).GetGCStateProvider()
+	defer func() { s.manager.gcMetaStorage = s.provider }()
+
+	now := time.Now()
+	_, err = s.manager.AdvanceTxnSafePoint(ctx, id, 100, now)
+	re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+	re.Empty(s.getAllGlobalGCBarriers())
+	re.NotNil(s.getGCBarrier(id, "0"))
+	revision, err := s.provider.LoadTxnSafePointRevision(ctx, id)
+	re.NoError(err)
+	re.Zero(revision)
+	re.Empty(w.liveCh)
+
+	result, err := s.manager.AdvanceTxnSafePoint(ctx, id, 100, now)
+	re.NoError(err)
+	re.Equal(uint64(100), result.NewTxnSafePoint)
+	re.Empty(s.getAllGCBarriers(id))
+	re.Len(w.liveCh, 1)
+	re.Equal(result.NewTxnSafePoint, mustUpsert(s.T(), <-w.liveCh).TxnSafePoint)
+}
+
 func (s *gcStateManagerTestSuite) TestAdvanceTxnSafePointExpiredRenewal() {
 	const id = 2
 	ctx, re := s.T().Context(), s.Require()
