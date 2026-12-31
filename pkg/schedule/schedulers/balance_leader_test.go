@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,6 +98,44 @@ func TestBalanceLeaderBatchLimit(t *testing.T) {
 	lb.ServeHTTP(resp, req)
 	re.Equal(http.StatusBadRequest, resp.Code)
 	re.Equal(MaxBalanceLeaderBatchSize, lb.(*balanceLeaderScheduler).conf.getBatch())
+}
+
+func TestFailedConfigUpdateChangesNothing(t *testing.T) {
+	for _, tp := range []types.CheckerSchedulerType{types.BalanceLeaderScheduler, types.BalanceWitnessScheduler} {
+		t.Run(tp.String(), func(t *testing.T) {
+			re := require.New(t)
+			cancel, _, _, oc := prepareSchedulersTest()
+			defer cancel()
+
+			s, err := CreateScheduler(tp, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(tp, []string{"", ""}))
+			re.NoError(err)
+			list := func() string {
+				resp := httptest.NewRecorder()
+				s.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/list", http.NoBody))
+				re.Equal(http.StatusOK, resp.Code)
+				return resp.Body.String()
+			}
+
+			old := list()
+			for _, body := range []string{
+				`{"batch":"5","ranges":[{"start-key":"61","end-key":"62"}]}`,
+				`{"batch":5,"ranges":[{"start-key":"x","end-key":""}]}`,
+				`{"batch":0,"ranges":[{"start-key":"61","end-key":"62"}]}`,
+			} {
+				resp := httptest.NewRecorder()
+				s.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config", strings.NewReader(body)))
+				re.NotEqual(http.StatusOK, resp.Code, body)
+				re.Equal(old, list(), body)
+			}
+
+			resp := httptest.NewRecorder()
+			s.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config",
+				strings.NewReader(`{"batch":5,"ranges":[{"start-key":"61","end-key":"62"}]}`)))
+			re.Equal(http.StatusOK, resp.Code)
+			re.Contains(list(), `"batch": 5`)
+			re.Contains(list(), `"start-key": "61"`)
+		})
+	}
 }
 
 type balanceLeaderSchedulerTestSuite struct {
