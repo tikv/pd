@@ -156,6 +156,10 @@ pass)
         rm -rf "$FIXTURE_IGNORED_IMPORTS"
         ln -s "$FIXTURE_SYMLINK_EXTERNAL" "$FIXTURE_IGNORED_IMPORTS"
     fi
+    if [[ -n $FIXTURE_UNREADABLE_DIR ]]; then
+        mkdir -p "$FIXTURE_UNREADABLE_DIR"
+        chmod 000 "$FIXTURE_UNREADABLE_DIR"
+    fi
     printf 'ok\tfixture\t0.01s\n'; exit ;;
 pipe)
     for i in $(seq 1 200); do
@@ -341,6 +345,18 @@ done
 		require.NoFileExists(t, filepath.Join(renamed, "a.go__failpoint_stash__"))
 		require.FileExists(t, externalStash)
 		require.NoError(t, os.Remove(filepath.Join(root, "rewrites")))
+	})
+
+	t.Run("unreadable directory does not skip accessible restore", func(t *testing.T) {
+		unreadable := filepath.Join(root, "bin", "unreadable")
+		t.Setenv("FIXTURE_UNREADABLE_DIR", unreadable)
+		t.Cleanup(func() {
+			t.Setenv("FIXTURE_UNREADABLE_DIR", "")
+			_ = os.Chmod(unreadable, 0o700)
+			_ = os.RemoveAll(unreadable)
+		})
+		_ = run(root, nil, io.Discard, io.Discard, nil)
+		requireRestored(t, allDirs...)
 	})
 
 	t.Run("soft disable failure surfaces output", func(t *testing.T) {

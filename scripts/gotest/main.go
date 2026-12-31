@@ -56,6 +56,9 @@ func run(root string, args []string, stdout, stderr io.Writer, signals chan os.S
 	if err != nil {
 		return err
 	}
+	if real, evalErr := filepath.EvalSymlinks(root); evalErr == nil {
+		root = real
+	}
 	caller := cmp.Or(os.Getenv("GOTEST_CALLER_PWD"), root)
 
 	lock, err := lockRewrites(root)
@@ -75,16 +78,11 @@ func run(root string, args []string, stdout, stderr io.Writer, signals chan os.S
 		}()
 	}
 	var disableLogs []string
-	if err := checkResidue(root); err != nil {
+	if err := checkResidue(root, ""); err != nil {
 		return err
 	}
 	defer func() {
-		if rErr := checkResidue(root); rErr != nil {
-			if detail := strings.TrimSpace(strings.Join(disableLogs, "\n")); detail != "" {
-				rErr = fmt.Errorf("%w: %s", rErr, detail)
-			}
-			err = errors.Join(err, rErr)
-		}
+		err = errors.Join(err, checkResidue(root, strings.TrimSpace(strings.Join(disableLogs, "\n"))))
 	}()
 	select {
 	case sig := <-signals:
@@ -122,7 +120,17 @@ func run(root string, args []string, stdout, stderr io.Writer, signals chan os.S
 				_, ctlErr := runCtl(action, dirs...)
 				return ctlErr
 			}
-			targets, scanErr := residueDirs(root)
+			targets, _, scanErr := scanResidue(root)
+			if scanErr != nil {
+				for _, d := range dirs {
+					if real, lErr := filepath.EvalSymlinks(d); lErr == nil && real == d {
+						if info, sErr := os.Lstat(d); sErr == nil && info.IsDir() && !slices.Contains(targets, d) {
+							targets = append(targets, d)
+						}
+					}
+				}
+				slices.Sort(targets)
+			}
 			if len(targets) == 0 {
 				return scanErr
 			}
@@ -133,21 +141,17 @@ func run(root string, args []string, stdout, stderr io.Writer, signals chan os.S
 				}
 				return scanErr
 			}
-			var disableErrs []error
-			if scanErr != nil {
-				disableErrs = append(disableErrs, scanErr)
-			}
-			remaining, remErr := residueDirs(root)
+			disableErrs := []error{scanErr}
+			remaining, _, remErr := scanResidue(root)
 			if remErr != nil {
 				disableErrs = append(disableErrs, remErr)
 				remaining = targets
 			}
-			if len(remaining) == 0 && len(disableErrs) == 0 {
-				return ctlErr
+			if len(remaining) == 0 {
+				return errors.Join(append(disableErrs, ctlErr)...)
 			}
 			for _, d := range remaining {
-				dOut, dErr := runCtl("disable", d)
-				if dErr != nil {
+				if dOut, dErr := runCtl("disable", d); dErr != nil {
 					disableErrs = append(disableErrs, dErr)
 				} else if dOut != "" {
 					disableLogs = append(disableLogs, dOut)
@@ -272,18 +276,14 @@ func walkSourceTree(root string, visit func(string, fs.DirEntry) error) error {
 	})
 }
 
-func isResidueName(name string) bool {
-	return strings.Contains(name, "__failpoint_stash__") || strings.Contains(name, "__failpoint_binding__")
-}
-
-func residueDirs(root string) ([]string, error) {
-	dirs := make(map[string]struct{})
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+func scanResidue(root string) (dirs []string, first string, walkErr error) {
+	seen := make(map[string]struct{})
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			if path != root && errors.Is(err, fs.ErrNotExist) {
-				return nil
+			if path == root || !errors.Is(err, fs.ErrNotExist) {
+				walkErr = errors.Join(walkErr, err)
 			}
-			return err
+			return nil
 		}
 		if path == root {
 			return nil
@@ -292,35 +292,26 @@ func residueDirs(root string) ([]string, error) {
 		if entry.IsDir() && name == ".git" {
 			return fs.SkipDir
 		}
-		if entry.Type().IsRegular() && isResidueName(name) {
-			dirs[filepath.Dir(path)] = struct{}{}
+		if strings.Contains(name, "__failpoint_stash__") || strings.Contains(name, "__failpoint_binding__") {
+			if first == "" {
+				first = path
+			}
+			if entry.Type().IsRegular() {
+				seen[filepath.Dir(path)] = struct{}{}
+			}
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
+	return slices.Sorted(maps.Keys(seen)), first, walkErr
+}
+
+func checkResidue(root, detail string) error {
+	_, first, err := scanResidue(root)
+	if first != "" {
+		if detail != "" {
+			return fmt.Errorf("ERROR: failpoint residue at %s: %s", first, detail)
+		}
+		return fmt.Errorf("ERROR: failpoint residue at %s", first)
 	}
-	return slices.Sorted(maps.Keys(dirs)), nil
-}
-
-func checkResidue(root string) error {
-	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			if path != root && errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		if path == root {
-			return nil
-		}
-		name := entry.Name()
-		if entry.IsDir() && name == ".git" {
-			return fs.SkipDir
-		}
-		if isResidueName(name) {
-			return fmt.Errorf("ERROR: failpoint residue at %s", path)
-		}
-		return nil
-	})
+	return err
 }
