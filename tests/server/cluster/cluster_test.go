@@ -1315,6 +1315,47 @@ func TestReplicationModeStatus(t *testing.T) {
 	re.Equal(replication_modepb.ReplicationMode_DR_AUTO_SYNC, hbRes.GetReplicationStatus().GetMode()) // check status in store heartbeat response
 }
 
+func TestStoreHeartbeatNodeState(t *testing.T) {
+	re := require.New(t)
+	// The store has no regions, so the node state check could bury it before the heartbeats.
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/doNotBuryStore", "return(true)"))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/doNotBuryStore"))
+	}()
+	tc, err := tests.NewTestCluster(t.Context(), 1)
+	defer tc.Destroy()
+	re.NoError(err)
+	re.NoError(tc.RunInitialServers())
+	tc.WaitLeader()
+	leaderServer := tc.GetLeaderServer()
+	grpcPDClient, conn := testutil.MustNewGRPCClient(t.Context(), re, leaderServer.GetAddr())
+	defer conn.Close()
+	clusterID := leaderServer.GetClusterID()
+	bootstrapCluster(re, clusterID, grpcPDClient)
+	// Three other stores have to stay up for a store to be removed.
+	for id := uint64(2); id <= 4; id++ {
+		store := newMetaStore(id, fmt.Sprintf("mock://tikv-%d:%d", id, id), "v4.1.0", metapb.StoreState_Up, "")
+		resp, err := putStore(grpcPDClient, clusterID, store)
+		re.NoError(err)
+		re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
+	}
+	const storeID = uint64(4)
+	re.NoError(leaderServer.GetRaftCluster().RemoveStore(storeID, false))
+
+	// A heartbeat with a store report, which is sent during unsafe recovery,
+	// skips the handling of the stats, but it still needs the state.
+	for _, report := range []*pdpb.StoreReport{nil, {Step: 1}} {
+		resp, err := grpcPDClient.StoreHeartbeat(t.Context(), &pdpb.StoreHeartbeatRequest{
+			Header:      testutil.NewRequestHeader(clusterID),
+			Stats:       &pdpb.StoreStats{StoreId: storeID},
+			StoreReport: report,
+		})
+		re.NoError(err)
+		re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
+		re.Equal(metapb.NodeState_Removing, resp.GetState(), "with a report: %v", report != nil)
+	}
+}
+
 func newIsBootstrapRequest(clusterID uint64) *pdpb.IsBootstrappedRequest {
 	return &pdpb.IsBootstrappedRequest{
 		Header: testutil.NewRequestHeader(clusterID),

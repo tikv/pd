@@ -1003,6 +1003,10 @@ func (s *GrpcServer) StoreHeartbeat(ctx context.Context, request *pdpb.StoreHear
 				}
 			}
 		}
+	} else {
+		// HandleStoreHeartbeat sets the state in the other case. Without it, the
+		// store would read the zero value, NodeState_Preparing.
+		resp.State = store.GetNodeState()
 	}
 
 	if status := request.GetDrAutosyncStatus(); status != nil {
