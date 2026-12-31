@@ -934,25 +934,30 @@ func (krgm *keyspaceResourceGroupManager) conciliateFillRates() {
 		// If the total real-time RU demand is greater than or equal to the remaining service limit,
 		// we need to divide the remaining service limit proportionally within the same priority level.
 		if totalRUDemand >= remainingServiceLimit {
+			// Groups without RU tracker are not part of the demand info, so they must
+			// not take part in the allocation either.
+			activeQueue := make([]*ResourceGroup, 0, len(queue))
+			for _, group := range queue {
+				if _, active := di.basicRUDemandMap[group.Name]; active {
+					activeQueue = append(activeQueue, group)
+				} else {
+					group.useOriginalSettings(remainingServiceLimit)
+				}
+			}
 			if di.totalBasicRUDemand >= remainingServiceLimit {
 				// If the basic RU demand already exceeds the remaining service limit, then we can only try to meet the basic needs of
 				// the resource groups through proportional allocation of the fill rate setting.
-				remainingServiceLimit = di.allocateBasicRUDemand(queue, remainingServiceLimit)
+				remainingServiceLimit = di.allocateBasicRUDemand(activeQueue, remainingServiceLimit)
 			} else {
 				// If the basic RU demand can be fully met, we can further satisfy the extra burst RU demand.
-				remainingServiceLimit = di.allocateBurstRUDemand(queue, remainingServiceLimit)
+				remainingServiceLimit = di.allocateBurstRUDemand(activeQueue, remainingServiceLimit)
 			}
 		} else {
 			// If the total real-time RU demand is less than the remaining service limit, no need to divide the service limit,
 			// just set the override fill rate to -1 to allow the resource group to consume as many RUs as they originally
 			// need according to its fill rate setting.
 			for _, group := range queue {
-				if group.getBurstLimit(true) >= 0 {
-					group.overrideFillRateAndBurstLimit(-1, -1)
-				} else {
-					// If the original burst limit is not set, set the override burst limit to the remaining service limit.
-					group.overrideFillRateAndBurstLimit(-1, int64(remainingServiceLimit))
-				}
+				group.useOriginalSettings(remainingServiceLimit)
 			}
 			// Although this priority level does not require resource limiting, it still needs to deduct the actual
 			// RU consumption from `remainingServiceLimit` to reflect the concept of priority, so that the
@@ -960,6 +965,21 @@ func (krgm *keyspaceResourceGroupManager) conciliateFillRates() {
 			remainingServiceLimit -= totalRUDemand
 		}
 	}
+}
+
+// useOriginalSettings removes the overrides of the resource group. If its original burst limit
+// is not set, the override burst limit is set to the remaining service limit.
+// It reads the setting and writes the override under one lock, so that an update of the settings
+// cannot come in between and lose the override that it needs.
+func (rg *ResourceGroup) useOriginalSettings(remainingServiceLimit float64) {
+	rg.Lock()
+	defer rg.Unlock()
+	burstLimit := int64(-1)
+	if rg.getBurstLimitLocked(true) < 0 {
+		burstLimit = int64(remainingServiceLimit)
+	}
+	rg.overrideFillRateLocked(-1)
+	rg.overrideBurstLimitLocked(burstLimit)
 }
 
 func (krgm *keyspaceResourceGroupManager) getPriorityQueues() [][]*ResourceGroup {

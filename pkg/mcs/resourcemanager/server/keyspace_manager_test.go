@@ -1398,6 +1398,31 @@ func TestRUTrackerPreservesPositiveFractionalDemand(t *testing.T) {
 	re.True(rt.isInitialized())
 }
 
+func TestConciliateFillRateWithInactiveGroup(t *testing.T) {
+	re := require.New(t)
+	krgm := newKeyspaceResourceGroupManager(1, storage.NewStorageWithMemoryBackend())
+	krgm.setServiceLimit(50)
+	now := time.Now()
+	// Nobody uses this group, so it has no RU tracker.
+	re.NoError(krgm.addResourceGroup(newTestResourceGroup("inactive", 8, 1000, 1000)))
+	for _, name := range []string{"a", "b"} {
+		re.NoError(krgm.addResourceGroup(newTestResourceGroup(name, 8, 100, 100)))
+		grt := krgm.getOrCreateGroupRUTracker(name)
+		grt.sample(1, now, 0)
+		grt.sample(1, now.Add(time.Second), 100)
+	}
+
+	krgm.conciliateFillRates()
+	for _, name := range []string{"a", "b"} {
+		group := krgm.getMutableResourceGroup(name)
+		re.Equal(25.0, group.getOverrideFillRate())
+		re.Equal(int64(25), group.getOverrideBurstLimit())
+	}
+	inactive := krgm.getMutableResourceGroup("inactive")
+	re.Equal(-1.0, inactive.getOverrideFillRate())
+	re.Equal(int64(-1), inactive.getOverrideBurstLimit())
+}
+
 func TestConciliateFractionalDemand(t *testing.T) {
 	for _, clients := range []uint64{1, 2} {
 		t.Run(fmt.Sprintf("clients-%d", clients), func(t *testing.T) {
