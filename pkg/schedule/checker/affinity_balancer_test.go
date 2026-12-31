@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -42,18 +43,32 @@ import (
 const balanceTestTable = "_tidb_pt_100"
 
 func (f *affinityBalanceTest) snapshot() *affinity.BalanceSnapshot {
-	return f.affinityManager.GetBalanceSnapshot(affinity.TableID(balanceTestGroupID(balanceTestTable)), f.affinityManager.GetBalanceCounts())
+	return f.snapshotTable(balanceTestTable)
+}
+
+func (f *affinityBalanceTest) snapshotTable(table string) *affinity.BalanceSnapshot {
+	return f.affinityManager.GetBalanceSnapshot(affinity.TableID(balanceTestGroupID(table)), f.affinityManager.GetBalanceCounts())
 }
 
 func (f *affinityBalanceTest) step() bool {
 	f.tb.Helper()
-	id := affinity.TableID(balanceTestGroupID(balanceTestTable))
+	return f.stepTable(balanceTestTable)
+}
+
+func (f *affinityBalanceTest) stepTable(table string) bool {
+	f.tb.Helper()
+	id := affinity.TableID(balanceTestGroupID(table))
 	written, err := newAffinityBalancer(f.AffinityChecker).step(f.tb.Context(), id, f.affinityManager.GetBalanceCounts())
 	require.NoError(f.tb, err)
 	return written
 }
 
 func (f *affinityBalanceTest) settle(t *testing.T) {
+	f.tb.Helper()
+	f.settleTable(t, balanceTestTable)
+}
+
+func (f *affinityBalanceTest) settleTable(t *testing.T, table string) {
 	f.tb.Helper()
 	re := require.New(f.tb)
 	for _, region := range f.GetRegions() {
@@ -67,7 +82,7 @@ func (f *affinityBalanceTest) settle(t *testing.T) {
 			f.affinityManager.GetAndCacheRegionAffinityGroupState(moved)
 		}
 	}
-	for _, group := range f.snapshot().Groups {
+	for _, group := range f.snapshotTable(table).Groups {
 		re.Equal(affinity.PhaseStable, group.Phase)
 	}
 	freshUntil := time.Now().Add(20 * time.Second)
@@ -160,6 +175,53 @@ func TestAffinityBalancerPartitionsOnly(t *testing.T) {
 		re.Equal(uint64(1), f.affinityManager.GetAffinityGroupState(id).LeaderStoreID)
 	}
 	re.Len(f.affinityManager.GetEligibleBalanceTables(), 2)
+}
+
+func TestAffinityBalancerTableGroups(t *testing.T) {
+	re := require.New(t)
+	f := newAffinityBalanceTestWithFastStoreScan(t, 4)
+	voters := []uint64{1, 2, 3}
+	tgIDs := f.seedTableGroups("100", 0, 1, 1, voters, 1, 1, 1, 1)
+	ptIDs := f.seedPartitions("100", 1, 10, 1, voters, 1, 1)
+	unpartTG := balanceTestGroupID("_tidb_tg_100")
+	// Give the unpartitioned table group a live Region so it is PhaseStable,
+	// proving it is skipped by TableIDForGroup rather than PhasePending.
+	f.group(unpartTG, 20, 1, voters, "unpart-0", "unpart-1")
+	f.waitForStoreScan(tgIDs[0])
+
+	re.Equal(affinity.PhaseStable, f.affinityManager.GetAffinityGroupState(unpartTG).Phase)
+	eligible := f.affinityManager.GetEligibleBalanceTables()
+	re.Len(eligible, 2)
+	re.Contains(eligible, affinity.TableID(balanceTestGroupID("_tidb_tg_100")))
+	re.Contains(eligible, affinity.TableID(balanceTestGroupID("_tidb_pt_100")))
+
+	f.policy(affinity.BalancePolicyFixed, tgIDs[0])
+	fixed := f.snapshotTable("_tidb_tg_100").Group(tgIDs[0]).Group
+	re.Len(f.snapshotTable("_tidb_tg_100").Groups, len(tgIDs))
+
+	re.True(f.stepTable("_tidb_tg_100"))
+	f.settleTable(t, "_tidb_tg_100")
+	re.False(f.stepTable("_tidb_tg_100"))
+
+	afterTG := f.snapshotTable("_tidb_tg_100")
+	re.Equal(fixed, afterTG.Group(tgIDs[0]).Group)
+	tgLeaderLoads := make(map[uint64]int)
+	tgVoterLoads := make(map[uint64]int)
+	for _, group := range afterTG.Groups {
+		tgLeaderLoads[group.LeaderStoreID]++
+		for _, storeID := range group.VoterStoreIDs {
+			tgVoterLoads[storeID]++
+		}
+	}
+	re.Equal(map[uint64]int{1: 1, 2: 1, 3: 1, 4: 1}, tgLeaderLoads)
+	re.Equal(map[uint64]int{1: 3, 2: 3, 3: 3, 4: 3}, tgVoterLoads)
+
+	// Stepping tg_100 must not touch pt_100 or unpartitioned _tidb_tg_100.
+	for _, id := range append(slices.Clone(ptIDs), unpartTG) {
+		state := f.affinityManager.GetAffinityGroupState(id)
+		re.Equal(uint64(1), state.LeaderStoreID, id)
+		re.Equal(voters, state.VoterStoreIDs, id)
+	}
 }
 
 type balanceTestTargetWriter func(context.Context, []affinity.GroupTarget) (affinity.GroupTargetsResponse, error)
@@ -391,7 +453,7 @@ func TestAffinityBalanceLeaderBudget(t *testing.T) {
 		re.Equal(map[uint64]int{1: 3, 2: 3, 3: 1, 4: 1}, p.load.Leader)
 		re.Equal(uint64(4), p.groups[2].target.LeaderStoreID)
 	})
-	t.Run("8192 seven-voter partitions with suffix skew", func(t *testing.T) {
+	runSevenVoterSuffixSkew := func(t *testing.T, table string, seed func(f *affinityBalanceTest, voters, leaders []uint64) []string) {
 		re := require.New(t)
 		f := newAffinityBalanceTestWithFastStoreScan(t, 7)
 		rule := f.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
@@ -402,20 +464,24 @@ func TestAffinityBalanceLeaderBudget(t *testing.T) {
 		for i := range leaders[:5000] {
 			leaders[i] = voters[1+i%6]
 		}
-		ids := f.seedPartitions("100", 200000, 1, 2, voters, leaders...)
+		ids := seed(f, voters, leaders)
 		// Change the second Region's peer order so each group has two fits.
 		for i := range leaders {
 			region := f.GetRegion(uint64(2*i + 2))
 			peers := region.GetPeers()
-			ids := make([]uint64, len(peers))
-			for j := range ids {
-				ids[j] = peers[len(peers)-1-j].GetId()
+			peerIDs := make([]uint64, len(peers))
+			for j := range peerIDs {
+				peerIDs[j] = peers[len(peers)-1-j].GetId()
 			}
-			f.PutRegion(region.Clone(core.WithNewPeerIDs(ids...), core.WithReplaceLeaderStore(leaders[i])))
+			f.PutRegion(region.Clone(core.WithNewPeerIDs(peerIDs...), core.WithReplaceLeaderStore(leaders[i])))
 		}
 		f.waitForStoreScan(ids[0])
-		snapshot := f.snapshot()
+		snapshot := f.snapshotTable(table)
+		re.Len(snapshot.Groups, 8192)
 		re.Equal(3192, snapshot.Counts.Leader[1])
+		for _, group := range snapshot.Groups[5000:] {
+			re.Equal(uint64(1), group.LeaderStoreID)
+		}
 		for _, group := range snapshot.Groups {
 			fits, status := f.balanceRegionFits(t.Context(), group, snapshot.Ranges[group.ID])
 			re.Equal(balanceAllowed, status)
@@ -434,6 +500,30 @@ func TestAffinityBalanceLeaderBudget(t *testing.T) {
 			re.GreaterOrEqual(snapshot.Counts.Leader[id], 1170)
 			re.LessOrEqual(snapshot.Counts.Leader[id], 1171)
 		}
+	}
+	t.Run("8192 seven-voter partitions with suffix skew", func(t *testing.T) {
+		runSevenVoterSuffixSkew(t, balanceTestTable, func(f *affinityBalanceTest, voters, leaders []uint64) []string {
+			return f.seedPartitions("100", 200000, 1, 2, voters, leaders...)
+		})
+	})
+	t.Run("8192 seven-voter table group partitions with suffix skew", func(t *testing.T) {
+		runSevenVoterSuffixSkew(t, "_tidb_tg_100", func(f *affinityBalanceTest, voters, leaders []uint64) []string {
+			// Assign skewed leaders in lexicographical ID order so 0-based _i0.._i8191
+			// reproduces the same snapshot-suffix skew as 6-digit partition IDs.
+			order := make([]int, len(leaders))
+			for i := range order {
+				order[i] = i
+			}
+			slices.SortFunc(order, func(a, b int) int {
+				return strings.Compare(fmt.Sprintf("_i%d", a), fmt.Sprintf("_i%d", b))
+			})
+			bySlot := make([]uint64, len(leaders))
+			for rank, slot := range order {
+				bySlot[slot] = leaders[rank]
+			}
+			copy(leaders, bySlot)
+			return f.seedTableGroups("100", 0, 1, 2, voters, leaders...)
+		})
 	})
 	t.Run("8192 nine-voter partitions with pinned prefix", func(t *testing.T) {
 		re := require.New(t)

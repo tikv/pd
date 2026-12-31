@@ -68,13 +68,71 @@ func TestTableIDForGroup(t *testing.T) {
 		{"_tidb_pt_100_p12", "_tidb_pt_100"},
 		{"_tidb_ks1_pt_100_p0", "_tidb_ks1_pt_100"},
 		{"_tidb_ks1_pt_100_p12", "_tidb_ks1_pt_100"},
+		{"_tidb_tg_100_i0", "_tidb_tg_100"},
+		{"_tidb_tg_100_i12", "_tidb_tg_100"},
+		{"_tidb_ks0_tg_100_i0", "_tidb_ks0_tg_100"},
+		{"_tidb_ks1_tg_100_i0", "_tidb_ks1_tg_100"},
+		{"_tidb_ks1_tg_100_i12", "_tidb_ks1_tg_100"},
+		{"_tidb_ks2_tg_100_i0", "_tidb_ks2_tg_100"},
 		{"_tidb_pt_100", ""}, {"_tidb_pt_100_px", ""}, {"_tidb_pt_1_100_p0", ""},
+		{"_tidb_tg_100", ""}, {"_tidb_ks1_tg_100", ""},
+		{"_tidb_tg_100_i", ""}, {"_tidb_tg_100_ix", ""}, {"_tidb_tg_1_100_i0", ""},
+		{"_tidb_ks1_tg_100_i0_extra", ""}, {"_tidb_ks_tg_100_i0", ""},
+		{"_tidb_pt_100_i0", ""}, {"_tidb_ks1_pt_100_i0", ""},
+		{"_tidb_tg_100_p0", ""}, {"_tidb_ks1_tg_100_p0", ""},
 		{"_tidb_t_100", ""}, {"_tidb_ks1_t_100", ""}, {"custom", ""},
 	} {
 		id, ok := TableIDForGroup(tc.id)
 		re.Equal(TableID(tc.table), id, tc.id)
 		re.Equal(tc.table != "", ok, tc.id)
 	}
+}
+
+func TestBalanceTableGroupIsolation(t *testing.T) {
+	test := newTargetTest(t)
+	const (
+		ptTable  TableID = "_tidb_ks1_pt_100"
+		tgKS1    TableID = "_tidb_ks1_tg_100"
+		tgKS2    TableID = "_tidb_ks2_tg_100"
+		unpartTG         = "_tidb_ks1_tg_100"
+	)
+	test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{
+		{GroupID: "_tidb_ks1_pt_100_p1"},
+		{GroupID: "_tidb_ks1_pt_100_p2"},
+		{GroupID: "_tidb_ks1_tg_100_i0"},
+		{GroupID: "_tidb_ks1_tg_100_i1"},
+		{GroupID: "_tidb_ks2_tg_100_i0"},
+		{GroupID: "_tidb_ks2_tg_100_i1"},
+		{GroupID: unpartTG},
+	}))
+
+	eligible := test.GetEligibleBalanceTables()
+	test.Len(eligible, 3)
+	test.Contains(eligible, ptTable)
+	test.Contains(eligible, tgKS1)
+	test.Contains(eligible, tgKS2)
+
+	// Unpartitioned _tidb_ks1_tg_100 shares its string with tgKS1's TableID,
+	// so verify it neither enters nor mutates tgKS1's balance table.
+	verBefore, exists := test.GetBalanceVersion(tgKS1)
+	test.True(exists)
+	snapshot := test.GetBalanceSnapshot(tgKS1, test.GetBalanceCounts())
+	test.Len(snapshot.Groups, 2)
+	test.Equal([]string{"_tidb_ks1_tg_100_i0", "_tidb_ks1_tg_100_i1"}, []string{snapshot.Groups[0].ID, snapshot.Groups[1].ID})
+
+	test.NoError(test.DeleteAffinityGroups([]string{unpartTG}, true))
+	verAfter, exists := test.GetBalanceVersion(tgKS1)
+	test.True(exists)
+	test.Equal(verBefore, verAfter)
+	test.Len(test.GetBalanceSnapshot(tgKS1, test.GetBalanceCounts()).Groups, 2)
+
+	// Fixing one slot keeps the table group eligible; fixing all slots makes it ineligible.
+	_, err := test.UpdateAffinityGroupPolicy("_tidb_ks1_tg_100_i0", BalancePolicyFixed)
+	test.NoError(err)
+	test.True(test.IsBalanceTableEligible(tgKS1))
+	_, err = test.UpdateAffinityGroupPolicy("_tidb_ks1_tg_100_i1", BalancePolicyFixed)
+	test.NoError(err)
+	test.False(test.IsBalanceTableEligible(tgKS1))
 }
 
 func TestBalanceTableLifecycle(t *testing.T) {

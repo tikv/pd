@@ -42,14 +42,18 @@ func (p BalancePolicy) IsFixed() bool {
 	return p != "" && p != BalancePolicyAuto
 }
 
-// TableID identifies the table of TiDB partition affinity groups.
+// TableID identifies the table or affinity table group of partitioned TiDB affinity groups.
 type TableID string
 
-// partitionAffinityGroupIDRegexp matches the IDs of TiDB partition affinity groups:
-// _tidb_pt_{table}_p{partition}, or _tidb_ks{keyspace}_pt_{table}_p{partition} in NextGen.
-var partitionAffinityGroupIDRegexp = regexp.MustCompile(`^_tidb_(ks[0-9]+_)?pt_[0-9]+_p[0-9]+$`)
+// partitionAffinityGroupIDRegexp matches the IDs of partitioned TiDB affinity groups:
+// _tidb_pt_{table}_p{partition} or _tidb_tg_{group}_i{index}, and their NextGen
+// keyspace-scoped forms _tidb_ks{keyspace}_pt_{table}_p{partition} and
+// _tidb_ks{keyspace}_tg_{group}_i{index}.
+var partitionAffinityGroupIDRegexp = regexp.MustCompile(`^_tidb_(?:ks[0-9]+_)?(?:pt_[0-9]+_p[0-9]+|tg_[0-9]+_i[0-9]+)$`)
 
-// TableIDForGroup returns the table of a TiDB partition affinity group. Other groups
+// TableIDForGroup returns the balance table ID of a partitioned TiDB affinity group
+// (partition table or partitioned affinity table group). Other groups, including
+// unpartitioned table groups _tidb_[ks{keyspace}_]tg_{group} without _i{index},
 // belong to no table and are not balanced.
 // Group IDs are validated against the cluster's kernel mode at creation and clusters never switch
 // between Classic and NextGen, so matching the partition ID pattern suffices without rerunning ValidateGroupID.
@@ -57,7 +61,7 @@ func TableIDForGroup(groupID string) (TableID, bool) {
 	if !partitionAffinityGroupIDRegexp.MatchString(groupID) {
 		return "", false
 	}
-	return TableID(groupID[:strings.LastIndex(groupID, "_p")]), true
+	return TableID(groupID[:strings.LastIndexByte(groupID, '_')]), true
 }
 
 // balanceTable records the groups of a table.
@@ -128,7 +132,7 @@ func (m *Manager) IsBalanceTableEligible(tableID TableID) bool {
 	return m.isBalanceTableEligibleLocked(m.balanceTables[tableID])
 }
 
-// GetEligibleBalanceTables returns the versions of partitioned tables with
+// GetEligibleBalanceTables returns the versions of partitioned tables and table groups with
 // multiple groups and at least one group whose target can be balanced.
 func (m *Manager) GetEligibleBalanceTables() map[TableID]uint64 {
 	m.RLock()
