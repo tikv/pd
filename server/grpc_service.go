@@ -2496,6 +2496,8 @@ func (s *GrpcServer) StoreGlobalConfig(_ context.Context, request *pdpb.StoreGlo
 			ops[i] = clientv3.OpPut(key, value)
 		case pdpb.EventType_DELETE:
 			ops[i] = clientv3.OpDelete(key)
+		default:
+			return nil, status.Errorf(codes.InvalidArgument, "unknown kind %d of global config item %q", item.GetKind(), item.GetName())
 		}
 	}
 	res, err :=

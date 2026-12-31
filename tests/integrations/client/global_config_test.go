@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -178,6 +179,23 @@ func (suite *globalConfigTestSuite) TestRejectInvalidConfigPath() {
 			ConfigPath: configPath,
 		}, testReceiver{ctx: suite.server.Context()})
 		re.Equal(codes.InvalidArgument, status.Code(err), configPath)
+	}
+}
+
+func (suite *globalConfigTestSuite) TestRejectUnknownKind() {
+	re := suite.Require()
+	for _, kind := range []pdpb.EventType{-1, 99} {
+		_, err := suite.server.StoreGlobalConfig(suite.server.Context(), &pdpb.StoreGlobalConfigRequest{
+			Changes: []*pdpb.GlobalConfigItem{
+				{Kind: pdpb.EventType_PUT, Name: "unknown_kind_1", Payload: []byte("1")},
+				{Kind: kind, Name: "unknown_kind_2", Payload: []byte("1")},
+			},
+		})
+		re.Equal(codes.InvalidArgument, status.Code(err), kind)
+		// The valid item is not stored either.
+		res, err := suite.server.GetClient().Get(suite.server.Context(), globalConfigPath+"unknown_kind", clientv3.WithPrefix())
+		re.NoError(err)
+		re.Empty(res.Kvs)
 	}
 }
 
