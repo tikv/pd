@@ -791,21 +791,19 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 
 	oldAM, oldGroup := kgm.getKeyspaceGroupMeta(group.ID)
 	// If this host owns a replica of the keyspace group which is the merge target,
-	// it should run the merging checker when the merge state first time changes.
-	if !oldGroup.IsMergeTarget() && group.IsMergeTarget() {
+	// it should run the merging checker when the merge state first time changes, or
+	// when the group is assigned to this host during the merge.
+	if group.IsMergeTarget() && (!oldGroup.IsMergeTarget() || oldAM == nil) {
 		ctx, cancel := context.WithCancel(kgm.ctx)
 		kgm.mergeCheckerCancelMap.Store(group.ID, cancel)
-		kgm.wg.Add(1)
-		go kgm.mergingChecker(ctx, group.ID, group.MergeState.MergeList)
 		kgm.metrics.mergeTargetGauge.Inc()
 		kgm.metrics.mergeSourceGauge.Add(float64(len(group.MergeState.MergeList)))
+		kgm.wg.Add(1)
+		go kgm.mergingChecker(ctx, group.ID, group.MergeState.MergeList)
 	}
 	// If the merge state has been finished, cancel its merging checker.
 	if oldGroup.IsMergeTarget() && !group.IsMergeTarget() {
-		if cancel, loaded := kgm.mergeCheckerCancelMap.LoadAndDelete(group.ID); loaded && cancel != nil {
-			cancel.(context.CancelFunc)()
-		}
-		kgm.metrics.mergeTargetGauge.Dec()
+		kgm.cancelMergingChecker(group.ID)
 	}
 
 	failpoint.Inject("delayBeforeCheckingElectionMember", func() {
@@ -1100,7 +1098,19 @@ func (kgm *KeyspaceGroupManager) exitElectionMembership(group *endpoint.Keyspace
 	}
 
 	oldGroup := kgm.kgs[group.ID]
+	if oldGroup.IsMergeTarget() {
+		// The merging checker starts again if the group is assigned to this host again.
+		kgm.cancelMergingChecker(group.ID)
+	}
 	kgm.updateKeyspaceGroupMembership(oldGroup, group, false)
+}
+
+// cancelMergingChecker stops the merging checker of the given merge target, if it is running.
+func (kgm *KeyspaceGroupManager) cancelMergingChecker(groupID uint32) {
+	if cancel, loaded := kgm.mergeCheckerCancelMap.LoadAndDelete(groupID); loaded {
+		cancel.(context.CancelFunc)()
+		kgm.metrics.mergeTargetGauge.Dec()
+	}
 }
 
 // GetAllocator returns the TSO allocator of the given keyspace group
@@ -1497,6 +1507,8 @@ func (kgm *KeyspaceGroupManager) finishMergeKeyspaceGroup(id uint32) error {
 	newTargetGroup := *mergeTarget
 	newTargetGroup.MergeState = nil
 	kgm.kgs[id] = &newTargetGroup
+	// The watch event of the finished merge finds the merge state gone already, so it does not do this.
+	kgm.cancelMergingChecker(id)
 	kgm.metrics.finishMergeDuration.Observe(time.Since(start).Seconds())
 	return nil
 }
@@ -1511,6 +1523,11 @@ func (kgm *KeyspaceGroupManager) mergingChecker(ctx context.Context, mergeTarget
 		zap.Uint32s("merge-list", mergeList))
 	defer logutil.LogPanic()
 	defer kgm.wg.Done()
+	// The sources count until their primaries are gone or this checker stops.
+	uncountSources := sync.OnceFunc(func() {
+		kgm.metrics.mergeSourceGauge.Sub(float64(len(mergeList)))
+	})
+	defer uncountSources()
 
 	checkTicker := time.NewTicker(mergingCheckInterval)
 	defer checkTicker.Stop()
@@ -1576,7 +1593,7 @@ mergeLoop:
 		if len(mergeMap) > 0 {
 			continue
 		}
-		kgm.metrics.mergeSourceGauge.Add(-float64(len(mergeList)))
+		uncountSources()
 		log.Info("all the keyspace group primaries in the merge list are gone, "+
 			"start to calculate the newly merged TSO",
 			zap.String("member", kgm.tsoServiceID.ServiceAddr),

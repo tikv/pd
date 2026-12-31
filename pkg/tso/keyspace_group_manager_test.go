@@ -2001,6 +2001,76 @@ func (suite *keyspaceGroupManagerTestSuite) TestUpdateKeyspaceGroup() {
 	index++
 }
 
+// TestMergingCheckerFollowsAssignment checks that a node which gets a merge target during the
+// merge runs the merging checker, although it knew the merge before.
+func (suite *keyspaceGroupManagerTestSuite) TestMergingCheckerFollowsAssignment() {
+	re := suite.Require()
+	kgm := suite.newUniqueKeyspaceGroupManager(0)
+	defer kgm.Close()
+
+	sources := func() float64 {
+		var m dto.Metric
+		re.NoError(kgm.metrics.mergeSourceGauge.Write(&m))
+		return m.GetGauge().GetValue()
+	}
+	before := sources()
+	update := func(address string, checking bool) {
+		kgm.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+			ID:         1,
+			Members:    []endpoint.KeyspaceGroupMember{{Address: address}},
+			MergeState: &endpoint.MergeState{MergeList: []uint32{2}},
+		})
+		_, loaded := kgm.mergeCheckerCancelMap.Load(uint32(1))
+		re.Equal(checking, loaded)
+		testutil.Eventually(re, func() bool {
+			// The stopped checker does not count its source any more.
+			return sources()-before == float64(typeutil.BoolToInt(checking))
+		})
+	}
+	me := kgm.tsoServiceID.ServiceAddr
+	update("http://127.0.0.1:1", false)
+	update(me, true)
+	update(me, true)
+	update("http://127.0.0.1:1", false)
+	update(me, true)
+}
+
+// TestMergingCheckerRetiresAfterFinish checks that a finished merge does not count any more.
+func (suite *keyspaceGroupManagerTestSuite) TestMergingCheckerRetiresAfterFinish() {
+	re := suite.Require()
+	kgm := suite.newUniqueKeyspaceGroupManager(0)
+	defer kgm.Close()
+	kgm.httpClient = &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}),
+	}
+
+	targets := func() float64 {
+		var m dto.Metric
+		re.NoError(kgm.metrics.mergeTargetGauge.Write(&m))
+		return m.GetGauge().GetValue()
+	}
+	before := targets()
+	group := &endpoint.KeyspaceGroup{
+		ID:         1,
+		Members:    []endpoint.KeyspaceGroupMember{{Address: kgm.tsoServiceID.ServiceAddr}},
+		MergeState: &endpoint.MergeState{MergeList: []uint32{2}},
+	}
+	finished := *group
+	finished.MergeState = nil
+	for range 2 {
+		kgm.updateKeyspaceGroup(group)
+		re.Equal(before+1, targets())
+		re.NoError(kgm.finishMergeKeyspaceGroup(group.ID))
+		// The watch event comes after the group is updated in memory.
+		kgm.updateKeyspaceGroup(&finished)
+		_, loaded := kgm.mergeCheckerCancelMap.Load(group.ID)
+		re.False(loaded)
+		re.Equal(before, targets())
+	}
+}
+
 func (suite *keyspaceGroupManagerTestSuite) TestStaleCache() {
 	re := suite.Require()
 	groupID := uint32(1)
