@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -146,6 +147,39 @@ func queryEtcdMembers(ctx context.Context, client *clientv3.Client, linearizable
 		return (*clientv3.MemberListResponse)(resp), errs.ErrEtcdMemberList.Wrap(err).GenWithStackByCause()
 	}
 	return (*clientv3.MemberListResponse)(resp), nil
+}
+
+// ScanEtcdLeader probes the members in order and calls found for each one that
+// reports itself as the etcd leader, until found returns true.
+//
+// Each Status request is bounded by timeout. The etcd client waits for a stopped
+// member to become ready, so without the bound the scan could never reach the
+// members after it.
+func ScanEtcdLeader(
+	ctx context.Context,
+	maintenance clientv3.Maintenance,
+	members []*etcdserverpb.Member,
+	timeout time.Duration,
+	found func(member *etcdserverpb.Member, status *clientv3.StatusResponse) bool,
+) {
+	for _, member := range members {
+		if len(member.GetClientURLs()) == 0 { // This member is not started yet.
+			log.Info("member is not started yet", zap.String("member-id", strconv.FormatUint(member.GetID(), 16)))
+			continue
+		}
+		endpoint := member.ClientURLs[0]
+		statusCtx, cancel := context.WithTimeout(ctx, timeout)
+		status, err := maintenance.Status(statusCtx, endpoint)
+		cancel()
+		if err != nil {
+			log.Info("failed to get status of member",
+				zap.String("member-id", strconv.FormatUint(member.GetID(), 16)), zap.String("endpoint", endpoint), errs.ZapError(err))
+			continue
+		}
+		if status.Leader == member.GetID() && found(member, status) {
+			return
+		}
+	}
 }
 
 // RemoveEtcdMember removes a member by the given id.
@@ -932,7 +966,7 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 			// Note: if there are no keys in etcd, the resp.More is false. It also means the load is finished.
 			if !resp.More {
 				if callbackErr == nil {
-					reconciledDeletedKeys, callbackErr = lw.reconcileLoadedKeys(snapshotKeys)
+					reconciledDeletedKeys, callbackErr = lw.reconcileLoadedKeys(snapshotKeys, snapshotRevision)
 				}
 				loadCompleted = true
 				return snapshotRevision + 1, callbackErr
@@ -970,7 +1004,7 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 	}
 }
 
-func (lw *LoopWatcher) reconcileLoadedKeys(snapshotKeys map[string]struct{}) ([]string, error) {
+func (lw *LoopWatcher) reconcileLoadedKeys(snapshotKeys map[string]struct{}, revision int64) ([]string, error) {
 	if !lw.reconcileDeletedKeys {
 		return nil, nil
 	}
@@ -980,14 +1014,13 @@ func (lw *LoopWatcher) reconcileLoadedKeys(snapshotKeys map[string]struct{}) ([]
 		if _, ok := snapshotKeys[key]; ok {
 			continue
 		}
-		kv := &mvccpb.KeyValue{Key: []byte(key)}
+		kv := &mvccpb.KeyValue{Key: []byte(key), ModRevision: revision}
 		if err := lw.deleteFn(kv); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			log.Warn("delete failed in watch loop when reconciling loaded keys",
-				zap.String("name", lw.name), zap.String("watch-key", lw.key),
-				zap.String("key", key), zap.Error(err))
+				zap.String("name", lw.name), zap.String("key", key), zap.Error(err))
 			continue
 		}
 		reconciledDeletedKeys = append(reconciledDeletedKeys, key)
