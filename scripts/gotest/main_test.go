@@ -267,6 +267,12 @@ done
 	}
 	t.Run("broken stdout pipe", func(t *testing.T) {
 		t.Setenv("FIXTURE_TEST_MODE", "pipe")
+		// A timeout skips requireRestored and would leave this log for the next subtest.
+		t.Cleanup(func() {
+			if err := os.Remove(filepath.Join(root, "rewrites")); err != nil && !os.IsNotExist(err) {
+				t.Error(err)
+			}
+		})
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
 		rPipe, wPipe, err := os.Pipe()
