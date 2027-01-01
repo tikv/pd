@@ -16,6 +16,8 @@ on:
       - release-7.*
       - release-8.*
       - release-nextgen-*
+permissions:
+  contents: read
 concurrency:
   group: ${{ github.ref }}-${{ github.workflow }}
   cancel-in-progress: true
