@@ -16,6 +16,7 @@ package schedulers
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net/http"
 	"slices"
@@ -25,9 +26,12 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	sche "github.com/tikv/pd/pkg/schedule/core"
@@ -60,6 +64,10 @@ type Controller struct {
 	// which will only be initialized and used in the microservice env now.
 	schedulerHandlers map[string]http.Handler
 	opController      *operator.Controller
+	watchedSource     interface {
+		LoadStoreMeta(uint64, *metapb.Store) (bool, error)
+		LoadSchedulerConfigWithPresence(string) (string, bool, error)
+	}
 }
 
 // NewController creates a scheduler controller.
@@ -198,58 +206,7 @@ func ResetSchedulerMetrics() {
 
 // AddSchedulerHandler adds the HTTP handler for a scheduler.
 func (c *Controller) AddSchedulerHandler(scheduler Scheduler, args ...string) error {
-	c.Lock()
-	defer c.Unlock()
-
-	name := scheduler.GetName()
-	if _, ok := c.schedulerHandlers[name]; ok {
-		return errs.ErrSchedulerExisted.FastGenByArgs()
-	}
-
-	// AddSchedulerHandler also runs on restore (InitSchedulers), where
-	// scheduler already carries a pre-existing, possibly config-update-
-	// accumulated persisted config rather than one freshly created by this
-	// call. Remember whether that config already existed, so a later
-	// PrepareConfig failure only removes it when this call is the one that
-	// created it — restoring legitimate history must never delete itself.
-	existingCfg, err := c.storage.LoadSchedulerConfig(name)
-	if err != nil {
-		return err
-	}
-	isNewConfig := len(existingCfg) == 0
-
-	// Run every step that can fail before registering the scheduler, so a
-	// failure here never leaves it visible (e.g. via IsSchedulerExisted)
-	// without having actually been persisted and prepared.
-	if err := scheduler.SetDisable(false); err != nil {
-		log.Error("can not update scheduler status", zap.String("scheduler-name", name),
-			errs.ZapError(err))
-		// No need to return here, we still use the scheduler config to control the `disable` now.
-	}
-	if err := SaveSchedulerConfig(c.storage, scheduler); err != nil {
-		log.Error("can not save HTTP scheduler config", zap.String("scheduler-name", scheduler.GetName()), errs.ZapError(err))
-		return err
-	}
-	if err := scheduler.PrepareConfig(c.cluster); err != nil {
-		// PrepareConfig may have paused some stores before failing on
-		// another (e.g. evict-leader-scheduler pauses every requested
-		// store regardless of earlier failures), so undo whatever it did.
-		scheduler.CleanConfig(c.cluster)
-		if isNewConfig {
-			// The config saved above didn't exist before this call, so it's
-			// an orphan of this failed creation: remove it. A pre-existing
-			// config (e.g. restored on startup) is left in place so the
-			// next attempt still has the real history to retry against.
-			if rmErr := c.storage.RemoveSchedulerConfig(name); rmErr != nil {
-				log.Error("can not remove the scheduler config after a failed creation",
-					zap.String("scheduler-name", name), errs.ZapError(rmErr))
-			}
-		}
-		return err
-	}
-	c.schedulerHandlers[name] = scheduler
-	c.cluster.GetSchedulerConfig().AddSchedulerCfg(scheduler.GetType(), args)
-	return nil
+	return c.createScheduler(scheduler, false, args)
 }
 
 // RemoveSchedulerHandler removes the HTTP handler for a scheduler.
@@ -288,42 +245,244 @@ func (c *Controller) RemoveSchedulerHandler(name string) error {
 
 // AddScheduler adds a scheduler.
 func (c *Controller) AddScheduler(scheduler Scheduler, args ...string) error {
+	return c.createScheduler(scheduler, true, args)
+}
+
+func (c *Controller) createScheduler(scheduler Scheduler, run bool, args []string) error {
 	c.Lock()
 	defer c.Unlock()
+	if err := c.prepareAndRegister(scheduler, run, false); err != nil {
+		return err
+	}
+	c.cluster.GetSchedulerConfig().AddSchedulerCfg(scheduler.GetType(), args)
+	return nil
+}
 
+// SetWatchedSchedulerSource sets the read-only PD source used when a scheduling
+// service's local config or store metadata has not arrived yet. It must be
+// called before starting the coordinator.
+func (c *Controller) SetWatchedSchedulerSource(source *endpoint.StorageEndpoint) {
+	c.watchedSource = source
+}
+
+// SetWatchedSchedulerConfig serializes a watch update with scheduler restore
+// so that restore cannot save an older snapshot over the update.
+func (c *Controller) SetWatchedSchedulerConfig(name string, data []byte) error {
+	c.Lock()
+	defer c.Unlock()
+	if data == nil {
+		return c.storage.RemoveSchedulerConfig(name)
+	}
+	return c.storage.SaveSchedulerConfig(name, data)
+}
+
+// HasWatchedSchedulerConfig reports whether PD owns the scheduler declarations.
+func (c *Controller) HasWatchedSchedulerConfig() bool {
+	return c.watchedSource != nil
+}
+
+// RestoreScheduler starts a declared scheduler using independent config when
+// available. The returned flag reports whether the declaration must be kept
+// even if restoration fails.
+func (c *Controller) RestoreScheduler(name string, tp types.CheckerSchedulerType, run, hasIndependent bool, args []string) (bool, error) {
+	c.Lock()
+	defer c.Unlock()
+	if c.schedulerExists(name, run) {
+		return true, errs.ErrSchedulerExisted.FastGenByArgs()
+	}
+	data, err := c.storage.LoadSchedulerConfig(name)
+	if err != nil {
+		return true, err
+	}
+	restore := hasIndependent || data != ""
+	if !restore && c.watchedSource != nil {
+		if tp == types.EvictLeaderScheduler {
+			// The declaration and independent config are watched separately.
+			// PD saves the independent config first, so a local miss alone
+			// cannot justify starting from stale creation Args.
+			data, restore, err = c.watchedSource.LoadSchedulerConfigWithPresence(name)
+		} else {
+			// An empty watched config must still remain distinguishable from
+			// a missing key.
+			var names []string
+			names, _, err = c.storage.LoadAllSchedulerConfigs()
+			restore = slices.Contains(names, name)
+		}
+		if err != nil {
+			return true, err
+		}
+	}
+	var decoder ConfigDecoder
+	if restore {
+		decoder = ConfigJSONDecoderForRestore([]byte(data))
+	} else {
+		decoder = ConfigSliceDecoder(tp, args)
+	}
+	remove := c.RemoveSchedulerHandler
+	if run {
+		remove = c.RemoveScheduler
+	}
+	scheduler, err := CreateScheduler(tp, c.opController, c.storage, decoder, remove)
+	if restore && canFallbackFromMalformedConfig(tp, err) {
+		log.Warn("using scheduler args after invalid independent config", zap.String("scheduler-name", name), errs.ZapError(err))
+		scheduler, err = CreateScheduler(tp, c.opController, c.storage, ConfigSliceDecoder(tp, args), remove)
+	}
+	if err != nil {
+		return restore, err
+	}
+	return restore, c.prepareAndRegister(scheduler, run, restore)
+}
+
+func canFallbackFromMalformedConfig(tp types.CheckerSchedulerType, err error) bool {
+	switch tp {
+	case types.EvictLeaderScheduler, types.GrantLeaderScheduler, types.EvictSlowStoreScheduler,
+		types.EvictSlowTrendScheduler, types.EvictStoppingStoreScheduler:
+		return false
+	}
+	return errors.Is(err, errs.ErrJSONUnmarshal) ||
+		(tp == types.BalanceHotRegionScheduler && errors.Is(err, errs.ErrSchedulerConfig))
+}
+
+func (c *Controller) schedulerExists(name string, run bool) bool {
+	if run {
+		return c.schedulers[name] != nil
+	}
+	return c.schedulerHandlers[name] != nil
+}
+
+func (c *Controller) storeRemoved(id uint64) (bool, error) {
+	if store := c.cluster.GetStore(id); store != nil {
+		return store.IsRemoved(), nil
+	}
+	if c.watchedSource == nil {
+		return true, nil // PD has already loaded the store metadata.
+	}
+	meta := &metapb.Store{}
+	found, err := c.watchedSource.LoadStoreMeta(id, meta)
+	return !found || meta.GetNodeState() == metapb.NodeState_Removed, err
+}
+
+func (c *Controller) prepareAndRegister(scheduler Scheduler, run, restore bool) error {
 	name := scheduler.GetName()
-	if _, ok := c.schedulers[name]; ok {
+	if c.schedulerExists(name, run) {
 		return errs.ErrSchedulerExisted.FastGenByArgs()
 	}
-
-	s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
-	// Run every step that can fail before registering and starting the
-	// scheduler, so a failure here never leaves a scheduler running (or
-	// visible via IsSchedulerExisted) without having actually been persisted.
-	if err := s.PrepareConfig(c.cluster); err != nil {
-		// PrepareConfig may have partially applied itself (e.g. evict-leader-
-		// scheduler pauses every requested store regardless of which one it
-		// failed on) before returning this error, so undo it here too.
-		scheduler.CleanConfig(c.cluster)
+	preparation := &schedulerPreparation{SchedulerCluster: c.cluster}
+	var err error
+	switch s := scheduler.(type) {
+	case *evictSlowStoreScheduler:
+		err = s.prepareForAdd(preparation, c.storeRemoved)
+	case *evictLeaderScheduler:
+		if restore {
+			err = s.conf.pruneRemovedStores(c.storeRemoved)
+		}
+		if err == nil {
+			err = s.PrepareConfig(preparation)
+		}
+	default:
+		err = scheduler.PrepareConfig(preparation)
+	}
+	if err != nil {
+		failpoint.InjectCall("beforeRollbackSchedulerPreparation")
+		preparation.rollback()
+		if len(preparation.missingStores) > 0 {
+			return &schedulerMissingStoresError{error: err, stores: preparation.missingStores}
+		}
 		return err
 	}
-	if err := scheduler.SetDisable(false); err != nil {
-		log.Error("can not update scheduler status", zap.String("scheduler-name", name),
-			errs.ZapError(err))
-		// No need to return here, we still use the scheduler config to control the `disable` now.
+	if s, ok := scheduler.(interface{ enableForAdd() }); ok {
+		s.enableForAdd()
 	}
 	if err := SaveSchedulerConfig(c.storage, scheduler); err != nil {
-		log.Error("can not save scheduler config", zap.String("scheduler-name", scheduler.GetName()), errs.ZapError(err))
-		// PrepareConfig above may already have taken effect (e.g. paused
-		// stores), so undo it before returning: this call must not leave
-		// the scheduler half set up.
-		scheduler.CleanConfig(c.cluster)
+		preparation.rollback()
 		return err
 	}
-	c.wg.Add(1)
-	go c.runScheduler(s)
-	c.schedulers[s.GetName()] = s
-	c.cluster.GetSchedulerConfig().AddSchedulerCfg(s.GetType(), args)
+	if preparation.commit != nil {
+		preparation.commit()
+	}
+	if run {
+		s := NewScheduleController(c.ctx, c.cluster, c.opController, scheduler)
+		c.wg.Add(1)
+		go c.runScheduler(s)
+		c.schedulers[name] = s
+	} else {
+		c.schedulerHandlers[name] = scheduler
+	}
+	return nil
+}
+
+// schedulerPreparation records store changes made during PrepareConfig, in
+// contrast to CleanConfig which tears down a registered scheduler.
+type schedulerPreparation struct {
+	sche.SchedulerCluster
+	undo          []func()
+	commit        func()
+	missingStores []uint64
+}
+
+type schedulerMissingStoresError struct {
+	error
+	stores []uint64
+}
+
+func (e *schedulerMissingStoresError) Unwrap() error {
+	return e.error
+}
+
+// MissingSchedulerStores returns the store IDs whose absence blocked preparation.
+func MissingSchedulerStores(err error) []uint64 {
+	if missing, ok := errors.AsType[*schedulerMissingStoresError](err); ok {
+		return missing.stores
+	}
+	return nil
+}
+
+func (p *schedulerPreparation) recordStoreError(id uint64, err error) error {
+	if errors.Is(err, errs.ErrStoreNotFound) {
+		p.missingStores = append(p.missingStores, id)
+	}
+	return err
+}
+
+func (p *schedulerPreparation) rollback() {
+	for _, undo := range slices.Backward(p.undo) {
+		undo()
+	}
+}
+
+// PauseLeaderTransfer records a successful pause for rollback.
+func (p *schedulerPreparation) PauseLeaderTransfer(id uint64, direction constant.Direction) error {
+	if err := p.SchedulerCluster.PauseLeaderTransfer(id, direction); err != nil {
+		return p.recordStoreError(id, err)
+	}
+	p.undo = append(p.undo, func() { p.ResumeLeaderTransfer(id, direction) })
+	return nil
+}
+
+// SlowStoreEvicted records a successful slow-store mark for rollback.
+func (p *schedulerPreparation) SlowStoreEvicted(id uint64) error {
+	if err := p.SchedulerCluster.SlowStoreEvicted(id); err != nil {
+		return p.recordStoreError(id, err)
+	}
+	p.undo = append(p.undo, func() { p.SlowStoreRecovered(id) })
+	return nil
+}
+
+// SlowTrendEvicted records a successful slow-trend mark for rollback.
+func (p *schedulerPreparation) SlowTrendEvicted(id uint64) error {
+	if err := p.SchedulerCluster.SlowTrendEvicted(id); err != nil {
+		return p.recordStoreError(id, err)
+	}
+	p.undo = append(p.undo, func() { p.SlowTrendRecovered(id) })
+	return nil
+}
+
+// StoppingStoreEvicted records a successful stopping-store mark for rollback.
+func (p *schedulerPreparation) StoppingStoreEvicted(id uint64) error {
+	if err := p.SchedulerCluster.StoppingStoreEvicted(id); err != nil {
+		return p.recordStoreError(id, err)
+	}
+	p.undo = append(p.undo, func() { p.StoppingStoreRecovered(id) })
 	return nil
 }
 

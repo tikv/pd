@@ -85,6 +85,16 @@ func (se *StorageEndpoint) LoadSchedulerConfig(schedulerName string) (string, er
 	return se.Load(keypath.SchedulerConfigPath(schedulerName))
 }
 
+// LoadSchedulerConfigWithPresence distinguishes an empty scheduler config from a missing key.
+func (se *StorageEndpoint) LoadSchedulerConfigWithPresence(name string) (string, bool, error) {
+	key := keypath.SchedulerConfigPath(name)
+	_, values, err := se.LoadRange(key, key+"\x00", 1)
+	if err != nil || len(values) == 0 {
+		return "", false, err
+	}
+	return values[0], true, nil
+}
+
 // SaveSchedulerConfig saves the config of the given scheduler.
 func (se *StorageEndpoint) SaveSchedulerConfig(schedulerName string, data []byte) error {
 	return se.Save(keypath.SchedulerConfigPath(schedulerName), string(data))

@@ -211,3 +211,12 @@ func FindSchedulerTypeByName(name string) types.CheckerSchedulerType {
 	}
 	return typ
 }
+
+// SchedulerNameFromDeclaration returns the independent config key for a
+// scheduler declaration without decoding creation arguments.
+func SchedulerNameFromDeclaration(tp types.CheckerSchedulerType, args []string) string {
+	if tp == types.ScatterRangeScheduler && len(args) == 3 {
+		return (&scatterRangeSchedulerConfig{RangeName: args[2]}).getSchedulerName()
+	}
+	return tp.String()
+}
