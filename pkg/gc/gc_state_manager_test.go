@@ -1988,6 +1988,8 @@ func (s *gcStateManagerTestSuite) TestTiDBMinStartTS() {
 		re.Equal(iter(ith, 32), res.NewTxnSafePoint)
 		re.Equal(iter(ith, 35), res.Target)
 		re.Regexp("TiDBMinStartTS.*instance1", res.BlockerDescription)
+		// The description reports the value that the instance wrote, not the clamped txn safe point.
+		re.Contains(res.BlockerDescription, fmt.Sprintf("MinStartTS: %d }", iter(ith, 25)))
 
 		s.deleteTiDBMinStartTS(keyspaceID, "instance1")
 		res, err = s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, iter(ith, 35), time.Now())
