@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,7 +104,7 @@ func TestSample(t *testing.T) {
 	require.NoError(t, os.RemoveAll(toolsBin))
 	fixtureFile(t, toolsBin, "not a directory", 0o600)
 	require.Contains(t, fixtureCommand(t, root, wrapper, "-C", "submodule", ".", "-v", "-run", "^TestSample$/^Inner$"), "=== RUN   TestSample/Inner")
-	matches, err := filepath.Glob(filepath.Join(tmpFallback, "pd-gotest-*-*-*"))
+	matches, err := fs.Glob(os.DirFS(tmpFallback), "pd-gotest-*-*-*")
 	require.NoError(t, err)
 	require.Len(t, matches, 1)
 }
