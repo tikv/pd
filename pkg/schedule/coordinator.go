@@ -434,24 +434,26 @@ func (c *Coordinator) LoadPlugin(pluginPath string, ch chan string) {
 	}
 	log.Info("create scheduler", zap.String("scheduler-name", s.GetName()))
 	// TODO: handle the plugin in microservice env.
-	if err = c.schedulers.AddScheduler(s); err != nil {
+	controller, err := c.schedulers.AddSchedulerWithController(s)
+	if err != nil {
 		log.Error("can't add scheduler", zap.String("scheduler-name", s.GetName()), errs.ZapError(err))
 		return
 	}
 
 	c.wg.Add(1)
-	go c.waitPluginUnload(pluginPath, s.GetName(), ch)
+	go c.waitPluginUnload(pluginPath, controller, ch)
 }
 
-func (c *Coordinator) waitPluginUnload(pluginPath, schedulerName string, ch chan string) {
+func (c *Coordinator) waitPluginUnload(pluginPath string, controller *schedulers.ScheduleController, ch chan string) {
 	defer logutil.LogPanic()
 	defer c.wg.Done()
+	schedulerName := controller.GetName()
 	// Get signal from channel which means user unload the plugin
 	for {
 		select {
 		case action := <-ch:
 			if action == PluginUnload {
-				err := c.schedulers.RemoveScheduler(schedulerName)
+				err := c.schedulers.RemoveSchedulerInstance(controller)
 				if err != nil {
 					log.Error("can not remove scheduler", zap.String("scheduler-name", schedulerName), errs.ZapError(err))
 				} else {
