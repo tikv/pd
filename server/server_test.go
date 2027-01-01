@@ -29,6 +29,7 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/member"
+	"github.com/tikv/pd/pkg/ratelimit"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/storage/kv"
@@ -176,6 +177,47 @@ func TestConcurrentPartialScheduleConfigUpdatesDoNotConflict(t *testing.T) {
 	re.NoError(reloaded.Reload(store))
 	re.Equal(current.DefaultStoreLimit, reloaded.GetScheduleConfig().DefaultStoreLimit)
 	re.Equal(current.MaxSnapshotCount, reloaded.GetScheduleConfig().MaxSnapshotCount)
+}
+
+func TestConcurrentGRPCRateLimitConfigUpdates(t *testing.T) {
+	re := require.New(t)
+	store := storage.NewStorageWithMemoryBackend()
+	s := &Server{
+		serviceMiddlewarePersistOptions: config.NewServiceMiddlewarePersistOptions(config.NewServiceMiddlewareConfig()),
+		storage:                         store,
+	}
+
+	labels := []string{
+		"GetMembers", "GetRegion", "GetPrevRegion", "GetRegionByID", "ReportSplit",
+		"ReportBatchSplit", "GetStore", "PutStore", "StoreHeartbeat", "GetClusterConfig",
+	}
+	start := make(chan struct{})
+	errCh := make(chan error, len(labels))
+	var wg sync.WaitGroup
+	for _, label := range labels {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- s.UpdateGRPCRateLimitConfig("grpc-limiter-config", label, ratelimit.DimensionConfig{QPS: 200, QPSBurst: 200})
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		re.NoError(err)
+	}
+
+	current := s.GetGRPCRateLimitConfig()
+	persisted := config.NewServiceMiddlewareConfig()
+	found, err := store.LoadServiceMiddlewareConfig(persisted)
+	re.NoError(err)
+	re.True(found)
+	for _, label := range labels {
+		re.Equal(200., current.LimiterConfig[label].QPS, label)
+		re.Equal(200., persisted.GRPCRateLimitConfig.LimiterConfig[label].QPS, label)
+	}
 }
 
 func TestDeleteFollowerRegion(t *testing.T) {
