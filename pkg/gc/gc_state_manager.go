@@ -540,7 +540,7 @@ func (m *GCStateManager) advanceGCSafePointImpl(ctx context.Context, keyspaceID 
 	}
 
 	if keyspaceID == constant.NullKeyspaceID {
-		gcSafePointGauge.WithLabelValues("gc_safepoint").Set(float64(target))
+		gcSafePointGauge.WithLabelValues("gc_safepoint").Set(float64(newGCSafePoint))
 	}
 
 	return

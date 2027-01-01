@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1048,6 +1049,23 @@ func (s *gcStateManagerTestSuite) testCompatibleGCSafePointUpdateSequentiallyImp
 	re.NoError(err)
 	// Current GC safe point should not change since the update value was smaller
 	re.Equal(gcSafePoint, curGCSafePoint)
+}
+
+func (s *gcStateManagerTestSuite) TestGCSafePointGaugeOnCompatibleRead() {
+	ctx := s.T().Context()
+	re := s.Require()
+	keyspaceID := constant.NullKeyspaceID
+
+	_, err := s.manager.AdvanceTxnSafePoint(ctx, keyspaceID, 100, time.Now())
+	re.NoError(err)
+	_, _, err = s.manager.AdvanceGCSafePoint(ctx, keyspaceID, 90)
+	re.NoError(err)
+
+	// Passing 0 is how legacy clients read the GC safe point.
+	_, gcSafePoint, err := s.manager.CompatibleUpdateGCSafePoint(ctx, keyspaceID, 0)
+	re.NoError(err)
+	re.Equal(uint64(90), gcSafePoint)
+	re.Equal(float64(90), promtestutil.ToFloat64(gcSafePointGauge.WithLabelValues("gc_safepoint")))
 }
 
 func (s *gcStateManagerTestSuite) TestCompatibleUpdateGCSafePointSequentiallyWithLegacyLoad() {
