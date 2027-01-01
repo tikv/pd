@@ -676,6 +676,8 @@ func (suite *httpClientTestSuite) TestTTLConfigPersist() {
 
 func (suite *httpClientTestSuite) TestScheduleConfig() {
 	re := suite.Require()
+	// Other tests transfer leadership on the shared cluster.
+	re.NotEmpty(suite.cluster.WaitLeader())
 	client := suite.client
 	ctx, cancel := context.WithCancel(suite.ctx)
 	defer cancel()
