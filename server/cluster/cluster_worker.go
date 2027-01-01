@@ -106,9 +106,15 @@ func (c *RaftCluster) HandleAskSplit(request *pdpb.AskSplitRequest) (*pdpb.AskSp
 		}
 	}
 
+	// A request from before a leader change can get here while Start has replaced the
+	// scheduling controller but has not created its coordinator yet.
+	coordinator := c.GetCoordinator()
+	if coordinator == nil {
+		return nil, errs.ErrNotBootstrapped.FastGenByArgs()
+	}
 	if versioninfo.IsFeatureSupported(c.GetOpts().GetClusterVersion(), versioninfo.RegionMerge) {
 		// Disable merge for the 2 regions in a period of time.
-		c.GetMergeChecker().RecordRegionSplit([]uint64{reqRegion.GetId(), newRegionID})
+		coordinator.GetMergeChecker().RecordRegionSplit([]uint64{reqRegion.GetId(), newRegionID})
 	}
 
 	split := &pdpb.AskSplitResponse{
@@ -179,18 +185,24 @@ func (c *RaftCluster) HandleAskBatchSplit(request *pdpb.AskBatchSplitRequest) (*
 		log.Info("alloc ids for region split", zap.Uint64("region-id", newRegionID), zap.Uint64s("peer-ids", peerIDs))
 	}
 
+	// A request from before a leader change can get here while Start has replaced the
+	// scheduling controller but has not created its coordinator yet.
+	coordinator := c.GetCoordinator()
+	if coordinator == nil {
+		return nil, errs.ErrNotBootstrapped.FastGenByArgs()
+	}
 	recordRegions = append(recordRegions, reqRegion.GetId())
 	if versioninfo.IsFeatureSupported(c.GetOpts().GetClusterVersion(), versioninfo.RegionMerge) {
 		// Disable merge the regions in a period of time.
-		c.GetMergeChecker().RecordRegionSplit(recordRegions)
+		coordinator.GetMergeChecker().RecordRegionSplit(recordRegions)
 	}
 
 	// If region splits during the scheduling process, regions with abnormal
 	// status may be left, and these regions need to be checked with higher
 	// priority.
-	c.AddPendingProcessedRegions(false, recordRegions...)
+	coordinator.GetCheckerController().AddPendingProcessedRegions(false, recordRegions...)
 	if request.GetReason() == pdpb.SplitReason_LOAD {
-		c.GetCoordinator().GetCheckerController().RecordSplitScatterBatch(
+		coordinator.GetCheckerController().RecordSplitScatterBatch(
 			reqRegion.GetId(),
 			// TiKV assigns every result region oldVersion+len(split requests).
 			reqRegion.GetRegionEpoch().GetVersion()+uint64(len(newRegionIDs)),
