@@ -168,11 +168,23 @@ func doRequest(cmd *cobra.Command, prefix string, method string, customHeader ht
 	for _, o := range opts {
 		o(b)
 	}
+	// An io.Reader can only be consumed once, so keep the content to resend it
+	// to the next endpoint.
+	var data []byte
+	if b.body != nil {
+		var err error
+		if data, err = io.ReadAll(b.body); err != nil {
+			return "", errors.WithStack(err)
+		}
+	}
 	var resp string
 	header := buildNoProxyHeader(cmd, customHeader)
 
 	endpoints := getEndpoints(cmd)
 	err := tryURLs(cmd, endpoints, func(endpoint string) error {
+		if b.body != nil {
+			b.body = bytes.NewReader(data)
+		}
 		return do(endpoint, prefix, method, &resp, header, b)
 	})
 	return resp, err

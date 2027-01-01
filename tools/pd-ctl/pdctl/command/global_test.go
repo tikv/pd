@@ -63,6 +63,34 @@ func TestRequestURLWithTrailingSlash(t *testing.T) {
 	}
 }
 
+func TestRequestBodyResentToFallbackEndpoint(t *testing.T) {
+	re := require.New(t)
+	as := assert.New(t)
+	bodies := make(chan string, 2)
+	newEndpoint := func(statusCode int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			as.NoError(err)
+			bodies <- string(body)
+			w.WriteHeader(statusCode)
+		}))
+	}
+	// The first endpoint consumes the whole body before rejecting the request.
+	unavailable := newEndpoint(http.StatusServiceUnavailable)
+	defer unavailable.Close()
+	healthy := newEndpoint(http.StatusOK)
+	defer healthy.Close()
+
+	cmd := &cobra.Command{}
+	cmd.Flags().String("pd", unavailable.URL+","+healthy.URL, "")
+	re.NoError(postConfigDataWithPath(cmd, "controller.ltb-max-wait-duration", "45m", configPrefix))
+
+	re.Len(bodies, 2)
+	expected := `{"controller.ltb-max-wait-duration":"45m"}`
+	re.JSONEq(expected, <-bodies)
+	re.JSONEq(expected, <-bodies)
+}
+
 func TestParseTLSConfig(t *testing.T) {
 	re := require.New(t)
 
