@@ -38,6 +38,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/jsonutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
 func TestMain(m *testing.M) {
@@ -893,6 +894,37 @@ dashboard-address = "foo"
 		re.Equal(test.hasErr, err != nil)
 		if !test.hasErr {
 			re.Equal(test.dashboardAddress, cfg.PDServerCfg.DashboardAddress)
+		}
+	}
+}
+
+func TestExternalTSGCTTL(t *testing.T) {
+	re := require.New(t)
+	cfg := NewConfig()
+	re.NoError(cfg.Adjust(nil, false))
+	re.Zero(cfg.PDServerCfg.ExternalTSGCTTL.Duration)
+
+	cfg = NewConfig()
+	meta, err := toml.Decode("[pd-server]\nexternal-ts-gc-ttl = \"12h\"\n", cfg)
+	re.NoError(err)
+	re.NoError(cfg.Adjust(&meta, false))
+	re.Equal(12*time.Hour, cfg.PDServerCfg.ExternalTSGCTTL.Duration)
+
+	for ttl, ok := range map[time.Duration]bool{
+		0:                                  true,
+		500 * time.Millisecond:             false,
+		time.Second + 500*time.Millisecond: false,
+		time.Second:                        true,
+		MaxExternalTSGCTTL:                 true,
+		-time.Second:                       false,
+		MaxExternalTSGCTTL + time.Second:   false,
+	} {
+		c := cfg.PDServerCfg
+		c.ExternalTSGCTTL = typeutil.NewDuration(ttl)
+		if ok {
+			re.NoError(c.Validate(), "ttl %v", ttl)
+		} else {
+			re.ErrorContains(c.Validate(), "external-ts-gc-ttl", "ttl %v", ttl)
 		}
 	}
 }

@@ -131,6 +131,9 @@
 ## skip_loading_initial = true and omits keyspace removal notifications.
 ## Online changes apply on the next leadership term.
 # gc-state-cache-warmup-concurrency = 0
+## When positive, updates set a time-limited unified GC barrier for the external timestamp.
+## The TTL must be whole seconds from 1s to 72h. "0s" disables the barrier.
+# external-ts-gc-ttl = "0s"
 
 [schedule]
 ## Controls the size limit of Region Merge.
