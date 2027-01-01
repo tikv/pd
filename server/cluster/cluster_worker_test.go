@@ -23,6 +23,8 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/id"
 	"github.com/tikv/pd/pkg/mock/mockid"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/storage"
@@ -119,6 +121,46 @@ func TestHandleAskBatchSplitChecksAffinityBeforeChildHeartbeat(t *testing.T) {
 			}
 			re.Zero(cluster.hbstreams.MsgLength())
 			re.Zero(manager.GetAffinityGroupState("g1").RegionCount)
+		})
+	}
+}
+
+// restartDuringAlloc replaces the scheduling controller while an ID is allocated, as
+// Start does if PD loses the leadership and wins it back during a slow allocation.
+type restartDuringAlloc struct {
+	id.Allocator
+	cluster *RaftCluster
+}
+
+func (a *restartDuringAlloc) Alloc(count uint32) (uint64, uint32, error) {
+	c := a.cluster
+	c.schedulingController = newSchedulingController(c.serverCtx, c.BasicCluster, c.opt, c.ruleManager)
+	return a.Allocator.Alloc(count)
+}
+
+func TestHandleAskSplitDuringRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ask  func(*RaftCluster, *metapb.Region) error
+	}{
+		{"split", func(c *RaftCluster, region *metapb.Region) error {
+			_, err := c.HandleAskSplit(&pdpb.AskSplitRequest{Region: region})
+			return err
+		}},
+		{"batch split", func(c *RaftCluster, region *metapb.Region) error {
+			_, err := c.HandleAskBatchSplit(&pdpb.AskBatchSplitRequest{Region: region, SplitCount: 1})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			cluster, _ := newSplitScatterTestCluster(t)
+			region := cluster.GetRegion(100).GetMeta()
+			re.NoError(tc.ask(cluster, region))
+
+			cluster.id = &restartDuringAlloc{Allocator: cluster.id, cluster: cluster}
+			re.ErrorIs(tc.ask(cluster, region), errs.ErrNotBootstrapped)
+			re.Nil(cluster.GetCoordinator())
 		})
 	}
 }
