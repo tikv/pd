@@ -178,9 +178,9 @@ pipe)
         printf '=== RUN   TestProgress_%d\n' "$i" || exit 1
     done
     exit ;;
-fail) touch running; exit 42 ;;
+fail) touch "$FIXTURE_OUTPUT_DIR/running"; exit 42 ;;
 esac
-(trap '' TERM; touch running; exec sleep 30) &
+(trap '' TERM; touch "$FIXTURE_OUTPUT_DIR/running"; exec sleep 30) &
 wait
 `, 0o700)
 	fixtureFile(t, filepath.Join(bin, "failpoint-ctl"), `#!/bin/bash
@@ -203,11 +203,18 @@ for dir in "${@:2}"; do
         rm -f "$artifact"
         ;;
     esac
-    printf '%s\0%s\0' "$1" "$dir" >> rewrites
+    printf '%s\0%s\0' "$1" "$dir" >> "$FIXTURE_OUTPUT_DIR/rewrites"
 done
 `, 0o700)
 
-	running := filepath.Join(root, "running")
+	// A mock can outlive a failed wrapper. Keep its log and launch marker local to each run.
+	setupRun := func(t *testing.T, mode string) string {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("FIXTURE_OUTPUT_DIR", dir)
+		t.Setenv("FIXTURE_TEST_MODE", mode)
+		return filepath.Join(dir, "running")
+	}
 	requireRestored := func(t *testing.T, enabled ...string) {
 		t.Helper()
 		var want strings.Builder
@@ -220,16 +227,16 @@ done
 		for _, dir := range allDirs {
 			require.NoFileExists(t, filepath.Join(dir, "a.go__failpoint_stash__"))
 		}
-		path := filepath.Join(root, "rewrites")
+		path := filepath.Join(os.Getenv("FIXTURE_OUTPUT_DIR"), "rewrites")
 		data, err := os.ReadFile(path)
 		require.NoError(t, err)
 		require.Equal(t, want.String(), string(data))
 		require.NoError(t, os.Remove(path))
 	}
-	t.Setenv("FIXTURE_TEST_MODE", "interrupt")
 	t.Setenv("FIXTURE_ENABLE_FAIL_DIR", "")
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 		t.Run(sig.String(), func(t *testing.T) {
+			running := setupRun(t, "interrupt")
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, wrapper)
@@ -266,7 +273,7 @@ done
 		})
 	}
 	t.Run("broken stdout pipe", func(t *testing.T) {
-		t.Setenv("FIXTURE_TEST_MODE", "pipe")
+		setupRun(t, "pipe")
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
 		rPipe, wPipe, err := os.Pipe()
@@ -292,24 +299,25 @@ done
 			t.Fatalf("wrapper did not terminate background test group promptly: %v", <-waitDone)
 		}
 		requireRestored(t, allDirs...)
-		t.Setenv("FIXTURE_TEST_MODE", "pass")
+		setupRun(t, "pass")
 		require.NoError(t, run(root, nil, io.Discard, io.Discard, nil))
 		requireRestored(t, allDirs...)
 	})
 	t.Run("test failure", func(t *testing.T) {
-		t.Setenv("FIXTURE_TEST_MODE", "fail")
+		running := setupRun(t, "fail")
 		require.ErrorContains(t, run(root, nil, io.Discard, io.Discard, nil), "exit status 42")
 		requireRestored(t, allDirs...)
 		require.NoError(t, os.Remove(running))
 	})
 	t.Run("partial enable failure", func(t *testing.T) {
-		t.Setenv("FIXTURE_TEST_MODE", "fail")
+		running := setupRun(t, "fail")
 		t.Setenv("FIXTURE_ENABLE_FAIL_DIR", allDirs[1])
 		require.ErrorContains(t, run(root, nil, io.Discard, io.Discard, nil), "failpoint-ctl enable: exit status 43")
 		requireRestored(t, allDirs[:1]...)
 		require.NoFileExists(t, running)
 	})
 
+	t.Setenv("FIXTURE_OUTPUT_DIR", root)
 	t.Setenv("FIXTURE_TEST_MODE", "pass")
 	require.NoError(t, run(root, nil, io.Discard, io.Discard, nil))
 	requireRestored(t, allDirs...)
