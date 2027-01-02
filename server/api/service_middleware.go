@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/unrolled/render"
 
@@ -35,6 +36,8 @@ import (
 )
 
 type serviceMiddlewareHandler struct {
+	// mu serializes config updates: each one reads, modifies and saves the whole config.
+	mu  sync.Mutex
 	svr *server.Server
 	rd  *render.Render
 }
@@ -69,7 +72,6 @@ func (h *serviceMiddlewareHandler) GetServiceMiddlewareConfig(w http.ResponseWri
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/service-middleware/config [post]
 func (h *serviceMiddlewareHandler) SetServiceMiddlewareConfig(w http.ResponseWriter, r *http.Request) {
-	cfg := h.svr.GetServiceMiddlewareConfig()
 	data, err := io.ReadAll(r.Body)
 	r.Body.Close()
 	if err != nil {
@@ -87,26 +89,33 @@ func (h *serviceMiddlewareHandler) SetServiceMiddlewareConfig(w http.ResponseWri
 		h.rd.Text(w, http.StatusOK, "The input is empty.")
 	}
 
+	status, msg := h.applyConfigUpdates(conf)
+	h.rd.Text(w, status, msg)
+}
+
+// applyConfigUpdates applies conf under h.mu and returns the response status
+// and message; the caller writes the response after the lock is released so a
+// stalled reader cannot block other updates.
+func (h *serviceMiddlewareHandler) applyConfigUpdates(conf map[string]any) (int, string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cfg := h.svr.GetServiceMiddlewareConfig()
 	for k, v := range conf {
 		if s := strings.Split(k, "."); len(s) > 1 {
 			if err := h.updateServiceMiddlewareConfig(cfg, k, v); err != nil {
-				h.rd.Text(w, http.StatusBadRequest, err.Error())
-				return
+				return http.StatusBadRequest, err.Error()
 			}
 			continue
 		}
 		key := reflectutil.FindJSONFullTagByChildTag(reflect.TypeFor[config.ServiceMiddlewareConfig](), k)
 		if key == "" {
-			h.rd.Text(w, http.StatusBadRequest, fmt.Sprintf("config item %s not found", k))
-			return
+			return http.StatusBadRequest, fmt.Sprintf("config item %s not found", k)
 		}
 		if err := h.updateServiceMiddlewareConfig(cfg, key, v); err != nil {
-			h.rd.Text(w, http.StatusBadRequest, err.Error())
-			return
+			return http.StatusBadRequest, err.Error()
 		}
 	}
-
-	h.rd.Text(w, http.StatusOK, "The service-middleware config is updated.")
+	return http.StatusOK, "The service-middleware config is updated."
 }
 
 func (h *serviceMiddlewareHandler) updateServiceMiddlewareConfig(cfg *config.ServiceMiddlewareConfig, key string, value any) error {
@@ -190,7 +199,8 @@ func (h *serviceMiddlewareHandler) SetRateLimitConfig(w http.ResponseWriter, r *
 		h.rd.Text(w, http.StatusBadRequest, "This service is in allow list whose config can not be changed.")
 		return
 	}
-	h.setRateLimiter(w, input, serviceLabel, false)
+	status, msg := h.setRateLimiter(input, serviceLabel, false)
+	h.rd.Text(w, status, msg)
 }
 
 // SetGRPCRateLimitConfig updates the gRPC rate limit config.
@@ -219,12 +229,18 @@ func (h *serviceMiddlewareHandler) SetGRPCRateLimitConfig(w http.ResponseWriter,
 		return
 	}
 
-	h.setRateLimiter(w, input, serviceLabel, true)
+	status, msg := h.setRateLimiter(input, serviceLabel, true)
+	h.rd.Text(w, status, msg)
 }
 
-func (h *serviceMiddlewareHandler) setRateLimiter(w http.ResponseWriter, input map[string]any, label string, grpc bool) {
+// setRateLimiter updates the limiter under h.mu and returns the response
+// status and message; the caller writes the response after the lock is
+// released so a stalled reader cannot block other updates.
+func (h *serviceMiddlewareHandler) setRateLimiter(input map[string]any, label string, grpc bool) (int, string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	var old ratelimit.DimensionConfig
-	update := h.svr.UpdateServiceRateLimiter
+	limiter := h.svr.GetServiceRateLimiter()
 	persist := h.svr.UpdateRateLimitConfig
 	key, name := "limiter-config", "Rate limiter"
 	remove := func() error {
@@ -234,7 +250,7 @@ func (h *serviceMiddlewareHandler) setRateLimiter(w http.ResponseWriter, input m
 	}
 	if grpc {
 		old = h.svr.GetGRPCRateLimitConfig().Clone().LimiterConfig[label]
-		update, persist = h.svr.UpdateGRPCServiceRateLimiter, h.svr.UpdateGRPCRateLimitConfig
+		limiter, persist = h.svr.GetGRPCRateLimiter(), h.svr.UpdateGRPCRateLimitConfig
 		key, name = "grpc-limiter-config", "gRPC limiter"
 		remove = func() error {
 			cfg := h.svr.GetServiceMiddlewareConfig()
@@ -246,23 +262,27 @@ func (h *serviceMiddlewareHandler) setRateLimiter(w http.ResponseWriter, input m
 	}
 	cfg := old
 	if !updateLimiterConfig(&cfg, input) {
-		h.rd.Text(w, http.StatusOK, name+" is not changed.")
-		return
+		return http.StatusOK, name + " is not changed."
 	}
-	if update(label, ratelimit.UpdateDimensionConfig(&cfg))&ratelimit.LimiterDeleted != 0 {
+	oldQPS, oldBurst := limiter.GetQPSLimiterStatus(label)
+	oldConcurrency, _ := limiter.GetConcurrencyLimiterStatus(label)
+	if limiter.Update(label, ratelimit.UpdateDimensionConfig(&cfg))&ratelimit.LimiterDeleted != 0 {
 		if err := remove(); err != nil {
-			update(label, ratelimit.UpdateDimensionConfig(&old))
-			h.rd.Text(w, http.StatusInternalServerError, err.Error())
-			return
+			limiter.Update(label, ratelimit.UpdateDimensionConfig(&old))
+			return http.StatusInternalServerError, err.Error()
 		}
-		h.rd.Text(w, http.StatusOK, name+" is deleted.")
-		return
+		return http.StatusOK, name + " is deleted."
 	}
 	if err := persist(key, label, cfg); err != nil {
-		h.rd.Text(w, http.StatusInternalServerError, err.Error())
-	} else {
-		h.rd.Text(w, http.StatusOK, name+" is updated.")
+		// A QPS-to-concurrency switch used to take the delete path and restore old on error.
+		qps, burst := limiter.GetQPSLimiterStatus(label)
+		concurrency, _ := limiter.GetConcurrencyLimiterStatus(label)
+		if (oldQPS != 0 || oldBurst != 0) && oldConcurrency == 0 && concurrency > 0 && qps == 0 && burst == 0 {
+			limiter.Update(label, ratelimit.UpdateDimensionConfig(&old))
+		}
+		return http.StatusInternalServerError, err.Error()
 	}
+	return http.StatusOK, name + " is updated."
 }
 
 func updateLimiterConfig(cfg *ratelimit.DimensionConfig, input map[string]any) bool {

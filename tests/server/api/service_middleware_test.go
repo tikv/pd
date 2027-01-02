@@ -16,12 +16,14 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -181,6 +183,78 @@ func (suite *rateLimitConfigTestSuite) TestUpdateRateLimitConfig() {
 	suite.env.RunTest(suite.checkUpdateGRPCRateLimitConfig)
 	suite.env.RunTest(suite.checkConfigRateLimitSwitch)
 	suite.env.RunTest(suite.checkConfigLimiterConfigByOriginAPI)
+}
+
+func (suite *rateLimitConfigTestSuite) TestPersistErrors() {
+	suite.env.RunTest(func(c *tests.TestCluster) { suite.checkPersistErrors(c, false) })
+	suite.env.RunTest(func(c *tests.TestCluster) { suite.checkPersistErrors(c, true) })
+}
+
+func (suite *rateLimitConfigTestSuite) checkPersistErrors(cluster *tests.TestCluster, grpc bool) {
+	re := suite.Require()
+	leader := cluster.GetLeaderServer()
+	const fp = "github.com/tikv/pd/server/config/persistServiceMiddlewareFail"
+	const reject = "github.com/tikv/pd/server/config/rejectServiceMiddlewareSave"
+	url := leader.GetAddr() + "/pd/api/v1/service-middleware/config/rate-limit"
+	limiter, name := leader.GetServer().GetServiceRateLimiter(), "Rate limiter"
+	label := "GetHealthStatus"
+	if grpc {
+		url = leader.GetAddr() + "/pd/api/v1/service-middleware/config/grpc-rate-limit"
+		limiter, name = leader.GetServer().GetGRPCRateLimiter(), "gRPC limiter"
+		label = "StoreHeartbeat"
+	}
+	post := func(input map[string]any, checks ...func([]byte, int, http.Header)) {
+		if !grpc {
+			input["type"] = "label"
+		}
+		jsonBody, err := json.Marshal(input)
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody, checks...))
+	}
+	defer func() {
+		_ = failpoint.Disable(reject)
+		_ = failpoint.Disable(fp)
+		post(map[string]any{"label": label, "qps": 0, "concurrency": 0}, testutil.StatusOK(re))
+	}()
+	post(map[string]any{"label": label, "qps": 50},
+		testutil.StatusOK(re), testutil.StringContain(re, name+" is updated."))
+
+	re.NoError(failpoint.Enable(reject, "return(true)"))
+	post(map[string]any{"label": label, "qps": 0, "concurrency": 1}, testutil.Status(re, http.StatusInternalServerError))
+	re.NoError(failpoint.Disable(reject))
+	before := config.NewServiceMiddlewareConfig()
+	found, err := leader.GetServer().GetStorage().LoadServiceMiddlewareConfig(before)
+	re.NoError(err)
+	re.True(found)
+	saved := before.RateLimitConfig.LimiterConfig
+	if grpc {
+		saved = before.GRPCRateLimitConfig.LimiterConfig
+	}
+	re.Equal(50., saved[label].QPS)
+	limit, burst := limiter.GetQPSLimiterStatus(label)
+	re.Equal(50., float64(limit))
+	re.Equal(50, burst)
+	concurrency, _ := limiter.GetConcurrencyLimiterStatus(label)
+	re.Zero(concurrency)
+
+	// The failpoint reports an error after storage has accepted the update.
+	re.NoError(failpoint.Enable(fp, "return(true)"))
+	post(map[string]any{"label": label, "qps": 200}, testutil.Status(re, http.StatusInternalServerError),
+		testutil.StringContain(re, "fail to persist"))
+	re.NoError(failpoint.Disable(fp))
+
+	cfg := config.NewServiceMiddlewareConfig()
+	found, err = leader.GetServer().GetStorage().LoadServiceMiddlewareConfig(cfg)
+	re.NoError(err)
+	re.True(found)
+	stored := cfg.RateLimitConfig.LimiterConfig
+	if grpc {
+		stored = cfg.GRPCRateLimitConfig.LimiterConfig
+	}
+	re.Equal(200., stored[label].QPS)
+	limit, burst = limiter.GetQPSLimiterStatus(label)
+	re.InDelta(stored[label].QPS, float64(limit), 1e-9)
+	re.Equal(stored[label].QPSBurst, burst)
 }
 
 func (suite *rateLimitConfigTestSuite) checkUpdateRateLimitConfig(cluster *tests.TestCluster) {
@@ -421,6 +495,23 @@ func (suite *rateLimitConfigTestSuite) checkUpdateGRPCRateLimitConfig(cluster *t
 		testutil.StatusOK(re),
 	)
 	re.NoError(err)
+
+	// Replacing a QPS limit with a concurrency limit in one update must keep
+	// the concurrency limit in the persisted config (tikv/pd#11931).
+	post := func(input map[string]any, expect string) {
+		jsonBody, err := json.Marshal(input)
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
+			testutil.StatusOK(re), testutil.StringContain(re, expect)))
+	}
+	defer post(map[string]any{"label": "GetRegion", "qps": 0, "concurrency": 0}, "gRPC limiter is deleted.")
+	post(map[string]any{"label": "GetRegion", "qps": 10}, "gRPC limiter is updated.")
+	post(map[string]any{"label": "GetRegion", "qps": 0, "concurrency": 1}, "gRPC limiter is updated.")
+	persisted := config.NewServiceMiddlewareConfig()
+	found, err := leader.GetServer().GetStorage().LoadServiceMiddlewareConfig(persisted)
+	re.NoError(err)
+	re.True(found)
+	re.Equal(uint64(1), persisted.GRPCRateLimitConfig.LimiterConfig["GetRegion"].ConcurrencyLimit)
 }
 
 func (suite *rateLimitConfigTestSuite) checkConfigRateLimitSwitch(cluster *tests.TestCluster) {
@@ -506,4 +597,37 @@ func (suite *rateLimitConfigTestSuite) checkConfigLimiterConfigByOriginAPI(clust
 	sc := &config.ServiceMiddlewareConfig{}
 	re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, url, sc))
 	re.Equal(1., sc.RateLimitConfig.LimiterConfig["CreateOperator"].QPS)
+}
+
+func (suite *rateLimitConfigTestSuite) TestConcurrentRateLimitPersistence() {
+	suite.env.RunTest(suite.checkConcurrentRateLimitPersistence)
+}
+
+func (suite *rateLimitConfigTestSuite) checkConcurrentRateLimitPersistence(cluster *tests.TestCluster) {
+	re := suite.Require()
+	svr := cluster.GetLeaderServer().GetServer()
+	url := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1/service-middleware/config/grpc-rate-limit"
+	labels := []string{"GetMembers", "Tso", "Bootstrap", "IsBootstrapped", "AllocID", "GetStore", "PutStore", "GetAllStores", "StoreHeartbeat", "RegionHeartbeat"}
+	post := func(qps int) {
+		var wg sync.WaitGroup
+		for _, label := range labels {
+			wg.Go(func() {
+				resp, err := tests.TestDialClient.Post(url, "application/json",
+					bytes.NewReader(fmt.Appendf(nil, `{"label":%q,"qps":%d}`, label, qps)))
+				if suite.NoError(err) {
+					suite.Equal(http.StatusOK, resp.StatusCode)
+					suite.NoError(resp.Body.Close())
+				}
+			})
+		}
+		wg.Wait()
+	}
+	defer post(0)
+	post(100)
+	cfg := config.NewServiceMiddlewareConfig()
+	_, err := svr.GetStorage().LoadServiceMiddlewareConfig(cfg)
+	re.NoError(err)
+	for _, label := range labels {
+		re.Equal(100., cfg.GRPCRateLimitConfig.LimiterConfig[label].QPS, label)
+	}
 }

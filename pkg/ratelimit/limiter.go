@@ -127,7 +127,18 @@ func (l *limiter) updateQPSConfig(limit float64, burst int) UpdateStatus {
 }
 
 func (l *limiter) updateDimensionConfig(cfg *DimensionConfig) UpdateStatus {
-	return l.updateQPSConfig(cfg.QPS, cfg.QPSBurst) | l.updateConcurrencyConfig(cfg.ConcurrencyLimit)
+	status := l.updateQPSConfig(cfg.QPS, cfg.QPSBurst) | l.updateConcurrencyConfig(cfg.ConcurrencyLimit)
+	// The status must describe the end state: a LimiterDeleted bit set by an
+	// intermediate sub-update is stale if the other sub-update left a limiter.
+	if status&LimiterDeleted != 0 {
+		l.mu.RLock()
+		empty := l.isEmpty()
+		l.mu.RUnlock()
+		if !empty {
+			status &^= LimiterDeleted
+		}
+	}
+	return status
 }
 
 func (l *limiter) allow() (DoneFunc, error) {
