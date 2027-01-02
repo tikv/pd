@@ -374,6 +374,53 @@ func (suite *storeTestSuite) checkSetLabelStoresLimitSkipsRemovedStore(cluster *
 	re.False(ok)
 }
 
+func (suite *storeTestSuite) TestLabelStoresLimitPropagatesPersistError() {
+	suite.env.RunTestInNonMicroserviceEnv(suite.checkLabelStoresLimitPropagatesPersistError)
+}
+
+// checkLabelStoresLimitPropagatesPersistError guards issue #12150: a
+// label-based POST /stores/limit must report 500 when persisting the
+// schedule config fails, the same as the by-store-ID path.
+func (suite *storeTestSuite) checkLabelStoresLimitPropagatesPersistError(cluster *tests.TestCluster) {
+	re := suite.Require()
+	store := initStores()[0]
+	store.Labels = []*metapb.StoreLabel{{Key: "zone", Value: "0"}}
+	tests.MustPutStore(re, cluster, store)
+
+	leader := cluster.GetLeaderServer()
+	url := leader.GetAddr() + "/pd/api/v1/stores/limit"
+	before := leader.GetPersistOptions().GetScheduleConfig().Clone().StoreLimit
+	body, err := json.Marshal(map[string]any{
+		"rate":   60,
+		"type":   "add-peer",
+		"labels": map[string]string{"zone": "0"},
+	})
+	re.NoError(err)
+
+	const persistFail = "github.com/tikv/pd/server/config/persistFail"
+	re.NoError(failpoint.Enable(persistFail, "return(true)"))
+	enabled := true
+	defer func() {
+		if enabled {
+			re.NoError(failpoint.Disable(persistFail))
+		}
+	}()
+	err = testutil.CheckPostJSON(
+		tests.TestDialClient, url, body,
+		testutil.Status(re, http.StatusInternalServerError),
+		testutil.StringContain(re, "fail to persist"),
+	)
+	re.NoError(err)
+	// The failed persistence is rolled back, so no limit changed.
+	re.Equal(before, leader.GetPersistOptions().GetScheduleConfig().StoreLimit)
+
+	// Once persistence works again, the same request applies.
+	re.NoError(failpoint.Disable(persistFail))
+	enabled = false
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, body, testutil.StatusOK(re)))
+	re.Equal(float64(60), leader.GetPersistOptions().GetScheduleConfig().StoreLimit[store.Id].AddPeer)
+}
+
 func (suite *storeTestSuite) checkStoreLabel(cluster *tests.TestCluster) {
 	re := suite.Require()
 

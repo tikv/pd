@@ -287,7 +287,9 @@ func (h *Handler) SetLabelStoresLimit(ratePerMin float64, limitType storelimit.T
 			for _, sl := range store.GetLabels() {
 				if label.Key == sl.Key && label.Value == sl.Value {
 					// TODO: need to handle some of stores are persisted, and some of stores are not.
-					_ = c.SetStoreLimit(store.GetID(), limitType, ratePerMin)
+					if err := c.SetStoreLimit(store.GetID(), limitType, ratePerMin); err != nil {
+						return err
+					}
 				}
 			}
 		}
