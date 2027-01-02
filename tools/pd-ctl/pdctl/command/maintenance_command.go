@@ -24,6 +24,7 @@ package command
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -53,7 +54,7 @@ func newMaintenanceSetCommand() *cobra.Command {
 		Run: func(cmd *cobra.Command, args []string) {
 			taskType := args[0]
 			taskID := args[1]
-			path := fmt.Sprintf(maintenancePrefixURI+"/%s/%s", taskType, taskID)
+			path := fmt.Sprintf(maintenancePrefixURI+"/%s/%s", url.PathEscape(taskType), url.PathEscape(taskID))
 
 			var resp string
 			var err error
@@ -87,7 +88,7 @@ func newMaintenanceShowCommand() *cobra.Command {
 			if len(args) == 0 {
 				path = maintenancePrefixURI
 			} else {
-				path = fmt.Sprintf(maintenancePrefixURI+"/%s", args[0])
+				path = fmt.Sprintf(maintenancePrefixURI+"/%s", url.PathEscape(args[0]))
 			}
 
 			resp, err := doRequest(cmd, path, http.MethodGet, http.Header{})
@@ -111,7 +112,7 @@ func newMaintenanceDeleteCommand() *cobra.Command {
 		Run: func(cmd *cobra.Command, args []string) {
 			taskType := args[0]
 			taskID := args[1]
-			path := fmt.Sprintf(maintenancePrefixURI+"/%s/%s", taskType, taskID)
+			path := fmt.Sprintf(maintenancePrefixURI+"/%s/%s", url.PathEscape(taskType), url.PathEscape(taskID))
 
 			resp, err := doRequest(cmd, path, http.MethodDelete, http.Header{})
 			if err != nil {
