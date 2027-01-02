@@ -695,3 +695,48 @@ func (suite *operatorTestSuite) checkRemoveOperators(cluster *tests.TestCluster)
 	err = testutil.CheckGetJSON(tests.TestDialClient, url, nil, testutil.StatusOK(re), testutil.StringNotContain(re, "merge: region 10 to 20"), testutil.StringNotContain(re, "rm peer: store [3]"))
 	re.NoError(err)
 }
+
+// TestScatterRegionWithRegionIDAbove2Pow53 checks that a region id above 2^53 is
+// not silently rounded by float64 JSON decoding. Regression test for
+// https://github.com/tikv/pd/issues/12153.
+func (suite *operatorTestSuite) TestScatterRegionWithRegionIDAbove2Pow53() {
+	suite.env.RunTest(func(cluster *tests.TestCluster) {
+		re := suite.Require()
+		urlPrefix := fmt.Sprintf("%s/pd/api/v1", cluster.GetLeaderServer().GetAddr())
+		// 9007199254740993 is 2^53+1, which a float64 cannot represent exactly and
+		// rounds down to 9007199254740992 (2^53). No region with this id exists, so
+		// PD must keep the exact id and report it in the "region not found" error.
+		err := testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix),
+			[]byte(`{"name":"scatter-region","region_id":9007199254740993}`),
+			testutil.StatusNotOK(re),
+			testutil.StringContain(re, "9007199254740993"),
+			testutil.StringNotContain(re, "9007199254740992"))
+		re.NoError(err)
+	})
+}
+
+func (suite *operatorTestSuite) TestOperatorJSON() {
+	re := suite.Require()
+	const body = `{"name":"scatter-region","region_id":77}`
+	suite.env.RunTest(func(cluster *tests.TestCluster) {
+		url := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1/operators"
+		for _, id := range []string{"77.0", "7.7e1", "77.9"} {
+			err := testutil.CheckPostJSON(tests.TestDialClient, url, []byte(fmt.Sprintf(`{"name":"scatter-region","region_id":%s}`, id)),
+				testutil.StringContain(re, "region 77"))
+			re.NoError(err)
+		}
+		for _, invalid := range []string{"", " ", "{", `{"ignored":1e999}`, `{"name":"scatter-region","region_id":"77"}`} {
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, []byte(invalid), testutil.Status(re, http.StatusBadRequest)))
+		}
+	})
+	suite.env.RunTestInNonMicroserviceEnv(func(cluster *tests.TestCluster) {
+		url := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1/operators"
+		for _, suffix := range []string{" trailing", " {}"} {
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, []byte(body+suffix), testutil.Status(re, http.StatusBadRequest)))
+		}
+	})
+	suite.env.RunTestInMicroserviceEnv(func(cluster *tests.TestCluster) {
+		url := cluster.GetLeaderServer().GetAddr() + "/pd/api/v1/operators"
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, []byte(body+" {}"), testutil.StringContain(re, "region 77")))
+	})
+}

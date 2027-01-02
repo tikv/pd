@@ -22,6 +22,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/unrolled/render"
 
+	"github.com/tikv/pd/pkg/schedule/handler"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/server"
@@ -136,7 +137,7 @@ func (h *operatorHandler) DeleteOperators(w http.ResponseWriter, _ *http.Request
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/operators [post]
 func (h *operatorHandler) CreateOperator(w http.ResponseWriter, r *http.Request) {
-	var input map[string]any
+	var input handler.OperatorInput
 	if err := apiutil.ReadJSONRespondError(h.r, w, r.Body, &input); err != nil {
 		return
 	}

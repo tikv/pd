@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -241,6 +242,31 @@ func (h *Handler) GetRecords(from time.Time) ([]*operator.OpRecord, error) {
 	return records, nil
 }
 
+// OperatorInput preserves integer IDs while keeping the usual float64 decoding
+// and range checks for other fields, including retry_limit.
+type OperatorInput map[string]any
+
+// UnmarshalJSON is shared by the PD and scheduling service endpoints.
+func (input *OperatorInput) UnmarshalJSON(data []byte) error {
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var exact map[string]any
+	if err := dec.Decode(&exact); err != nil {
+		return err
+	}
+	for key, value := range exact {
+		if strings.HasSuffix(key, "_id") || strings.HasSuffix(key, "_ids") {
+			fields[key] = value
+		}
+	}
+	*input = fields
+	return nil
+}
+
 // HandleOperatorCreation processes the request and creates an operator based on the provided input.
 // It supports various types of operators such as transfer-leader, transfer-region, add-peer, remove-peer, merge-region, split-region, scatter-region, and scatter-regions.
 // The function validates the input, performs the corresponding operation, and returns the HTTP status code, response body, and any error encountered during the process.
@@ -251,19 +277,19 @@ func (h *Handler) HandleOperatorCreation(input map[string]any) (int, any, error)
 	}
 	switch name {
 	case "transfer-leader":
-		regionID, ok := input["region_id"].(float64)
+		regionID, ok := typeutil.JSONToUint64(input["region_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("missing region id")
 		}
-		storeID, ok := input["to_store_id"].(float64)
+		storeID, ok := typeutil.JSONToUint64(input["to_store_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("missing store id to transfer leader to")
 		}
-		if err := h.AddTransferLeaderOperator(uint64(regionID), uint64(storeID)); err != nil {
+		if err := h.AddTransferLeaderOperator(regionID, storeID); err != nil {
 			return http.StatusInternalServerError, nil, err
 		}
 	case "transfer-region":
-		regionID, ok := input["region_id"].(float64)
+		regionID, ok := typeutil.JSONToUint64(input["region_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("missing region id")
 		}
@@ -274,75 +300,75 @@ func (h *Handler) HandleOperatorCreation(input map[string]any) (int, any, error)
 		if len(storeIDs) == 0 {
 			return http.StatusBadRequest, nil, errors.Errorf("missing store ids to transfer region to")
 		}
-		if err := h.AddTransferRegionOperator(uint64(regionID), storeIDs); err != nil {
+		if err := h.AddTransferRegionOperator(regionID, storeIDs); err != nil {
 			return http.StatusInternalServerError, nil, err
 		}
 	case "transfer-peer":
-		regionID, ok := input["region_id"].(float64)
+		regionID, ok := typeutil.JSONToUint64(input["region_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("missing region id")
 		}
-		fromID, ok := input["from_store_id"].(float64)
+		fromID, ok := typeutil.JSONToUint64(input["from_store_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("invalid store id to transfer peer from")
 		}
-		toID, ok := input["to_store_id"].(float64)
+		toID, ok := typeutil.JSONToUint64(input["to_store_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("invalid store id to transfer peer to")
 		}
-		if err := h.AddTransferPeerOperator(uint64(regionID), uint64(fromID), uint64(toID)); err != nil {
+		if err := h.AddTransferPeerOperator(regionID, fromID, toID); err != nil {
 			return http.StatusInternalServerError, nil, err
 		}
 	case "add-peer":
-		regionID, ok := input["region_id"].(float64)
+		regionID, ok := typeutil.JSONToUint64(input["region_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("missing region id")
 		}
-		storeID, ok := input["store_id"].(float64)
+		storeID, ok := typeutil.JSONToUint64(input["store_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("invalid store id to transfer peer to")
 		}
-		if err := h.AddAddPeerOperator(uint64(regionID), uint64(storeID)); err != nil {
+		if err := h.AddAddPeerOperator(regionID, storeID); err != nil {
 			return http.StatusInternalServerError, nil, err
 		}
 	case "add-learner":
-		regionID, ok := input["region_id"].(float64)
+		regionID, ok := typeutil.JSONToUint64(input["region_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("missing region id")
 		}
-		storeID, ok := input["store_id"].(float64)
+		storeID, ok := typeutil.JSONToUint64(input["store_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("invalid store id to transfer peer to")
 		}
-		if err := h.AddAddLearnerOperator(uint64(regionID), uint64(storeID)); err != nil {
+		if err := h.AddAddLearnerOperator(regionID, storeID); err != nil {
 			return http.StatusInternalServerError, nil, err
 		}
 	case "remove-peer":
-		regionID, ok := input["region_id"].(float64)
+		regionID, ok := typeutil.JSONToUint64(input["region_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("missing region id")
 		}
-		storeID, ok := input["store_id"].(float64)
+		storeID, ok := typeutil.JSONToUint64(input["store_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("invalid store id to transfer peer to")
 		}
-		if err := h.AddRemovePeerOperator(uint64(regionID), uint64(storeID)); err != nil {
+		if err := h.AddRemovePeerOperator(regionID, storeID); err != nil {
 			return http.StatusInternalServerError, nil, err
 		}
 	case "merge-region":
-		regionID, ok := input["source_region_id"].(float64)
+		regionID, ok := typeutil.JSONToUint64(input["source_region_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("missing region id")
 		}
-		targetID, ok := input["target_region_id"].(float64)
+		targetID, ok := typeutil.JSONToUint64(input["target_region_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("invalid target region id to merge to")
 		}
-		if err := h.AddMergeRegionOperator(uint64(regionID), uint64(targetID)); err != nil {
+		if err := h.AddMergeRegionOperator(regionID, targetID); err != nil {
 			return http.StatusInternalServerError, nil, err
 		}
 	case "split-region":
-		regionID, ok := input["region_id"].(float64)
+		regionID, ok := typeutil.JSONToUint64(input["region_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("missing region id")
 		}
@@ -360,16 +386,16 @@ func (h *Handler) HandleOperatorCreation(input map[string]any) (int, any, error)
 				keys = append(keys, key)
 			}
 		}
-		if err := h.AddSplitRegionOperator(uint64(regionID), policy, keys); err != nil {
+		if err := h.AddSplitRegionOperator(regionID, policy, keys); err != nil {
 			return http.StatusInternalServerError, nil, err
 		}
 	case "scatter-region":
-		regionID, ok := input["region_id"].(float64)
+		regionID, ok := typeutil.JSONToUint64(input["region_id"])
 		if !ok {
 			return http.StatusBadRequest, nil, errors.Errorf("missing region id")
 		}
 		group, _ := input["group"].(string)
-		if err := h.AddScatterRegionOperator(uint64(regionID), group); err != nil {
+		if err := h.AddScatterRegionOperator(regionID, group); err != nil {
 			return http.StatusInternalServerError, nil, err
 		}
 	case "scatter-regions":
@@ -762,12 +788,12 @@ func parseStoreIDsAndPeerRole(ids any, roles any) (map[uint64]placement.PeerRole
 	storeIDToPeerRole := make(map[uint64]placement.PeerRoleType)
 	storeIDs := make([]uint64, 0, len(items))
 	for _, item := range items {
-		id, ok := item.(float64)
+		id, ok := typeutil.JSONToUint64(item)
 		if !ok {
 			return nil, false
 		}
-		storeIDs = append(storeIDs, uint64(id))
-		storeIDToPeerRole[uint64(id)] = ""
+		storeIDs = append(storeIDs, id)
+		storeIDToPeerRole[id] = ""
 	}
 
 	peerRoles, ok := roles.([]any)
