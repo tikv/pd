@@ -75,3 +75,42 @@ func TestJSONToUint64Slice(t *testing.T) {
 	re.False(ok)
 	re.Nil(res)
 }
+
+func TestJSONToUint64(t *testing.T) {
+	re := require.New(t)
+	// float64 keeps working for callers that decode without UseNumber.
+	id, ok := JSONToUint64(float64(42))
+	re.True(ok)
+	re.Equal(uint64(42), id)
+	// A UseNumber decoder preserves integers above 2^53-1 exactly.
+	id, ok = JSONToUint64(json.Number("9007199254740993"))
+	re.True(ok)
+	re.Equal(uint64(9007199254740993), id)
+	for spelling, want := range map[string]uint64{
+		"77.0": 77, "7.7e1": 77, "77.9": 77, "1e3": 1000, "18446744073709551615": ^uint64(0),
+	} {
+		id, ok = JSONToUint64(json.Number(spelling))
+		re.True(ok)
+		re.Equal(want, id)
+	}
+	for _, invalid := range []string{"18446744073709551616", "9007199254740993.0", "1e999"} {
+		_, ok = JSONToUint64(json.Number(invalid))
+		re.False(ok)
+	}
+	// Invalid inputs are rejected.
+	_, ok = JSONToUint64("42")
+	re.False(ok)
+	_, ok = JSONToUint64(nil)
+	re.False(ok)
+	_, ok = JSONToUint64(json.Number("-1"))
+	re.False(ok)
+}
+
+func TestJSONToUint64SliceUseNumber(t *testing.T) {
+	re := require.New(t)
+	// Values as produced by a json.Decoder with UseNumber.
+	m := map[string]any{"array": []any{json.Number("1"), json.Number("9007199254740993")}}
+	res, ok := JSONToUint64Slice(m["array"])
+	re.True(ok)
+	re.Equal([]uint64{1, 9007199254740993}, res)
+}

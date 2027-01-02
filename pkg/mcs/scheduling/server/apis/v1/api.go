@@ -567,13 +567,13 @@ func getOperatorRecords(c *gin.Context) {
 // @Failure  500  {string}  string  "PD server failed to proceed the request."
 // @Router   /operators [post]
 func createOperator(c *gin.Context) {
-	handler := c.MustGet(handlerKey).(*handler.Handler)
-	var input map[string]any
+	h := c.MustGet(handlerKey).(*handler.Handler)
+	var input handler.OperatorInput
 	if err := c.BindJSON(&input); err != nil {
 		c.String(http.StatusBadRequest, err.Error())
 		return
 	}
-	statusCode, result, err := handler.HandleOperatorCreation(input)
+	statusCode, result, err := h.HandleOperatorCreation(input)
 	if err != nil {
 		c.String(statusCode, err.Error())
 		return

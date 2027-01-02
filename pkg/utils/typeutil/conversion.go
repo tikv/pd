@@ -16,6 +16,8 @@ package typeutil
 
 import (
 	"encoding/binary"
+	"encoding/json"
+	"strconv"
 
 	"github.com/tikv/pd/pkg/errs"
 )
@@ -52,6 +54,29 @@ func BoolToInt(b bool) int {
 	return 0
 }
 
+// JSONToUint64 converts a JSON number to uint64. It accepts both float64, the
+// default number type of encoding/json, and json.Number, produced by a decoder
+// calling UseNumber, so integer IDs above 2^53-1 keep full precision.
+func JSONToUint64(v any) (uint64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return uint64(n), true
+	case json.Number:
+		id, err := strconv.ParseUint(n.String(), 10, 64)
+		if err == nil {
+			return id, true
+		}
+		// Keep decimal and exponent spellings below the float64 precision limit.
+		f, err := n.Float64()
+		if err != nil || f < 0 || f >= 1<<53 {
+			return 0, false
+		}
+		return uint64(f), true
+	default:
+		return 0, false
+	}
+}
+
 // JSONToUint64Slice converts JSON slice to uint64 slice.
 func JSONToUint64Slice(from any) ([]uint64, bool) {
 	items, ok := from.([]any)
@@ -60,11 +85,11 @@ func JSONToUint64Slice(from any) ([]uint64, bool) {
 	}
 	to := make([]uint64, 0, len(items))
 	for _, item := range items {
-		id, ok := item.(float64)
+		id, ok := JSONToUint64(item)
 		if !ok {
 			return nil, false
 		}
-		to = append(to, uint64(id))
+		to = append(to, id)
 	}
 	return to, true
 }
