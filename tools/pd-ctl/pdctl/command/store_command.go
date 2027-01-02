@@ -65,6 +65,7 @@ func NewDeleteStoreByAddrCommand() *cobra.Command {
 	d := &cobra.Command{
 		Use:   "addr <address>",
 		Short: "delete store by its address",
+		Args:  cobra.ExactArgs(1),
 		RunE:  deleteStoreCommandByAddrFunc,
 	}
 	return d
@@ -86,6 +87,7 @@ func NewCancelDeleteStoreByAddrCommand() *cobra.Command {
 	d := &cobra.Command{
 		Use:   "addr <address>",
 		Short: "cancel delete store by its address",
+		Args:  cobra.ExactArgs(1),
 		Run:   cancelDeleteStoreCommandByAddrFunc,
 	}
 	return d
