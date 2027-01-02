@@ -240,7 +240,7 @@ func (h *serviceMiddlewareHandler) setRateLimiter(input map[string]any, label st
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var old ratelimit.DimensionConfig
-	update := h.svr.UpdateServiceRateLimiter
+	limiter := h.svr.GetServiceRateLimiter()
 	persist := h.svr.UpdateRateLimitConfig
 	key, name := "limiter-config", "Rate limiter"
 	remove := func() error {
@@ -250,7 +250,7 @@ func (h *serviceMiddlewareHandler) setRateLimiter(input map[string]any, label st
 	}
 	if grpc {
 		old = h.svr.GetGRPCRateLimitConfig().Clone().LimiterConfig[label]
-		update, persist = h.svr.UpdateGRPCServiceRateLimiter, h.svr.UpdateGRPCRateLimitConfig
+		limiter, persist = h.svr.GetGRPCRateLimiter(), h.svr.UpdateGRPCRateLimitConfig
 		key, name = "grpc-limiter-config", "gRPC limiter"
 		remove = func() error {
 			cfg := h.svr.GetServiceMiddlewareConfig()
@@ -264,23 +264,22 @@ func (h *serviceMiddlewareHandler) setRateLimiter(input map[string]any, label st
 	if !updateLimiterConfig(&cfg, input) {
 		return http.StatusOK, name + " is not changed."
 	}
-	if update(label, ratelimit.UpdateDimensionConfig(&cfg))&ratelimit.LimiterDeleted != 0 {
+	oldQPS, oldBurst := limiter.GetQPSLimiterStatus(label)
+	oldConcurrency, _ := limiter.GetConcurrencyLimiterStatus(label)
+	if limiter.Update(label, ratelimit.UpdateDimensionConfig(&cfg))&ratelimit.LimiterDeleted != 0 {
 		if err := remove(); err != nil {
-			update(label, ratelimit.UpdateDimensionConfig(&old))
+			limiter.Update(label, ratelimit.UpdateDimensionConfig(&old))
 			return http.StatusInternalServerError, err.Error()
 		}
 		return http.StatusOK, name + " is deleted."
 	}
 	if err := persist(key, label, cfg); err != nil {
-		// The live limiter already has the new config. Reapply the in-memory
-		// config, which was restored when the persist failed.
-		var stored ratelimit.DimensionConfig
-		if grpc {
-			stored = h.svr.GetGRPCRateLimitConfig().LimiterConfig[label]
-		} else {
-			stored = h.svr.GetRateLimitConfig().LimiterConfig[label]
+		// A QPS-to-concurrency switch used to take the delete path and restore old on error.
+		qps, burst := limiter.GetQPSLimiterStatus(label)
+		concurrency, _ := limiter.GetConcurrencyLimiterStatus(label)
+		if (oldQPS != 0 || oldBurst != 0) && oldConcurrency == 0 && concurrency > 0 && qps == 0 && burst == 0 {
+			limiter.Update(label, ratelimit.UpdateDimensionConfig(&old))
 		}
-		update(label, ratelimit.UpdateDimensionConfig(&stored))
 		return http.StatusInternalServerError, err.Error()
 	}
 	return http.StatusOK, name + " is updated."

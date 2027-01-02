@@ -92,6 +92,9 @@ func (o *ServiceMiddlewarePersistOptions) Persist(storage endpoint.ServiceMiddle
 		RateLimitConfig:     *o.GetRateLimitConfig(),
 		GRPCRateLimitConfig: *o.GetGRPCRateLimitConfig(),
 	}
+	failpoint.Inject("rejectServiceMiddlewareSave", func() {
+		failpoint.Return(errors.New("fail to persist"))
+	})
 	err := storage.SaveServiceMiddlewareConfig(cfg)
 	failpoint.Inject("persistServiceMiddlewareFail", func() {
 		err = errors.New("fail to persist")

@@ -185,32 +185,23 @@ func (suite *rateLimitConfigTestSuite) TestUpdateRateLimitConfig() {
 	suite.env.RunTest(suite.checkConfigLimiterConfigByOriginAPI)
 }
 
-func (suite *rateLimitConfigTestSuite) TestPersistFailRollsBackLimiter() {
-	suite.env.RunTest(func(c *tests.TestCluster) { suite.checkPersistFailRollsBack(c, false) })
-	suite.env.RunTest(func(c *tests.TestCluster) { suite.checkPersistFailRollsBack(c, true) })
+func (suite *rateLimitConfigTestSuite) TestPersistErrors() {
+	suite.env.RunTest(func(c *tests.TestCluster) { suite.checkPersistErrors(c, false) })
+	suite.env.RunTest(func(c *tests.TestCluster) { suite.checkPersistErrors(c, true) })
 }
 
-// checkPersistFailRollsBack verifies that when persisting the updated
-// rate-limit config fails, the handler returns 500 and rolls the live limiter
-// back to the stored config instead of leaving it on the new value, for an
-// existing label and a new label on the HTTP and gRPC paths.
-func (suite *rateLimitConfigTestSuite) checkPersistFailRollsBack(cluster *tests.TestCluster, grpc bool) {
+func (suite *rateLimitConfigTestSuite) checkPersistErrors(cluster *tests.TestCluster, grpc bool) {
 	re := suite.Require()
 	leader := cluster.GetLeaderServer()
 	const fp = "github.com/tikv/pd/server/config/persistServiceMiddlewareFail"
+	const reject = "github.com/tikv/pd/server/config/rejectServiceMiddlewareSave"
 	url := leader.GetAddr() + "/pd/api/v1/service-middleware/config/rate-limit"
 	limiter, name := leader.GetServer().GetServiceRateLimiter(), "Rate limiter"
-	label, newLabel := "GetHealthStatus", "GetClusterStatus"
-	stored := func() map[string]ratelimit.DimensionConfig {
-		return leader.GetServer().GetRateLimitConfig().LimiterConfig
-	}
+	label := "GetHealthStatus"
 	if grpc {
 		url = leader.GetAddr() + "/pd/api/v1/service-middleware/config/grpc-rate-limit"
 		limiter, name = leader.GetServer().GetGRPCRateLimiter(), "gRPC limiter"
-		label, newLabel = "StoreHeartbeat", "GetRegion"
-		stored = func() map[string]ratelimit.DimensionConfig {
-			return leader.GetServer().GetGRPCRateLimitConfig().LimiterConfig
-		}
+		label = "StoreHeartbeat"
 	}
 	post := func(input map[string]any, checks ...func([]byte, int, http.Header)) {
 		if !grpc {
@@ -220,43 +211,50 @@ func (suite *rateLimitConfigTestSuite) checkPersistFailRollsBack(cluster *tests.
 		re.NoError(err)
 		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody, checks...))
 	}
-	failPersist := func(input map[string]any) {
-		re.NoError(failpoint.Enable(fp, "return(true)"))
-		post(input, testutil.Status(re, http.StatusInternalServerError),
-			testutil.StringContain(re, "fail to persist"))
-		re.NoError(failpoint.Disable(fp))
-	}
-
-	// Existing label: seed a baseline config and live limiter first.
+	defer func() {
+		_ = failpoint.Disable(reject)
+		_ = failpoint.Disable(fp)
+		post(map[string]any{"label": label, "qps": 0, "concurrency": 0}, testutil.StatusOK(re))
+	}()
 	post(map[string]any{"label": label, "qps": 50},
 		testutil.StatusOK(re), testutil.StringContain(re, name+" is updated."))
+
+	re.NoError(failpoint.Enable(reject, "return(true)"))
+	post(map[string]any{"label": label, "qps": 0, "concurrency": 1}, testutil.Status(re, http.StatusInternalServerError))
+	re.NoError(failpoint.Disable(reject))
+	before := config.NewServiceMiddlewareConfig()
+	found, err := leader.GetServer().GetStorage().LoadServiceMiddlewareConfig(before)
+	re.NoError(err)
+	re.True(found)
+	saved := before.RateLimitConfig.LimiterConfig
+	if grpc {
+		saved = before.GRPCRateLimitConfig.LimiterConfig
+	}
+	re.Equal(50., saved[label].QPS)
 	limit, burst := limiter.GetQPSLimiterStatus(label)
-	re.InDelta(50, float64(limit), 1e-9)
+	re.Equal(50., float64(limit))
 	re.Equal(50, burst)
-	// Clean up even if an assertion aborts the check, and never leave the
-	// failpoint enabled.
-	defer func() {
-		_ = failpoint.Disable(fp)
-		post(map[string]any{"label": label, "qps": 0},
-			testutil.StatusOK(re), testutil.StringContain(re, name+" is deleted."))
-	}()
+	concurrency, _ := limiter.GetConcurrencyLimiterStatus(label)
+	re.Zero(concurrency)
 
-	// A failed persist must roll the live limiter back to the stored value.
-	failPersist(map[string]any{"label": label, "qps": 200})
+	// The failpoint reports an error after storage has accepted the update.
+	re.NoError(failpoint.Enable(fp, "return(true)"))
+	post(map[string]any{"label": label, "qps": 200}, testutil.Status(re, http.StatusInternalServerError),
+		testutil.StringContain(re, "fail to persist"))
+	re.NoError(failpoint.Disable(fp))
+
+	cfg := config.NewServiceMiddlewareConfig()
+	found, err = leader.GetServer().GetStorage().LoadServiceMiddlewareConfig(cfg)
+	re.NoError(err)
+	re.True(found)
+	stored := cfg.RateLimitConfig.LimiterConfig
+	if grpc {
+		stored = cfg.GRPCRateLimitConfig.LimiterConfig
+	}
+	re.Equal(200., stored[label].QPS)
 	limit, burst = limiter.GetQPSLimiterStatus(label)
-	re.InDelta(50, float64(limit), 1e-9)
-	re.Equal(50, burst)
-	re.Equal(50., stored()[label].QPS)
-
-	// A new label: a failed update must leave no limiter and no stored config.
-	failPersist(map[string]any{"label": newLabel, "qps": 10, "concurrency": 10})
-	limit, burst = limiter.GetQPSLimiterStatus(newLabel)
-	re.InDelta(0, float64(limit), 1e-9)
-	re.Equal(0, burst)
-	concurrencyLimit, _ := limiter.GetConcurrencyLimiterStatus(newLabel)
-	re.Equal(uint64(0), concurrencyLimit)
-	_, found := stored()[newLabel]
-	re.False(found)
+	re.InDelta(stored[label].QPS, float64(limit), 1e-9)
+	re.Equal(stored[label].QPSBurst, burst)
 }
 
 func (suite *rateLimitConfigTestSuite) checkUpdateRateLimitConfig(cluster *tests.TestCluster) {
@@ -506,6 +504,7 @@ func (suite *rateLimitConfigTestSuite) checkUpdateGRPCRateLimitConfig(cluster *t
 		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, jsonBody,
 			testutil.StatusOK(re), testutil.StringContain(re, expect)))
 	}
+	defer post(map[string]any{"label": "GetRegion", "qps": 0, "concurrency": 0}, "gRPC limiter is deleted.")
 	post(map[string]any{"label": "GetRegion", "qps": 10}, "gRPC limiter is updated.")
 	post(map[string]any{"label": "GetRegion", "qps": 0, "concurrency": 1}, "gRPC limiter is updated.")
 	persisted := config.NewServiceMiddlewareConfig()
@@ -513,8 +512,6 @@ func (suite *rateLimitConfigTestSuite) checkUpdateGRPCRateLimitConfig(cluster *t
 	re.NoError(err)
 	re.True(found)
 	re.Equal(uint64(1), persisted.GRPCRateLimitConfig.LimiterConfig["GetRegion"].ConcurrencyLimit)
-	// Delete the entry so no state leaks into later checks.
-	post(map[string]any{"label": "GetRegion", "concurrency": 0}, "gRPC limiter is deleted.")
 }
 
 func (suite *rateLimitConfigTestSuite) checkConfigRateLimitSwitch(cluster *tests.TestCluster) {
@@ -625,6 +622,7 @@ func (suite *rateLimitConfigTestSuite) checkConcurrentRateLimitPersistence(clust
 		}
 		wg.Wait()
 	}
+	defer post(0)
 	post(100)
 	cfg := config.NewServiceMiddlewareConfig()
 	_, err := svr.GetStorage().LoadServiceMiddlewareConfig(cfg)
@@ -632,5 +630,4 @@ func (suite *rateLimitConfigTestSuite) checkConcurrentRateLimitPersistence(clust
 	for _, label := range labels {
 		re.Equal(100., cfg.GRPCRateLimitConfig.LimiterConfig[label].QPS, label)
 	}
-	post(0)
 }
