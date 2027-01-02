@@ -16,6 +16,7 @@ package endpoint
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -42,6 +43,17 @@ type TSOStorage interface {
 }
 
 var _ TSOStorage = (*StorageEndpoint)(nil)
+
+// TimestampWindowNotIncreasingError reports an existing window that already
+// covers the proposed window, with leadership validated in the same transaction.
+type TimestampWindowNotIncreasingError struct {
+	Proposed time.Time
+	Previous time.Time
+}
+
+func (e *TimestampWindowNotIncreasingError) Error() string {
+	return fmt.Sprintf("saving timestamp %d is less than or equal to the previous one %d", e.Proposed.UnixNano(), e.Previous.UnixNano())
+}
 
 // LoadTimestamp retrieves the last saved TSO timestamp from etcd.
 // Before switching back from the TSO microservice to the PD leader,
@@ -85,7 +97,8 @@ func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts
 	if len(leadership.GetLeaderValue()) == 0 {
 		return errors.Errorf("%s due to leadership has not been granted yet", errs.NotLeaderErr)
 	}
-	return se.RunInTxn(ctx, func(txn kv.Txn) error {
+	var windowErr *TimestampWindowNotIncreasingError
+	err := se.RunInTxn(ctx, func(txn kv.Txn) error {
 		// Ensure the current server is leader by reading and comparing the leader value.
 		leaderValue, err := txn.Load(leadership.GetLeaderKey())
 		if err != nil {
@@ -110,11 +123,20 @@ func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts
 			}
 		}
 		if previousTS != typeutil.ZeroTime && typeutil.SubRealTimeByWallClock(ts, previousTS) <= 0 {
-			return errors.Errorf("saving timestamp %d is less than or equal to the previous one %d", ts.UnixNano(), previousTS.UnixNano())
+			windowErr = &TimestampWindowNotIncreasingError{Proposed: ts, Previous: previousTS}
+			// Validate both reads before exposing a window that the caller may adopt.
+			return nil
 		}
 		data := typeutil.Uint64ToBytes(uint64(ts.UnixNano()))
 		return txn.Save(keypath.TimestampPath(groupID), string(data))
 	})
+	if err != nil {
+		return err
+	}
+	if windowErr != nil {
+		return windowErr
+	}
+	return nil
 }
 
 // DeleteTimestamp deletes the timestamp from the storage.

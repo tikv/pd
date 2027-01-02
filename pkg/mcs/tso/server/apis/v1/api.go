@@ -220,7 +220,7 @@ func resetTS(c *gin.Context) {
 		ignoreSmaller, skipUpperBoundCheck = true, true
 	}
 
-	if err = svr.ResetTS(ts, ignoreSmaller, skipUpperBoundCheck, 0); err != nil {
+	if err = svr.ResetTS(c.Request.Context(), ts, ignoreSmaller, skipUpperBoundCheck, 0); err != nil {
 		switch err {
 		case errs.ErrServerNotStarted:
 			c.String(http.StatusInternalServerError, err.Error())

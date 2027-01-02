@@ -21,6 +21,7 @@ import (
 	"runtime/trace"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -38,6 +39,7 @@ import (
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/logutil"
+	"github.com/tikv/pd/pkg/utils/tsoutil"
 )
 
 const (
@@ -61,11 +63,14 @@ type Allocator struct {
 	// for election use
 	member          member.Election
 	timestampOracle *timestampOracle
-	// timestampStateMu serializes timestamp initialization and reset.
-	// timestampStateID changes after each successful initialization and every reset,
+	// timestampStateMu serializes initialization, user timestamp resets, and allocator resets.
+	// timestampStateID changes after each successful initialization and allocator reset,
 	// so an UpdateTSO failure can only reset the state it started with.
 	timestampStateMu sync.Mutex
 	timestampStateID uint64
+	// firstRequestSynced is set under timestampStateMu after the first request
+	// synchronizes storage. It lasts for this allocator's assignment.
+	firstRequestSynced atomic.Bool
 
 	// observability
 	tsoAllocatorRoleGauge prometheus.Gauge
@@ -154,8 +159,28 @@ func (a *Allocator) Close() {
 
 // Initialize will initialize the created TSO allocator.
 func (a *Allocator) Initialize() error {
+	failpoint.InjectCall("beforeAllocatorInitialize", a.keyspaceGroupID)
 	a.timestampStateMu.Lock()
 	defer a.timestampStateMu.Unlock()
+	return a.initializeLocked()
+}
+
+func (a *Allocator) initializeOnFirstRequest() error {
+	failpoint.InjectCall("beforeAllocatorInitialize", a.keyspaceGroupID)
+	a.timestampStateMu.Lock()
+	defer a.timestampStateMu.Unlock()
+	if a.firstRequestSynced.Load() {
+		return nil
+	}
+	if err := a.initializeLocked(); err != nil {
+		return err
+	}
+	a.firstRequestSynced.Store(true)
+	return nil
+}
+
+// initializeLocked synchronizes the timestamp while timestampStateMu is held.
+func (a *Allocator) initializeLocked() error {
 	// Refuse to initialize once the allocator starts to close. An Initialize that has passed
 	// this check finishes before the reset, which takes timestampStateMu after the context is
 	// canceled, so the closing allocator still ends up reset.
@@ -163,7 +188,7 @@ func (a *Allocator) Initialize() error {
 		return a.notLeaderErr()
 	}
 	a.tsoAllocatorRoleGauge.Set(1)
-	if err := a.timestampOracle.syncTimestamp(); err != nil {
+	if err := a.timestampOracle.syncTimestamp(a.ctx); err != nil {
 		return err
 	}
 	a.timestampStateID++
@@ -179,7 +204,7 @@ func (a *Allocator) IsInitialize() bool {
 func (a *Allocator) UpdateTSO() (err error) {
 	var overflowed bool
 	for i := range maxUpdateTSORetryCount {
-		overflowed, err = a.timestampOracle.updateTimestamp(intervalUpdate)
+		overflowed, err = a.timestampOracle.updateTimestamp(a.ctx, intervalUpdate)
 		if err == nil {
 			return nil
 		}
@@ -218,8 +243,17 @@ func (a *Allocator) handleTSOUpdateFailure(stateIDBeforeUpdate uint64, err error
 }
 
 // SetTSO sets the physical part with given TSO.
-func (a *Allocator) SetTSO(tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
-	return a.timestampOracle.resetUserTimestamp(tso, ignoreSmaller, skipUpperBoundCheck)
+func (a *Allocator) SetTSO(ctx context.Context, tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.ctx, cancel)
+	defer stop()
+	defer cancel()
+	a.timestampStateMu.Lock()
+	defer a.timestampStateMu.Unlock()
+	if err := a.ctx.Err(); err != nil {
+		return err
+	}
+	return a.timestampOracle.resetUserTimestamp(ctx, tso, ignoreSmaller, skipUpperBoundCheck)
 }
 
 // GenerateTSO is used to generate the given number of TSOs. Make sure you have initialized the TSO allocator before calling this method.
@@ -237,6 +271,47 @@ func (a *Allocator) GenerateTSO(ctx context.Context, count uint32) (pdpb.Timesta
 		return pdpb.Timestamp{}, a.notLeaderErr()
 	}
 	return ts, err
+}
+
+// getMinTS samples this allocator, optionally catching it up to lowerBound.
+// Collection must not wait behind another request's timestamp-window write.
+func (a *Allocator) getMinTS(ctx context.Context, lowerBound *pdpb.Timestamp) (pdpb.Timestamp, error) {
+	if err := ctx.Err(); err != nil {
+		return pdpb.Timestamp{}, err
+	}
+	if lowerBound != nil {
+		if !a.timestampStateMu.TryLock() {
+			return pdpb.Timestamp{}, errs.ErrGetMinTS.FastGenByArgs("timestamp state is busy")
+		}
+		defer a.timestampStateMu.Unlock()
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(a.ctx, cancel)
+		defer stop()
+		defer cancel()
+	}
+	t := a.timestampOracle
+	if !t.tsoMux.TryLock() {
+		return pdpb.Timestamp{}, errs.ErrGetMinTS.FastGenByArgs("timestamp allocation is busy")
+	}
+	defer t.tsoMux.Unlock()
+	if !a.isServing() || a.ctx.Err() != nil {
+		return pdpb.Timestamp{}, a.notLeaderErr()
+	}
+	if lowerBound != nil {
+		if err := t.resetUserTimestampLocked(ctx, tsoutil.GenerateTS(lowerBound), true, true); err != nil {
+			return pdpb.Timestamp{}, err
+		}
+	}
+	var ts pdpb.Timestamp
+	ts.Physical, ts.Logical = t.generateTSOLocked(1)
+	if ts.Physical == 0 || overflowedLogical(ts.Logical) {
+		return pdpb.Timestamp{}, errs.ErrGetMinTS.FastGenByArgs("timestamp allocation is not ready")
+	}
+	if !a.isServing() || a.ctx.Err() != nil {
+		return pdpb.Timestamp{}, a.notLeaderErr()
+	}
+	return ts, ctx.Err()
 }
 
 // notLeaderErr returns the leader-change error, which makes the clients look for the new primary.

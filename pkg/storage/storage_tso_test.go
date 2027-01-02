@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/pingcap/failpoint"
 
@@ -131,6 +132,24 @@ func TestSaveTimestampWithLeaderCheck(t *testing.T) {
 	globalTS = globalTS.Add(time.Second)
 	err = storage.SaveTimestamp(defaultContext, testGroupID, globalTS, leadership)
 	re.NoError(err)
+	ts, err = storage.LoadTimestamp(testGroupID)
+	re.NoError(err)
+	re.Equal(globalTS, ts)
+
+	// An existing window is usable only if the leadership and window reads still
+	// hold at commit. Change leadership after those reads and before validation.
+	changed := false
+	fp := "github.com/tikv/pd/pkg/storage/kv/beforeTxnCommit"
+	re.NoError(failpoint.EnableCall(fp, func(operations []clientv3.Op) {
+		if len(operations) == 0 {
+			re.NoError(storage.Save(leadership.GetLeaderKey(), "another-leader"))
+			changed = true
+		}
+	}))
+	defer func() { re.NoError(failpoint.Disable(fp)) }()
+	err = storage.SaveTimestamp(defaultContext, testGroupID, globalTS, leadership)
+	re.True(changed, "leadership must change before the existing window is accepted")
+	re.ErrorIs(err, errs.ErrEtcdTxnConflict)
 	ts, err = storage.LoadTimestamp(testGroupID)
 	re.NoError(err)
 	re.Equal(globalTS, ts)

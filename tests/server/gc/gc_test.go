@@ -500,7 +500,7 @@ func TestLegacyServiceSafePointBarrierTTL(t *testing.T) {
 	// After a TSO leader change, its physical time can be ahead of the PD host clock.
 	futureTS := tsoutil.ComposeTS(time.Now().Add(time.Hour).UnixMilli(), 0)
 	testutil.Eventually(re, func() bool {
-		return leader.GetServer().GetHandler().ResetTS(futureTS, false, false, constant.DefaultKeyspaceGroupID) == nil
+		return leader.GetServer().GetHandler().ResetTS(ctx, futureTS, false, false, constant.DefaultKeyspaceGroupID) == nil
 	})
 
 	for _, tc := range []struct {
