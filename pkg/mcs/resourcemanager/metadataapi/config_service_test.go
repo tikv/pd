@@ -236,6 +236,64 @@ func TestConfigServiceGroupCRUDAndErrorCodes(t *testing.T) {
 	}
 }
 
+// TestConfigServiceGroupNumericEnumProtobufJSON covers tikv/pd#12149: a
+// protobuf JSON body with a numeric enum and camelCase field names decodes
+// without errors under the legacy case-insensitive decoder, which silently
+// drops fields it does not know, so the RU limits must survive.
+func TestConfigServiceGroupNumericEnumProtobufJSON(t *testing.T) {
+	t.Parallel()
+
+	re := require.New(t)
+	store := newTestStore()
+	handler := newTestHTTPHandler(store)
+
+	for i, method := range []string{http.MethodPost, http.MethodPut} {
+		name := fmt.Sprintf("numeric_enum_group_%d", i)
+		body := []byte(fmt.Sprintf(
+			`{"name":%q,"mode":1,"rUSettings":{"rU":{"settings":{"fillRate":"123","burstLimit":"456"}}},"priority":7}`, name))
+		if method == http.MethodPut {
+			// PUT modifies an existing group; create it first.
+			seed := bytes.Replace(body, []byte(`"123"`), []byte(`"1"`), 1)
+			re.Equal(http.StatusOK, doRawResourceGroupRequest(handler, http.MethodPost, seed).Code)
+		}
+		resp := doRawResourceGroupRequest(handler, method, body)
+		re.Equal(http.StatusOK, resp.Code, resp.Body.String())
+		stored := store.groups[groupKey(constant.NullKeyspaceID, name)]
+		re.NotNil(stored)
+		re.Equal(rmpb.GroupMode_RUMode, stored.Mode)
+		re.Equal(uint32(7), stored.Priority)
+		re.NotNil(stored.RUSettings)
+		re.NotNil(stored.RUSettings.RU)
+		re.NotNil(stored.RUSettings.RU.Settings)
+		re.Equal(uint64(123), stored.RUSettings.RU.Settings.FillRate)
+		re.Equal(int64(456), stored.RUSettings.RU.Settings.BurstLimit)
+	}
+}
+
+// Bodies that repeat a field are ambiguous, so they keep the legacy decoding.
+func TestConfigServiceGroupDuplicateFieldsKeepLegacyDecoding(t *testing.T) {
+	t.Parallel()
+
+	re := require.New(t)
+	store := newTestStore()
+	handler := newTestHTTPHandler(store)
+	const limits = `"r_u_settings":{"r_u":{"settings":{"fill_rate":100,"burst_limit":200}}}`
+
+	for i, fields := range []string{
+		limits + `,"rUSettings":null`,
+		`"r_u_settings":{"r_u":{"settings":{"fill_rate":100}}},"r_u_settings":{"r_u":{"settings":{"burst_limit":200}}}`,
+		limits + `,"priority":7,"priority":null`,
+	} {
+		name := fmt.Sprintf("duplicate_group_%d", i)
+		body := []byte(fmt.Sprintf(`{"name":%q,"mode":1,%s}`, name, fields))
+		resp := doRawResourceGroupRequest(handler, http.MethodPost, body)
+		re.Equal(http.StatusOK, resp.Code, resp.Body.String())
+		settings := store.groups[groupKey(constant.NullKeyspaceID, name)].RUSettings.RU.Settings
+		re.Equal(uint64(100), settings.FillRate, fields)
+		re.Equal(int64(200), settings.BurstLimit, fields)
+	}
+}
+
 func TestConfigServiceControllerAllOrNothing(t *testing.T) {
 	t.Parallel()
 

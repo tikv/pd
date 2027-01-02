@@ -28,6 +28,9 @@ import (
 	"github.com/gin-gonic/gin"
 	//nolint:staticcheck // kvproto is generated against the legacy protobuf runtime.
 	"github.com/golang/protobuf/jsonpb"
+	//nolint:staticcheck // bridges the gogo-generated kvproto message to protojson.
+	"github.com/golang/protobuf/proto"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 
@@ -202,6 +205,15 @@ func decodeResourceGroup(body io.Reader, group *rmpb.ResourceGroup) error {
 			return fmt.Errorf("invalid resource group JSON: legacy JSON: %v; protobuf JSON: %w", err, protoErr)
 		}
 		return validateResourceGroupKeyspaceID(group, keyspaceID.raw)
+	}
+	// The legacy decoder silently ignores names it does not know, so a protobuf
+	// JSON body with camelCase fields (such as rUSettings) and numeric enums
+	// decodes without error while losing them. Prefer strict protobuf JSON when
+	// it accepts the body; protojson, unlike jsonpb, rejects duplicate fields,
+	// so ambiguous bodies keep the legacy result.
+	protoGroup := rmpb.ResourceGroup{}
+	if err := protojson.Unmarshal(data, proto.MessageV2(&protoGroup)); err == nil {
+		*group = protoGroup
 	}
 	if keyspaceID.raw != nil {
 		decodedKeyspaceID, err := decodeKeyspaceIDJSON(keyspaceID.raw)
