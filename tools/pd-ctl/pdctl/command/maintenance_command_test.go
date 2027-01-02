@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -384,4 +385,82 @@ func TestMaintenanceDeleteCommand_Conflict(t *testing.T) {
 	result := out.String()
 	re.Contains(result, "Failed to delete maintenance task:")
 	re.Contains(result, "[409]")
+}
+
+// capturingRoundTripper records the request it receives.
+type capturingRoundTripper struct {
+	resp *http.Response
+	req  *http.Request
+}
+
+func (m *capturingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	m.req = req
+	return m.resp, nil
+}
+
+// TestMaintenanceCommandEscapesSpecialCharsInTaskID verifies that task IDs and
+// task types are URL-escaped in the request path, so characters like '#' are
+// not stripped as a URL fragment. See tikv/pd#12154.
+func TestMaintenanceCommandEscapesSpecialCharsInTaskID(t *testing.T) {
+	tests := []struct {
+		name     string
+		newCmd   func() *cobra.Command
+		args     []string
+		wantPath string
+	}{
+		{
+			name:     "set",
+			newCmd:   newMaintenanceSetCommand,
+			args:     []string{"backup#1", "id#01"},
+			wantPath: "/pd/api/v2/maintenance/backup%231/id%2301",
+		},
+		{
+			name:     "delete",
+			newCmd:   newMaintenanceDeleteCommand,
+			args:     []string{"backup#1", "id#02"},
+			wantPath: "/pd/api/v2/maintenance/backup%231/id%2302",
+		},
+		{
+			name:     "query",
+			newCmd:   newMaintenanceSetCommand,
+			args:     []string{"backup", "a?b", "--desc=description"},
+			wantPath: "/pd/api/v2/maintenance/backup/a%3Fb",
+		},
+		{
+			name:     "percent",
+			newCmd:   newMaintenanceDeleteCommand,
+			args:     []string{"backup", "50%"},
+			wantPath: "/pd/api/v2/maintenance/backup/50%25",
+		},
+		{
+			name:     "show",
+			newCmd:   newMaintenanceShowCommand,
+			args:     []string{"backup#01"},
+			wantPath: "/pd/api/v2/maintenance/backup%2301",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			re := require.New(t)
+			rt := &capturingRoundTripper{
+				resp: &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("ok")),
+				},
+			}
+			oldClient := dialClient
+			dialClient = &http.Client{Transport: rt}
+			defer func() { dialClient = oldClient }()
+
+			cmd := tt.newCmd()
+			cmd.Flags().String("pd", "http://mock-pd:2379", "")
+			cmd.SetArgs(tt.args)
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			re.NoError(cmd.Execute())
+			re.NotNil(rt.req)
+			re.Equal(tt.wantPath, rt.req.URL.EscapedPath())
+		})
+	}
 }
